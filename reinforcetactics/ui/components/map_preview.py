@@ -6,6 +6,7 @@ import re
 import pandas as pd
 import pygame
 
+from reinforcetactics.rules import TileType
 from reinforcetactics.ui.assets import PLAYER_COLORS, TILE_COLORS
 from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.fonts import get_font
@@ -132,6 +133,7 @@ class MapPreviewGenerator:
         # Count terrain types and player structures
         terrain_counts: dict[str, int] = {}
         player_count = 0
+        players_with_buildings: set[int] = set()
 
         for y in range(map_height):
             for x in range(map_width):
@@ -140,10 +142,12 @@ class MapPreviewGenerator:
                 # Handle player structures (e.g., "h_1", "b_2")
                 if "_" in tile:
                     parts = tile.split("_")
-                    base_type = parts[0]
-                    if len(parts) > 1 and parts[1].isdigit():
+                    base_type = parts[0].strip()
+                    if len(parts) > 1 and parts[1].strip().isdigit():
                         player_num = int(parts[1])
                         player_count = max(player_count, player_num)
+                        if base_type == TileType.BUILDING.value:
+                            players_with_buildings.add(player_num)
 
                         # Count as the base type with player prefix
                         terrain_name = TERRAIN_DISPLAY_NAMES.get(base_type, "Unknown")
@@ -172,6 +176,7 @@ class MapPreviewGenerator:
             "width": map_width,
             "height": map_height,
             "player_count": player_count,
+            "players_with_buildings": sorted(players_with_buildings),
             "terrain_breakdown": terrain_breakdown,
             "difficulty": difficulty,
         }

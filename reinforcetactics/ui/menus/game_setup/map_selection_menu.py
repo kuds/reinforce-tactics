@@ -1,12 +1,13 @@
 """Menu for selecting a map when starting a new game."""
 
-import os
+from pathlib import Path
 
 import pygame
 
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.components.list_panel import ScrollList
 from reinforcetactics.ui.components.map_preview import MapPreviewGenerator
+from reinforcetactics.ui.menus.game_setup.modes import GAME_MODE_PLAYER_COUNTS
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
@@ -24,7 +25,14 @@ class MapSelectionMenu(ListDetailMenu):
     EMPTY_HINT = "Select a map to preview"
     EMPTY_HINT_FONT_SIZE = theme.FONT_SIZE_HEADING
 
-    def __init__(self, screen: pygame.Surface | None = None, maps_dir: str = "maps", game_mode: str | None = None) -> None:
+    def __init__(
+        self,
+        screen: pygame.Surface | None = None,
+        maps_dir: str = "maps",
+        game_mode: str | None = None,
+        *,
+        for_editor: bool = False,
+    ) -> None:
         """
         Initialize map selection menu.
 
@@ -32,42 +40,34 @@ class MapSelectionMenu(ListDetailMenu):
             screen: Optional pygame surface. If None, creates its own.
             maps_dir: Directory containing map files
             game_mode: Optional game mode to filter maps (e.g., "1v1", "2v2")
+            for_editor: Include unfinished layouts and terrain for saved scenarios.
         """
         super().__init__(screen, get_language().get("new_game.title", "Select Map"))
         self.maps_dir = maps_dir
         self.game_mode = game_mode
         self.available_maps: list[str] = []
         self.preview_generator = MapPreviewGenerator()
-        self._load_maps()
+        self._load_maps(for_editor)
         self._setup_options()
 
         # Preload previews for better responsiveness
         self._preload_previews()
 
-    def _load_maps(self) -> None:
-        """Load available map files."""
-        if os.path.exists(self.maps_dir):
-            if self.game_mode:
-                # Load maps only from the specified game mode subfolder
-                subdir_path = os.path.join(self.maps_dir, self.game_mode)
-                if os.path.exists(subdir_path):
-                    for f in sorted(os.listdir(subdir_path)):
-                        if f.endswith(".csv"):
-                            # Store full path including maps/ prefix
-                            map_path = os.path.join(self.maps_dir, self.game_mode, f)
-                            self.available_maps.append(map_path)
-            else:
-                # Load maps from all subdirectories (backward compatibility)
-                for subdir in ["1v1", "2v2"]:
-                    subdir_path = os.path.join(self.maps_dir, subdir)
-                    if os.path.exists(subdir_path):
-                        for f in sorted(os.listdir(subdir_path)):
-                            if f.endswith(".csv"):
-                                # Store full path including maps/ prefix
-                                self.available_maps.append(os.path.join(self.maps_dir, subdir, f))
-
-        # Add random map option
-        self.available_maps.insert(0, "random")
+    def _load_maps(self, for_editor: bool) -> None:
+        """List layouts on which every New Game seat can recruit its first unit."""
+        self.available_maps = ["random"]
+        modes = (self.game_mode,) if self.game_mode else ("1v1", "2v2")
+        for mode in modes:
+            seats = set(range(1, GAME_MODE_PLAYER_COUNTS.get(mode, 2) + 1))
+            for path in sorted((Path(self.maps_dir) / mode).glob("*.csv")):
+                map_file = str(path)
+                if not for_editor:
+                    # New Game starts with an empty board. Saved scenarios can
+                    # supply armies even on a layout with no production.
+                    _, metadata = self.preview_generator.generate_preview(map_file, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
+                    if not seats.issubset(metadata.get("players_with_buildings", ())):
+                        continue
+                self.available_maps.append(map_file)
 
     def _setup_options(self) -> None:
         """Setup menu options for available maps."""
@@ -76,8 +76,8 @@ class MapSelectionMenu(ListDetailMenu):
             if map_file == "random":
                 display_name = get_language().get("new_game.random_map", "Random Map")
             else:
-                _, metadata = self.preview_generator.generate_preview(map_file, 50, 50)
-                display_name = metadata.get("name", os.path.basename(map_file))
+                _, metadata = self.preview_generator.generate_preview(map_file, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
+                display_name = metadata.get("name", Path(map_file).name)
 
             def make_callback(m: str = map_file) -> str:
                 return m
@@ -90,10 +90,7 @@ class MapSelectionMenu(ListDetailMenu):
         """Preload map previews for better responsiveness."""
         for map_file in self.available_maps:
             if map_file != "random":
-                # Generate the thumbnail at the exact size the list draws it;
-                # a mismatched size defeats the preload.
-                self.preview_generator.generate_preview(map_file, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-                # Generate the larger preview for the detail panel
+                # The option already loaded the thumbnail. Cache the detail panel too.
                 self.preview_generator.generate_preview(map_file, PREVIEW_SIZE, PREVIEW_SIZE)
 
     def _detail_items(self) -> list:
