@@ -52,7 +52,7 @@ import json
 import logging
 import os
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1056,16 +1056,19 @@ def load_recorded_config(path: ConfigPath) -> TrainingConfig:
     linear`` left the learning rate constant). A record that has every
     field is taken as written.
     """
-    import yaml
+    from reinforcetactics.rl.config import read_config_tree
 
-    from reinforcetactics.rl.config import load_config
+    return recorded_config_from_dict(read_config_tree(path))
 
-    path = Path(path)
-    cfg = load_config(path)
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+def recorded_config_from_dict(raw: Mapping[str, Any]) -> TrainingConfig:
+    """Apply historical defaults after source files and their extends chains have been merged."""
+    from reinforcetactics.rl.config import config_from_dict
+
+    cfg = config_from_dict(raw)
     pre_change = False
     for (section, key), value in LEGACY_RECORD_DEFAULTS.items():
-        written = raw.get(section) if isinstance(raw, dict) else None
+        written = raw.get(section)
         if not isinstance(written, dict) or key not in written:
             setattr(getattr(cfg, section), key, value)
             pre_change = True

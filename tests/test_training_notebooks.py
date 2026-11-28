@@ -55,16 +55,24 @@ def test_setup_uses_checkout_and_assets(notebook, start, tmp_path, monkeypatch):
     assert sum(c[0] == "git" for c in calls) == (start == "fresh")
 
 
-def test_bootstrap_notebook_records_overrides_and_reopens(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_prior_config", [False, True])
+def test_bootstrap_notebook_records_overrides_and_reopens(tmp_path, monkeypatch, use_prior_config):
     monkeypatch.chdir(ROOT)
     imports = _cell("ppo_bootstrap", "import CurriculumStalled,")
     configure = _cell("ppo_bootstrap", "RESUME_DIR = None")
     train = _cell("ppo_bootstrap", "result = run_curriculum(")
     first = {"SAVE_DIR": tmp_path, "USE_GOOGLE_DRIVE": False}
     exec(imports, first)
+    if use_prior_config:
+        prior_config = tmp_path / "resolved_config.yaml"
+        first["save_config"](first["resolve_config"](first["load_config"]("configs/ppo/bootstrap.yaml")), prior_config)
+        configure = configure.replace('Path("configs/ppo/bootstrap.yaml")', f"Path({str(prior_config)!r})")
     exec(configure, first)
     first["cfg"].ppo.gamma = 0.91
     run_dir = first["OUTPUT_DIR"]
+    assert not (run_dir / "resolved_config.yaml").exists()
+    if use_prior_config:
+        assert (run_dir / "source_config.yaml").read_bytes() == prior_config.read_bytes()
     calls = []
 
     def interrupted(cfg, *, output_dir, resume):

@@ -1595,7 +1595,7 @@ def _apply_stage_directives(curriculum: dict[str, Any], *, where: str) -> None:
     curriculum["stages"] = stages
 
 
-def _read_config_tree(path: ConfigPath, _chain: tuple[Path, ...] = ()) -> dict[str, Any]:
+def read_config_tree(path: ConfigPath, _chain: tuple[Path, ...] = ()) -> dict[str, Any]:
     """Read a config file with its ``extends`` chain resolved into one raw dict.
 
     ``extends`` is resolved relative to the extending file (an absolute path
@@ -1627,7 +1627,7 @@ def _read_config_tree(path: ConfigPath, _chain: tuple[Path, ...] = ()) -> dict[s
             base_path = p.parent / base_path
         if not base_path.is_file():
             raise FileNotFoundError(f"{p}: extends {base_ref!r}, but {base_path} does not exist")
-        data = merge_config_dicts(_read_config_tree(base_path, (*_chain, resolved)), data)
+        data = merge_config_dicts(read_config_tree(base_path, (*_chain, resolved)), data)
     else:
         data = _strip_markers(data)
     curriculum = data.get("curriculum")
@@ -1642,13 +1642,13 @@ def load_config(path: ConfigPath) -> TrainingConfig:
     """Load and validate a training config from a YAML or JSON file.
 
     ``extends`` chains, ``curriculum.stage_defaults`` and the stage
-    directives are resolved (:func:`_read_config_tree`), so the returned
+    directives are resolved (:func:`read_config_tree`), so the returned
     config -- and a ``resolved_config.yaml`` saved from it -- holds the fully
     expanded stages. Validation is :meth:`TrainingConfig.validate` without
     ``check_files``: a config can be loaded before the checkpoint it names
     exists.
     """
-    return config_from_dict(_read_config_tree(path))
+    return config_from_dict(read_config_tree(path))
 
 
 def _plain(value: Any) -> Any:

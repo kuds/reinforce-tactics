@@ -20,12 +20,11 @@ serial and the vectorized path return identical results whenever the
 policy's actions are a deterministic function of the observation
 (``deterministic=True``).
 
-With sampled actions (``deterministic=False``) and a ``seed``, the policy
-samples from its own torch stream, forked from the global generator and
-restored afterwards: the evaluation neither consumes the random numbers
-training samples its actions from nor depends on them, so it is a function
-of the weights and the seed and can be re-run from a checkpoint. The serial
-path reseeds that stream at every episode (:func:`policy_sampling_seed` of
+With sampled actions (``deterministic=False``) and a ``seed``, evaluation
+isolates the policy's torch random stream. For DQN it also isolates NumPy's
+epsilon-greedy decisions and the action space's exploratory samples. It
+restores these streams afterward so training can continue from its previous
+RNG state. The serial path reseeds at every episode (:func:`policy_sampling_seed` of
 the episode's seed and seat), so episode ``i`` draws the same numbers
 whatever ``n_episodes`` is; the vectorized path seeds it once per call,
 because one batched ``predict`` samples every env's action together, so its
@@ -161,14 +160,14 @@ _POLICY_SEED_TAG = 0x5A3D_91C7
 
 
 def policy_sampling_seed(seed: int, seat: int | None = None) -> int:
-    """The torch seed a seeded stochastic evaluation samples episode ``seed`` (of ``seat``) with."""
+    """The policy seed a stochastic evaluation samples episode ``seed`` (of ``seat``) with."""
     entropy = [int(seed) % (1 << 63), int(seat or 0), _POLICY_SEED_TAG]
     return int(np.random.SeedSequence(entropy).generate_state(1, dtype=np.uint32)[0])
 
 
 @contextlib.contextmanager
 def _isolated_policy_rng(model: Any, enabled: bool) -> Iterator[Callable[[int], Any] | None]:
-    """Give a seeded stochastic evaluation its own torch random stream.
+    """Isolate the random streams used by seeded stochastic predictions.
 
     ``model.predict(deterministic=False)`` samples from torch's global
     generator, the stream SB3 also samples training actions from. Without
@@ -178,24 +177,47 @@ def _isolated_policy_rng(model: Any, enabled: bool) -> Iterator[Callable[[int], 
     drawn before (so a row could not be reproduced from its checkpoint and
     eval seed). Inside the context the generator of the model's device is
     forked -- restored on exit -- and the yielded ``reseed(seed)`` sets it.
+    DQN additionally uses NumPy for its epsilon decision and the saved
+    Discrete space for exploratory actions. Both streams are restored too.
     Yields ``None`` (and changes nothing) when ``enabled`` is False.
     """
     if not enabled:
         yield None
         return
     import torch
+    from stable_baselines3 import DQN
 
     device = getattr(model, "device", None)
-    device_type = getattr(device, "type", "cpu") if device is not None else "cpu"
+    device_type = getattr(device, "type", "cpu")
     if device_type == "cpu":
-        # Only the CPU generator: torch.manual_seed would also queue a seed
-        # for a CUDA runtime this process may initialise later.
-        with torch.random.fork_rng(devices=[]):
-            yield torch.default_generator.manual_seed
-        return
-    count = torch.cuda.device_count() if device_type == "cuda" else 1
-    with torch.random.fork_rng(devices=list(range(max(1, count))), device_type=device_type):
-        yield torch.manual_seed
+        # torch.manual_seed would also queue a seed for a future CUDA runtime.
+        fork = torch.random.fork_rng(devices=[])
+        seed_torch = torch.default_generator.manual_seed
+    else:
+        count = torch.cuda.device_count() if device_type == "cuda" else 1
+        fork = torch.random.fork_rng(devices=list(range(max(1, count))), device_type=device_type)
+        seed_torch = torch.manual_seed
+    with fork:
+        if not isinstance(model, DQN):
+            yield seed_torch
+            return
+
+        # Reseed in place so callers retaining this generator also see
+        # its original state on return, including when predict raises.
+        action_rng = model.action_space.np_random.bit_generator
+        action_state = action_rng.state
+        numpy_state = np.random.get_state(legacy=False)
+
+        def reseed_dqn(seed: int) -> None:
+            seed_torch(seed)
+            np.random.seed(seed)
+            action_rng.state = type(action_rng)(np.random.SeedSequence([seed, 1])).state
+
+        try:
+            yield reseed_dqn
+        finally:
+            action_rng.state = action_state
+            np.random.set_state(numpy_state)
 
 
 # ---------------------------------------------------------------------------

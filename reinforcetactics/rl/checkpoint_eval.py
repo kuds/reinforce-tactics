@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-import yaml
 from stable_baselines3.common.utils import check_for_correct_spaces
 
 from reinforcetactics.experiments.seed_runs import git_info, seed_streams
-from reinforcetactics.rl.bootstrap import _stage_env_kwargs, load_recorded_config, make_stage_env, resolve_config
-from reinforcetactics.rl.config import TrainingConfig
-from reinforcetactics.rl.evaluation import evaluate_model, wilson_lower_bound, z_for_confidence
+from reinforcetactics.experiments.stats import wilson_interval
+from reinforcetactics.rl.bootstrap import _stage_env_kwargs, make_stage_env, recorded_config_from_dict, resolve_config
+from reinforcetactics.rl.config import TrainingConfig, read_config_tree
+from reinforcetactics.rl.evaluation import evaluate_model
 from reinforcetactics.rl.gym_env import flat_action_version_of
 from reinforcetactics.rl.saved_policy import load_saved_policy
 
@@ -41,22 +42,16 @@ def _check_seeds(cfg: TrainingConfig, seed: int, n_episodes: int, *, resample: b
         raise ValueError(f"Held-out episode seeds overlap gate seeds starting at {start}")
 
 
-def _win_interval(counts: dict[str, Any], confidence: float) -> list[float]:
-    n, wins = counts["episodes"], counts["wins"]
-    z = z_for_confidence((1 + confidence) / 2)
-    return [wilson_lower_bound(wins, n, z), 1 - wilson_lower_bound(n - wins, n, z)]
-
-
 def score_checkpoint(model: Any, env: Any, *, n_episodes: int, seed: int, deterministic: bool) -> dict[str, Any]:
     """Play paired seeds in both seats, retaining outcomes and uncertainty."""
     check_for_correct_spaces(env, model.observation_space, model.action_space)
     result = evaluate_model(model, env, n_episodes=n_episodes, seed=seed, deterministic=deterministic, seats=(1, 2))
     by_seat = result["by_seat"]
     for counts in by_seat.values():
-        counts["win_rate_ci95"] = _win_interval(counts, 0.95)
+        counts["win_rate_ci95"] = wilson_interval(counts["wins"], counts["episodes"])
     # The same episode seed drives both seats. Combining the two seat
     # intervals with a Bonferroni adjustment avoids assuming independent seats.
-    bounds = [_win_interval(c, 0.975) for c in by_seat.values()]
+    bounds = [wilson_interval(c["wins"], c["episodes"], 0.975) for c in by_seat.values()]
     pooled = {k: result[k] for k in ("wins", "losses", "draws", "episodes", "win_rate", "avg_reward")}
     pooled["win_rate_ci95"] = [sum(b[i] for b in bounds) / len(bounds) for i in (0, 1)]
     return {
@@ -82,7 +77,8 @@ def evaluate_checkpoint(
     device: str = "cpu",
 ) -> dict[str, Any]:
     """Score the same bytes on each requested stage using its recorded environment."""
-    cfg = load_recorded_config(config_path)
+    raw = read_config_tree(config_path)
+    cfg = recorded_config_from_dict(raw)
     by_name = {s.name: s for s in cfg.curriculum.stages}
     if not stages or len(set(stages)) != len(stages):
         raise ValueError("Select at least one stage and name each stage once")
@@ -94,7 +90,7 @@ def evaluate_checkpoint(
 
     # Old configs without the resampling knob rotated their gate seeds.
     config_bytes = config_path.read_bytes()
-    supplied_eval = (yaml.safe_load(config_bytes) or {}).get("eval") or {}
+    supplied_eval = raw.get("eval") or {}
     resample = cfg.eval.resample_eval_seeds if "resample_eval_seeds" in supplied_eval else True
     _check_seeds(cfg, seed, n_episodes, resample=resample)
     # Keep one descriptor open across the digest and load: a concurrent atomic
@@ -109,6 +105,7 @@ def evaluate_checkpoint(
         if cfg.env.flat_action_version is None:
             cfg.env.flat_action_version = flat_version
     cfg = resolve_config(cfg)
+    resolved_json = json.dumps(cfg.to_dict(), sort_keys=True, separators=(",", ":"))
     modes = ("stochastic", "greedy") if mode == "both" else (mode,)
     rows = []
     for name in stages:
@@ -134,6 +131,8 @@ def evaluate_checkpoint(
         "config": str(config_path.resolve()),
         "config_source": config_source,
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        "resolved_config_sha256": hashlib.sha256(resolved_json.encode("utf-8")).hexdigest(),
+        "checked_resampled_gate_seeds": resample,
         "evaluation_git": git_info(),
         "device": str(model.device),
         "algorithm": type(model).__name__,

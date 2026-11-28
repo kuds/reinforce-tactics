@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 import yaml
 from sb3_contrib import MaskablePPO
+from stable_baselines3 import DQN
 
 from reinforcetactics.rl.bootstrap import load_recorded_config, make_stage_env, resolve_config
-from reinforcetactics.rl.checkpoint_eval import _check_seeds
+from reinforcetactics.rl.checkpoint_eval import _check_seeds, evaluate_checkpoint
 from reinforcetactics.rl.config import save_config
 
 
@@ -92,3 +93,63 @@ def test_seed_overlap_at_edge_and_later_resampled_blocks(run):
         _check_seeds(cfg, gate + 1002, 1, resample=True)
     _check_seeds(cfg, gate + 1003, 997, resample=True)
     _check_seeds(cfg, gate + 1002, 1, resample=False)
+
+
+def test_inherited_gate_settings_and_report_fingerprint(run, tmp_path):
+    cfg, checkpoint, _ = run
+    cfg.curriculum.max_retries = 3
+    cfg.eval.eval_freq = 40
+    cfg.ppo.n_steps = 4
+    cfg.ppo.batch_size = 4
+    cfg.eval.resample_eval_seeds = True
+    parent = tmp_path / "parent.yaml"
+    child = tmp_path / "child.yaml"
+    save_config(cfg, parent)
+    child.write_text("extends: parent.yaml\n")
+    # The fifth block can be reached only with the retries inherited from
+    # the parent. A leaf-only check silently allowed its first gate seed.
+    heldout_seed = cfg.seed + cfg.eval.seed_offset + 5000
+    options = dict(config_source="supplied_yaml", n_episodes=1, mode="greedy", seed=heldout_seed)
+    with pytest.raises(ValueError, match="gate seeds"):
+        evaluate_checkpoint(checkpoint, child, ["starter"], **options)
+
+    cfg.eval.resample_eval_seeds = False
+    save_config(cfg, parent)
+    first = evaluate_checkpoint(checkpoint, child, ["starter"], **options)
+    assert first["checked_resampled_gate_seeds"] is False
+    assert load_recorded_config(child).curriculum.max_retries == 3
+    cfg.ppo.gamma = 0.9
+    save_config(cfg, parent)
+    second = evaluate_checkpoint(checkpoint, child, ["starter"], **options)
+    assert second["config_sha256"] == first["config_sha256"]
+    assert second["resolved_config_sha256"] != first["resolved_config_sha256"]
+
+
+def test_dqn_on_heldout_cli(run, tmp_path):
+    cfg, _, _ = run
+    env = make_stage_env(cfg.curriculum.stages[0], cfg.env, seed=0)
+    checkpoint = tmp_path / "dqn.zip"
+    try:
+        model = DQN("MultiInputPolicy", env, buffer_size=4, seed=1)
+        model.exploration_rate = 0.5
+        model.save(checkpoint)
+    finally:
+        env.close()
+    main = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "eval" / "evaluate_checkpoint.py"))["main"]
+    output = tmp_path / "score.json"
+    argv = [
+        "--run-dir",
+        str(tmp_path),
+        "--checkpoint",
+        str(checkpoint),
+        "--stage",
+        "beginner",
+        "--episodes",
+        "1",
+        "--output",
+        str(output),
+    ]
+    assert main(argv) == 0
+    report = json.loads(output.read_text())
+    assert report["algorithm"] == "DQN"
+    assert set(report["stages"][0]["scores"]) == {"greedy", "stochastic"}

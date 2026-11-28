@@ -773,12 +773,14 @@ class StrategyGameEnv(gym.Env):
         engine_overrides: dict[str, Any] | None = None,  # sparse overlay over rules.py (balance sweeps)
         flat_action_version: int = FLAT_ACTION_VERSION_LATEST,  # flat_discrete decode-table layout
         agent_seat: int | str = 1,  # 1, 2 or "random" (drawn per reset); see set_agent_seat
+        map_seed: int | None = None,
     ):
         """
         Initialize environment.
 
         Args:
             map_file: Path to map CSV. If None, generates random map
+            map_seed: Optional seed for generating the terrain once, at construction.
             opponent: ``None`` (manual: the caller plays the other seat),
                 ``'self'`` (self-play; see ``set_self_play_opponent_factory``)
                 or a scripted bot from the bot registry
@@ -869,7 +871,7 @@ class StrategyGameEnv(gym.Env):
         if map_file:
             map_data = FileIO.load_map(map_file)
         else:
-            map_data = FileIO.generate_random_map(20, 20, num_players=2)
+            map_data = FileIO.generate_random_map(20, 20, num_players=2, seed=map_seed)
 
         self.initial_map_data = map_data
         # Store enabled units (default to all if not specified). An unknown

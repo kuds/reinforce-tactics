@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 from sb3_contrib import MaskablePPO
 from stable_baselines3 import A2C, DQN, PPO
 
+from reinforcetactics.game.model_bot import ModelBot
 from reinforcetactics.rl.gym_env import StrategyGameEnv
 from reinforcetactics.rl.saved_policy import (
     evaluate_saved_policy,
@@ -25,8 +27,10 @@ def test_load_without_algorithm_in_filename(tmp_path, algorithm):
     policy = algorithm("MultiInputPolicy", env, **({"buffer_size": 2} if algorithm is DQN else {}))
     path = tmp_path / "best_model.zip"
     policy.save(path)
-    param = load_saved_policy(path)
-    assert type(param) is algorithm
+    assert type(load_saved_policy(path)) is algorithm
+    env.reset(seed=7)
+    bot = ModelBot(env.game_state, player=2, model_path=str(path))
+    assert type(bot.model) is algorithm
     result = evaluate_saved_policy(path, 1, map_file=MAP, opponent="noop", seed=7)
     assert result["episodes"] == 1
     env.close()
@@ -124,3 +128,24 @@ def test_run_level_final_checkpoint_selects_source_stage(tmp_path):
         assert settings["map_file"] == stage.map_file
         assert settings["opponent"] == stage.opponent
         assert settings["max_steps"] == stage.resolve_max_steps(cfg.env)
+
+
+def test_seeded_checkpoint_eval_uses_reproducible_random_terrain(tmp_path):
+    env = StrategyGameEnv(action_space_type="flat_discrete", max_flat_actions=32)
+    model = MaskablePPO("MultiInputPolicy", env)
+    path = tmp_path / "model.zip"
+    model.save(path)
+    env.close()
+    (tmp_path / "config.json").write_text(json.dumps({"env_config": {"max_steps": 1, "opponent": "noop"}}))
+    grids = []
+    predict = MaskablePPO.predict
+
+    def capture_grid(self, obs, **kwargs):
+        grids.append(obs["grid"].copy())
+        return predict(self, obs, **kwargs)
+
+    with patch.object(MaskablePPO, "predict", capture_grid):
+        for seed in (42, 42, 43):
+            evaluate_saved_policy(path, 1, seed=seed)
+    np.testing.assert_array_equal(grids[0], grids[1])
+    assert not np.array_equal(grids[0], grids[2])

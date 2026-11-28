@@ -15,8 +15,6 @@ from gymnasium import spaces
 
 def load_saved_policy(path: str | Path | BufferedIOBase, *, device: str = "cpu"):
     """Select the SB3 inference class from archive metadata, independent of the filename."""
-    from sb3_contrib import MaskablePPO
-    from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
     from stable_baselines3 import A2C, DQN, PPO
     from stable_baselines3.common.base_class import BaseAlgorithm
     from stable_baselines3.common.policies import ActorCriticPolicy
@@ -36,14 +34,17 @@ def load_saved_policy(path: str | Path | BufferedIOBase, *, device: str = "cpu")
             data = json.loads(checkpoint.read("data"))
         policy = json_to_data(json.dumps({"policy_class": data["policy_class"]}))["policy_class"]
         cls: type[BaseAlgorithm]
-        if issubclass(policy, MaskableActorCriticPolicy):
-            cls = MaskablePPO
-        elif issubclass(policy, DQNPolicy):
+        if issubclass(policy, DQNPolicy):
             cls = DQN
         elif issubclass(policy, ActorCriticPolicy):
             cls = PPO if "clip_range" in data else A2C
         else:
-            raise ValueError(f"Unsupported policy class {policy} in {path}")
+            from sb3_contrib import MaskablePPO
+            from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
+
+            if not issubclass(policy, MaskableActorCriticPolicy):
+                raise ValueError(f"Unsupported policy class {policy} in {path}")
+            cls = MaskablePPO
         archive.seek(0)
         return cls.load(archive, device=device)
 
@@ -120,7 +121,13 @@ def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
 
 
 def make_saved_policy_env(
-    model, *, env_kwargs: dict[str, Any], map_file: str | None = None, opponent: str | None = None, render: bool = False
+    model,
+    *,
+    env_kwargs: dict[str, Any],
+    map_file: str | None = None,
+    opponent: str | None = None,
+    render: bool = False,
+    seed: int | None = None,
 ):
     """Rebuild the observation and action contracts before running a single episode."""
     from stable_baselines3.common.utils import check_for_correct_spaces
@@ -133,6 +140,8 @@ def make_saved_policy_env(
     kwargs = {k: v for k, v in env_kwargs.items() if k in env_params}
     if map_file is not None:
         kwargs["map_file"] = map_file
+    if not kwargs.get("map_file") and seed is not None:
+        kwargs["map_seed"] = seed
     if opponent is not None and opponent != kwargs.get("opponent"):
         kwargs["opponent"] = opponent
         kwargs.pop("opponent_kwargs", None)
@@ -189,7 +198,7 @@ def evaluate_saved_policy(
         raise ValueError("n_episodes must be positive")
     model = load_saved_policy(path)
     settings, source = recorded_env_kwargs(path)
-    env = make_saved_policy_env(model, env_kwargs=settings, map_file=map_file, opponent=opponent, render=render)
+    env = make_saved_policy_env(model, env_kwargs=settings, map_file=map_file, opponent=opponent, render=render, seed=seed)
     print(
         f"Model: {type(model).__name__} | map: {map_file or settings.get('map_file') or 'random'} | "
         f"opponent: {env.opponent_type} | settings: {source or 'checkpoint spaces and environment defaults'}"

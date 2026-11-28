@@ -115,3 +115,26 @@ def test_legacy_trace_only_stage_records_progress_without_inventing_results(tmp_
     assert (cut_short["first_trace_step"], cut_short["last_trace_step"]) == (5_850_008, 8_100_000)
     assert cut_short["first_step"] is None and cut_short["last_step"] is None
     assert record["final_stage_final_wr"] is None and record["final_stage_peak_wr"] is None
+
+
+def test_analysis_recovers_other_sources_after_torn_stage_snapshot(tmp_path):
+    first = eval_row(100, 9, 1, 0)
+    second = eval_row(200, 8, 2, 0)
+    last = eval_row(300, 2, 2, 6)
+    run = write_run(
+        tmp_path,
+        "20261128_100004",
+        [stage("a", [first], promoted=True), stage("b", [last], promoted=False, start=200, end=300)],
+        status="stalled",
+    )
+    (run / "run_manifest.json").write_text("{")
+    (run / "a/config.json").write_text("{")
+    (run / "a/eval_results.json").write_text("[{")
+    (run / "a/eval_results.jsonl").write_text("\n".join(map(json.dumps, (first, second))) + "\n")
+    (run / "b/eval_results.json").write_text("[{")
+    [record] = run_notebook(tmp_path)
+
+    assert record["meta_source_stage"] == "b"
+    assert record["total_evals_logged"] == 3
+    assert [s["last_step"] for s in record["stages"]] == [200, 300]
+    assert [s["final_win_rate"] for s in record["stages"]] == [0.8, 0.2]

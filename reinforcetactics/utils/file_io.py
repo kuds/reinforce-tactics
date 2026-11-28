@@ -303,7 +303,7 @@ class FileIO:
         return bordered
 
     @staticmethod
-    def generate_random_map(width, height, num_players=2):
+    def generate_random_map(width, height, num_players=2, *, seed: int | None = None):
         """
         Generate a random map.
 
@@ -311,10 +311,13 @@ class FileIO:
             width: Map width
             height: Map height
             num_players: Number of players (2-4)
+            seed: Optional local terrain-generation seed. The default uses the global NumPy RNG.
 
         Returns:
             pandas DataFrame containing the generated map
         """
+        randint = np.random.randint if seed is None else np.random.default_rng(seed).integers
+
         # Ensure minimum size
         width = max(width, MIN_MAP_SIZE)
         height = max(height, MIN_MAP_SIZE)
@@ -327,17 +330,17 @@ class FileIO:
 
         # Add forests (10% of tiles)
         for _ in range(num_tiles // 10):
-            x, y = np.random.randint(0, width), np.random.randint(0, height)
+            x, y = randint(0, width), randint(0, height)
             map_data[y, x] = "f"
 
         # Add mountains (5% of tiles)
         for _ in range(num_tiles // 20):
-            x, y = np.random.randint(0, width), np.random.randint(0, height)
+            x, y = randint(0, width), randint(0, height)
             map_data[y, x] = "m"
 
         # Add water (3% of tiles)
         for _ in range(num_tiles // 33):
-            x, y = np.random.randint(0, width), np.random.randint(0, height)
+            x, y = randint(0, width), randint(0, height)
             map_data[y, x] = "w"
 
         # Place headquarters for each player in corners

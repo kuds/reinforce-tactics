@@ -406,9 +406,11 @@ For a stage handoff, evaluate the file whose weights the trainer carried
 forward. With `restore_best_checkpoint_between_stages` enabled, that is
 `<stage>/best_model.zip` when present. Otherwise use `<stage>/stage_final.zip`.
 Use the same held-out seeds for each checkpoint in a comparison. The report
-records the checkpoint hash and timestep, decoder version, config and map hashes,
-evaluation revision, and per-seat outcomes and win-rate intervals. The episode
-count is per seat and policy mode.
+records the checkpoint hash and timestep, decoder version, map hashes,
+evaluation revision, and per-seat outcomes and win-rate intervals. It also
+hashes the supplied config file and its resolved settings so changes in an
+inherited config show up in the report. The episode count is per seat and
+policy mode.
 
 For a legacy run without `resolved_config.yaml`, pass its archived source
 YAML via `--config` in place of `--run-dir`. Check that YAML against any
