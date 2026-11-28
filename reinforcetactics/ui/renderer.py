@@ -188,10 +188,6 @@ class Renderer:
         self._known_units = {}
 
         # Pre-allocate tile-sized overlay surfaces used every frame.
-        # Fog is two-tier: unexplored tiles are darker than shrouded ones
-        # (seen before, currently out of sight).
-        self._fog_unexplored = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
-        self._fog_unexplored.fill(theme.OVERLAY_FOG_UNEXPLORED)
         self._fog_shrouded = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
         self._fog_shrouded.fill(theme.OVERLAY_FOG_SHROUDED)
 
@@ -533,6 +529,9 @@ class Renderer:
 
         # Check visibility state for fog of war
         vis_state = self._get_visibility_state(tile.x, tile.y, fow_player)
+        if vis_state == UNEXPLORED:
+            self.screen.fill(theme.FOG_UNEXPLORED, rect)
+            return
 
         tile_type_name = TILE_TYPES.get(tile.type, "OCEAN")
 
@@ -543,7 +542,6 @@ class Renderer:
         # through the fog overlay (review pygame-12).
         shown_owner = self._shown_structure_owner(tile, fow_player) if tile.is_capturable() else tile.player
 
-        # Draw tile image or color (always draw terrain, even in fog)
         # For structures, pick from team-coloured variants; for terrain,
         # pick from tile variants.  Selection is deterministic per
         # position so each tile always shows the same variant.
@@ -618,10 +616,7 @@ class Renderer:
             if vis_state == VISIBLE:
                 self._draw_structure_health_bar(tile)
 
-        # Apply fog overlay: unexplored tiles are darker than shrouded ones
-        if vis_state == UNEXPLORED:
-            self.screen.blit(self._fog_unexplored, rect)
-        elif vis_state == SHROUDED:
+        if vis_state == SHROUDED:
             self.screen.blit(self._fog_shrouded, rect)
 
     def _shown_structure_owner(self, tile, fow_player):
@@ -907,8 +902,12 @@ class Renderer:
         return surface
 
     def _gold_text(self):
-        """The current player's gold, written as the unit shop writes prices."""
-        return f"{self.game_state.player_gold[self.game_state.current_player]}g"
+        """The current player's balance, if the viewer can see it."""
+        player = self.game_state.current_player
+        viewer = self._get_fow_player()
+        if viewer is not None and viewer != player:
+            return "?"
+        return f"{self.game_state.player_gold[player]}g"
 
     def _turn_text(self):
         """The turn number, out of the turn limit when there is one."""
@@ -1085,6 +1084,10 @@ class Renderer:
         # Find unit at position
         unit = self.game_state.get_unit_at_position(grid_x, grid_y)
         if not unit:
+            return
+        # The engine has already placed a walking unit at its destination.
+        # Hovering there must not announce its arrival ahead of the sprite.
+        if animation_key(unit) in self._walk_steps:
             return
 
         # Under fog of war, don't reveal stats of enemy units the viewing

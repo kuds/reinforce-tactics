@@ -197,6 +197,21 @@ class TestHudText:
 
         assert renderer._gold_text() == f"{game.player_gold[1]}g"
 
+    @pytest.mark.parametrize("fog_of_war", [False, True])
+    def test_gold_visibility_follows_the_human_view_during_bot_turns(self, display, fog_of_war):
+        game, _ = _mountain_snipers(fog_of_war=fog_of_war)
+        renderer = Renderer(game)
+        session = game_loop.GameSession(game, renderer, bots={2: object()}, num_players=2)
+
+        game.end_turn()
+        session._render_frame()
+        expected = "?" if fog_of_war else f"{game.player_gold[2]}g"
+        assert renderer._gold_text() == expected
+
+        game.end_turn()
+        session._render_frame()
+        assert renderer._gold_text() == f"{game.player_gold[1]}g"
+
     @staticmethod
     def _contrast(a, b):
         def luminance(rgb):

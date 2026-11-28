@@ -245,12 +245,16 @@ class GameSession:  # pylint: disable=too-few-public-methods
         The renderer draws the fog of the player to move, which made a bot's
         turn (now played out on screen) show everything the bot sees. While a
         bot's seat is to move, the board keeps the view of the last human
-        seat to move instead; with no human seat left in the game, each
-        bot's own view.
+        seat to move, or another surviving human if that seat was eliminated.
+        Once only bots remain, each bot shows its own view.
         """
         if self.game.current_player in self.bots:
-            human = self._last_human_seat
-            self.renderer.viewing_player = None if human is None or self.game.is_eliminated(human) else human
+            if self._last_human_seat is not None and self.game.is_eliminated(self._last_human_seat):
+                self._last_human_seat = next(
+                    (p for p in range(1, self.game.num_players + 1) if p not in self.bots and not self.game.is_eliminated(p)),
+                    None,
+                )
+            self.renderer.viewing_player = self._last_human_seat
         else:
             self._last_human_seat = self.game.current_player
             self.renderer.viewing_player = None

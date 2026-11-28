@@ -16,7 +16,7 @@ import pygame
 import pytest
 
 from reinforcetactics.app.input_handler import InputHandler
-from reinforcetactics.constants import BUILDING_MAX_HEALTH, TILE_SIZE, TOWER_MAX_HEALTH
+from reinforcetactics.constants import BUILDING_MAX_HEALTH, TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
 from reinforcetactics.game.llm_bot import LLMBot
@@ -487,17 +487,31 @@ class TestRendererDrawsTheKnownOwner:
         return pygame.surfarray.array3d(renderer.screen.subsurface(rect)).copy()
 
     @pytest.mark.parametrize("pixel_art", [False, True])
-    def test_a_fogged_structure_looks_the_same_whoever_owns_it(self, headless, fow_game, pixel_art):
+    def test_unexplored_cells_hide_terrain_structures_and_owners(self, headless, fow_game, pixel_art):
         renderer = Renderer(fow_game, headless=True, pixel_art=pixel_art, viewing_player=1)
         tower = _tile(fow_game, TOWER)
-        assert fow_game.visibility_maps[1].get_visibility_state(*TOWER) == UNEXPLORED
-        assert tower.health == TOWER_MAX_HEALTH
-
-        neutral = self._tile_pixels(renderer, tower)
+        grass = _tile(fow_game, (6, 6))
+        vis = fow_game.visibility_maps[1]
+        assert vis.get_visibility_state(*TOWER) == vis.get_visibility_state(6, 6) == UNEXPLORED
+        unknown = self._tile_pixels(renderer, grass)
+        np.testing.assert_array_equal(self._tile_pixels(renderer, tower), unknown)
         tower.player = 2
-        captured = self._tile_pixels(renderer, tower)
+        np.testing.assert_array_equal(self._tile_pixels(renderer, tower), unknown)
 
-        assert (neutral == captured).all()
+        # HQ locations are known even before a scout sees them.
+        assert vis.get_visibility_state(11, 11) == SHROUDED
+        assert not np.array_equal(self._tile_pixels(renderer, _tile(fow_game, (11, 11))), unknown)
+
+    @pytest.mark.parametrize("pixel_art", [False, True])
+    def test_a_shrouded_structure_keeps_its_remembered_appearance(self, headless, fow_game, pixel_art):
+        renderer = Renderer(fow_game, headless=True, pixel_art=pixel_art, viewing_player=1)
+        building = _tile(fow_game, BUILDING)
+        unknown = self._tile_pixels(renderer, building)
+        _scout_building_then_leave(fow_game)
+        remembered = self._tile_pixels(renderer, building)
+        assert not np.array_equal(remembered, unknown)
+        building.player = 2
+        np.testing.assert_array_equal(self._tile_pixels(renderer, building), remembered)
 
     @pytest.mark.parametrize("pixel_art", [False, True])
     def test_a_visible_structure_shows_its_owner(self, headless, fow_game, pixel_art):

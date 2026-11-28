@@ -121,10 +121,7 @@ class InputHandler:
 
         if event.key == pygame.K_ESCAPE:
             if self.target_selection_mode:
-                # Cancel target selection and return to menu
-                self.target_selection_mode = False
-                self.target_selection_action = None
-                # Menu should still be open
+                self._return_to_action_menu(pygame.time.get_ticks())
                 return None
             elif self.active_menu:
                 # Close menu with ESC
@@ -171,11 +168,7 @@ class InputHandler:
         elif event.key == pygame.K_SPACE and not self.active_menu:
             # End turn
             print(f"\nPlayer {self.game.current_player} ended turn")
-            self.selected_unit = None
-            self.game.end_turn()
-
-            # Process bot turns
-            self._process_bot_turns()
+            self._end_turn()
 
         return None
 
@@ -213,9 +206,7 @@ class InputHandler:
         # Priority 2: Check if clicking on UI buttons
         if self.renderer.end_turn_button.collidepoint(mouse_pos):
             print(f"\nPlayer {self.game.current_player} ended turn")
-            self.selected_unit = None
-            self.game.end_turn()
-            self._process_bot_turns()
+            self._end_turn()
             return "continue"
 
         if self.renderer.resign_button.collidepoint(mouse_pos):
@@ -235,9 +226,7 @@ class InputHandler:
                     # Three or more seats: the others play on (review core-7).
                     # The resigned seat has nothing left to do, so hand the
                     # turn on for it, and let any bots that follow play.
-                    self.selected_unit = None
-                    self.game.end_turn()
-                    self._process_bot_turns()
+                    self._end_turn()
             return "continue"
 
         # Priority 3: Handle grid clicks
@@ -301,6 +290,10 @@ class InputHandler:
         clicked_unit = self.game.get_unit_at_position(grid_x, grid_y)
 
         if clicked_unit:
+            visible_units = self.game.get_visible_units_for_player(self.game.current_player)
+            if clicked_unit not in visible_units:
+                return
+
             # Activate preview for this unit
             self.right_click_preview_active = True
             self.preview_unit = clicked_unit
@@ -309,7 +302,7 @@ class InputHandler:
             from reinforcetactics.core.mechanics import GameMechanics
 
             attackable_enemies = GameMechanics.get_attackable_enemies(
-                clicked_unit, self.game.units, self.game.grid, self.game.teams
+                clicked_unit, visible_units, self.game.grid, self.game.teams
             )
 
             # Convert to positions list
@@ -323,6 +316,23 @@ class InputHandler:
         self.preview_unit = None
         self.preview_positions = []
 
+    def _end_turn(self):
+        """Discard the outgoing player's selections before the next player sees the board."""
+        self.selected_unit = None
+        self.target_selection_mode = False
+        self.target_selection_action = None
+        self.target_selection_unit = None
+        self.handle_right_click_release()
+        self.game.end_turn()
+        self._process_bot_turns()
+
+    def _return_to_action_menu(self, current_time):
+        """Leave target selection with the acting unit's menu open."""
+        self.target_selection_mode = False
+        self.target_selection_action = None
+        self.active_menu = UnitActionMenu(self.renderer.screen, self.game, self.target_selection_unit)
+        self.menu_opened_time = current_time
+
     def _handle_target_selection_click(self, mouse_pos, current_time):
         """Handle clicks during target selection mode."""
         grid_x = mouse_pos[0] // TILE_SIZE
@@ -335,10 +345,7 @@ class InputHandler:
             if not apply_targeted_action(self.game, action_type, self.target_selection_unit, clicked_unit):
                 # The engine refused it and nothing changed, so the unit
                 # still has its action: back to its menu, turn not spent.
-                self.target_selection_mode = False
-                self.target_selection_action = None
-                self.active_menu = UnitActionMenu(self.renderer.screen, self.game, self.target_selection_unit)
-                self.menu_opened_time = current_time
+                self._return_to_action_menu(current_time)
                 return "continue"
 
             # End unit's turn and reset selection. A hasted unit was already
@@ -360,11 +367,7 @@ class InputHandler:
                 self.selected_unit = None
         else:
             # Clicked outside valid targets, cancel and return to menu
-            self.target_selection_mode = False
-            self.target_selection_action = None
-            # Reopen the unit action menu
-            self.active_menu = UnitActionMenu(self.renderer.screen, self.game, self.target_selection_unit)
-            self.menu_opened_time = current_time
+            self._return_to_action_menu(current_time)
             print("Target selection cancelled, returning to menu")
 
         return "continue"
