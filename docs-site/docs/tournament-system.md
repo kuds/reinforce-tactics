@@ -102,10 +102,12 @@ python3 scripts/tournament.py --test --games-per-side 1
 ### SimpleBot, MediumBot, AdvancedBot & MasterBot
 The built-in scripted bots are always available. No configuration needed.
 
-- **SimpleBot**: Basic strategy with single-unit purchases and simple targeting
+- **SimpleBot** buys units and sends them toward nearby enemies or capturable structures.
 - **MediumBot**: Advanced strategy with coordinated attacks and maximized unit production
 - **AdvancedBot**: Extends MediumBot with map analysis, optimized unit composition (Warriors 25%, Archers 20%, Mages 15%, Knights 10%, Rogues 10%, Barbarians 8%, Clerics 7%, Sorcerers 5%), mountain positioning for archers, ranged combat prioritization, and special ability usage (Mage Paralyze, Cleric Heal)
-- **MasterBot**: Extends AdvancedBot with a per-turn threat map (used for retreat tiles and Knight charge landings), HP-ascending focus fire, HQ-snipe priority in the conquer phase, and Haste follow-through (a hasted unit that seizes/attacks/charges still gets its second action)
+- **MasterBot** extends AdvancedBot with a threat map for choosing retreat tiles, concentrates attacks on low-HP enemies, prioritizes capturing the enemy HQ in the conquer phase, and uses a hasted unit's extra action.
+
+With fog of war enabled, these bots pursue enemies they can see and plan captures using each structure's last-seen owner and HP. MediumBot can start buying Knights to counter Archers once it spots them. AdvancedBot updates its terrain analysis as it scouts, and MasterBot estimates threats from visible enemies.
 
 ### Stochastic Tiebreak
 
@@ -159,10 +161,7 @@ Rate limits, overloads, timeouts and connection errors are retried with jittered
 A reply that arrives but holds no usable actions (an empty reply, a refusal or safety block, prose, or JSON cut off at `max_tokens`) is the model's own play, not an infrastructure failure: the turn is passed, the game goes on and is scored normally, and the reply is counted as `llm_empty_reply` or `llm_unparseable_reply` in the replay's `game_info.capabilities_p1` / `capabilities_p2`. Actions that aren't legal at the moment they would run are skipped and counted as `llm_illegal_action` (and `llm_illegal_<type>`).
 
 ### Model Bots
-Automatically discovered from the `models/` directory:
-1. Place trained `.zip` model files in `models/`
-2. Models must be Stable-Baselines3 compatible (PPO, A2C, or DQN)
-3. Models must be trained on the Reinforce Tactics environment
+Place checkpoints trained on the Reinforce Tactics environment in `models/` for automatic discovery. Tournaments load MaskablePPO, PPO, A2C and DQN from `.zip` files, and Feudal RL agents from `.pt` files.
 
 Example model file: `models/ppo_best_model.zip`
 
@@ -267,11 +266,7 @@ The saved model will be automatically discovered and used in tournaments.
 
 ### Action Translation
 
-ModelBot automatically translates between:
-- Model actions (MultiDiscrete format)
-- Game actions (create_unit, move, attack, seize, heal)
-
-Action format: `[action_type, unit_type, from_x, from_y, to_x, to_y]`
+For a Stable-Baselines3 checkpoint, ModelBot reads the saved action space. A `MultiDiscrete` policy returns `[action_type, unit_type, from_x, from_y, to_x, to_y]`. A `flat_discrete` policy returns an index into the current position's action table. ModelBot uses the checkpoint's saved table version to look up that index. Older checkpoints without a version use the original v1 ordering.
 
 ## Troubleshooting
 

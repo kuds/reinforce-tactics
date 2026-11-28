@@ -74,6 +74,10 @@ pip install ".[all]"
 python main.py --mode play
 ```
 
+For a first match, choose **New Game**, then **1v1** and **Beginner**. To start with armies already on the board, choose **Load Game** and open a bundled scenario such as **Cavalry Charge**. [Browse the maps and scenarios](./maps.mdx).
+
+To save and leave a match, open the pause menu, choose **Quit**, then **Save & Quit**. Press **Enter** at the filename prompt to save and exit. Pressing **Escape** there returns you to the match.
+
 ### Train an RL Agent
 
 ```bash

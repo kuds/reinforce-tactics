@@ -205,7 +205,7 @@ function MapGallerySection(): ReactNode {
           Diverse Tactical Maps
         </Heading>
         <p className={styles.sectionSubtitle}>
-          25 hand-crafted maps across 1v1, 1v1v1, and 2v2 formats with varied terrain, chokepoints, and strategic objectives.
+          New Game offers 18 maps across 1v1, 1v1v1, and 2v2. Load Game adds seven more battlefields and a Skirmish variant with armies already deployed.
         </p>
         <div className={styles.mapGrid}>
           {mapPreviews.map((map) => (

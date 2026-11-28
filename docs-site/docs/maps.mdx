@@ -24,7 +24,7 @@ Reinforce Tactics features a variety of maps designed for different game modes a
 
 ## 1v1 Maps
 
-Two-player head-to-head maps ranging from small beginner-friendly arenas to complex strategic battlefields.
+Choose **New Game → 1v1** to play any of the 13 maps below or generate a random map. Both players start with empty armies and can recruit at their own buildings.
 
 <div style={{display: 'flex', flexWrap: 'wrap', gap: '30px', justifyContent: 'flex-start'}}>
 
@@ -102,22 +102,26 @@ Two-player head-to-head maps ranging from small beginner-friendly arenas to comp
 
 ### Additional 1v1 Maps
 
-The repository ships with several more 1v1 maps under `maps/1v1/` — these are
-focused training and probe maps used by the bot benchmarks and behavior-cloning
-scenarios. Preview images coming soon.
+| Map | Size | Terrain and objectives |
+|-----|------|------------------------|
+| Starter | 6×6 | Two neutral towers on a small island |
+| Intermediate | 7×7 | Two neutral towers and a neutral building to capture |
+| Skirmish | 8×8 | Four neutral buildings to contest among forests and mountains |
 
-| Map | Purpose |
-|-----|---------|
-| `starter.csv` | Minimal map for first-time players and smoke tests |
-| `intermediate.csv` | Mid-sized map bridging beginner and full-size battlefields |
-| `skirmish.csv` | Single-map track used by the PPO/BC skirmish probe |
-| `last_stand.csv` | Defensive scenario emphasising HQ defence |
-| `mage_showdown.csv` | Tight map designed to exercise Mage paralyze interactions |
-| `cleric_vigil.csv` | Map designed to exercise Cleric heal/cure decisions |
-| `sorcerer_cabal.csv` | Map that surfaces Sorcerer Haste/Buff combos |
-| `cavalry_charge.csv` | Open terrain that rewards Knight charge play |
-| `rogue_flank.csv` | Map designed to surface Rogue flank positioning |
-| `mountain_snipers.csv` | Mountain-heavy map for Archer mountain-range bonuses |
+### Load Game scenarios
+
+Choose **Load Game** from the main menu to play with armies already deployed. Highlight a save to see the map name in the details panel. On Skirmish, **New Game** lets you recruit your own army and **Load Game** gives each player two Warriors and two Mages. The other seven scenarios below require their saved starting units.
+
+| Map in Load Game | Save file in `saves/` | What to try |
+|------------------|-----------------------|-------------|
+| Cavalry Charge | `cavalry_charge_scenario.json` | Attack after moving a Knight at least three tiles from its starting square to trigger Charge. |
+| Cleric Vigil | `cleric_vigil_scenario.json` | Heal the wounded front line with your Clerics. |
+| Last Stand | `last_stand_scenario.json` | Defend your HQ with the units on the board. |
+| Mage Showdown | `mage_showdown_scenario.json` | Paralyze an enemy with a Mage before it can act. |
+| Mountain Snipers | `mountain_snipers_scenario.json` | Use the extra attack range Archers gain on mountains. |
+| Rogue Flank | `rogue_flank_scenario.json` | Position an ally beside an enemy to give a Rogue its Flank bonus. |
+| Skirmish | `skirmish_scenario.json` | Coordinate Warriors and Mages from the first turn. |
+| Sorcerer Cabal | `sorcerer_cabal_scenario.json` | Give a Knight an extra action with Haste. |
 
 ---
 
@@ -191,6 +195,7 @@ See the [Map Editor Guide](https://github.com/kuds/reinforce-tactics/blob/main/d
 
 - Minimum size: 6x6 tiles
 - Each player must have exactly one Headquarters (HQ)
+- Give every player an owned building so the map appears in **New Game**. For example, use `b_1` and `b_2` on a 1v1 map.
 - All players should have roughly equal access to neutral structures
 - Consider balance when placing terrain features
 

@@ -1,4 +1,4 @@
-"""Tests for InputHandler class, specifically bot turn processing."""
+"""Tests for player input and bot turn processing."""
 
 from unittest.mock import Mock
 
@@ -6,8 +6,10 @@ import pygame
 import pytest
 
 from reinforcetactics.app.input_handler import InputHandler
+from reinforcetactics.constants import TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.bot import SimpleBot
+from reinforcetactics.ui.menus import UnitActionMenu
 
 
 @pytest.fixture
@@ -173,3 +175,76 @@ class TestInputHandlerBotTurns:
         # Verify there's a safety limit (num_players * 2 = 4 in this case)
         # Should stop after max_bot_turns iterations
         assert simple_bot.take_turn.call_count <= 4
+
+
+def _three_player_map():
+    rows = [["p"] * 10 for _ in range(10)]
+    rows[0][0], rows[9][9], rows[0][9] = "h_1", "h_2", "h_3"
+    rows[3][4] = "f"
+    return rows
+
+
+def _click_position(unit):
+    return (unit.x * TILE_SIZE + 1, unit.y * TILE_SIZE + 1)
+
+
+def test_hidden_opponent_cannot_be_previewed(mock_renderer):
+    game = GameState(_three_player_map(), num_players=3, fog_of_war=True)
+    hidden = game.place_unit("W", 7, 7, 2)
+    game.place_unit("W", 7, 8, 3)
+    handler = InputHandler(game, mock_renderer, {}, 3)
+
+    handler.handle_right_click_press(_click_position(hidden))
+
+    assert not handler.right_click_preview_active
+    assert handler.preview_unit is None
+    assert handler.preview_positions == []
+
+
+@pytest.mark.parametrize("fog_of_war", [False, True])
+def test_preview_targets_follow_the_viewers_fog(mock_renderer, fog_of_war):
+    game = GameState(_three_player_map(), num_players=3, fog_of_war=fog_of_war, engine_overrides={"forest_concealment": True})
+    # A visible opponent can be inspected. Their in-range target in the
+    # forest is concealed from the viewing player.
+    archer = game.place_unit("A", 2, 3, 2)
+    game.place_unit("W", 4, 3, 3)
+    game.place_unit("W", 2, 5, 1)
+    handler = InputHandler(game, mock_renderer, {}, 3)
+
+    handler.handle_right_click_press(_click_position(archer))
+
+    assert handler.preview_unit is archer
+    assert set(handler.preview_positions) == ({(2, 5)} if fog_of_war else {(2, 5), (4, 3)})
+
+
+def test_target_selection_and_held_preview_end_at_handoff(mock_renderer):
+    pygame.font.init()
+    mock_renderer.screen = pygame.Surface((600, 600))
+    game = GameState(_three_player_map(), num_players=3, fog_of_war=True)
+    warrior = game.place_unit("W", 5, 5, 1)
+    enemy = game.place_unit("W", 6, 5, 2)
+    game.place_unit("W", 5, 6, 3)
+    handler = InputHandler(game, mock_renderer, {}, 3)
+
+    handler.handle_right_click_press(_click_position(warrior))
+    assert handler.preview_positions
+    handler.handle_mouse_click(_click_position(warrior))
+    handler.handle_mouse_click(_click_position(warrior))
+    handler.handle_keyboard_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_a))
+    assert handler.target_selection_mode
+
+    handler.handle_keyboard_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+    assert isinstance(handler.active_menu, UnitActionMenu)
+    assert handler.active_menu.unit is warrior
+    handler.handle_keyboard_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_a))
+    handler.handle_keyboard_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE))
+
+    assert game.current_player == 2
+    assert not handler.target_selection_mode
+    assert handler.target_selection_action is None
+    assert handler.target_selection_unit is None
+    assert not handler.right_click_preview_active
+    assert handler.preview_positions == []
+    handler.handle_mouse_click(_click_position(enemy))
+    assert handler.selected_unit is enemy
+    assert handler.active_menu is None

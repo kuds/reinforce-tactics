@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast
 from reinforcetactics.core.actions import ACTOR_KEYS
 from reinforcetactics.core.legal_actions import find_paths
 from reinforcetactics.core.mechanics import same_side
+from reinforcetactics.core.tile import Tile
 from reinforcetactics.rules import ABILITY_RANGES, UNIT_DATA
 
 # Strategic categories used by bot decision logic to bucket unit types by
@@ -120,7 +121,8 @@ class TurnContext:
     lifetimes:
 
     * The turn: the map's structures (a tile never changes type).
-      Ownership and health are always read live from the tiles.
+      Under fog, planners read remembered ownership and health through
+      ``capturable_structures`` and refresh that view after each action.
     * Until the engine accepts the bot's next action (``memo``): move
       destinations, the living enemies, the contested structures, the
       bot's own HQ (in a free-for-all a bot that takes an HQ keeps it, so
@@ -204,11 +206,57 @@ class BotUnitMixin:
         return compute() if turn is None else turn.memo(key, compute)
 
     def capturable_structures(self) -> list[Any]:
-        """Every capturable tile on the map, row by row (the turn's list: read-only)."""
+        """Structures the bot knows, in row order, with their last-seen owner and HP."""
         turn = self._turn
-        if turn is not None:
-            return turn.structures
-        return [tile for row in self.game_state.grid.tiles for tile in row if tile.is_capturable()]
+        candidates = turn.structures if turn is not None else self.game_state.grid.get_capturable_tiles()
+        if not self.game_state.fog_of_war:
+            return candidates
+
+        def known_structures() -> list[Tile]:
+            structures = []
+            for tile in candidates:
+                snapshot = self.game_state.known_structure(self.bot_player, tile.x, tile.y)
+                if snapshot is None:
+                    continue
+                # A planner may keep this list while moving. Give it the view
+                # at the time it looked, including any per-game maximum HP.
+                known = Tile(snapshot.tile_type, tile.x, tile.y)
+                known.player, known.health, known.max_health = snapshot.owner, snapshot.health, tile.max_health
+                structures.append(known)
+            return structures
+
+        return self._memo("known_structures", known_structures)
+
+    def known_tile_type(self, x: int, y: int) -> str | None:
+        """Terrain seen at least once by this seat, or None for unexplored tiles."""
+        game = self.game_state
+        if game.fog_of_war and not game.is_position_explored(x, y, self.bot_player):
+            return None
+        tile = game.grid.get_tile(x, y)
+        return tile.type if tile is not None else None
+
+    def planning_units(self) -> list[Any]:
+        """Units known to occupy tiles, including teammates as in the movement rules."""
+        return self._memo("planning_units", lambda: self.game_state.pathing_units(self.bot_player))
+
+    def _planning_paths(self, unit, blocked: set[tuple[int, int]]) -> dict[tuple[int, int], int]:
+        """Project movement on terrain this bot knows, assuming ordinary ground beyond sight."""
+        game = self.game_state
+        if not game.fog_of_war:
+            return find_paths(game, unit, blocked=blocked)
+        grid = game.grid
+        costs = game.terrain_rules.move_costs
+
+        def can_enter(x: int, y: int) -> bool:
+            return (x, y) not in blocked and (
+                not game.is_position_explored(x, y, self.bot_player) or grid.tiles[y][x].is_walkable()
+            )
+
+        def move_cost(x: int, y: int) -> float:
+            terrain = self.known_tile_type(x, y)
+            return costs.get(terrain, 1) if terrain is not None else 1
+
+        return unit.find_paths(grid.width, grid.height, can_enter, move_cost if costs else None)
 
     def _maybe_shuffle(self, items: list[Any]) -> list[Any]:
         """Shuffle ``items`` in place when ``self._rng`` is set.
@@ -322,9 +370,9 @@ class BotUnitMixin:
         cross, friends' tiles included, whether or not the unit could still
         move: over half of SimpleBot's moves were refused and its
         armies jammed behind their own units (review rulebots-1). Every bot
-        caller wants destinations; path semantics (tiles a unit can pass
-        through) are ``GameState.get_reachable_positions``, which MasterBot's
-        threat map asks for its enemies directly.
+        caller wants destinations. Threat projections use ``_planning_paths``
+        instead, since a bot estimating an enemy's range only knows its
+        own side's view of the blockers and terrain.
         """
         if not unit.can_move or unit.is_paralyzed() or unit not in self.game_state.units:
             return []
@@ -337,6 +385,11 @@ class BotUnitMixin:
 
     def heal_amount_at(self, x: int, y: int) -> int:
         """Return the per-turn HP a bot-owned unit would heal on tile (x, y)."""
+        if self.game_state.fog_of_war:
+            known = self.game_state.known_structure(self.bot_player, x, y)
+            if known is None or known.owner != self.bot_player:
+                return 0
+            return self._STRUCTURE_HEAL_AMOUNTS.get(known.tile_type, 0)
         tile = self.game_state.grid.get_tile(x, y)
         if tile is None or tile.player != self.bot_player:
             return 0
@@ -352,11 +405,7 @@ class BotUnitMixin:
         Used by counter-composition logic; SimpleBot does not call this so
         purchasing remains static at that tier."""
         counts: dict[str, int] = {}
-        for u in self.game_state.units:
-            if not self._is_enemy(u.player):
-                continue
-            if u.health <= 0:
-                continue
+        for u in self.live_enemies():
             counts[u.type] = counts.get(u.type, 0) + 1
         return counts
 
@@ -440,9 +489,9 @@ class BotUnitMixin:
     # accepts, and say whether the action happened.
     # ------------------------------------------------------------------
     def live_enemies(self) -> list[Any]:
-        """Living units of the other teams, in ``game_state.units`` order."""
+        """Living enemies visible to the bot, in engine order."""
         return list(
-            self._memo("enemies", lambda: [u for u in self.game_state.units if self._is_enemy(u.player) and u.health > 0])
+            self._memo("enemies", lambda: [u for u in self.planning_units() if self._is_enemy(u.player) and u.health > 0])
         )
 
     def in_attack_reach(self, unit, enemy) -> bool:
@@ -458,10 +507,13 @@ class BotUnitMixin:
         moving to discover an enemy does not let the unit hit it.
         """
         gs = self.game_state
+        # Planners also call this with a hypothetical origin. An unexplored
+        # tile cannot supply a known mountain bonus.
+        grid = gs.grid if not gs.fog_of_war or gs.is_position_explored(unit.x, unit.y, self.bot_player) else None
         return (
             self._is_enemy(enemy.player)
             and enemy.health > 0
-            and gs.mechanics.can_reach(unit, enemy.x, enemy.y, gs.grid)
+            and gs.mechanics.can_reach(unit, enemy.x, enemy.y, grid)
             and gs.is_enemy_attackable_by_unit(unit, enemy)
         )
 
@@ -583,7 +635,7 @@ class BotUnitMixin:
         """
         if here <= 1:
             return False
-        terrain_reach = find_paths(self.game_state, unit, blocked=set())
+        terrain_reach = self._planning_paths(unit, blocked=set())
         return not any(self.manhattan_distance(x, y, target_x, target_y) < here for x, y in terrain_reach)
 
     def _is_capturing_us(self, enemy) -> bool:
@@ -604,12 +656,13 @@ class BotUnitMixin:
         if unit.type != "C" or not unit.can_attack:
             return False
 
-        curable = self.game_state.mechanics.get_curable_allies(unit, self.game_state.units, self._teams())
+        allies_in_sight = self.game_state.get_visible_units_for_player(self.bot_player)
+        curable = self.game_state.mechanics.get_curable_allies(unit, allies_in_sight, self._teams())
         if curable and self.try_action("cure", unit, curable[0]):
             self._record("cleric_cure")
             return True
 
-        healable = self.game_state.mechanics.get_healable_allies(unit, self.game_state.units, self._teams())
+        healable = self.game_state.mechanics.get_healable_allies(unit, allies_in_sight, self._teams())
         if not healable:
             return False
 

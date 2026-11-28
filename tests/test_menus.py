@@ -1,6 +1,7 @@
 """Tests for the menu system."""
 
 import os
+from pathlib import Path
 
 import numpy as np
 import pygame
@@ -159,6 +160,36 @@ class TestMapSelectionMenu:
             if map_path != "random":
                 # The full path should exist
                 assert os.path.exists(map_path), f"Map file should exist at: {map_path}"
+
+    def test_new_game_omits_scenario_terrain_but_keeps_recruitable_maps(self, pygame_init):
+        menu = MapSelectionMenu(game_mode="1v1")
+        offered = {Path(path).stem for path in menu.available_maps}
+        scenario_terrain = {
+            "cavalry_charge",
+            "cleric_vigil",
+            "last_stand",
+            "mage_showdown",
+            "mountain_snipers",
+            "rogue_flank",
+            "sorcerer_cabal",
+        }
+        assert offered.isdisjoint(scenario_terrain)
+        # Skirmish has a scenario save AND works as an ordinary new game.
+        assert {"random", "skirmish", "beginner"} <= offered
+
+    def test_custom_new_game_maps_need_an_owned_building_per_seat(self, pygame_init, tmp_path):
+        mode_dir = tmp_path / "2v2"
+        mode_dir.mkdir()
+        playable = mode_dir / "custom.csv"
+        playable.write_text("b_1_1,b_2_2,b_3_1,b_4_2\n")
+        incomplete = mode_dir / "in_progress.csv"
+        incomplete.write_text("b_1_1,b_2_2,b_3_1,h_4_2,b\n")
+
+        menu = MapSelectionMenu(maps_dir=str(tmp_path), game_mode="2v2")
+        assert menu.available_maps == ["random", str(playable)]
+        assert menu.options[1][1]() == str(playable)
+        editor = MapSelectionMenu(maps_dir=str(tmp_path), game_mode="2v2", for_editor=True)
+        assert str(incomplete) in editor.available_maps
 
     def test_map_selection_returns_full_path(self, pygame_init):
         """Test that selecting a map returns the full path."""

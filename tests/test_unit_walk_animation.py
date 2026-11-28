@@ -249,6 +249,14 @@ class TestFogOfWar:
         renderer.queue_movement_path_animation(emerging, [(5, 4), (4, 4)])
         renderer.render()
         assert not renderer._unit_in_sight(emerging, 1)
+        destination = (4 * TILE_SIZE + 1, 4 * TILE_SIZE + 1)
+        renderer.draw_unit_tooltip(destination)
+        assert renderer._tooltip_cache is None
+
+        clock[0] += STEP_MS
+        renderer.render()
+        renderer.draw_unit_tooltip(destination)
+        assert renderer._tooltip_cache is not None
 
 
 class TestHumanMoves:
@@ -387,3 +395,15 @@ class TestBotMoves:
         game.end_turn()
         session._update_view()
         assert renderer._get_fow_player() == 2
+
+    def test_bot_turn_stays_with_a_surviving_human_after_resignation(self, headless):
+        game = GameState([["h_1", "h_2", "h_3", "h_4"]], num_players=4, fog_of_war=True)
+        renderer = Renderer(game, headless=True, pixel_art=False)
+        session = GameSession(game, renderer, {2: Mock(), 4: Mock()}, num_players=4)
+        game.resign(1)
+        game.end_turn()
+
+        session._update_view()
+
+        assert game.current_player == 2
+        assert renderer._get_fow_player() == 3

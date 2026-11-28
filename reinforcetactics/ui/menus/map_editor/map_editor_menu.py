@@ -91,13 +91,13 @@ class MapEditorMenu(Menu):
             Result dict or None
         """
         # Show map selection for 1v1 maps
-        map_menu_1v1 = MapSelectionMenu(self.screen, game_mode="1v1")
+        map_menu_1v1 = MapSelectionMenu(self.screen, game_mode="1v1", for_editor=True)
         selected_map = map_menu_1v1.run()
         drain_events()
 
         if not selected_map:
             # Try 2v2 maps if user cancelled 1v1
-            map_menu_2v2 = MapSelectionMenu(self.screen, game_mode="2v2")
+            map_menu_2v2 = MapSelectionMenu(self.screen, game_mode="2v2", for_editor=True)
             selected_map = map_menu_2v2.run()
             drain_events()
 
