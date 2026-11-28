@@ -478,35 +478,41 @@ def train_feudal_rl(args):
         else:  # constant
             mult = 1.0
         for opt in (agent.worker_optimizer, agent.manager_optimizer):
-            for i, group in enumerate(opt.param_groups):
-                group["lr"] = group.get("initial_lr", group["lr"]) * mult
-                # Stash initial_lr on first call so we can keep applying mult.
-                group.setdefault("initial_lr", group["lr"] / max(mult, 1e-8))
+            for group in opt.param_groups:
+                group["lr"] = group["initial_lr"] * mult
         return mult
 
     # Stash the initial LR on every param group so the schedule has a stable
     # base to multiply against. (Order matters: must run before update 0.)
     for opt in (agent.worker_optimizer, agent.manager_optimizer):
         for group in opt.param_groups:
-            group["initial_lr"] = group["lr"]
+            group.setdefault("initial_lr", group["lr"])
 
-    num_updates = args.total_timesteps // args.n_steps
     total_timesteps = int(resume_state.get("total_timesteps", 0))
     best_eval_reward = float(resume_state.get("best_eval_reward", float("-inf")))
     best_eval_win_rate = float(resume_state.get("best_eval_win_rate", -1.0))
     last_eval_step = int(resume_state.get("last_eval_step", total_timesteps))
     last_ckpt_step = int(resume_state.get("last_ckpt_step", total_timesteps))
-    start_update = total_timesteps // args.n_steps  # for progress display
+    if args.n_envs < 1 or args.n_steps < 1:
+        raise ValueError("n_envs and n_steps must both be positive")
+    steps_per_update = args.n_envs * args.n_steps
+    remaining_steps = max(0, args.total_timesteps - total_timesteps)
+    # Finish a short rollout when the budget allows fewer than n_steps per env.
+    per_env_steps, leftover = divmod(remaining_steps, args.n_envs)
+    num_updates = (per_env_steps + args.n_steps - 1) // args.n_steps
+    if leftover:
+        print(f"Leaving {leftover} transition(s) unused: one vector step advances {args.n_envs} environments.")
 
     print(f"Manager horizon:        {args.manager_horizon}")
     print(f"Worker reward alpha:    {args.worker_reward_alpha}")
     print(f"Reward scale:           {args.reward_scale}")
     print(f"Autoregressive worker:  {args.autoregressive_worker}")
     print(f"LR schedule:            {args.lr_schedule}")
-    print(f"Updates to run:         {num_updates}  (resuming at update {start_update})")
-    print(f"Steps per update:       {args.n_steps}\n")
+    print(f"Updates to run:         {num_updates}  (starting at {total_timesteps} transitions)")
+    print(f"Steps per full update:  {steps_per_update}\n")
 
-    for update_idx in range(start_update, num_updates):
+    for update_idx in range(num_updates):
+        rollout_steps = min(args.n_steps, per_env_steps - update_idx * args.n_steps)
         # Apply LR schedule based on progress through total budget.
         progress_remaining = 1.0 - (total_timesteps / max(args.total_timesteps, 1))
         lr_mult = _set_lr(progress_remaining)
@@ -516,23 +522,22 @@ def train_feudal_rl(args):
         if args.n_envs > 1:
             buf = agent.collect_rollout_vec(
                 vec_envs,
-                n_steps=args.n_steps,
+                n_steps=rollout_steps,
                 gamma=args.gamma,
                 gae_lambda=args.gae_lambda,
                 worker_reward_alpha=args.worker_reward_alpha,
                 reward_scale=args.reward_scale,
             )
-            total_timesteps += args.n_steps * args.n_envs
         else:
             buf = agent.collect_rollout(
                 env,
-                n_steps=args.n_steps,
+                n_steps=rollout_steps,
                 gamma=args.gamma,
                 gae_lambda=args.gae_lambda,
                 worker_reward_alpha=args.worker_reward_alpha,
                 reward_scale=args.reward_scale,
             )
-            total_timesteps += args.n_steps
+        total_timesteps += rollout_steps * args.n_envs
 
         # PPO update
         losses = agent.update(

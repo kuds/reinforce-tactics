@@ -81,8 +81,7 @@ class EnvConfig:
     enabled_units: list[str] | None = None
     action_space_type: str = "multi_discrete"
     max_flat_actions: int = 512
-    # flat_discrete decode-table layout (``gym_env.FLAT_ACTION_VERSIONS``;
-    # it only matters once the legal set exceeds ``max_flat_actions``).
+    # Ordering and truncation of flat_discrete actions (gym_env.FLAT_ACTION_VERSIONS).
     # ``None`` (default) means: the version of the checkpoint a run warm
     # starts or resumes from, so its policy keeps the table it was trained
     # on, else ``gym_env.FLAT_ACTION_VERSION_LATEST``. The resolved value is

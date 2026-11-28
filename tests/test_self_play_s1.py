@@ -169,7 +169,8 @@ class TestBaseEnvSeat:
         assert gs.action_history[0]["player"] == 1
         # Masks, observation and potential all belong to seat 2.
         env.action_masks()
-        assert [tuple(a) for a in env._current_actions] == [tuple(a) for a in build_flat_actions(gs, 2, 512)]
+        expected = build_flat_actions(gs, 2, 512, version=env.flat_action_version)
+        assert [tuple(a) for a in env._current_actions] == [tuple(a) for a in expected]
         for key, value in build_observation(gs, perspective_player=2).items():
             np.testing.assert_array_equal(env._get_obs()[key], value)
         assert env._prev_potential == pytest.approx(env._compute_potential())

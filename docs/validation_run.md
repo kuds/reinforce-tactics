@@ -373,11 +373,8 @@ What to report, in this order:
    win rates (v52a gated and recorded the greedy policy only). The config
    deltas and caveats are listed with it. On this config the comparison is
    thinner than that:
-   - The run records the stochastic policy only (`eval_both_modes: false`),
-     so the group's greedy columns are empty. The greedy seat-1 numbers come
-     from a post-run eval of each stage's `best_model.zip`
-     ([`validation_run_config.md`](validation_run_config.md) §1, §4); there
-     is no script for that eval yet.
+   - The gate records the stochastic policy only (`eval_both_modes: false`).
+     Use the post-training evaluation below for greedy seat-1 results.
    - 14 of the 24 stages share a name with a v52a stage, and none is marked
      comparable: every Wilson threshold T differs from v52a's point
      threshold (often by construction, since a stage's intended rate t is
@@ -391,6 +388,33 @@ Afterwards: archive the run dirs and the `_groups/<group>/` folder to Drive
 `seed_group` columns), and update the status table in
 `docs/REVIEW_full_2026-09-26.md`.
 
+### Evaluate a checkpoint on held-out episodes
+
+Run this from the checkout containing the maps. For a completed curriculum,
+point `--checkpoint` at `final_model.zip`. Repeat `--stage` to measure
+retention on earlier stages with exactly the same policy.
+
+```bash
+RUN=benchmarks/bootstrap/example_run  # replace with the run directory
+python3 scripts/eval/evaluate_checkpoint.py \
+    --run-dir "$RUN" --checkpoint "$RUN/final_model.zip" \
+    --stage skirmish_simple --stage beginner_random_10 \
+    --episodes 60 --mode both --seed 100000 --output "$RUN/held_out.json"
+```
+
+For a stage handoff, evaluate the file whose weights the trainer carried
+forward. With `restore_best_checkpoint_between_stages` enabled, that is
+`<stage>/best_model.zip` when present. Otherwise use `<stage>/stage_final.zip`.
+Use the same held-out seeds for each checkpoint in a comparison. The report
+records the checkpoint hash and timestep, decoder version, config and map hashes,
+evaluation revision, and per-seat outcomes and win-rate intervals. The episode
+count is per seat and policy mode.
+
+For a legacy run without `resolved_config.yaml`, pass its archived source
+YAML via `--config` in place of `--run-dir`. Check that YAML against any
+surviving stage records for notebook overrides. The evaluator runs the game
+rules and opponents from the current checkout.
+
 ## 9. Caveats
 
 - **Cross-code comparison.** v52a (git `078313e`, 2026-06-01) predates the
@@ -399,8 +423,8 @@ Afterwards: archive the run dirs and the `_groups/<group>/` folder to Drive
   every block. Its numbers are context, not a control.
 - **Gate-selected numbers.** A cleared stage's numbers come from the eval
   that promoted it, chosen because it passed: biased upward near the
-  threshold. The report labels them "at gate"; a held-out re-eval of each
-  stage's handed-forward checkpoint is future work.
+  threshold. The report labels them "at gate". Use the separate held-out
+  checkpoint results above to estimate performance on fresh episodes.
 - **Resumed seeds are not bit-reproducible** (the RNG streams restart).
 - **The eval set is fixed per run** (`resample_eval_seeds: false`): a
   seed's evals all replay the same episodes, and different seeds use

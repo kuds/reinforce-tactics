@@ -92,7 +92,9 @@ class TestCheckFlatActionVersion:
     def test_old_checkpoint_on_a_default_env_is_refused(self, old_checkpoint):
         model = _load(old_checkpoint)
         env = _flat_env()
-        with pytest.raises(FlatActionVersionMismatch, match="flat_action_version 1.*uses version 2"):
+        with pytest.raises(
+            FlatActionVersionMismatch, match=rf"flat_action_version 1.*uses version {FLAT_ACTION_VERSION_LATEST}"
+        ):
             check_flat_action_version(model, env)
         check_flat_action_version(model, _flat_env(checkpoint_flat_action_version(old_checkpoint)))
         env.close()
@@ -160,7 +162,7 @@ class TestSelfPlayRefusesAMismatch:
 
             vec = self._vec()
             model = _load(old_checkpoint, env=vec)
-            stamp_flat_action_version(model, FLAT_ACTION_VERSION_LATEST)  # a deliberate move to version 2
+            stamp_flat_action_version(model, FLAT_ACTION_VERSION_LATEST)  # a deliberate move to the current layout
             model.learn(8, callback=SelfPlayCallback(vec, update_freq=1000, verbose=0))
             assert flat_action_version_of(model) == FLAT_ACTION_VERSION_LATEST
             vec.close()

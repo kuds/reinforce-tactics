@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -448,6 +449,7 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
         "draw_rate": summary["draw_rate"],
         "rewards": [float(r["reward"]) for r in records],
         "lengths": [int(r["length"]) for r in records],
+        "invalid_actions": [int(r["episode_stats"].get("invalid_actions", 0)) for r in records],
         "turns": [int(r["turn"]) for r in records],
         "outcomes": [str(r["outcome"]) for r in records],
         "seats": [r["seat"] for r in records],
@@ -510,6 +512,8 @@ def evaluate_model(
     trace_dir: str | Path | None = None,
     trace_end_reasons: tuple | None = ("max_steps_truncate",),
     seats: Sequence[int] | None = None,
+    render: bool = False,
+    replay_dir: Path | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate a trained model and return summary statistics.
@@ -518,6 +522,8 @@ def evaluate_model(
     The environment can be a raw gym env or an ActionMaskedEnv wrapper.
 
     Args:
+        render: Render each step of this serial evaluation.
+        replay_dir: Save a game replay per episode to this directory when supplied.
         model: Trained SB3 model (PPO, MaskablePPO, etc.)
         env: Gymnasium environment (single, not vectorized).
         n_episodes: Number of evaluation episodes (per seat when ``seats``
@@ -625,6 +631,8 @@ def evaluate_model(
             trace_dir_path=trace_dir_path,
             trace_triggers=trace_triggers,
             seat_tag=seat_tag,
+            render=render,
+            replay_dir=replay_dir,
         )
     return _aggregate(records, track_breakdown=track_breakdown, traced=trace_dir_path is not None)
 
@@ -645,6 +653,8 @@ def _evaluate_serial(
     trace_dir_path: Path | None,
     trace_triggers: set,
     seat_tag: bool,
+    render: bool,
+    replay_dir: Path | None,
 ) -> None:
     """:func:`evaluate_model`'s episode loop: plays ``plan`` and appends one record per episode."""
     try:
@@ -673,6 +683,12 @@ def _evaluate_serial(
                 obs, reward, terminated, truncated, info = env.step(action)
                 done = terminated or truncated
                 tracker.on_step(action, reward, terminated, truncated, info)
+                if render:
+                    env.render()
+            if replay_dir is not None:
+                replay = replay_dir / f"evaluation_{index:04d}_{uuid4().hex}.json"
+                if not env.unwrapped.game_state.save_replay_to_file(str(replay)):
+                    raise OSError(f"Could not save evaluation replay {replay}")
             records.append(tracker.finish(info, trace_dir=trace_dir_path, trace_triggers=trace_triggers, seat_tag=seat_tag))
     finally:
         if set_seat is not None and previous_seat is not None:

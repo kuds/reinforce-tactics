@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import Any
 
 import gymnasium as gym
@@ -258,7 +259,11 @@ def build_structured_masks(
 #     first, round-robin across units so each keeps a spread of its
 #     destinations; then purchases; then attacks, heals and casts; then
 #     seizes. end_turn is always kept, and kept entries stay in their
-#     canonical order.
+#     original order.
+#   3: canonical action type, source cell, target cell, then purchase type
+#     (cells in row-major order), with end_turn last. Sorting before the v2
+#     truncation makes both indices and the retained set independent of the
+#     order in which units were created.
 #
 # ``StrategyGameEnv`` defaults to FLAT_ACTION_VERSION_LATEST and stamps the
 # version on its Discrete action space (``flat_action_version``), which SB3
@@ -267,8 +272,8 @@ def build_structured_masks(
 # functions default to the legacy layout so every existing caller keeps its
 # exact behaviour until it passes a version.
 FLAT_ACTION_VERSION_LEGACY = 1
-FLAT_ACTION_VERSION_LATEST = 2
-FLAT_ACTION_VERSIONS: tuple[int, ...] = (FLAT_ACTION_VERSION_LEGACY, FLAT_ACTION_VERSION_LATEST)
+FLAT_ACTION_VERSION_LATEST = 3
+FLAT_ACTION_VERSIONS: tuple[int, ...] = (FLAT_ACTION_VERSION_LEGACY, 2, FLAT_ACTION_VERSION_LATEST)
 
 # The seats ``StrategyGameEnv(agent_seat=...)`` / ``set_agent_seat`` accept:
 # a fixed seat, or "random" (drawn from np_random on every reset).
@@ -442,13 +447,11 @@ def check_flat_action_version(model: Any, env: Any, *, what: str = "this env") -
     """Refuse to pair a flat_discrete ``model`` with an env that decodes another table.
 
     A flat_discrete policy outputs an index into the env's per-state action
-    table, and the table's layout depends on ``flat_action_version`` once
-    the legal set exceeds ``max_flat_actions``. SB3's space check compares
-    only ``Discrete.n``, so an old (version-1, unstamped) checkpoint loaded
-    into, or evaluated on, a default (version-2) env ran without a word,
-    playing different actions than it was trained to at every truncated
-    decision point -- and a continued checkpoint kept the old stamp, so
-    ModelBot then decoded it with the wrong table too.
+    table. Its ordering and truncation depend on ``flat_action_version``.
+    SB3 compares only ``Discrete.n``, so policies with the same head size
+    can silently select different actions when their table versions differ.
+    Versions 1 and 2 differ at truncated decision points. Version 3 also
+    changes the order of untruncated tables.
 
     Nothing to check (returns) when the env is not a flat_discrete
     StrategyGameEnv or the model has no Discrete action space.
@@ -472,8 +475,7 @@ def check_flat_action_version(model: Any, env: Any, *, what: str = "this env") -
     if model_version != env_version:
         raise FlatActionVersionMismatch(
             f"The model decodes flat_discrete actions with flat_action_version {model_version}, but {what} "
-            f"uses version {env_version}: every decision point with more legal actions than max_flat_actions "
-            f"would play a different action than the policy chose. Build the env with "
+            f"uses version {env_version}. The same index can select a different action. Build the env with "
             f"flat_action_version={model_version} (flat_action_version_of(model), or "
             "checkpoint_flat_action_version(path) for a saved checkpoint), or, to continue training the "
             f"policy on version {env_version}, call stamp_flat_action_version(model, {env_version}) first."
@@ -544,8 +546,8 @@ def _round_robin_keep(actions: list[np.ndarray], indices: list[int], budget: int
     Each source (a unit, or a building for purchases) gets one entry per
     round until the budget runs out, so every unit keeps some options
     instead of the units listed last losing all of theirs. Within a source
-    the kept entries are spread across its list (which runs from the
-    nearest destinations the move search reaches to the farthest).
+    the kept entries are spread across its list (move search order in
+    version 2 and row-major target order in version 3).
     """
     if budget <= 0:
         return set()
@@ -628,8 +630,7 @@ def flat_action_table(
         raise ValueError(f"max_flat_actions must be >= 1, got {max_flat_actions}")
     legal_actions = game_state.get_legal_actions(player=player)
 
-    actions: list[np.ndarray] = []
-    seen = set()
+    action_keys: dict[tuple[int, int, int, int, int, int], None] = {}
 
     for key, (at_idx, src_fields, tgt_fields) in ACTION_KEY_MAP.items():
         for action in legal_actions.get(key, []):
@@ -644,16 +645,13 @@ def flat_action_table(
             if key == "create_unit":
                 ut_idx = UNIT_TYPE_TO_IDX.get(action["unit_type"], 0)
 
-            action_key = (at_idx, ut_idx, fx, fy, tx, ty)
-            if action_key not in seen:
-                seen.add(action_key)
-                actions.append(np.array(action_key, dtype=np.int32))
+            action_keys[(at_idx, ut_idx, fx, fy, tx, ty)] = None
 
-    # End turn is always valid (last entry)
-    end_turn_key = _END_TURN_ACTION
-    if end_turn_key not in seen:
-        seen.add(end_turn_key)
-        actions.append(np.array(end_turn_key, dtype=np.int32))
+    # v1/v2 use engine insertion order. v3 orders encoded tuples by kind,
+    # source (y, x), target (y, x), then unit type before allocating the cap.
+    keys = sorted(action_keys, key=itemgetter(0, 3, 2, 5, 4, 1)) if version >= 3 else action_keys
+    actions = [np.array(key, dtype=np.int32) for key in keys]
+    actions.append(np.array(_END_TURN_ACTION, dtype=np.int32))
 
     n_legal = len(actions)
     if n_legal <= max_flat_actions:
@@ -701,12 +699,11 @@ def build_flat_actions(
     (GUI / tournament) without constructing an env around it. The exact
     per-index legality mask is "first ``len(actions)`` entries True".
 
-    Entries follow ``ACTION_KEY_MAP`` order, each kind in
-    ``get_legal_actions`` order, deduplicated; end turn is always present
-    as the last action. When the legal set exceeds ``max_flat_actions`` the
-    list is truncated as ``version`` prescribes (see
-    :data:`FLAT_ACTION_VERSION_LATEST`); the two versions agree whenever
-    nothing is truncated.
+    Versions 1 and 2 follow engine enumeration order. Version 3 orders
+    entries by action type, source cell, target cell and purchase type.
+    All versions deduplicate entries and place end turn last. When the
+    legal set exceeds ``max_flat_actions``, versions 2 and 3 drop moves
+    first and share the remaining move slots across units.
 
     Args:
         version: The table layout the checkpoint was trained on. Defaults
@@ -809,8 +806,8 @@ class StrategyGameEnv(gym.Env):
             max_flat_actions: Upper bound on legal actions per step for flat_discrete
                 (the Discrete action-space size, >= 1).
             flat_action_version: The flat_discrete decode-table layout
-                (:data:`FLAT_ACTION_VERSIONS`); decides which actions are
-                dropped when the legal set exceeds ``max_flat_actions``.
+                (:data:`FLAT_ACTION_VERSIONS`); determines action ordering and
+                which actions are dropped above ``max_flat_actions``.
                 Default :data:`FLAT_ACTION_VERSION_LATEST`; pass
                 :data:`FLAT_ACTION_VERSION_LEGACY` (or
                 ``flat_action_version_of(model)``) to keep training or

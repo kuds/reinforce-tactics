@@ -73,7 +73,7 @@ env:
   # dropped casts, heals and attacks first, so a big army could not fight.
   # An untrained policy reaches 770-805 legal actions on corner_points (the
   # runbook's smoke test), and 15-17% of its decision points there are cut.
-  # flat_action_version 2 (the env default for new runs) drops only moves
+  # Table versions 2 and 3 (the new-run default) drop only moves
   # there, shared round-robin across units, and keeps every attack, heal,
   # cast, seize and end_turn. What it still drops is visible now
   # (episode_stats truncated_steps / max_legal_actions, eval

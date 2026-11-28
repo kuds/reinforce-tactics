@@ -75,7 +75,7 @@ Examples:
     parser.add_argument(
         "--opponent",
         type=str,
-        default="bot",
+        default=None,
         choices=accepted_names(),
         help="Scripted opponent (bot registry name)",
     )
@@ -90,6 +90,8 @@ Examples:
     # Evaluation arguments
     parser.add_argument("--model", type=str, default=None, help="Path to model for evaluation")
     parser.add_argument("--episodes", type=int, default=10, help="Number of evaluation episodes")
+    parser.add_argument("--seed", type=int, help="First evaluation episode seed")
+    parser.add_argument("--save-replays", action="store_true", help="Save evaluation games to replays/")
     parser.add_argument("--render", action="store_true", help="Render during evaluation")
 
     args = parser.parse_args()
@@ -100,6 +102,7 @@ Examples:
 
     # Route to appropriate mode
     if args.mode == "train":
+        args.opponent = args.opponent or "bot"
         train_mode(args)
     elif args.mode == "evaluate":
         evaluate_mode(args)

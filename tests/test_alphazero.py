@@ -8,7 +8,7 @@ import torch
 
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.rl.alphazero_net import AlphaZeroNet, ResidualBlock
-from reinforcetactics.rl.alphazero_trainer import ReplayBuffer, self_play_game
+from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer, ReplayBuffer, self_play_game
 from reinforcetactics.rl.mcts import MCTS, MCTSNode, _obs_from_game_state
 from reinforcetactics.rl.observation import GLOBAL_FEATURES_DIM, GRID_CHANNELS, UNIT_CHANNELS
 from reinforcetactics.utils.file_io import FileIO
@@ -457,3 +457,20 @@ class TestAlphaZeroIntegration:
             "defence_buff",
             "attack_buff",
         )
+
+
+def test_arena_preserves_candidate_weights_and_batch_norm(tmp_path):
+    trainer = AlphaZeroTrainer(
+        map_file="maps/1v1/beginner.csv",
+        num_res_blocks=1,
+        channels=8,
+        num_simulations=2,
+        max_game_steps=4,
+        eval_games=2,
+        checkpoint_dir=str(tmp_path),
+    )
+    trainer.network.train()
+    before = {name: value.clone() for name, value in trainer.network.state_dict().items()}
+    trainer._evaluation_phase(before)
+    for name, value in trainer.network.state_dict().items():
+        assert torch.equal(value, before[name]), name

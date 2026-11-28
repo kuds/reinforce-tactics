@@ -2057,27 +2057,27 @@ draw that no longer pays.
    structure-HP, and `damage_taken_scale` close the last hardcoded confounds —
    a balance change is now a recorded config delta, not a `constants.py` edit.
 
-## v52a complete run + the action-space / economy work (the skirmish_random_20 wall)
+## v52a through the Colab timeout
 
-The v52a run (`20260601_172412`, `turn_penalty −1.0`, `max_flat_actions 512`)
-ran to the Colab timeout and gave a decisive, *negative* result that reframes
-the remaining work: **skirmish_random_20 is a hard structural wall, and on
-512-cap it is truncation-saturated.**
+Run `20260601_172412` used `turn_penalty: -1.0` and `max_flat_actions: 512`.
+The Colab timeout interrupted `skirmish_random_20`. The artifact paths below
+are relative to the archived run directory `benchmarks/bootstrap/20260601_172412/`.
 
-### What the finished run showed
+### Archived results
 
-- **Deepest frontier yet**: cleared the entire beginner + intermediate ladders
-  and skirmish through `skirmish_random_15`, then stalled at
-  `skirmish_random_20`.
-- **Not a timing stall**: the policy sat on `skirmish_random_20` from ~5.85M to
-  the ~8.05M timeout — **~2.2M steps** — and never sustained ≥70%. WR
-  oscillated 0%↔37% indefinitely. A full stage budget could not crack it, so
-  the blocker is structural (capture/economy), not budget.
-- **Truncation saturated**: every warning reads `max_flat_actions (512)`;
-  demand at the stall ran **513–744 continuously**, so ~30–45% of the legal set
-  (moves/attacks) was dropped on most decisions, every game. This is the
-  cleanest proof yet that **512 is a real binding constraint on the 8×8 map** —
-  and the direct justification for `max_flat_actions: 1024` (v52b/v53/v53b).
+- **20 of 33 stages cleared.** The consolidated CSV ends at 5,850,000 steps
+  with 80 wins from 80 episodes on `skirmish_random_15` (`bootstrap_results.csv`).
+- **About 2.25M of 3M stage steps observed.** The next stage's first and last
+  archived trace folders are `eval_005850008` and `eval_008100000`. Colab
+  timed out before the configured budget expired, leaving the full-budget
+  outcome unknown. Its saved `best_model.zip` records 5,850,008 steps, so
+  evaluating that file measures the policy at stage entry.
+  See `skirmish_random_20/traces/`, `skirmish_random_20/best_model.zip`,
+  and the [stage budget](../configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml).
+- **The 512-action cap bound on some decisions.** The reported warning counts
+  of 513–744 legal actions imply 1–232 omitted actions on those decisions
+  (0.2–31.2% of the legal set). Estimating how often the cap bound also
+  requires counting decisions that produced no warning.
 - **Policy-collapse signature**: eval @ 7.75M = `WR 0% / len 121 / turns 120 /
   seize_avail 0% / max_legal 20` — the agent built ~1 unit and drew out, then
   swung back to max_legal=512 a few evals later. Violent mass↔nothing swings =
@@ -2161,10 +2161,9 @@ preserve headroom for.
    makes units a free-to-hold instrumental good; the policy converts all gold to
    bodies even though nothing pays for bodies. Fix the *supply* (income/upkeep/
    cap), not the reward weights.
-5. **A full-budget stall that never sustains is structural, not under-budgeting.**
-   2.2M steps on `skirmish_random_20` with no sustained promotion rules out
-   "needs more steps" — escalate to the structural lever (capture HP / economy),
-   not a bigger ceiling.
+5. **Track interruptions separately from budget exhaustion.** For v52a, record
+   the last cleared stage, the next stage's last observed step, and the Colab
+   timeout when comparing curriculum depth across runs.
 6. **Full-ladder runs are the unit of cost.** Reaching skirmish consumes a whole
    Colab session, so engine-only changes (structure HP, income, cap, damage
    model) are warm-start-friendly from a near-skirmish checkpoint, but a
@@ -2172,7 +2171,7 @@ preserve headroom for.
 
 ## Tuning roadmap — the levers worth pulling next (and their priority)
 
-After the v52a skirmish_random_20 wall, the open knobs sort into scalar *tunes*,
+After the interrupted v52a `skirmish_random_20` stage, the open knobs sort into scalar *tunes*,
 structural *refactors*, and *methodology*. Ordered by expected leverage:
 
 ### 1. `gamma` / effective horizon — the under-rated scalar (do this near-first)

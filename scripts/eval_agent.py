@@ -5,122 +5,41 @@ Evaluation script for trained agents.
 import argparse
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
-from stable_baselines3 import PPO
-from tqdm import tqdm
 
 from reinforcetactics.game.bot_registry import accepted_names
-from reinforcetactics.rl.gym_env import StrategyGameEnv
+from reinforcetactics.rl.saved_policy import evaluate_saved_policy
 
 
 def evaluate_agent(
-    model_path: str, n_episodes: int = 100, opponent: str = "bot", render: bool = False, save_replays: bool = False
+    model_path: str,
+    n_episodes: int = 100,
+    opponent: str | None = None,
+    render: bool = False,
+    save_replays: bool = False,
+    map_file: str | None = None,
+    seed: int | None = None,
 ):
-    """
-    Evaluate a trained agent.
-
-    Args:
-        model_path: Path to trained model
-        n_episodes: Number of episodes to evaluate
-        opponent: Opponent type
-        render: Whether to render
-        save_replays: Whether to save game replays
-
-    Returns:
-        Dict with evaluation statistics
-    """
-    print(f"\n{'=' * 60}")
-    print(f"Evaluating Agent: {Path(model_path).name}")
-    print(f"{'=' * 60}\n")
-
-    # Load model
-    print("Loading model...")
-    model = PPO.load(model_path)
-
-    # Create environment
-    env = StrategyGameEnv(opponent=opponent, render_mode="human" if render else None)
-
-    # Evaluation statistics
-    wins = 0
-    losses = 0
-    total_rewards = []
-    episode_lengths = []
-    invalid_actions = []
-
-    # Run episodes
-    print(f"Running {n_episodes} evaluation episodes...")
-    for _ in tqdm(range(n_episodes)):
-        obs, info = env.reset()
-        done = False
-        episode_reward: float = 0.0
-        episode_length = 0
-        episode_invalid = 0
-
-        while not done:
-            action, _ = model.predict(obs, deterministic=True)
-            obs, reward, terminated, truncated, info = env.step(action)
-            episode_reward += reward
-            episode_length += 1
-
-            if not info.get("valid_action", True):
-                episode_invalid += 1
-
-            done = terminated or truncated
-
-            if render:
-                env.render()
-
-        # Record statistics
-        total_rewards.append(episode_reward)
-        episode_lengths.append(episode_length)
-        invalid_actions.append(episode_invalid)
-
-        if info.get("winner") == 1:
-            wins += 1
-        else:
-            losses += 1
-
-    env.close()
-
-    # Compute statistics
-    win_rate = wins / n_episodes
-    avg_reward = np.mean(total_rewards)
-    std_reward = np.std(total_rewards)
-    avg_length = np.mean(episode_lengths)
-    avg_invalid = np.mean(invalid_actions)
-
-    # Print results
-    print(f"\n{'=' * 60}")
-    print("📊 Evaluation Results")
-    print(f"{'=' * 60}")
-    print(f"Episodes:        {n_episodes}")
-    print(f"Win Rate:        {win_rate * 100:.1f}% ({wins}/{n_episodes})")
-    print(f"Avg Reward:      {avg_reward:.2f} ± {std_reward:.2f}")
-    print(f"Avg Length:      {avg_length:.1f} steps")
-    print(f"Avg Invalid:     {avg_invalid:.1f} per episode")
-    print(f"{'=' * 60}\n")
-
-    results = {
-        "model_path": model_path,
-        "n_episodes": n_episodes,
-        "opponent": opponent,
-        "win_rate": win_rate,
-        "wins": wins,
-        "losses": losses,
-        "avg_reward": avg_reward,
-        "std_reward": std_reward,
-        "avg_length": avg_length,
-        "avg_invalid": avg_invalid,
-        "rewards": total_rewards,
-        "lengths": episode_lengths,
-        "invalid_actions": invalid_actions,
-    }
-
-    return results
+    """Evaluate a saved policy with the checkpoint's action and observation contracts."""
+    result = evaluate_saved_policy(
+        model_path, n_episodes, opponent=opponent, map_file=map_file, render=render, save_replays=save_replays, seed=seed
+    )
+    print(f"Episodes: {n_episodes} | wins {result['wins']} | losses {result['losses']} | draws {result['draws']}")
+    print(f"Win rate: {result['win_rate']:.1%} | avg reward: {result['avg_reward']:.2f} ± {result['std_reward']:.2f}")
+    print(f"Avg length: {result['avg_length']:.1f} steps | invalid actions per episode: {result['avg_invalid']:.1f}")
+    return result
 
 
-def compare_agents(model_paths: list, n_episodes: int = 100, opponent: str = "bot"):
+def compare_agents(
+    model_paths: list,
+    n_episodes: int = 100,
+    opponent: str | None = None,
+    map_file: str | None = None,
+    seed: int | None = None,
+    *,
+    render: bool = False,
+    save_replays: bool = False,
+):
     """Compare multiple agents."""
     print(f"\n{'=' * 60}")
     print(f"Comparing {len(model_paths)} Agents")
@@ -128,7 +47,9 @@ def compare_agents(model_paths: list, n_episodes: int = 100, opponent: str = "bo
 
     results = []
     for model_path in model_paths:
-        result = evaluate_agent(model_path, n_episodes, opponent, render=False)
+        result = evaluate_agent(
+            model_path, n_episodes, opponent, render=render, save_replays=save_replays, map_file=map_file, seed=seed
+        )
         results.append(result)
 
     # Create comparison table
@@ -160,8 +81,10 @@ def main():
     parser.add_argument("--model", type=str, required=True, help="Path to trained model (or directory for comparison)")
     parser.add_argument("--n-episodes", type=int, default=100, help="Number of evaluation episodes")
     parser.add_argument(
-        "--opponent", type=str, default="bot", choices=accepted_names(), help="Scripted opponent (bot registry name)"
+        "--opponent", type=str, default=None, choices=accepted_names(), help="Scripted opponent (bot registry name)"
     )
+    parser.add_argument("--map-file", help="Map CSV to evaluate on (defaults to the training record)")
+    parser.add_argument("--seed", type=int, help="First evaluation episode seed")
     parser.add_argument("--render", action="store_true", help="Render episodes")
     parser.add_argument("--save-replays", action="store_true", help="Save game replays")
     parser.add_argument("--compare", action="store_true", help="Compare multiple models in directory")
@@ -175,15 +98,23 @@ def main():
             print(f"Error: {model_dir} is not a directory")
             return
 
-        model_paths = list(model_dir.glob("*.zip"))
+        model_paths = sorted(model_dir.glob("*.zip"))
         if not model_paths:
             print(f"No .zip models found in {model_dir}")
             return
 
-        compare_agents(model_paths, args.n_episodes, args.opponent)
+        compare_agents(
+            model_paths,
+            args.n_episodes,
+            args.opponent,
+            args.map_file,
+            args.seed,
+            render=args.render,
+            save_replays=args.save_replays,
+        )
     else:
         # Evaluate single model
-        evaluate_agent(args.model, args.n_episodes, args.opponent, args.render, args.save_replays)
+        evaluate_agent(args.model, args.n_episodes, args.opponent, args.render, args.save_replays, args.map_file, args.seed)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,146 @@
+"""Evaluate a frozen bootstrap policy on held-out episodes, including earlier curriculum stages."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import yaml
+from stable_baselines3.common.utils import check_for_correct_spaces
+
+from reinforcetactics.experiments.seed_runs import git_info, seed_streams
+from reinforcetactics.rl.bootstrap import _stage_env_kwargs, load_recorded_config, make_stage_env, resolve_config
+from reinforcetactics.rl.config import TrainingConfig
+from reinforcetactics.rl.evaluation import evaluate_model, wilson_lower_bound, z_for_confidence
+from reinforcetactics.rl.gym_env import flat_action_version_of
+from reinforcetactics.rl.saved_policy import load_saved_policy
+
+
+def _check_seeds(cfg: TrainingConfig, seed: int, n_episodes: int, *, resample: bool) -> None:
+    """Keep every requested episode outside the training and gate seed ranges."""
+    if n_episodes < 1 or seed < 0:
+        raise ValueError("episodes must be positive and seed must be nonnegative")
+    streams = seed_streams(cfg)
+    stop = seed + n_episodes
+    if seed < cfg.seed + streams.n_envs and stop > cfg.seed:
+        raise ValueError("Held-out episode seeds overlap the training env seeds")
+    gate = cfg.seed + streams.seed_offset
+    # The last gate block starting before our range ends is the only one
+    # we need to test. A PPO attempt can overshoot its budget by one rollout.
+    block = 0
+    if resample:
+        attempts = sum(1 + s.resolve_max_retries(cfg.curriculum) for s in cfg.curriculum.stages)
+        extra_steps = attempts * cfg.ppo.n_steps * cfg.env.n_envs
+        last_block = streams.max_blocks + (extra_steps + cfg.eval.eval_freq - 1) // cfg.eval.eval_freq
+        block = min(last_block, (stop - 1 - gate) // 1000)
+    start = gate + 1000 * block
+    if block >= 0 and start < stop and start + streams.n_eval > seed:
+        raise ValueError(f"Held-out episode seeds overlap gate seeds starting at {start}")
+
+
+def _win_interval(counts: dict[str, Any], confidence: float) -> list[float]:
+    n, wins = counts["episodes"], counts["wins"]
+    z = z_for_confidence((1 + confidence) / 2)
+    return [wilson_lower_bound(wins, n, z), 1 - wilson_lower_bound(n - wins, n, z)]
+
+
+def score_checkpoint(model: Any, env: Any, *, n_episodes: int, seed: int, deterministic: bool) -> dict[str, Any]:
+    """Play paired seeds in both seats, retaining outcomes and uncertainty."""
+    check_for_correct_spaces(env, model.observation_space, model.action_space)
+    result = evaluate_model(model, env, n_episodes=n_episodes, seed=seed, deterministic=deterministic, seats=(1, 2))
+    by_seat = result["by_seat"]
+    for counts in by_seat.values():
+        counts["win_rate_ci95"] = _win_interval(counts, 0.95)
+    # The same episode seed drives both seats. Combining the two seat
+    # intervals with a Bonferroni adjustment avoids assuming independent seats.
+    bounds = [_win_interval(c, 0.975) for c in by_seat.values()]
+    pooled = {k: result[k] for k in ("wins", "losses", "draws", "episodes", "win_rate", "avg_reward")}
+    pooled["win_rate_ci95"] = [sum(b[i] for b in bounds) / len(bounds) for i in (0, 1)]
+    return {
+        "pooled": pooled,
+        "by_seat": by_seat,
+        "end_reasons": result["end_reasons"],
+        "episode_outcomes": [
+            {"seat": seat, "seed": seed + (i % n_episodes), "outcome": outcome}
+            for i, (seat, outcome) in enumerate(zip(result["seats"], result["outcomes"], strict=True))
+        ],
+    }
+
+
+def evaluate_checkpoint(
+    checkpoint: Path,
+    config_path: Path,
+    stages: Sequence[str],
+    *,
+    config_source: str,
+    n_episodes: int = 60,
+    seed: int = 100_000,
+    mode: str = "both",
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """Score the same bytes on each requested stage using its recorded environment."""
+    cfg = load_recorded_config(config_path)
+    by_name = {s.name: s for s in cfg.curriculum.stages}
+    if not stages or len(set(stages)) != len(stages):
+        raise ValueError("Select at least one stage and name each stage once")
+    unknown = [s for s in stages if s not in by_name]
+    if unknown:
+        raise ValueError(f"Unknown stages {unknown}. Available stages: {', '.join(by_name)}")
+    if mode not in ("both", "greedy", "stochastic"):
+        raise ValueError(f"Unknown policy mode {mode!r}")
+
+    # Old configs without the resampling knob rotated their gate seeds.
+    config_bytes = config_path.read_bytes()
+    supplied_eval = (yaml.safe_load(config_bytes) or {}).get("eval") or {}
+    resample = cfg.eval.resample_eval_seeds if "resample_eval_seeds" in supplied_eval else True
+    _check_seeds(cfg, seed, n_episodes, resample=resample)
+    # Keep one descriptor open across the digest and load: a concurrent atomic
+    # checkpoint replacement cannot make the report describe another file.
+    with checkpoint.open("rb") as archive:
+        digest = hashlib.file_digest(archive, "sha256").hexdigest()
+        archive.seek(0)
+        model = load_saved_policy(archive, device=device)
+    flat_version = None
+    if cfg.env.action_space_type == "flat_discrete":
+        flat_version = flat_action_version_of(model)
+        if cfg.env.flat_action_version is None:
+            cfg.env.flat_action_version = flat_version
+    cfg = resolve_config(cfg)
+    modes = ("stochastic", "greedy") if mode == "both" else (mode,)
+    rows = []
+    for name in stages:
+        stage = by_name[name]
+        with closing(make_stage_env(stage, cfg.env, seed=seed, gamma=cfg.ppo.gamma)) as env:
+            scores = {
+                m: score_checkpoint(model, env, n_episodes=n_episodes, seed=seed, deterministic=m == "greedy") for m in modes
+            }
+        rows.append(
+            {
+                "stage": name,
+                "map_sha256": hashlib.sha256(Path(stage.map_file).read_bytes()).hexdigest(),
+                "env": _stage_env_kwargs(stage, cfg.env),
+                "scores": scores,
+            }
+        )
+    return {
+        "schema_version": 1,
+        "checkpoint": str(checkpoint.resolve()),
+        "checkpoint_sha256": digest,
+        "checkpoint_timesteps": int(model.num_timesteps),
+        "flat_action_version": flat_version,
+        "config": str(config_path.resolve()),
+        "config_source": config_source,
+        "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        "evaluation_git": git_info(),
+        "device": str(model.device),
+        "algorithm": type(model).__name__,
+        "gamma": cfg.ppo.gamma,
+        "seed": seed,
+        "episodes_per_seat": n_episodes,
+        "seats": [1, 2],
+        "interval_method": "Two-sided Wilson 95% by seat. Pooled bounds average the Bonferroni-adjusted seat bounds.",
+        "stages": rows,
+    }
