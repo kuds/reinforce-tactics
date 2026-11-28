@@ -266,26 +266,19 @@ class GameSession:  # pylint: disable=too-few-public-methods
         result = pause_menu.run()
         pygame.event.clear()
 
-        if result == "resume":
-            return None
-        elif result == "save_quit":
-            self._handle_save_game()
+        if result == "save_quit":
+            if not self._handle_save_game():
+                return None
+            result = "quit"
+        if result in ("quit", "main_menu"):
             self.running = False
-            self._exit_reason = "quit"
-            return "quit"
-        elif result == "quit":
-            self.running = False
-            self._exit_reason = "quit"
-            return "quit"
-        elif result == "main_menu":
-            self.running = False
-            self._exit_reason = "main_menu"
-            return "main_menu"
+            self._exit_reason = result
+            return result
 
         return None
 
-    def _handle_save_game(self):
-        """Handle save game request."""
+    def _handle_save_game(self) -> str | None:
+        """Return the saved path, or None if the dialog was cancelled."""
         # On the game's own screen: given none, the menu opens a 900x700
         # window, which cropped the board and the HUD panel for the rest of
         # the game (review pygame-4).
@@ -293,6 +286,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
         result = save_menu.run()
         if result:
             print(f"✅ Game saved to {result}")
+        return result
 
     def _render_frame(self):
         """Render a single frame."""

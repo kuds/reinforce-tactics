@@ -9,11 +9,14 @@ panel still draws.
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pygame
 import pytest
 
+from reinforcetactics.app.game_loop import GameSession
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.ui.menus.in_game.pause_menu import PauseMenu
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu
 from reinforcetactics.ui.menus.save_load.load_game_menu import LoadGameMenu
 from reinforcetactics.ui.menus.save_load.replay_selection_menu import ReplaySelectionMenu
@@ -79,6 +82,25 @@ def screen(tmp_path, monkeypatch):
     pygame.init()
     yield pygame.display.set_mode((900, 700))
     pygame.quit()
+
+
+@pytest.mark.parametrize("key, expected", [(pygame.K_ESCAPE, None), (pygame.K_RETURN, "quit")])
+def test_save_and_quit_only_exits_after_saving(screen, tmp_path, monkeypatch, key, expected):
+    game = GameState([["h_1", "p", "h_2"]], num_players=2)
+    game.end_turn()
+    session = GameSession(game, Mock(screen=screen), bots={}, num_players=2)
+    monkeypatch.setattr(PauseMenu, "run", lambda self: "save_quit")
+    events = iter([[pygame.event.Event(pygame.KEYDOWN, key=key)]])
+    monkeypatch.setattr(pygame.event, "get", lambda: next(events))
+
+    assert session._handle_pause() == expected
+    assert session.running == (expected is None)
+    saved = list((tmp_path / "saves").glob("*.json"))
+    if expected == "quit":
+        (path,) = saved
+        assert FileIO.load_game(path)["action_history"] == game.action_history
+    else:
+        assert saved == []
 
 
 def _write_malformed(folder, prefix):
