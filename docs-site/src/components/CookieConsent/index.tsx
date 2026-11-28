@@ -3,7 +3,7 @@ import styles from './styles.module.css';
 
 const COOKIE_CONSENT_KEY = 'cookie-consent';
 
-export default function CookieConsent(): JSX.Element | null {
+export default function CookieConsent(): React.JSX.Element | null {
   const [showBanner, setShowBanner] = useState(false);
 
   useEffect(() => {

@@ -243,15 +243,14 @@ Fog of war is optional and off by default. When it is on, each player sees only 
 - A tile is **unexplored** until the player has seen it, **visible** while in sight, and **shrouded** once it has been seen and is out of sight again
 
 ### What a Player Knows
-- Enemy units are shown only on visible tiles
+- Unexplored tiles appear black in the game window. Enemy units appear only while in sight. Hold the right mouse button on a visible unit to highlight the enemies within its attack range that you can see.
 - **Every HQ's location and owner are known from the start** of the game; out of sight, an HQ shows its owner as last seen unless the optional `hq_always_visible` rule is on (see Optional Rules)
 - Other buildings and towers are unknown until scouted
-- A structure out of sight shows its owner and HP **as last seen**, the moment it left sight. A capture or seize made out of sight stays hidden until the structure is seen again
-- The RL observation, the game window and the LLM bots' prompt all show the same knowledge (`GameState.known_structure`)
+- Once a structure leaves sight, its owner and HP are remembered **as last seen**. The game window draws its remembered owner and only shows the HP bar while it is in sight. Scripted bots, RL observations and LLM prompts use the same structure memory.
+- During a bot's turn the board keeps the last human player's view and hides the bot's gold. If that human has been eliminated, another surviving human's view is used. Once only bots remain, the board follows the bot taking its turn.
 
 ### Ambushes
-- Enemies a player cannot see never block that player's movement options, so the move options reveal nothing hidden
-- A unit moves along a shortest route through the tiles its player knows to be passable (the same route every time)
+- Movement options account for the map's terrain and movement costs. An unseen enemy's square stays available if it would otherwise be reachable.
 - If a hidden enemy stands on that route, or on the destination, the unit is **ambushed**: it stops on the last free tile before the enemy (possibly where it started), its move is spent (it can't be cancelled), and the enemy comes into view. The move is recorded (and replayed) to where the unit actually stopped
 - Without fog of war nothing changes: every enemy blocks movement as usual
 
@@ -287,7 +286,9 @@ Fog of war is optional and off by default. When it is on, each player sees only 
 2. **Action Phase**: Move units, attack enemies, create new units, capture structures
 3. **End Turn**: Pass control to the next player still in the game
 
-A move can be cancelled until the unit acts: the GUI's Cancel Move, ESC or right-click. The unit returns to where its action started, and the move leaves no trace in the action log. Under fog of war, what the move revealed is hidden again, and only the latest action can be taken back, so moving and cancelling cannot be used to scout.
+From the unit's action menu, choose **Cancel Move**, press **Escape**, or right-click to return the unit to its starting square. That square must still be free, and the unit must have an action left. An ambush commits the move.
+
+Under fog of war, only the most recent action can be undone this way. Cancelling restores the player's previous visibility and removes that move from the action log. A human player can still remember an enemy they saw before cancelling.
 
 ### Movement Rules
 - Units move up to their movement range in orthogonal steps (each walkable tile costs 1 movement by default; see Optional Rules)

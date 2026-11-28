@@ -157,7 +157,7 @@ python main.py --mode play
 
 ## 📝 Action Space Reference
 
-The Gymnasium environment uses a MultiDiscrete action space with 6 dimensions:
+By default, the Gymnasium environment uses a six-dimensional `MultiDiscrete` action space.
 
 | Dimension | Description | Values |
 |-----------|-------------|--------|
@@ -167,6 +167,8 @@ The Gymnasium environment uses a MultiDiscrete action space with 6 dimensions:
 | `from_y` | Source Y coordinate | 0 to grid_height-1 |
 | `to_x` | Target X coordinate | 0 to grid_width-1 |
 | `to_y` | Target Y coordinate | 0 to grid_height-1 |
+
+With `action_space_type="flat_discrete"`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. The CLI uses this format for DQN. [Tournament checkpoint decoding](./tournament-system.md#action-translation).
 
 ## 🔮 Future Enhancements
 
