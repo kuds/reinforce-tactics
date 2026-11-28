@@ -285,7 +285,7 @@ class TestBuildFlatActionsSharedContract:
         )
         env.reset(seed=3)
         env._build_flat_actions()
-        expected = build_flat_actions(env.game_state, env.agent_player, 64)
+        expected = build_flat_actions(env.game_state, env.agent_player, 64, version=env.flat_action_version)
         assert len(env._current_actions) == len(expected)
         assert all(np.array_equal(a, b) for a, b in zip(env._current_actions, expected))
         env.close()

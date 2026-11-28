@@ -183,18 +183,20 @@ def _build_strategy_env(
     fog_of_war: bool,
     flat_action_version: int | None,
     agent_seat: int | str,
+    map_seed: int | None = None,
 ) -> StrategyGameEnv:
     """Construct a ``StrategyGameEnv`` from the shared parameter set.
 
     The single place the env-construction kwargs are spelled out for the
     masking wrappers — ``make_maskable_env``, the per-rank vec-env builder
     and the self-play builders all delegate here, so a new env parameter is
-    added exactly once (and every caller must pass it: the parameters are
-    keyword-only with no defaults). Scale factors and the flat_discrete
+    added exactly once. Scale factors and the flat_discrete
     table version are forwarded only when explicitly set so the env's own
     defaults stay in charge otherwise.
     """
     optional_kwargs: dict[str, Any] = {}
+    if map_seed is not None:
+        optional_kwargs["map_seed"] = map_seed
     if gold_scale is not None:
         optional_kwargs["gold_scale"] = gold_scale
     if turn_scale is not None:
@@ -248,12 +250,14 @@ def make_maskable_env(
     fog_of_war: bool = False,
     flat_action_version: int | None = None,
     agent_seat: int | str = 1,
+    map_seed: int | None = None,
 ) -> ActionMaskedEnv:
     """
     Create a single environment ready for use with MaskablePPO.
 
     Args:
         map_file: Path to map CSV file. None for random map.
+        map_seed: Seed for the random terrain, drawn once at construction.
         opponent: Opponent type ('bot', 'random', 'self', None)
         render_mode: 'human', 'rgb_array', or None
         max_steps: Maximum steps per episode
@@ -307,6 +311,7 @@ def make_maskable_env(
         fog_of_war=fog_of_war,
         flat_action_version=flat_action_version,
         agent_seat=agent_seat,
+        map_seed=map_seed,
     )
     if seed is not None:
         env.reset(seed=seed)

@@ -220,7 +220,11 @@ class TestResolveConfig:
         expected = json.loads(json.dumps(_stage_env_kwargs(stage, cfg.env)))
         assert env_config == expected
         assert env_config["pad_to_size"] == [10, 12]
-        assert (env_config["gold_scale"], env_config["fog_of_war"], env_config["flat_action_version"]) == (500.0, True, 2)
+        assert (env_config["gold_scale"], env_config["fog_of_war"], env_config["flat_action_version"]) == (
+            500.0,
+            True,
+            FLAT_ACTION_VERSION_LATEST,
+        )
         # Enough to rebuild the stage env's observation space from the record alone.
         rebuilt = make_stage_env(stage, EnvConfig(**{k: v for k, v in env_config.items() if hasattr(EnvConfig, k)}), seed=0)
         original = make_stage_env(stage, cfg.env, seed=0)
@@ -258,7 +262,10 @@ class TestFlatActionVersionFromCheckpoint:
         assert resolve_flat_action_version(None, action_space_type="flat_discrete", checkpoint_path=str(old)) == 1
         assert resolve_flat_action_version(2, action_space_type="flat_discrete", checkpoint_path=str(old)) == 2
         # multi_discrete never reads the checkpoint (it need not even be one).
-        assert resolve_flat_action_version(None, action_space_type="multi_discrete", checkpoint_path="nope") == 2
+        assert (
+            resolve_flat_action_version(None, action_space_type="multi_discrete", checkpoint_path="nope")
+            == FLAT_ACTION_VERSION_LATEST
+        )
 
     def test_warm_start_keeps_the_checkpoint_table(self, tmp_path):
         old = self._checkpoint(tmp_path / "old.zip", None)

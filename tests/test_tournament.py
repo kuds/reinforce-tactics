@@ -56,7 +56,7 @@ class TestModelBot:
         # Turn should advance (bot ends turn)
         assert game_state.current_player != 2 or game_state.turn_number > initial_turn
 
-    def test_modelbot_with_mock_model(self):
+    def test_modelbot_with_mock_model(self, tmp_path):
         """Test ModelBot with a mocked SB3 model."""
         try:
             import stable_baselines3  # noqa: F401  pylint: disable=unused-import
@@ -78,37 +78,26 @@ class TestModelBot:
         game_state.current_player = 2
         h, w = game_state.grid.height, game_state.grid.width
 
-        with patch("stable_baselines3.PPO") as mock_ppo_class:
-            # Create mock model. ModelBot derives its decode mode / padding
-            # from the checkpoint's saved spaces at load time (and rejects
-            # models that don't carry the StrategyGameEnv contract), so the
-            # mock must expose real spaces matching the live map's dims.
-            mock_model = Mock()
-            mock_model.observation_space = gym_spaces.Dict(
-                {
-                    "grid": gym_spaces.Box(low=0.0, high=1.0, shape=(h, w, GRID_CHANNELS), dtype=np.float32),
-                    "units": gym_spaces.Box(low=0.0, high=1.0, shape=(h, w, UNIT_CHANNELS), dtype=np.float32),
-                    "global_features": gym_spaces.Box(low=0.0, high=1.0, shape=(GLOBAL_FEATURES_DIM,), dtype=np.float32),
-                }
-            )
-            mock_model.action_space = gym_spaces.MultiDiscrete([10, 8, w, h, w, h])
-            mock_model.predict.return_value = ([5, 0, 0, 0, 0, 0], None)  # End turn action
-            mock_ppo_class.load.return_value = mock_model
-            mock_ppo_class.__name__ = "PPO"  # Add this line to fix the AttributeError
+        # Exercise ModelBot's setup and turn logic with real checkpoint shapes.
+        mock_model = Mock()
+        mock_model.observation_space = gym_spaces.Dict(
+            {
+                "grid": gym_spaces.Box(low=0.0, high=1.0, shape=(h, w, GRID_CHANNELS), dtype=np.float32),
+                "units": gym_spaces.Box(low=0.0, high=1.0, shape=(h, w, UNIT_CHANNELS), dtype=np.float32),
+                "global_features": gym_spaces.Box(low=0.0, high=1.0, shape=(GLOBAL_FEATURES_DIM,), dtype=np.float32),
+            }
+        )
+        mock_model.action_space = gym_spaces.MultiDiscrete([10, 8, w, h, w, h])
+        mock_model.predict.return_value = ([5, 0, 0, 0, 0, 0], None)
+        path = tmp_path / "test_model.zip"
+        path.touch()
+        with patch("reinforcetactics.rl.saved_policy.load_saved_policy", return_value=mock_model):
+            bot = ModelBot(game_state, player=2, model_path=str(path))
 
-            # Create a dummy model file path
-            with patch("pathlib.Path.exists", return_value=True):
-                with patch("stable_baselines3.A2C"):
-                    with patch("stable_baselines3.DQN"):
-                        bot = ModelBot(game_state, player=2, model_path="test_model.zip")
-
-            assert bot.model is not None
-            assert bot._action_mode == "multi_discrete"
-
-            bot.take_turn()
-
-            # Model should have been called
-            assert mock_model.predict.called
+        assert bot.model is mock_model
+        assert bot._action_mode == "multi_discrete"
+        bot.take_turn()
+        assert mock_model.predict.called
 
 
 class TestTournamentSystem:

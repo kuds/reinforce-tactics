@@ -79,7 +79,7 @@ def test_train_bootstrap_runs_a_tiny_curriculum(tmp_path):
     assert (out / "final_model.zip").exists()
     assert json.loads((out / "run_status.json").read_text())["status"] == "completed_curriculum"
     resolved = yaml.safe_load((out / "resolved_config.yaml").read_text())
-    assert resolved["env"]["flat_action_version"] == 2
+    assert resolved["env"]["flat_action_version"] == 3
     stage_record = json.loads((out / "tiny" / "config.json").read_text())
     assert stage_record["env_config"]["fog_of_war"] is True
     assert stage_record["extra"]["n_eval_episodes"] == 1
@@ -126,3 +126,24 @@ def test_train_self_play_runs_a_tiny_session(tmp_path):
     assert record["fog_of_war"] is True
     assert record["engine_overrides"] == {"starting_gold": 300}
     assert record["latest_opponent_prob"] == 0.5
+
+
+def test_feudal_vector_budget_and_resume(tmp_path):
+    import torch
+
+    common = [
+        "scripts/train/train_feudal_rl.py", "--mode", "feudal", "--device", "cpu",
+        "--map-file", MAP, "--opponent", "noop", "--n-envs", "2", "--n-steps", "2",
+        "--batch-size", "4", "--n-epochs", "1", "--n-eval-episodes", "1",
+        "--max-steps", "4", "--lr-schedule", "linear",
+    ]  # fmt: skip
+    resume = []
+    for budget in (8, 14):
+        logs = tmp_path / str(budget)
+        proc = _run([*common, "--log-dir", str(logs), "--total-timesteps", str(budget), *resume], tmp_path)
+        assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
+        (checkpoint,) = logs.glob("*/final_model.pt")
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        assert state["training_state"]["total_timesteps"] == budget
+        assert f"EVAL [{budget}]" in proc.stdout
+        resume = ["--resume", str(checkpoint)]

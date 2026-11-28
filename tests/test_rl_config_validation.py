@@ -149,7 +149,7 @@ class TestTypeCoercion:
         ("env", "max_turns", 0, "env.max_turns"),
         ("env", "pad_to_size", [0, 12], "env.pad_to_size"),
         ("env", "gold_scale", 0.0, "env.gold_scale"),
-        ("env", "flat_action_version", 3, "env.flat_action_version"),
+        ("env", "flat_action_version", 4, "env.flat_action_version"),
         ("ppo", "learning_rate", 0.0, "ppo.learning_rate"),
         ("ppo", "clip_range", 0.0, "ppo.clip_range"),
         ("ppo", "n_epochs", 0, "ppo.n_epochs"),

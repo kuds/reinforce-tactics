@@ -20,11 +20,11 @@ from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import (
     EXTENDS_MAX_DEPTH,
     _read_config_file,
-    _read_config_tree,
     apply_overrides,
     config_from_dict,
     load_config,
     merge_config_dicts,
+    read_config_tree,
     save_config,
 )
 
@@ -244,7 +244,7 @@ def _training_configs() -> list[Path]:
 @pytest.mark.parametrize("path", _training_configs(), ids=lambda p: p.relative_to(REPO_ROOT / "configs").as_posix())
 def test_shipped_configs_load_as_before(path):
     """No shipped config uses the new keys, so the tree reader changes nothing about them."""
-    assert _read_config_tree(path) == _read_config_file(path)
+    assert read_config_tree(path) == _read_config_file(path)
     assert load_config(path).to_dict() == config_from_dict(_read_config_file(path)).to_dict()
 
 

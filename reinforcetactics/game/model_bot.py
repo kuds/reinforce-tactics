@@ -88,45 +88,12 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             self._load_feudal(path)
             return
 
-        try:
-            # Import here to avoid dependency issues if SB3 not installed
-            from stable_baselines3 import A2C, DQN, PPO
+        # Keep RL imports lazy so scripted games can run without loading torch.
+        from reinforcetactics.rl.saved_policy import load_saved_policy
 
-            # Also try MaskablePPO from sb3-contrib
-            algorithm_classes: list[Any] = [PPO, A2C, DQN]
-            try:
-                from sb3_contrib import MaskablePPO
-
-                algorithm_classes.insert(0, MaskablePPO)
-            except ImportError:
-                pass
-
-            # Try to load with different algorithms
-            for algorithm_class in algorithm_classes:
-                try:
-                    self.model = algorithm_class.load(str(path))
-                    logger.info("Successfully loaded model as %s: %s", algorithm_class.__name__, model_path)
-                    break
-                except Exception as e:
-                    logger.debug("Failed to load as %s: %s", algorithm_class.__name__, e)
-                    continue
-
-            if self.model is None:
-                raise ValueError(f"Could not load model with any supported algorithm: {model_path}")
-
-            # Derive action mode / padding / masking support from the
-            # checkpoint's saved spaces, and validate them against the live
-            # game so a mismatch fails loud at load time instead of as a
-            # silently-passive bot at play time.
-            self._configure_from_sb3_model()
-
-        except ImportError as e:
-            raise ImportError(
-                "stable-baselines3 is required for ModelBot. Install it with: pip install stable-baselines3"
-            ) from e
-        except Exception as e:
-            logger.error("Error loading model: %s", e)
-            raise
+        self.model = load_saved_policy(path, device="auto")
+        self._configure_from_sb3_model()
+        logger.info("Loaded %s checkpoint: %s", type(self.model).__name__, path)
 
     def _configure_from_sb3_model(self) -> None:
         """Configure inference from the checkpoint's saved spaces.

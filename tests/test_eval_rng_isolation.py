@@ -18,6 +18,7 @@ import csv
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -50,6 +51,44 @@ def model():
 
 def _outcome(m: dict[str, Any]) -> tuple:
     return (m["wins"], m["losses"], m["draws"], tuple(m["rewards"]), tuple(m["lengths"]))
+
+
+def test_dqn_stochastic_actions_repeat_without_advancing_training_rngs(monkeypatch):
+    from stable_baselines3 import DQN
+
+    env = _env()
+    try:
+        model = DQN("MultiInputPolicy", env, seed=19, buffer_size=4)
+        model.exploration_rate = 0.6
+        actions = []
+        original_step = env.step
+
+        def record_action(action):
+            actions.append(int(action))
+            return original_step(action)
+
+        monkeypatch.setattr(env, "step", record_action)
+        rng = model.action_space.np_random
+        runs = []
+        for _ in range(2):
+            # Start each eval at different points in the training streams.
+            np.random.random()
+            rng.random()
+            numpy_before = np.random.get_state(legacy=False)
+            space_before = rng.bit_generator.state
+            torch_before = torch.get_rng_state().clone()
+            actions.clear()
+            evaluate_model(model, env, n_episodes=2, seats=[1, 2], seed=100, deterministic=False)
+            runs.append(actions.copy())
+            np.testing.assert_equal(np.random.get_state(legacy=False), numpy_before)
+            np.testing.assert_equal(rng.bit_generator.state, space_before)
+            assert model.action_space.np_random is rng
+            assert torch.equal(torch.get_rng_state(), torch_before)
+
+        assert len(set(runs[0])) > 1
+        assert runs[0] == runs[1]
+    finally:
+        env.close()
 
 
 class TestSerial:

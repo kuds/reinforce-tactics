@@ -138,104 +138,26 @@ def train_mode(args):
 
 def evaluate_mode(args):
     """Evaluation mode for trained agents."""
-    try:
-        import numpy as np
-        from stable_baselines3 import A2C, DQN, PPO
-    except ImportError:
-        print("❌ Stable-Baselines3 not installed.")
-        return
-
-    # Import environment
-    try:
-        sys.path.insert(0, str(Path(__file__).parent.parent))
-        try:
-            from reinforcetactics.rl.rl_gym_env import StrategyGameEnv
-        except ImportError:
-            from reinforcetactics.rl.gym_env import StrategyGameEnv
-    except ImportError:
-        print("❌ Could not import StrategyGameEnv")
-        return
+    from reinforcetactics.rl.saved_policy import evaluate_saved_policy
 
     if not args.model:
-        print("❌ --model path required for evaluation")
-        return
-
-    model_path = Path(args.model)
-    if not model_path.exists():
-        print(f"❌ Model not found: {model_path}")
-        return
-
-    print(f"\n{'=' * 60}")
-    print(f"📊 Evaluating Model: {model_path.name}")
-    print(f"{'=' * 60}\n")
-
-    # Load model
-    print("Loading model...")
-    try:
-        if "ppo" in str(model_path).lower():
-            model = PPO.load(str(model_path))
-        elif "a2c" in str(model_path).lower():
-            model = A2C.load(str(model_path))
-        elif "dqn" in str(model_path).lower():
-            model = DQN.load(str(model_path))
-        else:
-            print("⚠️  Could not detect algorithm, trying PPO...")
-            model = PPO.load(str(model_path))
-    except Exception as e:
-        print(f"❌ Error loading model: {e}")
-        return
-
-    # Create environment
-    try:
-        env = StrategyGameEnv(opponent=args.opponent, render_mode="human" if args.render else None)
-    except Exception as e:
-        print(f"❌ Error creating environment: {e}")
-        return
-
-    # Evaluate
-    wins = 0
-    total_rewards = []
-
-    print(f"Running {args.episodes} evaluation episodes...\n")
-
-    for ep in range(args.episodes):
-        obs, info = env.reset()
-        done = False
-        episode_reward = 0
-        steps = 0
-
-        while not done:
-            action, _ = model.predict(obs, deterministic=True)
-            obs, reward, terminated, truncated, info = env.step(action)
-            episode_reward += reward
-            done = terminated or truncated
-            steps += 1
-
-            if args.render:
-                env.render()
-
-        total_rewards.append(episode_reward)
-
-        if info.get("game_over") and info.get("winner") == 1:
-            wins += 1
-            print(f"Episode {ep + 1}: WIN  | Reward: {episode_reward:.1f} | Steps: {steps}")
-        else:
-            print(f"Episode {ep + 1}: LOSS | Reward: {episode_reward:.1f} | Steps: {steps}")
-
-    # Print results
-    win_rate = wins / args.episodes
-    avg_reward = np.mean(total_rewards)
-
-    print(f"\n{'=' * 60}")
-    print("📊 Evaluation Results:")
-    print(f"Win Rate:     {win_rate * 100:.1f}%")
-    print(f"Wins:         {wins}/{args.episodes}")
-    print(f"Avg Reward:   {avg_reward:.2f}")
-    print(f"Best Reward:  {max(total_rewards):.2f}")
-    print(f"Worst Reward: {min(total_rewards):.2f}")
-    print(f"{'=' * 60}\n")
-
-    env.close()
+        raise ValueError("--model is required for evaluation")
+    results = evaluate_saved_policy(
+        args.model,
+        args.episodes,
+        map_file=args.map_file,
+        opponent=args.opponent,
+        render=args.render,
+        save_replays=args.save_replays,
+        seed=args.seed,
+    )
+    for i, (outcome, reward, length) in enumerate(zip(results["outcomes"], results["rewards"], results["lengths"]), 1):
+        label = {"wins": "WIN", "losses": "LOSS", "draws": "DRAW"}[outcome]
+        print(f"Episode {i}: {label} | Reward: {reward:.1f} | Steps: {length}")
+    print(
+        f"Win rate: {results['win_rate']:.1%} ({results['wins']} wins, {results['losses']} losses, {results['draws']} draws)"
+    )
+    print(f"Avg reward: {results['avg_reward']:.2f}")
 
 
 def play_mode(_args):

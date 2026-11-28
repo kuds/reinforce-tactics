@@ -506,6 +506,7 @@ class AlphaZeroTrainer:
         opponent_net.load_state_dict(best_state_dict)
         opponent_net.eval()
 
+        self.network.eval()
         current_mcts = MCTS(network=self.network, **self.mcts_kwargs)
         opponent_mcts = MCTS(network=opponent_net, **self.mcts_kwargs)
 

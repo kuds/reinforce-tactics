@@ -4,12 +4,13 @@ A flat_discrete checkpoint's Discrete index means "the i-th entry of the
 legal-action table", so the table layout is part of the checkpoint. Version
 1 is the layout every checkpoint before versioning was trained on; it drops
 heals, casts and then attacks first when the legal set overflows
-``max_flat_actions``. Version 2 (the default for new envs) drops moves first,
+``max_flat_actions``. Version 2 drops moves first,
 round-robin across units, and keeps combat and support. These tests pin:
 
 * version 1 reproduces the base commit's tables byte for byte (against a
   frozen copy of that implementation, on seeded game states);
-* the two versions agree whenever nothing is truncated;
+* versions 1 and 2 agree whenever nothing is truncated;
+* version 3 gives identical boards the same table independent of unit creation order;
 * version 2's truncation order and round-robin sharing;
 * truncation is visible in ``info`` / ``episode_stats`` and its warning is
   rate-limited;
@@ -285,11 +286,45 @@ class TestVersion2Truncation:
                 assert len(set(idx)) == k and idx == sorted(idx) and idx[-1] == n - 1
 
 
+def test_v3_indices_are_independent_of_unit_creation_order():
+    positions = [(1, 1), (3, 3)]
+    boards = []
+    for order in (positions, reversed(positions)):
+        env = StrategyGameEnv(map_file=BEGINNER_MAP, opponent="noop", action_space_type="flat_discrete")
+        env.reset(seed=0)
+        for x, y in order:
+            env.game_state.place_unit("W", x, y, 1)
+        boards.append(env)
+
+    left, right = boards
+    try:
+        for key, value in left._get_obs().items():
+            np.testing.assert_array_equal(value, right._get_obs()[key])
+        np.testing.assert_array_equal(left.action_masks(), right.action_masks())
+
+        # Both historical layouts preserve engine insertion order.
+        for version in (1, 2):
+            old_left, old_right = (build_flat_actions(e.game_state, 1, 512, version=version) for e in boards)
+            assert _as_bytes(old_left) != _as_bytes(old_right)
+            assert {tuple(a) for a in left._current_actions} == {tuple(a) for a in old_left}
+
+        # Budgeting must also preserve index equivalence when each board drops moves.
+        for cap in (1, 10, 512):
+            a, b = (flat_action_table(e.game_state, 1, cap, version=3) for e in boards)
+            assert a.n_legal == b.n_legal > 10
+            assert a.truncated == b.truncated == (a.n_legal > cap)
+            assert _as_bytes(a.actions) == _as_bytes(b.actions)
+            assert tuple(a.actions[-1]) == (5, 0, 0, 0, 0, 0)
+    finally:
+        left.close()
+        right.close()
+
+
 class TestVersionValidation:
     def test_unknown_version_rejected(self):
         gs, player, _ = _truncating_state()
         with pytest.raises(ValueError, match="flat_action_version"):
-            build_flat_actions(gs, player, 8, version=3)
+            build_flat_actions(gs, player, 8, version=4)
         with pytest.raises(ValueError, match="flat_action_version"):
             StrategyGameEnv(map_file=BEGINNER_MAP, opponent=None, action_space_type="flat_discrete", flat_action_version=0)
 
@@ -301,8 +336,8 @@ class TestVersionValidation:
             build_flat_actions(gs, player, 0)
 
     def test_versions_tuple(self):
-        assert FLAT_ACTION_VERSIONS == (1, 2)
-        assert FLAT_ACTION_VERSION_LEGACY == 1 and FLAT_ACTION_VERSION_LATEST == 2
+        assert FLAT_ACTION_VERSIONS == (1, 2, 3)
+        assert FLAT_ACTION_VERSION_LEGACY == 1 and FLAT_ACTION_VERSION_LATEST == 3
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +496,7 @@ class TestCheckpointVersion:
         model = sb3_contrib.MaskablePPO.load(str(path), device="cpu")
         assert flat_action_version_of(model) == 2
 
-    @pytest.mark.parametrize(("version", "strip", "expected"), [(2, False, 2), (1, False, 1), (2, True, 1)])
+    @pytest.mark.parametrize(("version", "strip", "expected"), [(3, False, 3), (2, False, 2), (1, False, 1), (2, True, 1)])
     def test_model_bot_decodes_with_the_checkpoint_version(self, tmp_path, monkeypatch, version, strip, expected):
         from reinforcetactics.core.game_state import GameState
         from reinforcetactics.utils.file_io import FileIO
