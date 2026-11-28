@@ -410,9 +410,7 @@ class SimpleBot(BotUnitMixin, BaseBot):
     def find_best_target(self, unit):
         """Find the best target for a unit (enemy unit or structure)."""
         # Find enemy units
-        enemy_units = [
-            (u, self.manhattan_distance(unit.x, unit.y, u.x, u.y)) for u in self.game_state.units if self._is_enemy(u.player)
-        ]
+        enemy_units = [(u, self.manhattan_distance(unit.x, unit.y, u.x, u.y)) for u in self.live_enemies()]
 
         # Find capturable structures (enemy-owned and neutral). The enemy HQ is
         # always a valid target -- seizing it wins the game, so we don't gate
@@ -678,7 +676,7 @@ class MediumBot(BotUnitMixin, BaseBot):
 
     def _held_by_friend(self, unit) -> set[tuple[int, int]]:
         """Tiles a unit of ours or a teammate's other than ``unit`` stands on."""
-        return {(u.x, u.y) for u in self.game_state.units if u is not unit and self._is_friendly(u.player)}
+        return {(u.x, u.y) for u in self.planning_units() if u is not unit and self._is_friendly(u.player)}
 
     def pick_capture_target(self, unit):
         """Return the best capturable structure for ``unit`` that isn't
@@ -876,8 +874,7 @@ class MediumBot(BotUnitMixin, BaseBot):
                     old_x, old_y = unit.x, unit.y
                     unit.x, unit.y = pos[0], pos[1]
                     if self.in_attack_reach(unit, enemy):
-                        from_tile = self.game_state.grid.get_tile(pos[0], pos[1])
-                        d = unit.get_attack_damage(enemy.x, enemy.y, from_tile.type == "m")
+                        d = unit.get_attack_damage(enemy.x, enemy.y, self.known_tile_type(*pos) == "m")
                         if unit.type == "K" and self.has_charge_units() and move_distance >= CHARGE_MIN_DISTANCE:
                             d = int(d * (1 + CHARGE_BONUS))
                         if d > best_damage:
@@ -1010,23 +1007,14 @@ class MediumBot(BotUnitMixin, BaseBot):
 
     def _scan_contested_structures(self):
         contested = []
-
+        enemies = {(unit.x, unit.y): unit for unit in self.live_enemies()}
         for tile in self.capturable_structures():
-            if not self._is_friendly(tile.player):
-                # Check if health is below max (being captured)
-                if tile.health < tile.max_health:
-                    # Find enemy unit on this structure
-                    enemy_on_structure = None
-                    for unit in self.game_state.units:
-                        if self._is_enemy(unit.player) and unit.x == tile.x and unit.y == tile.y:
-                            enemy_on_structure = unit
-                            break
-
-                    if enemy_on_structure:
-                        # Calculate capture progress (0 to 1)
-                        progress = 1.0 - (tile.health / tile.max_health)
-                        contested.append((tile, enemy_on_structure, progress))
-
+            if self._is_friendly(tile.player) or tile.health >= tile.max_health:
+                continue
+            enemy = enemies.get((tile.x, tile.y))
+            if enemy is not None:
+                progress = 1.0 - (tile.health / tile.max_health)
+                contested.append((tile, enemy, progress))
         return contested
 
     def calculate_attack_value(self, attacker, target, move_distance: int | None = None):
@@ -1048,9 +1036,8 @@ class MediumBot(BotUnitMixin, BaseBot):
             move_distance = getattr(attacker, "distance_moved", 0)
 
         # Calculate damage attacker would deal
-        attacker_tile = self.game_state.grid.get_tile(attacker.x, attacker.y)
-        on_mountain = attacker_tile.type == "m"
-        damage_dealt = attacker.get_attack_damage(target.x, target.y, on_mountain)
+        attacker_terrain = self.known_tile_type(attacker.x, attacker.y)
+        damage_dealt = attacker.get_attack_damage(target.x, target.y, attacker_terrain == "m")
 
         # Apply Knight charge bonus if applicable
         if attacker.type == "K" and self.has_charge_units():
@@ -1086,7 +1073,7 @@ class MediumBot(BotUnitMixin, BaseBot):
             # Rogue evade reduces expected counter-damage
             if attacker.type == "R" and self.has_flank_units():
                 evade_chance = ROGUE_EVADE_CHANCE
-                if attacker_tile.type == "f":  # Forest
+                if attacker_terrain == "f":  # Forest
                     evade_chance += ROGUE_FOREST_EVADE_BONUS
                 counter_damage = int(counter_damage * (1 - evade_chance))
 
@@ -1135,7 +1122,7 @@ class MediumBot(BotUnitMixin, BaseBot):
             return False
 
         # Check if any friendly unit is adjacent to target
-        for unit in self.game_state.units:
+        for unit in self.planning_units():
             if self._is_friendly(unit.player) and unit != attacker:
                 dist = self.manhattan_distance(unit.x, unit.y, target.x, target.y)
                 if dist == 1:
@@ -1581,8 +1568,8 @@ class AdvancedBot(MediumBot):
             # Phase update before any purchase/movement decisions read self.phase.
             self.update_phase()
 
-            # Phase 1: Analyze map on first turn
-            if not self.map_analyzed:
+            # Under fog, later turns can scout terrain or learn a new HQ owner.
+            if not self.map_analyzed or self.game_state.fog_of_war:
                 self.analyze_map()
                 self.map_analyzed = True
 
@@ -1596,26 +1583,18 @@ class AdvancedBot(MediumBot):
         self.game_state.end_turn()
 
     def analyze_map(self):
-        """Pre-compute strategic map features on first turn."""
+        """Locate known HQs, mountains for Archers, and forests for Rogues."""
         grid = self.game_state.grid
-
-        # Identify HQ positions
-        for row in grid.tiles:
-            for tile in row:
-                if tile.type == "h" and tile.player:
-                    self.hq_positions[tile.player] = (tile.x, tile.y)
-
-        # Identify defensive positions (mountains for Archer range bonus)
+        self.hq_positions = {t.player: (t.x, t.y) for t in self.capturable_structures() if t.type == "h" and t.player}
         self.defensive_positions = []
-        # Identify forest positions (for Rogue evade bonus)
         self.forest_positions = []
-
-        for row in grid.tiles:
-            for tile in row:
-                if tile.type == "m":  # Mountains
-                    self.defensive_positions.append((tile.x, tile.y))
-                elif tile.type == "f":  # Forests
-                    self.forest_positions.append((tile.x, tile.y))
+        for y in range(grid.height):
+            for x in range(grid.width):
+                terrain = self.known_tile_type(x, y)
+                if terrain == "m":
+                    self.defensive_positions.append((x, y))
+                elif terrain == "f":
+                    self.forest_positions.append((x, y))
 
     def get_dynamic_composition_targets(self) -> dict[str, float]:
         """Calculate target composition based on enabled units, then bias
@@ -1917,9 +1896,7 @@ class AdvancedBot(MediumBot):
             enemy_units = self.live_enemies()
             enemy_close = any(self.manhattan_distance(unit.x, unit.y, e.x, e.y) <= 4 for e in enemy_units)
             if enemy_close and enemy_units:
-                reachable_mountains = [
-                    pos for pos in self.get_reachable(unit) if self.game_state.grid.get_tile(pos[0], pos[1]).type == "m"
-                ]
+                reachable_mountains = [pos for pos in self.get_reachable(unit) if self.known_tile_type(*pos) == "m"]
                 # Find a mountain that puts an enemy in attack range without
                 # committing the move first.
                 chosen_mountain = None
@@ -2122,8 +2099,7 @@ class AdvancedBot(MediumBot):
                 if self.manhattan_distance(pos[0], pos[1], enemy.x, enemy.y) == 1:
                     value = self.calculate_attack_value(unit, enemy)
                     # Bonus for forest positions (evade bonus)
-                    tile = self.game_state.grid.get_tile(pos[0], pos[1])
-                    if tile.type == "f":
+                    if self.known_tile_type(*pos) == "f":
                         value += 50  # Forest bonus
 
                     if value > best_value:
@@ -2170,8 +2146,7 @@ class AdvancedBot(MediumBot):
         best_dist = float("inf")
 
         for pos in reachable:
-            forest_tile = self.game_state.grid.get_tile(pos[0], pos[1])
-            if forest_tile.type == "f":
+            if self.known_tile_type(*pos) == "f":
                 # Find distance to nearest enemy from this forest
                 min_enemy_dist = min(self.manhattan_distance(pos[0], pos[1], e.x, e.y) for e in enemies)
                 if min_enemy_dist < best_dist:
@@ -2426,10 +2401,10 @@ class MasterBot(AdvancedBot):
         return float(ad)
 
     def _enemy_reachable_positions(self, enemy) -> list[tuple[int, int]]:
-        """Reachable positions for an *enemy* unit. Mirrors get_reachable
-        but uses the enemy as the moving unit so the move-validity check
-        is correct (our units block, theirs pass through allies, etc.)."""
-        return self.game_state.get_reachable_positions(enemy)
+        """Project the enemy's movement using terrain and blockers known to this bot."""
+        game = self.game_state
+        blocked = game.mechanics.movement_blockers(self.planning_units(), enemy, game.teams)
+        return list(self._planning_paths(enemy, blocked))
 
     def _compute_threat_map(self) -> dict[tuple[int, int], float]:
         """Build a tile -> incoming damage map.
@@ -2444,7 +2419,7 @@ class MasterBot(AdvancedBot):
         width = self.game_state.grid.width
         height = self.game_state.grid.height
 
-        enemies = [u for u in self.game_state.units if self._is_enemy(u.player) and u.health > 0 and not u.is_paralyzed()]
+        enemies = [u for u in self.live_enemies() if not u.is_paralyzed()]
 
         for enemy in enemies:
             base_damage = self._enemy_base_damage(enemy)
@@ -2454,8 +2429,7 @@ class MasterBot(AdvancedBot):
             positions.extend(self._enemy_reachable_positions(enemy))
             attackable_tiles: set = set()
             for ex, ey in positions:
-                tile = self.game_state.grid.get_tile(ex, ey)
-                on_mountain = tile is not None and tile.type == "m"
+                on_mountain = self.known_tile_type(ex, ey) == "m"
                 min_r, max_r = enemy.get_attack_range(on_mountain=on_mountain)
                 for dx in range(-max_r, max_r + 1):
                     abs_dx = abs(dx)
@@ -2492,8 +2466,7 @@ class MasterBot(AdvancedBot):
         positions: list[tuple[int, int]] = [(exclude_enemy.x, exclude_enemy.y)]
         positions.extend(self._enemy_reachable_positions(exclude_enemy))
         for ex, ey in positions:
-            tile = self.game_state.grid.get_tile(ex, ey)
-            on_mountain = tile is not None and tile.type == "m"
+            on_mountain = self.known_tile_type(ex, ey) == "m"
             min_r, max_r = exclude_enemy.get_attack_range(on_mountain=on_mountain)
             d = self.manhattan_distance(ex, ey, x, y)
             if min_r <= d <= max_r:
@@ -2711,13 +2684,10 @@ class MasterBot(AdvancedBot):
             for pos in reachable:
                 if self.manhattan_distance(k.x, k.y, pos[0], pos[1]) < CHARGE_MIN_DISTANCE:
                     continue
-                for e in self.game_state.units:
-                    if not self._is_enemy(e.player) or e.health <= 0:
-                        continue
+                for e in self.live_enemies():
                     if self.manhattan_distance(pos[0], pos[1], e.x, e.y) != 1:
                         continue
-                    a_tile = self.game_state.grid.get_tile(pos[0], pos[1])
-                    on_mountain = a_tile is not None and a_tile.type == "m"
+                    on_mountain = self.known_tile_type(*pos) == "m"
                     damage = int(k.get_attack_damage(e.x, e.y, on_mountain) * (1 + CHARGE_BONUS))
                     if damage >= e.health and self.try_action("haste", unit, k):
                         self._record("sorcerer_haste")
