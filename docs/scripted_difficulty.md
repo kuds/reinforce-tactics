@@ -50,6 +50,33 @@ python scripts/eval/difficulty_report.py /tmp/rt-tiers/{medium,advanced,master}/
 
 To include the four difficulty levels alongside the historical opponents in the tournament CLI, pass `--include-difficulty-tiers`.
 
+## Full scripted round robin
+
+All 12 registered entries played every other entry on the five curriculum maps, at the shipped turn limits. Each pairing played 25 fresh seeds per map (482000–482024) in both seats. All **16,500 games** finished without errors or forced turns. There were 11,860 eliminations, 3,116 HQ captures and 1,524 clock draws. [Full standings and head-to-head matrix](../benchmarks/scripted_difficulty/README.md) · [Per-map and per-seat CSV](../benchmarks/scripted_difficulty/round_robin.csv) · [Individual game records](../benchmarks/scripted_difficulty/round_robin.json.gz)
+
+**Public Master won every matchup.** It finished first of 12 with 2,732 wins and 18 losses. All 18 losses came against public Advanced, which it beat 232–18. Master won that matchup on all five maps. Corner Points was the closest at 39–11.
+
+**Beginner finished fourth among the four public levels. Historical Simple finished fourth among the four historical tactical bots and ninth in the full field.** Random, Balanced Random and Noop were below it in the standings. The full field includes two pairs of equivalent strategies: Beginner/Simple and public/historical Medium. Pooling equivalent entries and weighting each distinct opposing policy equally put Simple/Beginner seventh of ten. The full report gives both rankings.
+
+Rank alone does not predict every matchup. Simple placed ahead of Random overall but went 16–159–75 against it (wins–draws–losses). On the held-out Funnel Point board, a separate 56-game public tournament with eight tactical entrants saw Master and Advanced split their two games and both finish 13–1. Historical Advanced finished last on that board, at 3–11. The CLI matrix uses wins–losses–draws. [Funnel Point CLI matrix](../benchmarks/scripted_difficulty/funnel_point_matrix.csv)
+
+To verify the saved tournament without replaying it:
+
+```bash
+gzip -dc benchmarks/scripted_difficulty/round_robin.json.gz > /tmp/rt-scripted-round-robin.json
+python scripts/eval/round_robin_report.py /tmp/rt-scripted-round-robin.json
+```
+
+To rerun the tournament:
+
+```bash
+python scripts/eval/bot_ladder.py --config configs/ppo/bootstrap.yaml \
+  --opponents difficulty_beginner difficulty_medium difficulty_advanced difficulty_master \
+    simple medium advanced master random balanced_random mixed noop \
+  --seeds 25 --seed-base 482000 --workers 4 --chunk 2 --out-dir /tmp/rt-all-scripted
+python scripts/eval/round_robin_report.py /tmp/rt-all-scripted/ladder.json
+```
+
 ## Impact on the RL training pipeline
 
 The new levels give PPO a graded set of training opponents and a reproducible benchmark. The shipped 24-stage PPO curriculum and its eight-stage validation slice still select their original opponents by name. The public Beginner and Medium use the same strategies as historical Simple and Medium. Public Advanced and Master provide new matchups. Existing checkpoints can play against them directly. Record the opponent identifier alongside the map, turn cap, enabled roster, seed and policy mode when comparing results. [Canonical curriculum](../configs/ppo/bootstrap.yaml) · [Validation slice](../configs/ppo/bootstrap_validation.yaml)
