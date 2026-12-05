@@ -703,18 +703,23 @@ def _curriculum_hash(cfg: TrainingConfig) -> str:
     by one stage get different hashes. Keyed on the fields that define
     a stage's identity/difficulty, not cosmetic ones.
     """
-    spine = [
-        {
-            "name": s.name,
-            "map_file": s.map_file,
-            "opponent": s.opponent,
-            "opponent_kwargs": s.opponent_kwargs or {},
-            "promotion_win_rate": s.promotion_win_rate,
-            "patience": s.patience,
-            "max_timesteps": s.max_timesteps,
+    spine = []
+    for stage in cfg.curriculum.stages:
+        item: dict[str, Any] = {
+            "name": stage.name,
+            "map_file": stage.map_file,
+            "opponent": stage.opponent,
+            "opponent_kwargs": stage.opponent_kwargs or {},
+            "promotion_win_rate": stage.promotion_win_rate,
+            "patience": stage.patience,
+            "max_timesteps": stage.max_timesteps,
         }
-        for s in cfg.curriculum.stages
-    ]
+        # Older manifests were hashed before stages had evaluation overrides.
+        if stage.eval_opponent is not None:
+            item.update(eval_opponent=stage.eval_opponent, eval_opponent_kwargs=stage.eval_opponent_kwargs or {})
+        if stage.eval_seat_aggregate is not None:
+            item["eval_seat_aggregate"] = stage.eval_seat_aggregate
+        spine.append(item)
     canon = json.dumps(spine, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha1(canon.encode("utf-8")).hexdigest()[:12]
 
@@ -772,6 +777,18 @@ def _write_json_atomically(path: Path, payload: Any, *, default: Callable[[Any],
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
+
+
+def _stage_matchup(stage: CurriculumStage, cfg: TrainingConfig) -> dict[str, Any]:
+    """Record the opponents used for rollouts and evals alongside the gate's effective seat rule."""
+    measured = stage.for_evaluation()
+    return {
+        "opponent": stage.opponent,
+        "opponent_kwargs": stage.opponent_kwargs,
+        "eval_opponent": measured.opponent,
+        "eval_opponent_kwargs": measured.opponent_kwargs,
+        "seat_aggregate": stage.resolve_seat_aggregate(cfg.eval),
+    }
 
 
 def _write_stage_config(
@@ -850,7 +867,7 @@ def _write_stage_config(
             "eval_both_modes": cfg.eval.eval_both_modes,
             "eval_seats": cfg.eval.resolve_eval_seats(cfg.env),
             "pair_seat_seeds": cfg.eval.pair_seat_seeds,
-            "seat_aggregate": cfg.eval.seat_aggregate,
+            **_stage_matchup(stage, cfg),
             "n_eval_envs": cfg.eval.n_eval_envs,
             "promotion": promotion,
             "max_retries": stage.resolve_max_retries(cfg.curriculum),
@@ -880,8 +897,8 @@ def _write_stage_config(
 
 # Columns emitted to ``bootstrap_results.csv`` -- the run-level analogue of
 # ppo_training.ipynb's ``benchmark_results.csv``. The first three identify the
-# stage / map / bot the row was eval'd against (so a glob across runs is
-# self-describing); the rest are the canonical eval-result fields documented
+# stage / map / rollout opponent. The eval_opponent columns identify the
+# bot each row measured. The remaining columns include the eval-result fields documented
 # in ``evaluate_model``'s return shape. Per-eval breakdown dicts
 # (``outcome_reasons``, ``action_counts``, ``reward_components``,
 # ``units_built``, ``combat_stats``) intentionally stay in the JSON sibling
@@ -899,6 +916,10 @@ _RESULTS_CSV_COLUMNS = (
     "stage",
     "map_file",
     "opponent",
+    "opponent_kwargs",
+    "eval_opponent",
+    "eval_opponent_kwargs",
+    "seat_aggregate",
     "timesteps",
     "win_rate",
     "avg_reward",
@@ -929,8 +950,8 @@ _RESULTS_CSV_COLUMNS = (
 def _write_results_csv(history: Sequence[dict[str, Any]], csv_path: Path) -> None:
     """Flatten ``history`` into ``bootstrap_results.csv``.
 
-    One row per (stage, eval): the stage's ``map_file`` and ``opponent`` are
-    repeated on every row so the CSV is self-describing without joining
+    Each row identifies its stage, map, rollout and evaluation opponents, so
+    the CSV is self-describing without joining
     against ``config.json``. Missing fields are written as empty cells (rather
     than raising) so an older eval-result schema or a synthetic test entry
     still produces a parseable CSV.
@@ -947,7 +968,11 @@ def _write_results_csv(history: Sequence[dict[str, Any]], csv_path: Path) -> Non
                 row = {col: r.get(col, "") for col in _RESULTS_CSV_COLUMNS}
                 row["stage"] = stage_name
                 row["map_file"] = map_file
-                row["opponent"] = opponent
+                row["opponent"] = r.get("opponent", opponent)
+                row["eval_opponent"] = r.get("eval_opponent", stage_entry.get("eval_opponent", row["opponent"]))
+                row["seat_aggregate"] = r.get("seat_aggregate", stage_entry.get("seat_aggregate", ""))
+                for key in ("opponent_kwargs", "eval_opponent_kwargs"):
+                    row[key] = json.dumps(r.get(key, stage_entry.get(key)) or {}, sort_keys=True)
                 writer.writerow(row)
 
 
@@ -1126,7 +1151,9 @@ def resume_mismatches(cfg: TrainingConfig, run_dir: ConfigPath) -> list[str]:
     return problems
 
 
-def _history_entry_from_disk(stage: CurriculumStage, stage_dir: Path, extra: dict[str, Any]) -> dict[str, Any]:
+def _history_entry_from_disk(
+    stage: CurriculumStage, cfg: TrainingConfig, stage_dir: Path, extra: dict[str, Any]
+) -> dict[str, Any]:
     """A finished stage's ``history`` entry, rebuilt from its config.json (or manifest record) and eval results."""
     results = _read_json_lenient(stage_dir / "eval_results.json")
     if not isinstance(results, list):
@@ -1134,7 +1161,7 @@ def _history_entry_from_disk(stage: CurriculumStage, stage_dir: Path, extra: dic
     return {
         "stage": stage.name,
         "map_file": stage.map_file,
-        "opponent": stage.opponent,
+        **{k: extra.get(k, v) for k, v in _stage_matchup(stage, cfg).items()},
         "promoted": bool(extra.get("promoted")),
         "best_win_rate": extra.get("best_win_rate"),
         "peak_win_rate": extra.get("peak_win_rate"),
@@ -1241,7 +1268,17 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
             record, unreadable = None, exc
         entry = finished_by_manifest.get(stage.name)
         if isinstance(record, dict):
-            extra = record.get("extra") or {}
+            # A historical stage measured its rollout opponent. Read what
+            # actually ran even when a forced resume changes a completed stage.
+            opponent = record.get("opponent", stage.opponent)
+            kwargs = (record.get("env_config") or {}).get("opponent_kwargs", stage.opponent_kwargs)
+            extra = {
+                "opponent": opponent,
+                "opponent_kwargs": kwargs,
+                "eval_opponent": opponent,
+                "eval_opponent_kwargs": kwargs,
+                **(record.get("extra") or {}),
+            }
             if not extra.get("promoted"):
                 raise ResumeError(
                     f"stage '{stage.name}' of {output_dir} ended without promoting (its config.json says promoted: "
@@ -1267,7 +1304,7 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
             )
         else:
             break
-        history.append(_history_entry_from_disk(stage, stage_dir, extra))
+        history.append(_history_entry_from_disk(stage, cfg, stage_dir, extra))
         warm = warm or extra.get("warm_start")
         start = index + 1
     plan = _ResumePlan(start_index=start, history=history, manifest=manifest)
@@ -1560,6 +1597,13 @@ def _finish_completed_run(
                 "gate",
             )
         }
+        summary.update(
+            {
+                k: entry[k]
+                for k in ("opponent", "opponent_kwargs", "eval_opponent", "eval_opponent_kwargs", "seat_aggregate")
+                if k in entry
+            }
+        )
         summary.update(retries_used=int(entry.get("retries", 0) or 0), warm_start=warm_start_info)
         manifest.data["completed"].append({"stage": entry["stage"], "promoted": True, "summary": summary})
     manifest.data["current"] = None
@@ -1771,7 +1815,9 @@ def run_curriculum(
         stage_dir.mkdir(parents=True, exist_ok=True)
 
         vec_env = train_env_factory(stage, cfg)
-        eval_env = eval_env_factory(stage, cfg)
+        eval_env = eval_env_factory(stage.for_evaluation(), cfg)
+        matchup = _stage_matchup(stage, cfg)
+        seat_aggregate = stage.resolve_seat_aggregate(cfg.eval)
         resume_state = plan.stage_state if plan is not None and stage_index == plan.start_index else None
 
         if model is None:
@@ -1990,13 +2036,13 @@ def run_curriculum(
                 eval_both_modes=cfg.eval.eval_both_modes,
                 seats=eval_seats,
                 pair_seat_seeds=cfg.eval.pair_seat_seeds,
-                seat_aggregate=cfg.eval.seat_aggregate,
+                seat_aggregate=seat_aggregate,
                 start_step=pinned_start,
                 last_eval_block=last_eval_block,
                 # A retry keeps the stage's best so far: best_model.zip is only
                 # replaced by a better eval.
                 best_state=best_state,
-                row_extra={"attempt": attempt},
+                row_extra={"attempt": attempt, **matchup},
                 on_write_failure=failures.record,
             )
             eval_cb.results.extend(kept_rows)
@@ -2012,7 +2058,7 @@ def run_curriculum(
                 rolling_k=promotion["rolling_k"],
                 confidence=promotion["confidence"],
                 score=promotion["score"],
-                seat_aggregate=cfg.eval.seat_aggregate,
+                seat_aggregate=seat_aggregate,
                 start_step=pinned_start,
                 # A resume restores the streak / window / promotion; a retry
                 # carries only the gate record (what a stall reports).
@@ -2219,6 +2265,7 @@ def run_curriculum(
         save_model_atomically(model, stage_final)
 
         stage_summary = {
+            **matchup,
             "retries_used": attempt,
             "attempts": attempts,
             "regression_restores": guard_restores,
@@ -2275,7 +2322,7 @@ def run_curriculum(
             {
                 "stage": stage.name,
                 "map_file": stage.map_file,
-                "opponent": stage.opponent,
+                **matchup,
                 "promoted": promoted,
                 "best_win_rate": best_win_rate,
                 "peak_win_rate": peak_win_rate,
@@ -2353,6 +2400,7 @@ def run_curriculum(
                 output_dir,
                 "curriculum_stalled",
                 stalled_stage=stage.name,
+                **matchup,
                 stages_completed=len(history),
                 achieved_win_rate=peak_win_rate,
                 best_win_rate=best_win_rate,
@@ -2481,9 +2529,12 @@ def _print_stage_banner(
     mode = "greedy" if cfg.eval.eval_deterministic else "stochastic"
     seats = cfg.eval.resolve_eval_seats(cfg.env)
     seat_note = f", seats={seats}" if seats != [1] else ""
+    if stage.resolve_seat_aggregate(cfg.eval) == "min":
+        seat_note += ", min seat"
+    eval_note = f", eval_opp={stage.eval_opponent}" if stage.eval_opponent is not None else ""
     print(
         f"\n=== Stage '{stage.name}' :: map={stage.map_file}, "
-        f"opp={stage.opponent}, target WR >= "
+        f"opp={stage.opponent}{eval_note}, target WR >= "
         f"{stage.promotion_win_rate:.0%} (patience={stage.patience}, {gate}, {mode} eval{seat_note}), "
         f"budget={stage.max_timesteps:,} steps, "
         f"max_steps={max_steps}, max_turns={max_turns}, "
@@ -2720,7 +2771,8 @@ def record_curriculum_replays(
             print(f"[{stage_name}] no matching CurriculumStage in cfg, skipping video")
             continue
 
-        replay_env = make_stage_env(stage, cfg.env, seed=cfg.seed + seed_offset, gamma=cfg.ppo.gamma)
+        measured = stage.for_evaluation()
+        replay_env = make_stage_env(measured, cfg.env, seed=cfg.seed + seed_offset, gamma=cfg.ppo.gamma)
         try:
             model = MaskablePPO.load(ckpt_path)
             video_path = videos_dir / f"{stage_name}.mp4"
@@ -2738,7 +2790,10 @@ def record_curriculum_replays(
                 {
                     "stage": stage_name,
                     "map_file": meta.get("map_file"),
-                    "opponent": meta.get("opponent"),
+                    "opponent": measured.opponent,
+                    "opponent_kwargs": measured.opponent_kwargs,
+                    "training_opponent": stage.opponent,
+                    "training_opponent_kwargs": stage.opponent_kwargs,
                     "video_path": info.get("video_path"),
                     "winner": info.get("winner"),
                     "agent_player": info.get("agent_player", 1),
@@ -2752,7 +2807,7 @@ def record_curriculum_replays(
                 }
             )
             print(
-                f"[{stage_name}] map={meta.get('map_file')}  opp={meta.get('opponent')}  "
+                f"[{stage_name}] map={meta.get('map_file')}  opp={measured.opponent}  "
                 f"winner={info.get('winner')}  end={info.get('end_reason')}  "
                 f"steps={info.get('steps')}  -> {info.get('video_path')}"
             )

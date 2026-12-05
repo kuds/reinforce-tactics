@@ -88,6 +88,12 @@ def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
                 settings.setdefault("map_file", data.get("map_file"))
                 if "opponent" not in settings:
                     settings["opponent"] = data.get("eval_opponent", data.get("opponent", "bot"))
+                extra = data.get("extra") or {}
+                if extra.get("eval_opponent"):
+                    # Bootstrap stores the training mix in env_config and the opponent
+                    # used for checkpoint selection in extra. Replace both together.
+                    settings["opponent"] = extra["eval_opponent"]
+                    settings["opponent_kwargs"] = extra.get("eval_opponent_kwargs")
                 if "gamma" in data.get("hyperparams", {}):
                     settings.setdefault("gamma", data["hyperparams"]["gamma"])
                 return settings, record_path
@@ -116,7 +122,7 @@ def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
                     raise ValueError(f"Cannot identify the stage of {path}. Use scripts/eval/evaluate_checkpoint.py --stage.")
                 name = matches[0]
             if name in stages:
-                return {**_stage_env_kwargs(stages[name], cfg.env), "gamma": cfg.ppo.gamma}, resolved
+                return {**_stage_env_kwargs(stages[name].for_evaluation(), cfg.env), "gamma": cfg.ppo.gamma}, resolved
     return {}, None
 
 
@@ -214,7 +220,9 @@ def evaluate_saved_policy(
             **result,
             "model_path": str(path),
             "n_episodes": n_episodes,
+            "map_file": eval_map,
             "opponent": env.opponent_type,
+            "opponent_kwargs": env.opponent_kwargs,
             "avg_invalid": sum(result["invalid_actions"]) / n_episodes,
         }
     finally:

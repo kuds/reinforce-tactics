@@ -164,7 +164,8 @@ def evaluate_checkpoint(
     modes = ("stochastic", "greedy") if mode == "both" else (mode,)
     rows = []
     for stage in targets:
-        with closing(make_stage_env(stage, cfg.env, seed=seed, gamma=cfg.ppo.gamma)) as env:
+        eval_stage = stage.for_evaluation()
+        with closing(make_stage_env(eval_stage, cfg.env, seed=seed, gamma=cfg.ppo.gamma)) as env:
             scores = {
                 m: score_checkpoint(model, env, n_episodes=n_episodes, seed=seed, deterministic=m == "greedy") for m in modes
             }
@@ -172,7 +173,10 @@ def evaluate_checkpoint(
             {
                 "stage": stage.name,
                 "map_sha256": hashlib.sha256(Path(stage.map_file).read_bytes()).hexdigest(),
-                "env": _stage_env_kwargs(stage, cfg.env),
+                "training_opponent": stage.opponent,
+                "training_opponent_kwargs": stage.opponent_kwargs,
+                "gate_seat_aggregate": stage.resolve_seat_aggregate(cfg.eval),
+                "env": _stage_env_kwargs(eval_stage, cfg.env),
                 "scores": scores,
             }
         )

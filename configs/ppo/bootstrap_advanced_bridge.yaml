@@ -1,0 +1,56 @@
+# Train on both opponents. Select and confirm the bridge checkpoint on public Advanced.
+extends: bootstrap.yaml
+curriculum:
+  drop_stages: [beginner_mixed_med_adv_50, beginner_advanced]
+  stages:
+    - name: beginner_public_advanced_bridge_25
+      map_file: maps/1v1/beginner.csv
+      opponent: mixed
+      opponent_kwargs: {easy: difficulty_medium, hard: difficulty_advanced, p_hard: 0.25}
+      eval_opponent: difficulty_advanced
+      eval_seat_aggregate: min
+      # A 95% one-sided Wilson lower bound of 0.10 needs 10 wins in each set of 60.
+      promotion_win_rate: 0.10
+      patience: 2
+      min_timesteps_before_promotion: 25_000
+      max_timesteps: 3_000_000
+      anneal_horizon: 1_500_000
+      max_turns: 75
+      max_steps: 4700
+      ent_coef: 0.05
+    - name: beginner_public_advanced
+      map_file: maps/1v1/beginner.csv
+      opponent: difficulty_advanced
+      promotion_win_rate: 0.43
+      patience: 2
+      min_timesteps_before_promotion: 25_000
+      max_timesteps: 4_000_000
+      anneal_horizon: 2_000_000
+      max_turns: 75
+      max_steps: 4700
+      ent_coef: 0.05
+  stage_order:
+    - starter_simple
+    - starter_mixed_random_simple
+    - starter_random
+    - starter_mixed_random_medium
+    - starter_medium
+    - beginner_balanced_random
+    - beginner_random_10
+    - beginner_random_15
+    - beginner_mixed_50
+    - beginner_public_advanced_bridge_25
+    - beginner_public_advanced
+    - intermediate_balanced_random
+    - intermediate_mixed_br_simple
+    - intermediate_simple
+    - intermediate_mixed_simple_medium
+    - intermediate_medium
+    - skirmish_balanced_random
+    - skirmish_mixed_br_simple
+    - skirmish_simple
+    - skirmish_mixed_simple_advanced
+    - skirmish_advanced
+    - corner_points_balanced_random
+    - corner_points_mixed_random_medium
+    - corner_points_medium
