@@ -423,3 +423,163 @@ def test_evaluate_model_reports_draws_losses_and_outcomes():
             "avg_reward": 1.0,
         }
     }
+
+
+def test_confirmation_failure_resume_and_fresh_success(monkeypatch, tmp_path):
+    """A failed independent batch resets patience; a persisted success resumes once."""
+    seeds = range(2**32, 2**32 + 80, 4)
+    calls = []
+
+    def outcomes(model, env, **kwargs):
+        seed = kwargs["seed"]
+        n = kwargs["n_episodes"]
+        wins = 0 if seed == seeds[2] else n
+        return _fake_evaluate(calls, {True: (wins, n - wins, 0)})(model, env, **kwargs)
+
+    monkeypatch.setattr("reinforcetactics.rl.callbacks.evaluate_model", outcomes)
+    paired = PeriodicEvalCallback(object(), 100, n_eval_episodes=2, eval_seed_base=55, verbose=0)
+    paired.model = _LoggerModel()
+    options = dict(threshold=0.5, patience=2, confirmation_seeds=seeds, confirmation_episodes=4, verbose=0)
+    monkeypatch.setattr("reinforcetactics.rl.callbacks._policy_fingerprint", lambda model: str(paired.num_timesteps))
+    promote = PromotionCallback(paired, **options)
+    for step in (100, 200):
+        paired.num_timesteps = promote.num_timesteps = step
+        paired._do_eval()
+        assert promote._on_step()
+    assert [c["seed"] for c in calls] == [55, 55, seeds[2]]
+    assert not paired.results[-1]["confirmation"]["passed"]
+    assert promote.state_dict()["streak"] == 0
+    assert promote.record()["confirmations_failed"] == 1
+
+    state = promote.state_dict()
+    paired.row_hooks.clear()
+    promote = PromotionCallback(paired, **options, initial_state=state)
+    for step in (300, 400):
+        paired.num_timesteps = promote.num_timesteps = step
+        paired._do_eval()
+        if step == 300:
+            assert promote._on_step()
+    # Interrupt between a committed eval and consumption of its row.
+    state = promote.state_dict()
+    resumed = PromotionCallback(paired, **options, initial_state=state)
+    resumed.num_timesteps = 400
+    assert not resumed._on_step() and resumed.promoted
+    assert paired.results[-1]["confirmation"]["seed"] == seeds[4]
+    assert paired.results[-1]["confirmation"]["passed"]
+    again = PromotionCallback(paired, **options, initial_state=resumed.state_dict())
+    assert again.promoted and not again._on_step()
+    assert [c["seed"] for c in calls] == [55, 55, seeds[2], 55, 55, seeds[4]]
+
+
+def test_confirmation_evaluates_the_selected_checkpoint(monkeypatch, tmp_path):
+    import torch
+    from sb3_contrib import MaskablePPO
+
+    from reinforcetactics.rl import make_maskable_env
+
+    env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="noop")
+    try:
+        model = MaskablePPO("MultiInputPolicy", env, seed=1, n_steps=2, batch_size=2)
+        callback = PeriodicEvalCallback(env, 10, save_dir=tmp_path)
+        callback.model = model
+        callback.best_timestep = 40
+        model.save(tmp_path / "best_model.zip")
+        old = next(model.policy.parameters()).detach().clone()
+        with torch.no_grad():
+            next(model.policy.parameters()).add_(1.0)
+        checked = []
+
+        def measure(candidate, env, **kwargs):
+            policy = getattr(candidate, "policy", candidate)
+            checked.append(next(policy.parameters()).detach().clone())
+            return {"win_rate": 1.0, "wins": 2, "losses": 0, "draws": 0, "episodes": 2}
+
+        monkeypatch.setattr("reinforcetactics.rl.callbacks.evaluate_model", measure)
+        for saved_best, prefer_best, expected_step in [(False, True, 40), (True, True, 80), (False, False, 80)]:
+            row = {"timesteps": 80, "saved_best": saved_best}
+            result = callback.confirm_candidate(row, seed=2**32, episodes=2, prefer_best=prefer_best, rejected=set())
+            if expected_step == 40:
+                rejected_best = result["policy_sha256"]
+            assert result["checkpoint_timesteps"] == expected_step
+            assert result["checkpoint"] == ("best_model" if prefer_best else "stage_final")
+        assert torch.equal(checked[0], old)
+        assert torch.equal(checked[1], old + 1) and torch.equal(checked[2], old + 1)
+        assert torch.equal(next(model.policy.parameters()), old + 1)
+        # The frozen screening leader A failed. A lower-ranked live policy B
+        # qualifies on the screen, so confirm B and name its actual handoff.
+        row = {"timesteps": 90, "saved_best": False}
+        live = callback.confirm_candidate(row, seed=2**32 + 2, episodes=2, prefer_best=True, rejected={rejected_best})
+        assert live["checkpoint"] == "stage_final" and live["checkpoint_timesteps"] == 90
+        assert torch.equal(checked[-1], old + 1)
+        assert live["policy_sha256"] != rejected_best
+        # If both were previously rejected, no new episodes can rescue either policy.
+        count = len(checked)
+        skipped = callback.confirm_candidate(
+            row, seed=2**32 + 4, episodes=2, prefer_best=True, rejected={rejected_best, live["policy_sha256"]}
+        )
+        assert len(checked) == count and skipped["skipped"] == "previously_rejected"
+    finally:
+        env.close()
+
+
+def test_rejected_screening_leader_hands_off_confirmed_live_weights_after_resume(monkeypatch, tmp_path):
+    from sb3_contrib import MaskablePPO
+
+    from reinforcetactics.rl.bootstrap import run_curriculum
+    from reinforcetactics.rl.callbacks import _policy_fingerprint
+    from reinforcetactics.rl.config import config_from_dict
+
+    cfg = config_from_dict(
+        {
+            "env": {"n_envs": 1, "use_subprocess": False, "max_steps": 2, "action_space_type": "flat_discrete"},
+            "ppo": {"n_steps": 8, "batch_size": 4, "n_epochs": 1, "device": "cpu", "policy_kwargs": {"net_arch": [8]}},
+            "eval": {
+                "eval_freq": 8,
+                "n_eval_episodes": 10,
+                "eval_both_modes": False,
+                "best_eligible_after": 0,
+                "confirmation_episodes": 10,
+            },
+            "curriculum": {
+                "max_retries": 0,
+                "stages": [
+                    {
+                        "name": "test",
+                        "map_file": "maps/1v1/beginner.csv",
+                        "opponent": "noop",
+                        "patience": 1,
+                        "promotion_win_rate": 0.7,
+                        "max_timesteps": 32,
+                    }
+                ],
+            },
+        }
+    )
+    measured = []
+    screen = cfg.seed + cfg.eval.seed_offset
+
+    def measure(model, env, **kwargs):
+        if kwargs["seed"] == screen:
+            # The first applicant remains the screening leader.
+            wins = 10 if not measured else 8
+        else:
+            measured.append(_policy_fingerprint(model))
+            wins = 0 if len(measured) == 1 else 8
+        return _fake_evaluate([], {False: (wins, 10 - wins, 0)})(model, env, **kwargs)
+
+    monkeypatch.setattr("reinforcetactics.rl.callbacks.evaluate_model", measure)
+    result = run_curriculum(cfg, tmp_path)
+    gate = result["history"][0]["gate"]
+    assert len(measured) == len(set(measured)) == 2
+    assert gate["rejected_policies"] == [measured[0]]
+    assert gate["confirmed_checkpoint"] == "stage_final"
+    rows = result["history"][0]["results"]
+    assert [r["confirmation"].get("skipped") for r in rows[:3]] == [None, "previously_rejected", None]
+    assert _policy_fingerprint(MaskablePPO.load(tmp_path / "test" / "best_model.zip")) == measured[0]
+    final = tmp_path / "final_model.zip"
+    assert _policy_fingerprint(MaskablePPO.load(final)) == measured[1]
+    # Simulate a kill after stage completion but before final_model.zip is written.
+    final.unlink()
+    run_curriculum(cfg, tmp_path, resume=True)
+    assert _policy_fingerprint(MaskablePPO.load(final)) == measured[1]
+    assert len(measured) == 2

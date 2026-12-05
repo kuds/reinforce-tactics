@@ -29,7 +29,9 @@ sb3-contrib, so the module remains usable in non-masked training too.
 
 from __future__ import annotations
 
+import copy
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -41,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
+from stable_baselines3.common.save_util import load_from_zip_file
 from stable_baselines3.common.utils import safe_mean
 
 from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
@@ -255,6 +258,18 @@ class TrainingMetricsCallback(BaseCallback):
         self._commit_pending()
 
 
+def _policy_fingerprint(model: Any) -> str:
+    """Identify policy weights even when evaluation crosses a block within one PPO rollout."""
+    import torch
+
+    policy = getattr(model, "policy", model)
+    digest = hashlib.sha256()
+    for name, value in sorted(policy.state_dict().items()):
+        digest.update(name.encode())
+        digest.update(value.detach().reshape(-1).contiguous().view(torch.uint8).cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
 class PeriodicEvalCallback(BaseCallback):
     """Run ``evaluate_model`` every ``eval_freq`` env steps.
 
@@ -338,6 +353,7 @@ class PeriodicEvalCallback(BaseCallback):
         deterministic: bool = True,
         eval_both_modes: bool = False,
         seats: Sequence[int] | None = None,
+        pair_seat_seeds: bool = True,
         seat_aggregate: str = "mean",
         start_step: int | None = None,
         last_eval_block: int | None = None,
@@ -381,6 +397,7 @@ class PeriodicEvalCallback(BaseCallback):
         self.deterministic = bool(deterministic)
         self.eval_both_modes = bool(eval_both_modes)
         self.seats = [int(s) for s in seats] if seats is not None else None
+        self.pair_seat_seeds = pair_seat_seeds
         self.seat_aggregate = seat_aggregate
         self.row_extra = dict(row_extra or {})
         self.row_hooks: list[Callable[[dict], None]] = []
@@ -463,20 +480,86 @@ class PeriodicEvalCallback(BaseCallback):
             self._do_eval(block)
         return True
 
-    def _evaluate(self, *, deterministic: bool, seed: int, trace_dir: Path | None, track_breakdown: bool) -> dict:
+    def _evaluate(
+        self,
+        *,
+        deterministic: bool,
+        seed: int,
+        trace_dir: Path | None,
+        track_breakdown: bool,
+        n_episodes: int | None = None,
+        model: Any = None,
+    ) -> dict:
         kwargs: dict[str, Any] = {
-            "n_episodes": self.n_eval_episodes,
+            "n_episodes": self.n_eval_episodes if n_episodes is None else n_episodes,
             "seed": seed,
             "track_breakdown": track_breakdown,
             "deterministic": deterministic,
         }
         if self.seats is not None:
             kwargs["seats"] = self.seats
+        if not self.pair_seat_seeds:
+            kwargs["pair_seat_seeds"] = False
         if trace_dir is not None:
             kwargs["trace_dir"] = trace_dir
+        policy = self.model if model is None else model
         if isinstance(self.eval_env, EvalEnvPool):
-            return evaluate_model_vec(self.model, self.eval_env, **kwargs)
-        return evaluate_model(self.model, self.eval_env, **kwargs)
+            return evaluate_model_vec(policy, self.eval_env, **kwargs)
+        return evaluate_model(policy, self.eval_env, **kwargs)
+
+    def confirm_candidate(
+        self,
+        row: Mapping[str, Any],
+        *,
+        seed: int,
+        episodes: int,
+        prefer_best: bool,
+        rejected: set[str],
+    ) -> dict:
+        """Test the leading eligible checkpoint, or the live applicant when that leader already failed."""
+        candidate: Any = self.model
+        timestep = int(row["timesteps"])
+        source = "stage_final"
+        best = self.save_dir / "best_model.zip" if self.save_dir is not None else None
+        if prefer_best and row["saved_best"]:
+            # This hook runs before the new best is atomically saved.
+            source = "best_model"
+        elif prefer_best and best is not None and best.is_file():
+            # Loading an entire SB3 model rebuilds its network and can reseed
+            # the process. Copy just the policy and load the saved weights.
+            _, params, _ = load_from_zip_file(best, load_data=False, device=self.model.device)
+            candidate = copy.deepcopy(self.model.policy)
+            candidate.load_state_dict(params["policy"])
+            timestep = self.best_timestep
+            source = "best_model"
+        identity = _policy_fingerprint(candidate)
+        if identity in rejected and candidate is not self.model:
+            candidate = self.model
+            identity = _policy_fingerprint(candidate)
+            timestep = int(row["timesteps"])
+            source = "stage_final"
+        details = {
+            "seed": seed,
+            "episodes_per_seat": episodes,
+            "checkpoint": source,
+            "checkpoint_timesteps": timestep,
+            "policy_sha256": identity,
+            "deterministic": self.deterministic,
+        }
+        if identity in rejected:
+            return {**details, "skipped": "previously_rejected", "passed": False}
+        result = self._evaluate(
+            deterministic=self.deterministic,
+            seed=seed,
+            trace_dir=None,
+            track_breakdown=False,
+            n_episodes=episodes,
+            model=candidate,
+        )
+        return {
+            **details,
+            **{k: result[k] for k in ("wins", "losses", "draws", "episodes", "win_rate", "by_seat") if k in result},
+        }
 
     def _gate_win_rate(self, m: Mapping[str, Any]) -> float:
         by_seat = m.get("by_seat") or {}
@@ -502,6 +585,7 @@ class PeriodicEvalCallback(BaseCallback):
         )
         m["timesteps"] = int(self.num_timesteps)
         m["eval_seed"] = eval_seed
+        m["pair_seat_seeds"] = self.pair_seat_seeds
         m["deterministic"] = self.deterministic
         m.update(self.row_extra)
         # The gate mode's win rate, and the other mode's when evaluated on the
@@ -520,11 +604,6 @@ class PeriodicEvalCallback(BaseCallback):
                 },
                 "win_rate_by_seat": {s: v["win_rate"] for s, v in (other.get("by_seat") or {}).items()},
             }
-        # When the row was produced (epoch seconds) and how long its evals took
-        # (both modes): throughput and the eval share of wall-clock, per row,
-        # for scripts/eval/summarize_seeds.py and run_seeds.py status.
-        m["eval_seconds"] = time.perf_counter() - started
-        m["wall_time"] = time.time()
         m["win_rate_stochastic"] = mode_wr.get(False)
         m["win_rate_greedy"] = mode_wr.get(True)
         m["win_rate_by_seat"] = {s: v["win_rate"] for s, v in (m.get("by_seat") or {}).items()}
@@ -551,6 +630,8 @@ class PeriodicEvalCallback(BaseCallback):
         m["saved_best"] = bool(new_best and self.save_dir is not None)
         for hook in self.row_hooks:
             hook(m)
+        m["eval_seconds"] = time.perf_counter() - started
+        m["wall_time"] = time.time()
         if new_best and self.save_dir is not None:
             save_model_atomically(self.model, self.save_dir / "best_model.zip")
 
@@ -594,6 +675,9 @@ class PeriodicEvalCallback(BaseCallback):
             self.logger.record("eval/win_rate_stochastic", m["win_rate_stochastic"])
         if m.get("win_rate_greedy") is not None:
             self.logger.record("eval/win_rate_greedy", m["win_rate_greedy"])
+        if "statistic" in (m.get("confirmation") or {}):
+            self.logger.record("eval/confirmation_statistic", m["confirmation"]["statistic"])
+            self.logger.record("eval/confirmation_passed", float(m["confirmation"]["passed"]))
         if "draw_rate" in m:
             self.logger.record("eval/draw_rate", m["draw_rate"])
             self.logger.record("eval/loss_rate", m.get("loss_rate", 0.0))
@@ -778,6 +862,9 @@ class PromotionCallback(BaseCallback):
         verbose: int = 1,
         min_timesteps: int = 0,
         *,
+        confirmation_seeds: range | None = None,
+        confirmation_episodes: int = 0,
+        confirm_best: bool = False,
         criterion: str = "point",
         rolling_k: int = 3,
         confidence: float = 0.95,
@@ -801,6 +888,9 @@ class PromotionCallback(BaseCallback):
         if rolling_k < 1:
             raise ValueError(f"rolling_k must be >= 1, got {rolling_k}")
         self.eval_callback = eval_callback
+        self.confirmation_seeds = confirmation_seeds
+        self.confirmation_episodes = confirmation_episodes
+        self.confirm_best = confirm_best
         self.threshold = float(threshold)
         self.patience = int(patience)
         self.min_timesteps = int(min_timesteps)
@@ -842,6 +932,7 @@ class PromotionCallback(BaseCallback):
         self.evals_judged: int = 0
         self.passes: int = 0
         self.longest_streak: int = 0
+        self.confirmations_failed: int = 0
         self.prewindow_evals: int = 0
         self.prewindow_passes: int = 0
         self.prewindow_peak: float | None = None
@@ -853,8 +944,11 @@ class PromotionCallback(BaseCallback):
             self._streak = int(initial_state.get("streak", 0))
             self._window.extend(float(v) for v in initial_state.get("window", []))
             self.promoted = bool(initial_state.get("promoted", False))
-            self._consumed = len(getattr(eval_callback, "results", []))
+            kept = len(getattr(eval_callback, "results", []))
+            self._consumed = min(kept, int(initial_state.get("consumed", kept)))
             carried.update(initial_state.get("record") or {})
+        self.rejected_policies = set(carried.get("rejected_policies") or [])
+        self.confirmed_checkpoint = carried.get("confirmed_checkpoint")
         self._load_record(carried)
         hooks = getattr(eval_callback, "row_hooks", None)
         if hooks is not None:
@@ -866,6 +960,7 @@ class PromotionCallback(BaseCallback):
         "evals_judged",
         "passes",
         "longest_streak",
+        "confirmations_failed",
         "prewindow_evals",
         "prewindow_passes",
         "prewindow_peak",
@@ -884,6 +979,9 @@ class PromotionCallback(BaseCallback):
         """The gate record (see the class docstring) plus the gate's settings, for a stall report / config.json."""
         return {
             "criterion": self.criterion,
+            "confirmation_episodes": self.confirmation_episodes,
+            "rejected_policies": sorted(self.rejected_policies),
+            "confirmed_checkpoint": self.confirmed_checkpoint,
             "score": self.score,
             "threshold": self.threshold,
             "patience": self.patience,
@@ -929,10 +1027,32 @@ class PromotionCallback(BaseCallback):
         # A rolling window still filling compared nothing: no gate value (the
         # partial mean would chart as a comparison that never happened).
         row["gate_value"], row["gate_passed"] = (gate_value if compared else None), bool(passed)
+        if self.confirmation_seeds is not None and passed and self._streak + 1 >= self.patience:
+            frequency = self.eval_callback.eval_freq
+            block = int(row["timesteps"]) // frequency - self._stage_start_step // frequency
+            confirmation = self.eval_callback.confirm_candidate(
+                row,
+                seed=self.confirmation_seeds[block],
+                episodes=self.confirmation_episodes,
+                prefer_best=self.confirm_best,
+                rejected=self.rejected_policies,
+            )
+            # For 'rolling' the fixed-panel rolling mean nominates the
+            # checkpoint. A single independent confirmation measures its point score.
+            if not confirmation.get("skipped"):
+                statistic = self.statistic(confirmation)
+                confirmation.update(statistic=statistic, passed=statistic >= self.threshold)
+            row["confirmation"] = confirmation
 
     def state_dict(self) -> dict[str, Any]:
         """Streak, rolling window, promotion and gate record, for a resume (see ``initial_state``)."""
-        return {"streak": self._streak, "window": list(self._window), "promoted": self.promoted, "record": self.record()}
+        return {
+            "consumed": self._consumed,
+            "streak": self._streak,
+            "window": list(self._window),
+            "promoted": self.promoted,
+            "record": self.record(),
+        }
 
     def _on_training_start(self) -> None:
         # See ``EntropyScheduleCallback._on_training_start`` — same pattern:
@@ -1000,6 +1120,16 @@ class PromotionCallback(BaseCallback):
                     self.peak_gate_timestep = int(row.get("timesteps", self.num_timesteps))
             self.longest_streak = max(self.longest_streak, self._streak)
             if self._streak >= self.patience:
+                if self.confirmation_seeds is not None:
+                    confirmation = row["confirmation"]
+                    if not confirmation["passed"]:
+                        if not confirmation.get("skipped"):
+                            self.confirmations_failed += 1
+                            self.rejected_policies.add(confirmation["policy_sha256"])
+                        self._streak = 0
+                        self._window.clear()
+                        continue
+                    self.confirmed_checkpoint = confirmation["checkpoint"]
                 self.promoted = True
                 if self.verbose:
                     what = {"point": "win_rate", "wilson": "Wilson LB", "rolling": f"rolling-{self.rolling_k} mean"}
@@ -1117,6 +1247,8 @@ class RegressionGuardCallback(BaseCallback):
         drop: float,
         best_path: str | os.PathLike[str],
         verbose: int = 1,
+        *,
+        initial_state: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(verbose=verbose)
         if n_evals < 1:
@@ -1127,10 +1259,17 @@ class RegressionGuardCallback(BaseCallback):
         self.n_evals = int(n_evals)
         self.drop = float(drop)
         self.best_path = Path(best_path)
-        self._consumed = len(getattr(eval_callback, "results", []))
-        self._below = 0
-        self._pending: dict[str, Any] | None = None
+        state = initial_state or {}
+        n_rows = len(getattr(eval_callback, "results", []))
+        self._consumed = min(int(state.get("consumed", n_rows)), n_rows)
+        self._below = int(state.get("below", 0))
+        pending = state.get("pending")
+        self._pending: dict[str, Any] | None = dict(pending) if pending is not None else None
         self.restores: list[dict[str, Any]] = []
+
+    def state_dict(self) -> dict[str, Any]:
+        """Resume both the low-eval streak and a restore due at the next rollout."""
+        return {"consumed": self._consumed, "below": self._below, "pending": dict(self._pending) if self._pending else None}
 
     def _on_step(self) -> bool:
         results = self.eval_callback.results
@@ -1156,8 +1295,8 @@ class RegressionGuardCallback(BaseCallback):
     def _on_rollout_start(self) -> None:
         if self._pending is None:
             return
-        event, self._pending = self._pending, None
         self.model.set_parameters(str(self.best_path), exact_match=True)
+        event, self._pending = self._pending, None
         event["restored_at"] = int(self.num_timesteps)
         self.restores.append(event)
         self.logger.record("eval/regression_restores", len(self.restores))

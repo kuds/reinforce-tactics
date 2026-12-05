@@ -3,8 +3,10 @@
 import hashlib
 import json
 import runpy
+from dataclasses import replace
 from pathlib import Path
 
+import pandas as pd
 import pytest
 import yaml
 from sb3_contrib import MaskablePPO
@@ -95,6 +97,17 @@ def test_seed_overlap_at_edge_and_later_resampled_blocks(run):
     _check_seeds(cfg, gate + 1002, 1, resample=False)
 
 
+def test_heldout_seed_guard_includes_second_independent_seat(run):
+    cfg, _, _ = run
+    cfg.eval.eval_seats = [1, 2]
+    cfg.eval.pair_seat_seeds = False
+    gate = cfg.seed + cfg.eval.seed_offset
+    # Each seat plays three games: offsets 3, 4 and 5 belong to seat two.
+    with pytest.raises(ValueError, match="gate"):
+        _check_seeds(cfg, gate + 5, 1, resample=False)
+    _check_seeds(cfg, gate + 6, 1, resample=False)
+
+
 def test_inherited_gate_settings_and_report_fingerprint(run, tmp_path):
     cfg, checkpoint, _ = run
     cfg.curriculum.max_retries = 3
@@ -153,3 +166,89 @@ def test_dqn_on_heldout_cli(run, tmp_path):
     report = json.loads(output.read_text())
     assert report["algorithm"] == "DQN"
     assert set(report["stages"][0]["scores"]) == {"greedy", "stochastic"}
+
+
+def test_map_milestone_retention_scores_only_reached_maps_and_transfer(run, tmp_path):
+    cfg, checkpoint, source = run
+    beginner, starter = cfg.curriculum.stages
+    cfg.curriculum.stages = [
+        replace(beginner, name="intro"),
+        beginner,
+        starter,
+        replace(starter, name="future", opponent="medium"),
+    ]
+    save_config(cfg, source)
+    # Mirror a compatible map to get a genuinely different board.
+    heldout = tmp_path / "transfer.csv"
+    pd.read_csv(starter.map_file, header=None).iloc[:, ::-1].to_csv(heldout, index=False, header=False)
+    main = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/eval/evaluate_checkpoint.py"))["main"]
+    output = tmp_path / "panel.json"
+    argv = [
+        "--config", str(source), "--checkpoint", str(checkpoint), "--through-stage", "starter",
+        "--transfer-map", str(heldout), "--output", str(output), "--episodes", "1",
+    ]  # fmt: skip
+    assert main(argv) == 0
+    rows = json.loads(output.read_text())["stages"]
+    assert [row["stage"] for row in rows] == ["beginner", "starter", "transfer:starter"]
+    assert rows[-1]["env"] == {**rows[1]["env"], "map_file": str(heldout)}
+    for row in rows:
+        assert set(row["scores"]) == {"greedy", "stochastic"}
+        assert row["scores"]["greedy"]["pooled"]["episodes"] == 2
+    heldout.write_text(Path(starter.map_file).read_text().replace(",", ", ") + "\n")
+    with pytest.raises(ValueError, match="already in the training curriculum"):
+        evaluate_checkpoint(
+            checkpoint, source, [], config_source="supplied_yaml", through_stage="starter", transfer_map=heldout
+        )
+
+
+def test_confirmation_blocks_exclude_training_screening_and_held_out_seeds(run):
+    from reinforcetactics.experiments.seed_runs import confirmation_seed_ranges
+
+    cfg, _, _ = run
+    cfg.curriculum.max_retries = 1
+    cfg.eval.confirmation_episodes = 3
+    cfg.eval.eval_seats = [1, 2]
+    cfg.eval.pair_seat_seeds = False
+    cfg.eval.resample_eval_seeds = True
+    cfg.env.n_envs = 2
+    cfg.ppo.n_steps = 4
+    cfg.eval.seed_offset = 1 << 32  # force the reservation above a high resampled screen
+    locations = list(confirmation_seed_ranges(cfg).values())
+    assert len(locations) == 4  # two stages, each with one retry
+    assert all(batch.step == 6 for batch in locations)
+    for prev, following in zip(locations, locations[1:]):
+        assert prev.stop == following.start
+    max_steps = (40 + 4 * 2) * 4
+    last_gate = cfg.seed + cfg.eval.seed_offset + 1000 * (max_steps // cfg.eval.eval_freq)
+    assert locations[0].start >= last_gate + 6
+    assert locations[0].start >= cfg.seed + cfg.env.n_envs
+    for seed in (locations[0].start - 1, locations[-1].stop - 1):
+        with pytest.raises(ValueError, match="confirmation"):
+            _check_seeds(cfg, seed, 2, resample=True)
+    _check_seeds(cfg, locations[-1].stop, 2, resample=True)
+    cfg.seed += 1
+    assert min(b.start for b in confirmation_seed_ranges(cfg).values()) >= locations[-1].stop
+    cfg.eval.confirmation_episodes = 0
+    assert confirmation_seed_ranges(cfg) == {}
+
+
+def test_milestone_scores_the_recorded_handoff_weights(run, tmp_path):
+    cfg, checkpoint, _ = run
+    cfg.curriculum.restore_best_checkpoint_between_stages = True
+    config = tmp_path / "resolved_config.yaml"
+    save_config(cfg, config)
+    stage = tmp_path / "starter"
+    stage.mkdir()
+    # A rejected screening best can remain in the directory after a newer
+    # candidate passes confirmation. Only the recorded handoff can load.
+    (stage / "best_model.zip").write_bytes(b"rejected checkpoint")
+    (stage / "stage_final.zip").write_bytes(checkpoint.read_bytes())
+    record = {"promoted": True, "gate": {"confirmed_checkpoint": "stage_final"}}
+    (stage / "config.json").write_text(json.dumps({"extra": record}))
+    options = dict(config_source="run_resolved_config", n_episodes=1, seed=400, through_stage="starter")
+    result = evaluate_checkpoint(None, config, [], **options)
+    assert Path(result["checkpoint"]) == stage / "stage_final.zip"
+    record["promoted"] = False
+    (stage / "config.json").write_text(json.dumps({"extra": record}))
+    with pytest.raises(ValueError, match="no promoted checkpoint"):
+        evaluate_checkpoint(None, config, [], **options)

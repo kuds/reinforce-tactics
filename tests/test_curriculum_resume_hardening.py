@@ -371,10 +371,11 @@ class TestResumeRecords:
         ids=["checkpoint-on-the-promoting-eval", "no-periodic-checkpoint", "promoted-on-the-last-budget-step"],
     )
     def test_kill_after_promotion_finishes_the_stage_on_resume(self, tmp_path, monkeypatch, checkpoint_freq, max_timesteps):
+        monkeypatch.setattr(callbacks, "_policy_fingerprint", lambda model: str(model.current_wr))
         cfg = _cfg(
             _stage("a", patience=1, max_retries=0, max_timesteps=max_timesteps),
             _stage("b", patience=1),
-            eval={"checkpoint_freq": checkpoint_freq},
+            eval={"checkpoint_freq": checkpoint_freq, "confirmation_episodes": 20},
         )
         programs = {"a": [[0.5, 0.95]], "b": [[0.95]]}
         real = callbacks.save_model_atomically
@@ -399,6 +400,10 @@ class TestResumeRecords:
         extra = _config_json(tmp_path, "a")["extra"]
         assert extra["promoted"] is True and [a["promoted"] for a in extra["attempts"]] == [True]
         assert [r["timesteps"] for r in result["history"][0]["results"]] == [10, 20]
+        confirmation = result["history"][0]["results"][-1]["confirmation"]
+        assert confirmation["passed"] and confirmation["checkpoint_timesteps"] == 20
+        assert confirmation["checkpoint"] == "best_model"
+        assert str(tmp_path / "a" / "best_model.zip") in loaded["model"].set_parameters_calls
         assert _status(tmp_path)["status"] == "completed_curriculum"
 
     def test_kill_after_the_last_stage_is_written_up_on_resume(self, tmp_path, monkeypatch, capsys):
@@ -937,3 +942,13 @@ def test_a_stage_restarted_fresh_on_resume_drops_the_aborted_sessions_best(tmp_p
     assert _status(tmp_path)["status"] == "completed_curriculum"
     assert str(stale) not in loaded["model"].set_parameters_calls
     assert not stale.exists()
+
+
+def test_checkpoint_keeps_regression_streak_on_resume(tmp_path, monkeypatch):
+    cfg = _cfg(_stage("a", regression_guard_evals=3, regression_guard_drop=0.25, patience=2))
+    with pytest.raises(_Interrupted):
+        _run(cfg, tmp_path, {"a": [[0.8, 0.3, 0.3, 0.3]]}, monkeypatch, interrupt_at=("a", 0, 3))
+    assert _manifest(tmp_path)["current"]["regression_guard_state"]["below"] == 2
+    result, _ = _resume(cfg, tmp_path, {"a": [[0.3, 1.0, 1.0]]})
+    restores = result["history"][0]["regression_restores"]
+    assert [r["timesteps"] for r in restores] == [40]

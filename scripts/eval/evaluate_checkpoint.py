@@ -24,8 +24,17 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--run-dir", type=Path, help="Bootstrap run containing resolved_config.yaml")
     source.add_argument("--config", type=Path, help="Explicit training YAML for a legacy archive")
-    parser.add_argument("--checkpoint", required=True, type=Path, help="Exact path to the frozen SB3 policy zip")
-    parser.add_argument("--stage", action="append", required=True, help="Name of a target stage (repeat for retention)")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="Frozen SB3 policy zip (default with --run-dir --through-stage: its promoted checkpoint)",
+    )
+    targets = parser.add_mutually_exclusive_group(required=True)
+    targets.add_argument("--stage", action="append", help="Name of a target stage (repeat for multiple stages)")
+    targets.add_argument("--through-stage", help="Evaluate the last stage reached on each map up to this milestone")
+    parser.add_argument(
+        "--transfer-map", type=Path, help="Also evaluate this unseen map using the milestone opponent and clock"
+    )
     parser.add_argument("--episodes", type=int, default=60, help="Episode count per seat and policy mode (default 60)")
     parser.add_argument("--seed", type=int, default=100_000, help="First held-out episode seed (default 100000)")
     parser.add_argument("--mode", choices=("greedy", "stochastic", "both"), default="both")
@@ -39,7 +48,9 @@ def main(argv: list[str] | None = None) -> int:
         record = evaluate_checkpoint(
             args.checkpoint,
             cfg,
-            args.stage,
+            args.stage or [],
+            through_stage=args.through_stage,
+            transfer_map=args.transfer_map,
             config_source="supplied_yaml" if args.config else "run_resolved_config",
             n_episodes=args.episodes,
             seed=args.seed,

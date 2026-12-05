@@ -218,6 +218,9 @@ def stall_verdict(
             )
         return f"peak win_rate {achieved_win_rate:.1%} did not reach threshold {threshold:.1%}"
 
+    if record.get("confirmations_failed"):
+        return f"the primary gate nominated a checkpoint {record['confirmations_failed']} time(s); fresh confirmation missed threshold {threshold:.1%} each time"
+
     criterion = str(record.get("criterion", "point"))
     score = str(record.get("score", "win_rate"))
     # The gate took the weaker of several seats: its peak (and the gate win
@@ -455,6 +458,7 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "ppo.lr_schedule",
         "curriculum.*",
         "eval.eval_freq",
+        "eval.confirmation_episodes",
         "eval.n_eval_episodes",
         # The rolling <stage>/latest.zip that --resume continues from.
         "eval.checkpoint_freq",
@@ -464,6 +468,7 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "eval.eval_deterministic",
         "eval.eval_both_modes",
         "eval.eval_seats",
+        "eval.pair_seat_seeds",
         "eval.seat_aggregate",
         "eval.n_eval_envs",
         "eval.eval_use_subprocess",
@@ -844,6 +849,7 @@ def _write_stage_config(
             "eval_deterministic": cfg.eval.eval_deterministic,
             "eval_both_modes": cfg.eval.eval_both_modes,
             "eval_seats": cfg.eval.resolve_eval_seats(cfg.env),
+            "pair_seat_seeds": cfg.eval.pair_seat_seeds,
             "seat_aggregate": cfg.eval.seat_aggregate,
             "n_eval_envs": cfg.eval.n_eval_envs,
             "promotion": promotion,
@@ -1144,6 +1150,20 @@ def _history_entry_from_disk(stage: CurriculumStage, stage_dir: Path, extra: dic
     }
 
 
+def _handoff_checkpoint(cfg: TrainingConfig, stage_dir: Path, gate: Mapping[str, Any] | None) -> Path:
+    """Select the confirmed weights. Older runs use their recorded best/final preference."""
+    confirmed = (gate or {}).get("confirmed_checkpoint")
+    if confirmed in ("best_model", "stage_final"):
+        chosen = stage_dir / f"{confirmed}.zip"
+        if not chosen.is_file():
+            raise ResumeError(f"missing confirmed checkpoint: {chosen}")
+        return chosen
+    best = stage_dir / "best_model.zip"
+    if cfg.curriculum.restore_best_checkpoint_between_stages and best.is_file():
+        return best
+    return stage_dir / "stage_final.zip"
+
+
 class _ResumePlan:
     """Where :func:`run_curriculum` continues a run (see :func:`_plan_resume`)."""
 
@@ -1329,7 +1349,7 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
             raise ResumeError(f"cannot resume at stage '{stage.name}': {final} is missing")
         plan.model_path = final
         best = prev_dir / "best_model.zip"
-        if cfg.curriculum.restore_best_checkpoint_between_stages and best.is_file():
+        if _handoff_checkpoint(cfg, prev_dir, history[-1].get("gate")) == best:
             plan.restore_best_path = best
     return plan
 
@@ -1499,12 +1519,9 @@ def _finish_completed_run(
     stages = cfg.curriculum.stages
     last_dir = output_dir / stages[-1].name
     if not final.is_file():
-        candidates = [last_dir / "stage_final.zip"]
-        if cfg.curriculum.restore_best_checkpoint_between_stages:
-            candidates.insert(0, last_dir / "best_model.zip")
-        source = next((p for p in candidates if p.is_file()), None)
-        if source is None:
-            raise ResumeError(f"cannot write {final}: none of {[str(p) for p in candidates]} exists to rebuild it from")
+        source = _handoff_checkpoint(cfg, last_dir, history[-1].get("gate") if history else None)
+        if not source.is_file():
+            raise ResumeError(f"cannot write {final}: {source} is missing; no checkpoint exists to rebuild it from")
         _copy_file_atomically(source, final)
         print(f"  wrote {final} from {source}")
     if finished:
@@ -1743,6 +1760,9 @@ def run_curriculum(
     lr_touched = plan is not None and plan.model_path is not None
     retries_by_stage: dict[str, int] = {h["stage"]: int(h.get("retries", 0) or 0) for h in history}
 
+    from reinforcetactics.experiments.seed_runs import confirmation_seed_ranges
+
+    confirmation_ranges = confirmation_seed_ranges(cfg)
     for stage_index, stage in enumerate(cfg.curriculum.stages):
         if plan is not None and stage_index < plan.start_index:
             continue
@@ -1967,6 +1987,7 @@ def run_curriculum(
                 deterministic=cfg.eval.eval_deterministic,
                 eval_both_modes=cfg.eval.eval_both_modes,
                 seats=eval_seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
                 seat_aggregate=cfg.eval.seat_aggregate,
                 start_step=pinned_start,
                 last_eval_block=last_eval_block,
@@ -1980,6 +2001,9 @@ def run_curriculum(
             promote_cb = PromotionCallback(
                 eval_callback=eval_cb,
                 threshold=promotion["threshold"],
+                confirmation_seeds=confirmation_ranges.get((stage.name, attempt)),
+                confirmation_episodes=cfg.eval.confirmation_episodes,
+                confirm_best=cfg.curriculum.restore_best_checkpoint_between_stages,
                 patience=promotion["patience"],
                 min_timesteps=stage.min_timesteps_before_promotion,
                 criterion=promotion["criterion"],
@@ -1993,10 +2017,23 @@ def run_curriculum(
                 initial_state=promotion_state if resume_pending else None,
                 record=gate_record,
             )
+            # An interrupt between the two callbacks can persist a confirmed
+            # row before the gate consumes it, even on the final budget step.
+            if resume_pending and promote_cb._consumed < len(kept_rows):
+                promote_cb.num_timesteps = int(model.num_timesteps)
+                promote_cb._on_step()
             callbacks: list[Any] = [metrics_callback, eval_cb, promote_cb]
             guard_cb = None
             if guard["evals"] > 0:
-                guard_cb = RegressionGuardCallback(eval_cb, guard["evals"], guard["drop"], stage_dir / "best_model.zip")
+                guard_cb = RegressionGuardCallback(
+                    eval_cb,
+                    guard["evals"],
+                    guard["drop"],
+                    stage_dir / "best_model.zip",
+                    initial_state=(resume_state or {}).get("regression_guard_state")
+                    if resume_pending and not restart
+                    else None,
+                )
                 callbacks.append(guard_cb)
 
             def _on_checkpoint(
@@ -2013,6 +2050,7 @@ def run_curriculum(
                     last_eval_block=int(_eval_cb._last_eval_block),
                     eval_state=_eval_cb.best_state(),
                     promotion_state=_promote_cb.state_dict(),
+                    regression_guard_state=_guard_cb.state_dict() if _guard_cb is not None else None,
                     regression_restores=_prior_restores + (list(_guard_cb.restores) if _guard_cb is not None else []),
                     evals_at_checkpoint=len(_eval_cb.results),
                 )
@@ -2353,36 +2391,14 @@ def run_curriculum(
                 trained_timesteps=int(model.num_timesteps) - stage_start_timesteps,
             )
 
-        # Stage promoted (the stall branch above raises). PPO drifts
-        # off the winning attractor *within* a stage after it first
-        # clears the bar, so the in-memory model is the possibly-
-        # drifted end-of-stage policy. Restore this stage's best-by-WR
-        # checkpoint before the next stage inherits it -- this is the
-        # fix for the ``*_random_N`` drift-propagation wall (v29
-        # stalled carrying the drifted post-random_10 policy into
-        # random_15; v30 warm-started random_15 from the peak
-        # random_10 snapshot and cleared it trivially).
-        # ``set_parameters`` swaps only policy + optimizer tensors,
-        # leaving the env / schedules / callbacks intact -- identical
-        # semantics to ``warm_start_path``. Also improves the final
-        # stage: ``final_model.zip`` becomes the best policy, not the
-        # drifted end-of-run one.
-        if cfg.curriculum.restore_best_checkpoint_between_stages:
-            best_ckpt = stage_dir / "best_model.zip"
-            if best_ckpt.exists():
-                # Surface how far into the stage the peak was: a peak at a few
-                # k stage-steps is a skip-ahead carry-in (little stage-specific
-                # training) -- a flag to sanity-check the next stage's first
-                # eval rather than trust the transfer.
-                if best_stage_steps is not None:
-                    when = f", peak @ {best_stage_steps:,}/{stage.max_timesteps:,} stage steps"
-                else:
-                    when = ""
-                shown = "n/a" if best_win_rate is None else f"{best_win_rate:.1%}"
-                print(f"  restoring best checkpoint of '{stage.name}' (WR={shown}{when}) before next stage")
-                model.set_parameters(str(best_ckpt), exact_match=True)
-            else:
-                print(f"  [warn] no best_model.zip for '{stage.name}'; carrying end-of-stage policy forward")
+        # Keep the cumulative timestep and training env; restore the selected
+        # policy and optimizer only when the accepted weights reside in best_model.zip.
+        chosen = _handoff_checkpoint(cfg, stage_dir, gate_record)
+        if chosen.name == "best_model.zip":
+            when = f", peak @ {best_stage_steps:,}/{stage.max_timesteps:,} stage steps" if best_stage_steps is not None else ""
+            shown = "n/a" if best_win_rate is None else f"{best_win_rate:.1%}"
+            print(f"  restoring best checkpoint of '{stage.name}' (WR={shown}{when}) before next stage")
+            model.set_parameters(str(chosen), exact_match=True)
 
     final_path = output_dir / "final_model.zip"
     assert model is not None  # validate() guarantees stages is non-empty

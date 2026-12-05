@@ -118,7 +118,11 @@ eval:
   # Per seat: 60 x 2 seats = 120 pooled episodes, as in bootstrap.yaml
   # (the thresholds are matched to n = 120).
   n_eval_episodes: 60
+  # Verify the checkpoint that will enter the next stage on fresh episodes per seat.
+  confirmation_episodes: 60
   eval_seats: [1, 2]
+  # The pooled Wilson gate needs independent games across the two seats.
+  pair_seat_seeds: false
   seat_aggregate: mean
   eval_deterministic: false
   eval_both_modes: false

@@ -23,7 +23,8 @@ algorithm: maskable_ppo
 seed: 42
 # Budget: 55.25M env steps if every stage runs out its max_timesteps, 106.5M
 # if each also spends its retry (the capstone has none). Prior for a normal
-# run: ~21M steps, ~24 h per seed on the L4 (docs/validation_run_config.md).
+# run before adding confirmation: ~21M steps, ~24 h per seed on the L4.
+# Add a fresh 120-episode evaluation per distinct nominated policy.
 # The curriculum runner ignores a top-level total_timesteps (--strict rejects
 # it), so the number lives in this comment.
 
@@ -73,7 +74,7 @@ env:
   # dropped casts, heals and attacks first, so a big army could not fight.
   # An untrained policy reaches 770-805 legal actions on corner_points (the
   # runbook's smoke test), and 15-17% of its decision points there are cut.
-  # Table versions 2 and 3 (the new-run default) drop only moves
+  # Table versions 2 through 4 drop only moves
   # there, shared round-robin across units, and keeps every attack, heal,
   # cast, seize and end_turn. What it still drops is visible now
   # (episode_stats truncated_steps / max_legal_actions, eval
@@ -206,12 +207,16 @@ eval:
   # Env steps across all sub-envs (cumulative, so a stage's first in-stage
   # eval lands up to 100k after its carry-in eval). Eval dominates
   # wall-clock (72-94% in v52a); 100k with the stochastic policy only is
-  # ~24 h expected per seed, against ~42 h for 100k with both modes.
+  # ~24 h per seed for training and screening alone in the historical model.
   eval_freq: 100_000
   # Per seat: 60 x 2 seats = 120 pooled episodes per eval. The thresholds
   # below are matched to n = 120; change this and recompute them.
   n_eval_episodes: 60
+  # Verify the checkpoint that will enter the next stage on fresh episodes per seat.
+  confirmation_episodes: 60
   eval_seats: [1, 2]
+  # The pooled Wilson gate needs independent games across the two seats.
+  pair_seat_seeds: false
   # The gate pools both seats. `min` would make the *_medium stages nearly
   # impassable: scripted bots beat MediumBot moving first in at most 24% of
   # games on starter and beginner (RandomBot) and 8% on intermediate.
@@ -241,7 +246,8 @@ curriculum:
   # (reinforcetactics.rl.evaluation): t 0.85 / 0.80 / 0.75 / 0.70 / 0.65 /
   # 0.60 / 0.50 gives T 0.79 / 0.73 / 0.68 / 0.63 / 0.58 / 0.53 / 0.43. A
   # policy at t passes one eval 46-55% of the time and at t + 0.05 84-95% of
-  # the time; one at t - 0.05 promotes within 10 evals 3.5-11.5% of the time.
+  # the time. These estimates describe the primary screen. Promotion also
+  # requires the selected checkpoint to pass once on fresh episodes.
   # T needs k_min wins of the 120 pooled episodes (61 at t 0.50, 73 at 0.60,
   # 85 at 0.70), so no seat can pass alone: 60/60 in seat 1 still needs 13
   # seat-2 wins at t 0.60. t is capped by what the scripted bots achieve
