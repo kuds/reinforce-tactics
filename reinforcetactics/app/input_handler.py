@@ -11,7 +11,6 @@ import pygame
 from reinforcetactics.app.action_executor import apply_targeted_action, handle_action_menu_result
 from reinforcetactics.game.llm_bot import LLMBotError
 from reinforcetactics.ui import widgets
-from reinforcetactics.ui.assets import TILE_SIZE
 from reinforcetactics.ui.menus import ConfirmationDialog, UnitActionMenu, UnitPurchaseMenu
 from reinforcetactics.ui.menus.base import drain_events
 from reinforcetactics.ui.widgets.dialog import Dialog
@@ -101,7 +100,7 @@ class InputHandler:
         # of the clicked tile (see GameState.move_unit).
         if unit.ambushed:
             self.show_notice(f"Ambushed! Your {unit.type} stopped at ({unit.x}, {unit.y})")
-        self.active_menu = UnitActionMenu(self.renderer.screen, self.game, unit)
+        self.active_menu = UnitActionMenu(self.renderer.screen, self.game, unit, board_origin=self.renderer.board_rect.topleft)
         self.target_selection_unit = unit
         self.menu_opened_time = current_time
 
@@ -279,8 +278,7 @@ class InputHandler:
             return
 
         # Priority 3: Show attack range preview (right-click no longer deselects units)
-        grid_x = mouse_pos[0] // TILE_SIZE
-        grid_y = mouse_pos[1] // TILE_SIZE
+        grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
 
         # Check bounds
         if not (0 <= grid_x < self.game.grid.width and 0 <= grid_y < self.game.grid.height):
@@ -330,13 +328,14 @@ class InputHandler:
         """Leave target selection with the acting unit's menu open."""
         self.target_selection_mode = False
         self.target_selection_action = None
-        self.active_menu = UnitActionMenu(self.renderer.screen, self.game, self.target_selection_unit)
+        self.active_menu = UnitActionMenu(
+            self.renderer.screen, self.game, self.target_selection_unit, board_origin=self.renderer.board_rect.topleft
+        )
         self.menu_opened_time = current_time
 
     def _handle_target_selection_click(self, mouse_pos, current_time):
         """Handle clicks during target selection mode."""
-        grid_x = mouse_pos[0] // TILE_SIZE
-        grid_y = mouse_pos[1] // TILE_SIZE
+        grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
 
         clicked_unit = self.game.get_unit_at_position(grid_x, grid_y)
         if clicked_unit and self.target_selection_action and clicked_unit in self.target_selection_action["targets"]:
@@ -402,8 +401,7 @@ class InputHandler:
 
     def _handle_grid_click(self, mouse_pos, current_time):
         """Handle clicks on the game grid."""
-        grid_x = mouse_pos[0] // TILE_SIZE
-        grid_y = mouse_pos[1] // TILE_SIZE
+        grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
 
         # Check bounds
         if not (0 <= grid_x < self.game.grid.width and 0 <= grid_y < self.game.grid.height):
@@ -417,7 +415,9 @@ class InputHandler:
             if self.selected_unit == clicked_unit:
                 # Open unit action menu if unit can perform actions
                 if not clicked_unit.is_paralyzed() and (clicked_unit.can_move or clicked_unit.can_attack):
-                    self.active_menu = UnitActionMenu(self.renderer.screen, self.game, clicked_unit)
+                    self.active_menu = UnitActionMenu(
+                        self.renderer.screen, self.game, clicked_unit, board_origin=self.renderer.board_rect.topleft
+                    )
                     self.target_selection_unit = clicked_unit
                     self.menu_opened_time = current_time
                     print(f"Opened unit action menu for {clicked_unit.type}")
@@ -433,7 +433,9 @@ class InputHandler:
 
         # Priority 2: Building clicked for unit purchase
         if not clicked_unit and clicked_tile.player == self.game.current_player and clicked_tile.type == "b":
-            self.active_menu = UnitPurchaseMenu(self.renderer.screen, self.game, (grid_x, grid_y))
+            self.active_menu = UnitPurchaseMenu(
+                self.renderer.screen, self.game, (grid_x, grid_y), board_origin=self.renderer.board_rect.topleft
+            )
             self.menu_opened_time = current_time
             print(f"Opened unit purchase menu at ({grid_x}, {grid_y})")
             return "continue"

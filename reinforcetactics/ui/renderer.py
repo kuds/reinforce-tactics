@@ -12,7 +12,7 @@ import numpy as np
 import pygame
 
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE
-from reinforcetactics.rules import TILE_TYPES, UNIT_DATA
+from reinforcetactics.rules import MIN_MAP_SIZE, TILE_TYPES, UNIT_DATA
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import (
     BASE_SPRITE_COLORS,
@@ -90,7 +90,7 @@ def _resolve_bundled_sprites_path():
 class Renderer:
     """Handles all Pygame rendering."""
 
-    def __init__(self, game_state, replay_mode=False, viewing_player=None, headless=False, pixel_art=None):
+    def __init__(self, game_state, replay_mode=False, viewing_player=None, headless=False, pixel_art=None, frame_board=False):
         """
         Initialize the renderer.
 
@@ -101,6 +101,7 @@ class Renderer:
                            If None, shows current player's view (or omniscient if no FOW).
             headless: If True, render to an offscreen surface without opening a window.
                      Useful for recording videos in notebooks or CI environments.
+            frame_board: Centre a small game board in the GUI play area so dialogs have room.
             pixel_art: Authoritative override for pixel-art rendering.
                      ``None`` (default) uses ``settings.json``: sprites from
                      the configured paths, or the bundled ``assets/sprites/``
@@ -121,13 +122,17 @@ class Renderer:
         if not pygame.get_init():
             pygame.init()
 
-        # The board is drawn at the window's top-left corner, one TILE_SIZE
-        # square per tile. In play the HUD (gold, turn, End Turn, Resign) is
-        # a panel to the right of it: drawn over the board, as it used to be,
-        # it hid units in the top rows of a 20x20 map and took their clicks.
-        # Replays and headless capture keep a board-sized surface (the replay
-        # player lays out its own controls, and videos are the board alone).
+        # Gameplay coordinates always refer to the logical map. The live
+        # GUI centres small boards in its former minimum-size ocean frame.
         self.board_rect = pygame.Rect(0, 0, game_state.grid.width * TILE_SIZE, game_state.grid.height * TILE_SIZE)
+        self.play_area = self.board_rect.copy()
+        if frame_board:
+            min_side = (MIN_MAP_SIZE + 4) * TILE_SIZE
+            self.play_area.size = (max(min_side, self.board_rect.width), max(min_side, self.board_rect.height))
+            self.board_rect.topleft = (
+                ((self.play_area.width - self.board_rect.width) // (2 * TILE_SIZE)) * TILE_SIZE,
+                ((self.play_area.height - self.board_rect.height) // (2 * TILE_SIZE)) * TILE_SIZE,
+            )
         self.has_hud_panel = not (headless or replay_mode)
 
         # UI elements (lays out the HUD panel, which sets the window size)
@@ -168,6 +173,7 @@ class Renderer:
 
         # Load tile images
         self.tile_images = self._load_tile_images()
+        self._ocean_frame = self._make_ocean_frame()
 
         # Load unit images
         self.unit_images = self._load_unit_images()
@@ -403,9 +409,23 @@ class Renderer:
 
         return SpriteAnimator(animation_path, headless=self.headless)
 
+    def _make_ocean_frame(self):
+        """Cache decorative ocean around the board without adding tiles to the game."""
+        if self.board_rect == self.play_area:
+            return None
+        frame = pygame.Surface(self.play_area.size)
+        frame.fill(tile_color("o", None))
+        sprite = self.tile_images.get("OCEAN")
+        if sprite:
+            for y in range(0, frame.get_height(), TILE_SIZE):
+                for x in range(0, frame.get_width(), TILE_SIZE):
+                    frame.blit(sprite, (x, y))
+        return frame
+
     def reload_sprites(self):
         """Reload sprites after settings change."""
         self.tile_images = self._load_tile_images()
+        self._ocean_frame = self._make_ocean_frame()
         self.unit_images = self._load_unit_images()
         self.animator = self._init_animator()
 
@@ -442,12 +462,12 @@ class Renderer:
         self._hud_turn_caption = label(self._hud_caption_font, self._hud_turn_label, theme.HUD_LABEL_TEXT)
 
         if not self.has_hud_panel:
-            self.hud_rect = pygame.Rect(self.board_rect.right, 0, 0, self.board_rect.height)
+            self.hud_rect = pygame.Rect(self.play_area.right, 0, 0, self.play_area.height)
             self.end_turn_button = pygame.Rect(0, 0, 0, 0)
             self.resign_button = pygame.Rect(0, 0, 0, 0)
             return
 
-        x = self.board_rect.right + pad
+        x = self.play_area.right + pad
         stat_height = self._hud_caption_font.get_height() + self._hud_font.get_height()
         self._hud_player_card = pygame.Rect(x, pad, content_width, 40)
         self._hud_gold_pos = (x, self._hud_player_card.bottom + 16)
@@ -458,15 +478,23 @@ class Renderer:
         # End Turn and Resign sit at the bottom of the panel. A board too
         # short to fit the panel beside it gets a taller window instead.
         button_height, gap = 40, 10
-        height = max(self.board_rect.height, info_bottom + 16 + 2 * button_height + gap + pad)
-        self.hud_rect = pygame.Rect(self.board_rect.right, 0, theme.HUD_PANEL_WIDTH, height)
+        height = max(self.play_area.height, info_bottom + 16 + 2 * button_height + gap + pad)
+        self.hud_rect = pygame.Rect(self.play_area.right, 0, theme.HUD_PANEL_WIDTH, height)
         self.resign_button = pygame.Rect(x, height - pad - button_height, content_width, button_height)
         self.end_turn_button = pygame.Rect(x, self.resign_button.y - gap - button_height, content_width, button_height)
 
     @property
     def window_size(self):
         """(width, height) of the window: the board, plus the HUD panel in play."""
-        return self.hud_rect.right, max(self.board_rect.height, self.hud_rect.height)
+        return self.hud_rect.right, max(self.play_area.height, self.hud_rect.height)
+
+    def tile_rect(self, x, y):
+        """Pixel rectangle of a logical map tile in this window."""
+        return pygame.Rect(self.board_rect.x + x * TILE_SIZE, self.board_rect.y + y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+
+    def screen_to_grid(self, pos):
+        """Map coordinates at a pixel (outside the map when the pointer is in the frame)."""
+        return (pos[0] - self.board_rect.x) // TILE_SIZE, (pos[1] - self.board_rect.y) // TILE_SIZE
 
     def render(self):
         """Render the entire game state."""
@@ -476,6 +504,8 @@ class Renderer:
         self.last_frame_time = current_time
 
         self.screen.fill((0, 0, 0))
+        if self._ocean_frame is not None:
+            self.screen.blit(self._ocean_frame, (0, 0))
 
         self._forget_removed_units()
         self._update_walks()
@@ -525,7 +555,7 @@ class Renderer:
 
     def _draw_tile(self, tile, fow_player=None):
         """Draw a single tile with improved visuals and fog of war."""
-        rect = pygame.Rect(tile.x * TILE_SIZE, tile.y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+        rect = self.tile_rect(tile.x, tile.y)
 
         # Check visibility state for fog of war
         vis_state = self._get_visibility_state(tile.x, tile.y, fow_player)
@@ -631,8 +661,8 @@ class Renderer:
         margin = theme.HEALTH_BAR_MARGIN
         bar_width = TILE_SIZE - 2 * margin
         bar_height = theme.HEALTH_BAR_STRUCTURE_HEIGHT
-        bar_x = tile.x * TILE_SIZE + margin
-        bar_y = tile.y * TILE_SIZE + margin
+        rect = self.tile_rect(tile.x, tile.y)
+        bar_x, bar_y = rect.x + margin, rect.y + margin
 
         # Background
         pygame.draw.rect(self.screen, theme.HEALTH_STRUCTURE_BG, (bar_x, bar_y, bar_width, bar_height))
@@ -698,9 +728,12 @@ class Renderer:
         """Top-left pixel ``unit`` is drawn at: its tile, or part way along the step it is walking."""
         step = self._walk_steps.get(animation_key(unit))
         if step is None:
-            return unit.x * TILE_SIZE, unit.y * TILE_SIZE
+            return self.tile_rect(unit.x, unit.y).topleft
         (x0, y0), (x1, y1), t = step
-        return round((x0 + (x1 - x0) * t) * TILE_SIZE), round((y0 + (y1 - y0) * t) * TILE_SIZE)
+        return (
+            self.board_rect.x + round((x0 + (x1 - x0) * t) * TILE_SIZE),
+            self.board_rect.y + round((y0 + (y1 - y0) * t) * TILE_SIZE),
+        )
 
     def _draw_unit(self, unit):
         """
@@ -1014,7 +1047,7 @@ class Renderer:
 
     def draw_selected_unit_highlight(self, unit):
         """Draw a pulsing highlight around the currently selected unit."""
-        rect = pygame.Rect(unit.x * TILE_SIZE, unit.y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+        rect = self.tile_rect(unit.x, unit.y)
         color = _lerp_color(theme.OVERLAY_MOVEMENT_BORDER, theme.TEXT, _pulse(theme.SELECTION_PULSE_MS))
         pygame.draw.rect(self.screen, color, rect, 3)
 
@@ -1033,8 +1066,8 @@ class Renderer:
             alpha = self._overlay_alpha("move", (id(unit), unit.x, unit.y), theme.OVERLAY_MOVEMENT_ALPHA)
             self._move_overlay.set_alpha(alpha)
             for x, y in movement_positions:
-                self.screen.blit(self._move_overlay, (x * TILE_SIZE, y * TILE_SIZE))
-                rect = pygame.Rect(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+                rect = self.tile_rect(x, y)
+                self.screen.blit(self._move_overlay, rect)
                 pygame.draw.rect(self.screen, theme.OVERLAY_MOVEMENT_BORDER, rect, 1)
 
     def draw_target_overlay(self, valid_targets):
@@ -1048,8 +1081,8 @@ class Renderer:
         alpha = self._overlay_alpha("target", signature, theme.OVERLAY_TARGET_ALPHA)
         self._target_overlay.set_alpha(alpha)
         for target in valid_targets:
-            self.screen.blit(self._target_overlay, (target.x * TILE_SIZE, target.y * TILE_SIZE))
-            rect = pygame.Rect(target.x * TILE_SIZE, target.y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+            rect = self.tile_rect(target.x, target.y)
+            self.screen.blit(self._target_overlay, rect)
             pygame.draw.rect(self.screen, theme.OVERLAY_TARGET_BORDER, rect, 3)
 
     def draw_attack_range_overlay(self, positions):
@@ -1062,8 +1095,8 @@ class Renderer:
         alpha = self._overlay_alpha("attack_range", tuple(sorted(positions)), theme.OVERLAY_ATTACK_RANGE_ALPHA)
         self._attack_range_overlay.set_alpha(alpha)
         for x, y in positions:
-            self.screen.blit(self._attack_range_overlay, (x * TILE_SIZE, y * TILE_SIZE))
-            rect = pygame.Rect(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+            rect = self.tile_rect(x, y)
+            self.screen.blit(self._attack_range_overlay, rect)
             pygame.draw.rect(self.screen, theme.OVERLAY_ATTACK_RANGE_BORDER, rect, 2)
 
     def draw_unit_tooltip(self, mouse_pos):
@@ -1074,8 +1107,7 @@ class Renderer:
             mouse_pos: Tuple of (x, y) mouse position
         """
         # Convert mouse position to grid coordinates
-        grid_x = mouse_pos[0] // TILE_SIZE
-        grid_y = mouse_pos[1] // TILE_SIZE
+        grid_x, grid_y = self.screen_to_grid(mouse_pos)
 
         # Check bounds
         if not (0 <= grid_x < self.game_state.grid.width and 0 <= grid_y < self.game_state.grid.height):

@@ -13,7 +13,9 @@ from reinforcetactics.utils.fonts import get_display_font, get_font
 class UnitPurchaseMenu:
     """In-game overlay menu for purchasing units on buildings."""
 
-    def __init__(self, screen: pygame.Surface, game_state: Any, building_pos: tuple[int, int]) -> None:
+    def __init__(
+        self, screen: pygame.Surface, game_state: Any, building_pos: tuple[int, int], board_origin: tuple[int, int] = (0, 0)
+    ) -> None:
         """
         Initialize unit purchase menu.
 
@@ -22,6 +24,7 @@ class UnitPurchaseMenu:
             game_state: Game state object
             building_pos: (x, y) tuple of building position in grid coordinates
         """
+        self.board_origin = board_origin
         self.screen = screen
         self.game_state = game_state
         self.building_pos = building_pos
@@ -61,8 +64,8 @@ class UnitPurchaseMenu:
         menu_height = 50 + len(self.unit_types) * 35 + 20  # header + units + padding
 
         # Convert building position to screen coordinates
-        building_screen_x = self.building_pos[0] * TILE_SIZE
-        building_screen_y = self.building_pos[1] * TILE_SIZE
+        building_screen_x = self.board_origin[0] + self.building_pos[0] * TILE_SIZE
+        building_screen_y = self.board_origin[1] + self.building_pos[1] * TILE_SIZE
 
         # Position menu to the right of the building
         menu_x = building_screen_x + TILE_SIZE + 10

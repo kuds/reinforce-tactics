@@ -16,6 +16,13 @@ class FileIO:
     """Handles all file I/O operations for the game."""
 
     @staticmethod
+    def map_for_new_game(selected_map, num_players, *, seed=None):
+        """Load the playable terrain in map coordinates for the given seats."""
+        if selected_map == "random":
+            return FileIO.generate_random_map(MIN_MAP_SIZE, MIN_MAP_SIZE, num_players=num_players, seed=seed)
+        return FileIO.load_map(selected_map)
+
+    @staticmethod
     def load_map(filepath, for_ui=False, border_size=2):
         """
         Load a map from a CSV file.
@@ -118,8 +125,7 @@ class FileIO:
         ``min_size`` x ``min_size`` ocean, then add ``border_size`` rings of
         ocean around that.
 
-        The one padding routine for every display path: UI games
-        (``load_map(for_ui=True)``), the replay viewer and video export.
+        Used by the map editor, legacy save loading, replay viewer and video export.
 
         Args:
             map_data: pandas DataFrame, numpy array or list of rows

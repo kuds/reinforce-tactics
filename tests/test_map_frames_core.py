@@ -1,9 +1,9 @@
 """One coordinate frame per game, and one display padder (review core-19, anim-18, core-22).
 
 GameState records every coordinate on the grid it was built from, and a
-replay stores that grid as its ``initial_map``. A GUI game is played on the
-UI-padded map (``FileIO.load_map(for_ui=True)``), so its replay carries the
-padding and still plays back exactly, whichever padding the viewer or the
+replay stores that grid as its ``initial_map``. Older GUI games were played on the
+UI-padded map (``FileIO.load_map(for_ui=True)``), so their replays carry the
+padding and still play back exactly, whichever padding the viewer or the
 video exporter adds for display. That padding is ``FileIO.pad_for_display``
 everywhere; it used to be written out three times.
 """
