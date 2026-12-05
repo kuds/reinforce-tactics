@@ -550,11 +550,20 @@ def _pid_runs(pid: Any, run_dir: Path) -> bool:
         return False
     cmdline = Path(f"/proc/{pid}/cmdline")
     if cmdline.parent.parent.is_dir():  # Linux: a reused pid runs some other command
-        try:
-            args = cmdline.read_bytes().split(b"\0")
-        except OSError:
-            return False
-        return any(os.fsencode(run_dir.name) in a for a in args)
+        # Linux can expose an empty cmdline just after Popen returns, while
+        # exec is installing the new argument pages. Retry only that transient
+        # value: an unrelated live pid has its own nonempty command line.
+        deadline = time.monotonic() + 0.25
+        while True:
+            try:
+                raw = cmdline.read_bytes()
+            except OSError:
+                return False
+            if raw:
+                return any(os.fsencode(run_dir.name) in arg for arg in raw.split(b"\0"))
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
     return True
 
 

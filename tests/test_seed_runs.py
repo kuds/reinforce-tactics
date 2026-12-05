@@ -228,6 +228,13 @@ class TestClassifyRun:
         sr.release_run_lock(run)
         assert sr.run_lock_held(run) is False
 
+    @pytest.mark.skipif(not Path("/proc/self/cmdline").is_file(), reason="Linux procfs")
+    @pytest.mark.parametrize("cmdline, expected", [(b"python\0--output-dir\0/tmp/run-7\0", True), (b"other-task\0", False)])
+    def test_empty_cmdline_during_exec_is_rechecked(self, monkeypatch, cmdline, expected):
+        reads = iter([b"", cmdline])
+        monkeypatch.setattr(Path, "read_bytes", lambda path: next(reads))
+        assert sr._pid_runs(os.getpid(), Path("/tmp/run-7")) is expected
+
     def test_a_live_unlocked_child_is_found_by_its_pid(self, tmp_path):
         """A trainer that takes no lock: the launcher's record, its pid alive and naming the run dir."""
         run = tmp_path / "20260928_120000_t_s7"
