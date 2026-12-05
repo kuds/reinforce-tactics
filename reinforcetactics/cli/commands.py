@@ -20,36 +20,10 @@ MAX_CONSECUTIVE_PLAY_ERRORS = 3
 
 def train_mode(args):
     """Training mode for RL agents."""
-    try:
-        from stable_baselines3 import A2C, DQN, PPO
-        from stable_baselines3.common.monitor import Monitor
-    except ImportError:
-        print("❌ Stable-Baselines3 not installed.")
-        print("Install with: pip install stable-baselines3[extra]")
-        return
+    from stable_baselines3 import A2C, DQN, PPO
+    from stable_baselines3.common.monitor import Monitor
 
-    # Import from correct paths
-    try:
-        sys.path.insert(0, str(Path(__file__).parent.parent))
-
-        try:
-            from reinforcetactics.rl.rl_gym_env import StrategyGameEnv
-        except ImportError:
-            try:
-                from reinforcetactics.rl.gym_env import StrategyGameEnv
-            except ImportError:
-                print("❌ Could not import StrategyGameEnv")
-                print("Please ensure reinforcetactics/rl/gym_env.py exists")
-                print("\nSearching for RL environment files...")
-                rl_dir = Path("reinforcetactics/rl")
-                if rl_dir.exists():
-                    print(f"Files in {rl_dir}:")
-                    for f in rl_dir.glob("*.py"):
-                        print(f"  - {f.name}")
-                return
-    except Exception as e:
-        print(f"❌ Error importing modules: {e}")
-        return
+    from reinforcetactics.rl.gym_env import StrategyGameEnv
 
     print(f"\n{'=' * 60}")
     print(f"🚀 Training {args.algorithm.upper()} Agent")
@@ -57,24 +31,23 @@ def train_mode(args):
 
     # Create environment
     print("Creating environment...")
-    try:
-        env = StrategyGameEnv(
-            map_file=args.map_file,
-            opponent=args.opponent,
-            render_mode=None,  # Headless for training
-            reward_config={
-                "win": 1000.0,
-                "loss": -1000.0,
-                "income_diff": args.reward_income,
-                "unit_diff": args.reward_units,
-                "structure_control": args.reward_structures,
-                "invalid_action": -10.0,
-            },
-        )
-    except Exception as e:
-        print(f"❌ Error creating environment: {e}")
-        return
-
+    env_settings = {
+        "map_file": args.map_file,
+        "opponent": args.opponent,
+        "action_space_type": "flat_discrete" if args.algorithm == "dqn" else "multi_discrete",
+        "reward_config": {
+            "win": 1000.0,
+            "loss": -1000.0,
+            "income_diff": args.reward_income,
+            "unit_diff": args.reward_units,
+            "structure_control": args.reward_structures,
+            "invalid_action": -10.0,
+        },
+    }
+    env = StrategyGameEnv(**env_settings)
+    # Single-opponent CLI runs share models/ and checkpoints/. Carry the
+    # individual run settings in each archive for standalone evaluation.
+    env.action_space.policy_env_settings.update(env_settings)
     env = Monitor(env)
 
     # Create model
@@ -129,9 +102,11 @@ def train_mode(args):
 
     model_name = args.model_name or f"{args.algorithm}_final"
     model_path = models_dir / model_name
+    if not model_path.suffix:
+        model_path = model_path.with_suffix(".zip")
 
     save_model_atomically(model, model_path)
-    print(f"\n✅ Model saved to {model_path}.zip")
+    print(f"\n✅ Model saved to {model_path}")
 
     env.close()
 

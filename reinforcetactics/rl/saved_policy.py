@@ -200,9 +200,11 @@ def evaluate_saved_policy(
     model = load_saved_policy(path)
     settings, source = recorded_env_kwargs(path)
     env = make_saved_policy_env(model, env_kwargs=settings, map_file=map_file, opponent=opponent, render=render, seed=seed)
+    embedded = getattr(model.action_space, "policy_env_settings", {})
+    eval_map = map_file or embedded.get("map_file", settings.get("map_file")) or "random"
     print(
-        f"Model: {type(model).__name__} | map: {map_file or settings.get('map_file') or 'random'} | "
-        f"opponent: {env.opponent_type} | settings: {source or 'checkpoint spaces and environment defaults'}"
+        f"Model: {type(model).__name__} | map: {eval_map} | "
+        f"opponent: {env.opponent_type} | settings: {source or 'checkpoint and environment defaults'}"
     )
     try:
         result = evaluate_model(

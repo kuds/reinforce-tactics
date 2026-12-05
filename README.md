@@ -76,19 +76,35 @@ python main.py
 
 ### Train an RL Agent
 
+The MaskablePPO curriculum trains across maps and scripted opponents. It evaluates both seats before promoting a checkpoint. Start with the eight-stage validation slice to check learning and measure throughput.
+
 ```bash
-# Train with PPO against bot
+python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_validation.yaml --strict
+```
+
+Inspect the full curriculum with `--check-only`. Run it with a separate output directory so its checkpoints and stage results are easy to find.
+
+```bash
+python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap.yaml --strict --check-only
+python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap.yaml --strict --output-dir runs/bootstrap
+python main.py --mode evaluate --model runs/bootstrap/final_model.zip --episodes 10
+```
+
+For multi-seed runs, promotion criteria, and the reporting commands, see the [validation runbook](docs/validation_run.md).
+
+For a single-opponent baseline, `main.py` supports PPO, A2C and DQN. The default output is `models/<algorithm>_final.zip`.
+
+```bash
 python main.py --mode train --algorithm ppo --timesteps 1000000 --opponent bot
+python main.py --mode evaluate --model models/ppo_final.zip --episodes 10
 
-# Train with self-play (main.py trains against scripted bots only)
-python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml
+# Train a DQN baseline on a fixed map and evaluate that matchup
+python main.py --mode train --algorithm dqn --map-file maps/1v1/beginner.csv --timesteps 100000 --opponent random
+python main.py --mode evaluate --model models/dqn_final.zip --episodes 10
 
-# Train with reward shaping
+# Adjust reward shaping for a baseline
 python main.py --mode train --algorithm ppo --timesteps 500000 \
     --reward-income 0.1 --reward-units 0.05 --reward-structures 0.1
-
-# Evaluate trained model
-python main.py --mode evaluate --model models/ppo_model.zip --episodes 10
 
 # View training stats
 python main.py --mode stats
@@ -104,7 +120,7 @@ python scripts/train/train_alphazero.py
 python scripts/train/train_feudal_rl.py
 
 # Self-play training
-python scripts/train/train_self_play.py
+python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml
 ```
 
 ### Use as Gymnasium Environment
