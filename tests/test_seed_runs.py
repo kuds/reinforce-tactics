@@ -139,6 +139,18 @@ class TestSeedCollisions:
         assert sr.seed_collisions([42, 1042, 2042], cfg) == []
         assert sr.seed_collisions(sr.seeds_from_stride(cfg.seed, 3), cfg.to_dict()) == []
 
+    def test_zero_seed_confirmation_is_above_another_runs_screening_games(self):
+        cfg = load_config(BOOTSTRAP)
+        cfg.seed = 0
+        first_confirmation = min(batch.start for batch in sr.confirmation_seed_ranges(cfg).values())
+        streams = sr.seed_streams(cfg)
+        # The old reservation began at 2**32, precisely the screening base
+        # for the other valid run seed 2**32 - 1_000_000.
+        other_seed = 2**32 - streams.seed_offset
+        assert sr.seed_collisions([0, other_seed], cfg) == []
+        assert first_confirmation >= other_seed + streams.seed_offset + streams.n_eval
+        assert first_confirmation >= (2**32 - 1) + streams.seed_offset + streams.n_eval
+
     def test_resampled_eval_sets_collide_on_the_1000_residue(self):
         cfg = load_config(BOOTSTRAP).to_dict()
         cfg["eval"]["resample_eval_seeds"] = True

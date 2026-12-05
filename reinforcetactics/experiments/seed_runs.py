@@ -277,7 +277,9 @@ def confirmation_seed_ranges(cfg: Any) -> dict[tuple[str, int], range]:
     if streams.resample:
         max_gate_seed += 1000 * sum(slots.values())
     width = sum(slots.values()) * n
-    cursor = max(2**32, max_gate_seed, streams.n_envs) + cfg.seed * (width + 1)
+    # A different run in the group can start near the largest uint32 PPO
+    # seed. Its screening and worker offsets still extend above 2**32.
+    cursor = 2**32 + max(max_gate_seed, streams.n_envs) + cfg.seed * (width + 1)
     batches = {}
     for key, count in slots.items():
         batches[key] = range(cursor, cursor + count * n, n)
