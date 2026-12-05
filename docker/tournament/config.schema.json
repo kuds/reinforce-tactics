@@ -148,7 +148,18 @@
           },
           "type": {
             "type": "string",
-            "enum": ["simple", "medium", "advanced", "llm", "model"],
+            "enum": [
+              "simple",
+              "medium",
+              "advanced",
+              "master",
+              "difficulty_beginner",
+              "difficulty_medium",
+              "difficulty_advanced",
+              "difficulty_master",
+              "llm",
+              "model"
+            ],
             "description": "Bot type"
           },
           "provider": {

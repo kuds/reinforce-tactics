@@ -13,6 +13,7 @@ import pygame
 from reinforcetactics.app.bot_factory import create_bots_from_config
 from reinforcetactics.app.input_handler import InputHandler
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus import (
     GameOverMenu,
@@ -521,7 +522,7 @@ def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=N
                 if i == 0:
                     game.player_configs.append({"type": "human", "bot_type": None})
                 else:
-                    game.player_configs.append({"type": "computer", "bot_type": "SimpleBot"})
+                    game.player_configs.append({"type": "computer", "bot_type": DEFAULT_DIFFICULTY})
 
         # Create renderer
         renderer = Renderer(game, frame_board=True)

@@ -1211,8 +1211,6 @@ class MixedBot(BotUnitMixin, BaseBot):
     medium->advanced bridge.
     """
 
-    _BOT_NAMES = ("simple", "medium", "advanced", "master", "random", "balanced_random")
-
     # Inner-bot constructor args MixedBot supplies itself. Forbidden in
     # easy_kwargs / hard_kwargs because forwarding them would either trip
     # Python's "got multiple values for keyword argument" TypeError
@@ -1270,7 +1268,7 @@ class MixedBot(BotUnitMixin, BaseBot):
     ) -> None:
         """Check a MixedBot configuration without building it or drawing from any rng.
 
-        Both inner bot names must be in ``_BOT_NAMES``, ``p_hard`` a number
+        Both names must identify playable non-mixed bots, ``p_hard`` a number
         in ``[0, 1]``, and ``easy_kwargs`` / ``hard_kwargs`` mappings (or
         None) without the reserved keys MixedBot supplies itself, holding
         only keys the matching inner bot's constructor takes. Used by
@@ -1281,13 +1279,13 @@ class MixedBot(BotUnitMixin, BaseBot):
             ValueError: A bad name, ``p_hard`` or key.
             TypeError: A ``*_kwargs`` that is not a mapping.
         """
-        for label, name in (("easy", easy), ("hard", hard)):
-            if name not in cls._BOT_NAMES:
-                raise ValueError(f"MixedBot {label}: unknown bot type {name!r}; expected one of: {', '.join(cls._BOT_NAMES)}")
-        if isinstance(p_hard, bool) or not isinstance(p_hard, (int, float)) or not 0.0 <= float(p_hard) <= 1.0:
-            raise ValueError(f"MixedBot p_hard must be a number in [0, 1], got {p_hard!r}")
         # Deferred import: the registry imports this module.
         from reinforcetactics.game.bot_registry import validate_scripted_kwargs
+
+        for label, name in (("easy", easy), ("hard", hard)):
+            cls._validate_inner_name(name, f"MixedBot {label}")
+        if isinstance(p_hard, bool) or not isinstance(p_hard, (int, float)) or not 0.0 <= float(p_hard) <= 1.0:
+            raise ValueError(f"MixedBot p_hard must be a number in [0, 1], got {p_hard!r}")
 
         for label, name, kw in (("easy_kwargs", easy, easy_kwargs), ("hard_kwargs", hard, hard_kwargs)):
             if kw is None:
@@ -1307,23 +1305,18 @@ class MixedBot(BotUnitMixin, BaseBot):
             except ValueError as exc:
                 raise ValueError(f"MixedBot {label}: {exc}") from exc
 
+    @staticmethod
+    def _validate_inner_name(name: str, context: str = "MixedBot") -> None:
+        from reinforcetactics.game.bot_registry import MIXED_INNER_NAMES
+
+        if name not in MIXED_INNER_NAMES:
+            raise ValueError(f"{context}: unknown bot type {name!r}; expected one of: {', '.join(MIXED_INNER_NAMES)}")
+
     @classmethod
     def _build_inner(cls, name: str, game_state, player: int, rng=None, **kwargs):
-        # The ``random`` / ``balanced_random`` cases exist because the
-        # curriculum's ``intermediate_mixed_random_simple`` / ``skirmish_mixed_*`` /
-        # ``corner_points_mixed_*`` bridge stages pass these as the ``easy``
-        # branch (see configs/ppo/bootstrap.yaml). Without them the env
-        # crashes at reset whenever the coin flip picks the easy side,
-        # which blocks the curriculum from progressing past random_20
-        # into the harder simple/medium opponents.
-        #
-        # ``_BOT_NAMES`` stays the whitelist of what MixedBot accepts (no
-        # mixed-in-mixed, no noop); the registry does the name→class
-        # resolution. Deferred import: the registry imports this module.
-        if name not in cls._BOT_NAMES:
-            raise ValueError(f"MixedBot: unknown bot type {name!r}; expected one of: {', '.join(cls._BOT_NAMES)}")
         from reinforcetactics.game.bot_registry import build_scripted
 
+        cls._validate_inner_name(name)
         return build_scripted(name, game_state, player=player, rng=rng, **kwargs)
 
     def take_turn(self):
@@ -1616,11 +1609,12 @@ class AdvancedBot(MediumBot):
                 best = (x, y)
         return best
 
+    def _purchase_targets(self, unit_counts: dict[str, int]) -> dict[str, float]:
+        """Desired shares for this recruitment pass."""
+        return self.get_dynamic_composition_targets()
+
     def purchase_units_enhanced(self):
         """Enhanced unit purchasing with dynamic composition for all enabled units."""
-        # Get dynamic composition targets based on enabled units
-        target_ratios = self.get_dynamic_composition_targets()
-
         # Count existing unit types (only enabled ones)
         my_units = [u for u in self.game_state.units if u.player == self.bot_player]
         enabled = self.get_enabled_units()
@@ -1630,6 +1624,7 @@ class AdvancedBot(MediumBot):
                 unit_counts[unit.type] += 1
 
         total_units = len(my_units)
+        target_ratios = self._purchase_targets(unit_counts)
 
         # Enhanced composition: buy units to match target ratios
         while True:

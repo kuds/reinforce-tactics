@@ -7,6 +7,9 @@ eliminating duplication between start_new_game() and load_saved_game().
 
 from pathlib import Path
 
+from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS
+from reinforcetactics.utils.language import get_language
+
 # Retry limits for LLM bots created for GUI games (see create_bot).
 GUI_LLM_RETRY_BUDGET_S = 15.0
 GUI_LLM_MAX_FAILED_TURNS = 2
@@ -32,6 +35,9 @@ def get_player_name(bot, bot_type, model_path=None):
     Returns:
         String name for the player
     """
+    if bot_type in DIFFICULTY_BOTS:
+        return get_language().get(f"player_config.{bot_type}")
+
     # For basic bots (SimpleBot, MediumBot, AdvancedBot, MasterBot), use the class name
     if bot_type in ("SimpleBot", "MediumBot", "AdvancedBot", "MasterBot"):
         return bot_type

@@ -41,7 +41,7 @@ from pathlib import Path
 import pytest
 
 from reinforcetactics.core.game_state import GameState
-from reinforcetactics.game.bot_registry import build_scripted
+from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS, build_scripted
 from reinforcetactics.rules import TileType
 from reinforcetactics.utils.file_io import FileIO
 
@@ -50,10 +50,10 @@ MAPS_DIR = ROOT / "maps"
 SAVES_DIR = ROOT / "saves"
 
 # Every scripted tier but NoopBot, which never acts.
-TIERS = ("simple", "medium", "advanced", "master", "random", "balanced_random", "mixed")
+TIERS = ("simple", "medium", "advanced", "master", "random", "balanced_random", "mixed", *DIFFICULTY_BOTS)
 # RandomBot and BalancedRandomBot pick uniformly among legal actions and can
 # go a short game without attacking; every other tier must move and attack.
-PURPOSEFUL_TIERS = ("simple", "medium", "advanced", "master", "mixed")
+PURPOSEFUL_TIERS = ("simple", "medium", "advanced", "master", "mixed", *DIFFICULTY_BOTS)
 
 # How each engine action method reports a refusal.
 _REFUSED = {

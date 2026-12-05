@@ -12,6 +12,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
+from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS, build_scripted, is_scripted_name
+
 if TYPE_CHECKING:
     from reinforcetactics.core.game_state import GameState
 
@@ -25,8 +27,15 @@ class BotType(Enum):
     MEDIUM = "medium"
     ADVANCED = "advanced"
     MASTER = "master"
+    DIFFICULTY_BEGINNER = "difficulty_beginner"
+    DIFFICULTY_MEDIUM = "difficulty_medium"
+    DIFFICULTY_ADVANCED = "difficulty_advanced"
+    DIFFICULTY_MASTER = "difficulty_master"
     LLM = "llm"
     MODEL = "model"
+
+
+SCRIPTED_TOURNAMENT_TYPES = tuple(member.value for member in BotType if is_scripted_name(member))
 
 
 @dataclass
@@ -184,6 +193,8 @@ class BotDescriptor:
             return f"{self.name}: {self.provider}{model_str}{temp_str}"
         elif self.bot_type == BotType.MODEL:
             return f"{self.name}: Model ({self.model_path})"
+        elif self.bot_type.value in DIFFICULTY_BOTS:
+            return f"{self.name}: {self.bot_type.value.removeprefix('difficulty_').title()}"
         else:
             return f"{self.name}: {self.bot_type.value.title()}Bot"
 
@@ -225,11 +236,7 @@ def create_bot_instance(
     """
     bot_type = descriptor.bot_type
 
-    if bot_type in (BotType.SIMPLE, BotType.MEDIUM, BotType.ADVANCED, BotType.MASTER):
-        # Scripted ladder bots resolve through the canonical registry
-        # (BotType values are accepted identifiers).
-        from reinforcetactics.game.bot_registry import build_scripted
-
+    if is_scripted_name(bot_type):
         return build_scripted(bot_type, game_state, player=player, rng=rng)
 
     elif bot_type == BotType.LLM:
@@ -309,19 +316,21 @@ def _create_llm_bot(
         raise ValueError(f"Unknown LLM provider: {provider}")
 
 
-def discover_builtin_bots() -> list[BotDescriptor]:
+def discover_builtin_bots(include_difficulty_tiers: bool = False) -> list[BotDescriptor]:
     """
-    Discover built-in rule-based bots.
-
-    Returns:
-        List of BotDescriptors for SimpleBot, MediumBot, AdvancedBot, MasterBot
+    Discover the historical comparison roster, optionally adding the four GUI levels.
     """
-    return [
+    bots = [
         BotDescriptor.simple_bot("SimpleBot"),
         BotDescriptor.medium_bot("MediumBot"),
         BotDescriptor.advanced_bot("AdvancedBot"),
         BotDescriptor.master_bot("MasterBot"),
     ]
+    if include_difficulty_tiers:
+        bots.extend(
+            BotDescriptor(name=name.removeprefix("difficulty_").title(), bot_type=BotType(name)) for name in DIFFICULTY_BOTS
+        )
+    return bots
 
 
 def discover_llm_bots(
@@ -428,6 +437,7 @@ def discover_all_bots(
     test_models: bool = True,
     include_llm: bool = True,
     include_models: bool = True,
+    include_difficulty_tiers: bool = False,
 ) -> list[BotDescriptor]:
     """
     Discover all available bots.
@@ -438,11 +448,12 @@ def discover_all_bots(
         test_models: Test model files before adding model bots
         include_llm: Include LLM bots in discovery
         include_models: Include model bots in discovery
+        include_difficulty_tiers: Include the four GUI difficulty levels
 
     Returns:
         List of all discovered BotDescriptors
     """
-    bots = discover_builtin_bots()
+    bots = discover_builtin_bots(include_difficulty_tiers=include_difficulty_tiers)
 
     if include_llm:
         bots.extend(discover_llm_bots(test_keys=test_keys))

@@ -6,6 +6,7 @@ from typing import Any
 
 import pygame
 
+from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY, DIFFICULTY_BOTS
 from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.menus.base import ScreenBootstrapMixin
 from reinforcetactics.ui.menus.game_setup.modes import players_for_mode
@@ -69,11 +70,15 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         self.option_font = get_font(theme.FONT_SIZE_SUBHEADING)
 
         # Player configurations
-        # Default: Player 1 is Human, others are Computer (SimpleBot)
+        # Default: Player 1 is Human, others are Beginner computer players
         self.player_configs = []
         for i in range(self.num_players):
             self.player_configs.append(
-                {"type": "human" if i == 0 else "computer", "bot_type": None if i == 0 else "SimpleBot", "model_path": None}
+                {
+                    "type": "human" if i == 0 else "computer",
+                    "bot_type": None if i == 0 else DEFAULT_DIFFICULTY,
+                    "model_path": None,
+                }
             )
 
         # Game options
@@ -281,7 +286,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             config = self.player_configs[player_idx]
             if config["type"] == "human":
                 config["type"] = "computer"
-                config["bot_type"] = "SimpleBot"
+                config["bot_type"] = DEFAULT_DIFFICULTY
                 config["model_path"] = None
             else:
                 config["type"] = "human"
@@ -304,7 +309,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                         self.model_validation.pop(player_idx, None)
                 else:
                     # Unknown bot type (e.g. an LLM whose key was removed).
-                    config["bot_type"] = "SimpleBot"
+                    config["bot_type"] = DEFAULT_DIFFICULTY
             self.status_message = None
 
         elif element_type == "browse_model":
@@ -347,7 +352,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         """Bot types the player can cycle through, in display order."""
         # All built-in bots are always available; LLM bots need an API key
         # and ModelBot needs stable-baselines3.
-        bot_types = ["SimpleBot", "MediumBot", "AdvancedBot"]
+        bot_types = list(DIFFICULTY_BOTS)
         bot_types.extend(name for name, available in self.available_llm_bots.items() if available)
         if self.modelbot_available:
             bot_types.append("ModelBot")
@@ -449,7 +454,11 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                     "GeminiBot": "Gemini",
                     "ModelBot": "Custom Model",
                 }
-                diff_text = bot_display_names.get(bot_type, bot_type)
+                diff_text = (
+                    self.lang.get(f"player_config.{bot_type}")
+                    if bot_type in DIFFICULTY_BOTS
+                    else bot_display_names.get(bot_type, bot_type)
+                )
 
                 # Add indicator if bot is unavailable (no API key)
                 if bot_type in self.available_llm_bots and not self.available_llm_bots[bot_type]:

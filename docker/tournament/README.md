@@ -99,9 +99,8 @@ You can mix both formats:
 
 | Type | Description | Requirements |
 |------|-------------|--------------|
-| `simple` | Basic rule-based bot | None |
-| `medium` | Medium difficulty bot | None |
-| `advanced` | Advanced strategic bot | None |
+| `difficulty_beginner`, `difficulty_medium`, `difficulty_advanced`, `difficulty_master` | Difficulty levels from the game's player setup menu | None |
+| `simple`, `medium`, `advanced`, `master` | Historical scripted opponents used in training runs and tournament comparisons | None |
 | `llm` | LLM-powered bot | API key for provider |
 | `model` | Trained RL model bot | Model file |
 

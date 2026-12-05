@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 from typing import Any
 
+from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS
 from reinforcetactics.utils.language import get_language
 
 # Seats the save/replay detail panels can draw (one colour and name row each).
@@ -63,6 +64,8 @@ def get_player_display_name(player_configs: list[dict], player_idx: int) -> str:
             return model
         return "LLM"
     elif player_type == "computer" or bot_type:
+        if isinstance(bot_type, str) and bot_type in DIFFICULTY_BOTS:
+            return get_language().get(f"player_config.{bot_type}")
         if bot_type:
             return bot_type
         return "Bot"

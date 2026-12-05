@@ -18,7 +18,7 @@ A turn-based strategy game built with Pygame and Gymnasium for reinforcement lea
 
 - **Tactical Gameplay**: 8 unit types (Warrior, Mage, Cleric, Archer, Knight, Rogue, Sorcerer, Barbarian) with unique abilities
 - **Gymnasium Integration**: Standard RL environment with observation/action spaces and reward shaping
-- **Multiple AI Opponents**: Rule-based bots (Easy/Medium/Hard) and LLM bots (GPT, Claude, Gemini)
+- **AI opponents** include Beginner, Medium, Advanced and Master scripted difficulties, plus GPT, Claude and Gemini. [Difficulty tiers and matchup results](docs/scripted_difficulty.md)
 - **Training Algorithms**: PPO/A2C/DQN via Stable-Baselines3, AlphaZero with MCTS, and Feudal RL (hierarchical manager-worker)
 - **Action Masking**: MaskablePPO and legal-action masking across all bot types
 - **Self-Play**: Train agents against copies of themselves with safe weight swapping

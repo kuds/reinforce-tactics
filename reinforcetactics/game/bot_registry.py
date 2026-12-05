@@ -39,6 +39,22 @@ from reinforcetactics.game.bot import (
     RandomBot,
     SimpleBot,
 )
+from reinforcetactics.game.difficulty import (
+    AdvancedDifficultyBot,
+    BeginnerDifficultyBot,
+    MasterDifficultyBot,
+    MediumDifficultyBot,
+)
+
+# Ordered choices for a new game's computer seats. Historical opponents below
+# keep their own identifiers so training stages and saved games resolve exactly.
+DEFAULT_DIFFICULTY = "difficulty_beginner"
+DIFFICULTY_BOTS: dict[str, type] = {
+    DEFAULT_DIFFICULTY: BeginnerDifficultyBot,
+    "difficulty_medium": MediumDifficultyBot,
+    "difficulty_advanced": AdvancedDifficultyBot,
+    "difficulty_master": MasterDifficultyBot,
+}
 
 # Canonical short name → class for every scripted (non-LLM, non-RL) bot.
 SCRIPTED_BOTS: dict[str, type] = {
@@ -50,7 +66,11 @@ SCRIPTED_BOTS: dict[str, type] = {
     "random": RandomBot,
     "balanced_random": BalancedRandomBot,
     "noop": NoopBot,
+    **DIFFICULTY_BOTS,
 }
+
+# MixedBot can choose any playable scripted strategy except itself.
+MIXED_INNER_NAMES = tuple(name for name in SCRIPTED_BOTS if name not in ("mixed", "noop"))
 
 # Bots whose *action selection* consumes the rng stream. The deterministic
 # ladder (simple/medium/advanced/master) accepts an rng too, but uses it
