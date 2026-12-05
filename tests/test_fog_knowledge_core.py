@@ -537,6 +537,8 @@ class TestGuiFollowsTheAmbushRule:
     def test_an_ambushed_unit_gets_a_notice_and_no_cancel_option(self, headless, fow_game):
         screen = pygame.display.set_mode((TILE_SIZE * 12, TILE_SIZE * 12))
         renderer = Mock()
+        renderer.board_rect = pygame.Rect(0, 0, 320, 320)
+        renderer.screen_to_grid.side_effect = lambda pos: (pos[0] // TILE_SIZE, pos[1] // TILE_SIZE)
         renderer.screen = screen
         renderer.is_unit_moving.return_value = False  # the menu opens on the move's frame
         handler = InputHandler(fow_game, renderer, bots={}, num_players=2)

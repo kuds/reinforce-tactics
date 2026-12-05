@@ -362,9 +362,8 @@ class GameState:
 
         # The tile codes the grid was built from (a 2D list), for saves and
         # replays. Every coordinate the engine uses or records -- units,
-        # structures, action_history -- is on this grid: a GUI game's map is
-        # the UI-padded one (FileIO.load_map(for_ui=True)), so its saves and
-        # replays carry that padding too, and stay self-consistent.
+        # structures, action_history -- is on this grid. This includes legacy
+        # GUI saves whose recorded terrain contains a decorative border.
         self.initial_map_data: list[list[str]] = np.asarray(map_data, dtype=object).tolist()
 
         # Player configurations (human vs bot)
@@ -1975,13 +1974,16 @@ class GameState:
                 setattr(clone, name, copy.deepcopy(value))
         return clone
 
-    def to_numpy(self, for_player: int | None = None) -> dict[str, np.ndarray]:
+    def to_numpy(self, for_player: int | None = None, *, encode_action_readiness: bool = False) -> dict[str, np.ndarray]:
         """
         Convert game state to numpy arrays for RL.
 
         Args:
             for_player: If specified and fog_of_war is enabled, filter observation
                         to only show what this player can see. If None, shows full state.
+            encode_action_readiness: Distinguish movement and attack readiness in unit channel 3.
+                Both ready = 0, move only = 1/3, attack only = 2/3, neither = 1.
+                Older policies receive the original binary exhausted flag by default.
 
         Returns:
             dict with numpy arrays
@@ -2000,8 +2002,8 @@ class GameState:
         #             seizing, healing, or casting in place -- not just
         #             movement. (A unit that moved but can still attack reads
         #             0.0; a unit that attacked without moving reads 1.0.)
-        #             Consumed by build_observation as a per-unit "exhausted"
-        #             signal for the policy.
+        #             With encode_action_readiness, channel 3 also distinguishes
+        #             move only (1/3) and attack only (2/3).
         #   [..., 4] = paralyzed_turns (0..PARALYZE_DURATION + 1). Surfaces the
         #             Mage paralyze debuff so the policy can value attacking /
         #             defending paralyzed targets correctly.
@@ -2041,7 +2043,10 @@ class GameState:
             unit_state[unit.y, unit.x, 0] = unit_type_encoding.get(unit.type, 0)
             unit_state[unit.y, unit.x, 1] = unit.player
             unit_state[unit.y, unit.x, 2] = (unit.health / unit.max_health) * 100
-            unit_state[unit.y, unit.x, 3] = 0.0 if (unit.can_move or unit.can_attack) else 1.0
+            if encode_action_readiness:
+                unit_state[unit.y, unit.x, 3] = (2 * int(not unit.can_move) + int(not unit.can_attack)) / 3.0
+            else:
+                unit_state[unit.y, unit.x, 3] = 0.0 if (unit.can_move or unit.can_attack) else 1.0
             # Status effects (raw turn counts; observation.py normalises
             # by their respective max durations to land in [0, 1]).
             unit_state[unit.y, unit.x, 4] = float(getattr(unit, "paralyzed_turns", 0))

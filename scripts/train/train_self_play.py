@@ -41,16 +41,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
-from sb3_contrib.common.maskable.callbacks import MaskableEvalCallback
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.utils import set_random_seed
-from stable_baselines3.common.vec_env import DummyVecEnv, VecMonitor
+from stable_baselines3.common.vec_env import VecMonitor
 
 from reinforcetactics.game.bot_registry import accepted_names
-from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, SaveModelAtomicallyCallback, save_model_atomically
+from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, PeriodicEvalCallback, save_model_atomically
 from reinforcetactics.rl.gym_env import (
     FLAT_ACTION_VERSIONS,
+    checkpoint_metadata,
     flat_action_version_of,
     parse_agent_seat,
     resolve_flat_action_version,
@@ -101,7 +102,7 @@ def build_env_kwargs(args) -> dict[str, Any]:
         "max_actions_per_turn": args.max_actions_per_turn,
         # Potential-based shaping is only policy-invariant for the
         # trainer's own discount.
-        "gamma": args.gamma,
+        "gamma": float(checkpoint_metadata(args.resume_from)["gamma"]) if getattr(args, "resume_from", None) else args.gamma,
         "pad_to_size": pad_to_size,
         "fog_of_war": args.fog_of_war,
         "engine_overrides": args.engine_overrides,
@@ -119,23 +120,83 @@ def build_env_kwargs(args) -> dict[str, Any]:
     }
 
 
-def run_record(args, env_kwargs: dict[str, Any]) -> dict[str, Any]:
+def run_record(args, env_kwargs: dict[str, Any], model=None) -> dict[str, Any]:
     """What ``config.json`` records: the arguments, with the env settings as resolved.
 
     ``env_kwargs`` is what :func:`build_env_kwargs` resolved, which is what
     every env was built with. ``vars(args)`` alone recorded
     ``flat_action_version: null`` whether a resume kept a version-1 table or
-    a cold start used version 2.
+    a cold start used the latest policy encoding.
     """
     record = dict(vars(args))
     record["flat_action_version"] = env_kwargs["flat_action_version"]
     record["env_kwargs"] = dict(env_kwargs)
+    if args.resume_from and model is not None:
+        # A continuation inherits PPO settings from the archive. Retain the
+        # requested values separately for provenance (including unused defaults).
+        keys = (
+            "learning_rate",
+            "n_steps",
+            "batch_size",
+            "n_epochs",
+            "gamma",
+            "gae_lambda",
+            "clip_range",
+            "ent_coef",
+            "vf_coef",
+            "max_grad_norm",
+            "policy_kwargs",
+        )
+        record["requested_ppo"] = {key: record[key] for key in keys}
+        for key in keys:
+            value = getattr(model, key)
+            if callable(value):
+                value = value(model._current_progress_remaining)
+            record[key] = value
+        record["ppo_schedule_progress_remaining_at_resume"] = model._current_progress_remaining
     return record
 
 
 def _per_call(freq: int, n_envs: int) -> int:
     """Convert a frequency in timesteps to SB3 callback calls (one per vec step)."""
     return max(1, int(freq) // max(1, int(n_envs)))
+
+
+class SelfPlayEvalCallback(PeriodicEvalCallback):
+    """Select the best greedy policy by its pooled win rate in paired seats."""
+
+    def __init__(self, env, log_dir: Path, args: argparse.Namespace, start_step: int) -> None:
+        self.eval_dir = log_dir / "eval"
+        best_dir = log_dir / "best_model"
+        best_dir.mkdir(exist_ok=True)
+        super().__init__(
+            env,
+            eval_freq=args.eval_freq,
+            n_eval_episodes=args.n_eval_episodes,
+            eval_seed_base=args.seed + 10_000,
+            deterministic=True,
+            seats=(1, 2),
+            track_breakdown=False,
+            save_dir=best_dir,
+            results_jsonl_path=self.eval_dir / "outcomes.jsonl",
+            last_eval_block=start_step // args.eval_freq,
+        )
+
+    def _do_eval(self, block: int | None = None) -> None:
+        super()._do_eval(block)
+        # Keep SB3's reward/length archive readable by existing analysis tools.
+        partial = self.eval_dir / "evaluations.npz.partial"
+        try:
+            with partial.open("wb") as archive:
+                np.savez(
+                    archive,
+                    timesteps=[row["timesteps"] for row in self.results],
+                    results=[row["rewards"] for row in self.results],
+                    ep_lengths=[row["lengths"] for row in self.results],
+                )
+            partial.replace(self.eval_dir / "evaluations.npz")
+        finally:
+            partial.unlink(missing_ok=True)
 
 
 def train_self_play(args) -> Path:
@@ -202,12 +263,7 @@ def train_self_play(args) -> Path:
 
     # Evaluate against a fixed scripted bot: a self-play eval opponent moves
     # with the learner, so its win rate says nothing about progress.
-    # Same VecMonitor layering as the training env: evaluate_policy then
-    # reports whole-episode reward/length, and SB3's eval callback does not
-    # warn about mismatched env types.
-    eval_env = VecMonitor(
-        DummyVecEnv([lambda: make_maskable_env(opponent=args.eval_opponent, seed=args.seed + 10_000, **env_kwargs)])
-    )
+    eval_env = make_maskable_env(opponent=args.eval_opponent, seed=args.seed + 10_000, **env_kwargs)
 
     # Import MaskablePPO
     try:
@@ -220,7 +276,9 @@ def train_self_play(args) -> Path:
     # Create or load model
     if args.resume_from:
         logger.info("Resuming from checkpoint: %s", args.resume_from)
-        model = MaskablePPO.load(args.resume_from, env=vec_env, device=args.device)
+        model = MaskablePPO.load(
+            args.resume_from, env=vec_env, device=args.device, tensorboard_log=str(log_dir / "tensorboard")
+        )
         # The loaded model keeps the checkpoint's action space. If the envs
         # now use another flat_discrete table (an explicit
         # --flat-action-version), record that on the model so the
@@ -284,28 +342,18 @@ def train_self_play(args) -> Path:
     )
     callbacks.append(checkpoint_callback)
 
-    # Evaluation callback. MaskableEvalCallback forwards action masks during
-    # evaluation so MaskablePPO selects only valid actions — using SB3's
-    # plain EvalCallback would ignore masks.
-    eval_callback = MaskableEvalCallback(
-        eval_env,
-        # Saved by the new-best hook, atomically (see the checkpoint callback),
-        # to the same best_model/best_model.zip path SB3 would use.
-        best_model_save_path=None,
-        callback_on_new_best=SaveModelAtomicallyCallback(log_dir / "best_model" / "best_model.zip"),
-        log_path=str(log_dir / "eval"),
-        eval_freq=_per_call(args.eval_freq, args.n_envs),
-        n_eval_episodes=args.n_eval_episodes,
-        deterministic=True,
-        use_masking=True,
-    )
-    callbacks.append(eval_callback)
+    callbacks.append(SelfPlayEvalCallback(eval_env, log_dir, args, start_step=model.num_timesteps))
 
     # Save training config
-    config = run_record(args, env_kwargs)
+    config = run_record(args, env_kwargs, model)
     config_path = log_dir / "config.json"
     with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
+        json.dump(
+            config,
+            f,
+            indent=2,
+            default=lambda obj: f"{obj.__module__}.{obj.__qualname__}" if isinstance(obj, type) else str(obj),
+        )
     logger.info("Saved config to %s", config_path)
 
     # Train
@@ -317,6 +365,7 @@ def train_self_play(args) -> Path:
         logger.info("Add to pool frequency: %d timesteps", args.add_to_pool_freq)
         logger.info("Min win rate for pool: %.2f%%", args.min_win_rate_for_pool * 100)
 
+    self_play_callback.prime_opponents(model)
     model.learn(
         total_timesteps=args.total_timesteps,
         callback=CallbackList(callbacks),
@@ -568,7 +617,7 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
         type=int,
         default=None,
         choices=FLAT_ACTION_VERSIONS,
-        help="flat_discrete decode-table layout (default: a --resume-from checkpoint's own, else the latest)",
+        help="Flat policy encoding for actions and unit readiness (default: resume the saved version, else the latest)",
     )
     parser.add_argument("--max-turns", type=int, default=None, help="Game-turn limit before a draw (default: none)")
     parser.add_argument(
@@ -629,7 +678,9 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
     parser.add_argument("--n-steps", type=int, default=2048, help="Number of steps per update")
     parser.add_argument("--batch-size", type=int, default=64, help="Batch size")
     parser.add_argument("--n-epochs", type=int, default=10, help="Number of epochs per update")
-    parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor (also used for reward shaping)")
+    parser.add_argument(
+        "--gamma", type=float, default=0.99, help="Discount for PPO and shaping (a resume inherits the checkpoint's discount)"
+    )
     parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
     parser.add_argument("--clip-range", type=float, default=0.2, help="PPO clip range")
     parser.add_argument("--ent-coef", type=float, default=0.05, help="Entropy coefficient")
@@ -644,7 +695,9 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
 
     # Evaluation settings
     parser.add_argument("--eval-freq", type=int, default=10000, help="Evaluation frequency (timesteps)")
-    parser.add_argument("--n-eval-episodes", type=int, default=10, help="Number of evaluation episodes")
+    parser.add_argument(
+        "--n-eval-episodes", type=int, default=10, help="Evaluation episodes per seat (the same seeds in both seats)"
+    )
     parser.add_argument(
         "--eval-opponent",
         type=str,

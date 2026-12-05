@@ -71,6 +71,19 @@ Command-line flags that override a config value are validated like the
 config itself, so `--gamma 1.5` is a usage error. In
 `train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field.
 
+### Flat policy checkpoints
+
+For a new `flat_discrete` bootstrap or self-play run, `env.flat_action_version: null` selects version 4. Its action indices follow the version 3 table. Unit observation channel 10 reports which actions each own unit can still take. The legal-action mask alone cannot identify which unit may move when two units have the same number of destinations.
+
+| Own unit's remaining actions | Channel 10 |
+| --- | ---: |
+| Move and attack | 0 |
+| Move only | 1/3 |
+| Attack only | 2/3 |
+| Neither | 1 |
+
+Opponent units and empty tiles have a zero in this channel. Resuming with the default setting and evaluating a saved model use its checkpoint version. Versions 1 through 3 retain their original binary exhaustion signal. Set `flat_action_version: 3` for a new-run comparison using the earlier observation and the same action ordering.
+
 ### Inheritance and stage addressing
 
 A config can be a diff against another one (`load_config` resolves it; the

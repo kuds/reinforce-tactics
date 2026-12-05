@@ -55,7 +55,6 @@ from reinforcetactics.rl.gym_env import (
     build_per_dim_masks,
     check_flat_action_version,
 )
-from reinforcetactics.rl.observation import build_observation
 
 logger = logging.getLogger(__name__)
 
@@ -371,15 +370,13 @@ class SelfPlayEnv(gym.Wrapper):
     Which weights the opponent plays:
 
     - ``set_opponent_snapshot`` (SelfPlayCallback, at training start and
-      every ``update_freq`` calls) installs the *latest* snapshot at once,
-      mid-episode included.
+      every ``update_freq`` calls) publishes the latest snapshot for the
+      next episode. An opponent keeps its weights throughout its game.
     - While the pool is empty, every episode plays the latest snapshot.
     - Once the pool has entries, each reset draws the episode's opponent:
       the latest snapshot with probability ``latest_opponent_prob``, else a
       pool sample (the pool's own ``selection_strategy``). The default 0.0 is
-      the long-standing behaviour, which replaces the latest snapshot with a
-      pool sample at every reset: a fresh snapshot then only plays out the
-      episodes already running when it arrives. The draw uses the env's
+      the pool-only setting: each episode draws a historical opponent. The draw uses the env's
       ``np_random`` and is only made for 0 < p < 1, so the default leaves
       the random stream exactly as it was.
 
@@ -446,6 +443,8 @@ class SelfPlayEnv(gym.Wrapper):
         self._latest_params: dict[str, np.ndarray] | None = None
         self._opponent_params: dict[str, np.ndarray] | None = None
         self._opponent_source = "random"
+        self._pending_snapshot: Mapping[str, Any] | None = None
+        self._opponent_acted = False
 
         # Statistics. ``total_games`` counts every finished episode,
         # including step-limit truncations (recorded as ``truncations``), so
@@ -511,7 +510,21 @@ class SelfPlayEnv(gym.Wrapper):
         picklable data, so this is how opponent updates reach
         ``SubprocVecEnv`` workers.
         """
-        policy = snapshot["policy_class"](**snapshot["policy_kwargs"])
+        self._pending_snapshot = snapshot
+        # SB3 can initialize its first opponent after reset. Installing the
+        # first snapshot is safe only before the fallback has taken a turn.
+        if self._opponent_policy is None and not self._opponent_acted:
+            self._install_pending_snapshot()
+
+    def _install_pending_snapshot(self) -> None:
+        snapshot = self._pending_snapshot
+        if snapshot is None:
+            return
+        import torch
+
+        # Constructor initialization must not draw from an in-process learner's RNG.
+        with torch.random.fork_rng(devices=[]):
+            policy = snapshot["policy_class"](**snapshot["policy_kwargs"])
         params = snapshot["state_dict"]
         _load_numpy_state_dict(policy, params)
         policy.set_training_mode(False)
@@ -520,6 +533,7 @@ class SelfPlayEnv(gym.Wrapper):
         self._latest_params = params
         self._opponent_params = params
         self._opponent_source = "latest"
+        self._pending_snapshot = None
 
     def update_opponent_from_current(self) -> None:
         """Snapshot ``opponent_model``'s current weights as the opponent."""
@@ -604,7 +618,10 @@ class SelfPlayEnv(gym.Wrapper):
         See the class docstring. With the pool empty (or absent) the latest
         snapshot simply stays in place.
         """
+        self._install_pending_snapshot()
         if self.opponent_pool is None or self.opponent_pool.size == 0:
+            if self._latest_params is not None:
+                self._load_opponent_params(self._latest_params, source="latest")
             return
         p = self.latest_opponent_prob
         if p >= 1.0 or (p > 0.0 and float(self._base_env.np_random.random()) < p):
@@ -621,6 +638,7 @@ class SelfPlayEnv(gym.Wrapper):
         opponent draw is reproducible and in place for the opponent's first
         move.
         """
+        self._opponent_acted = False
         self._select_episode_opponent()
         return _SelfPlayOpponent(self, game_state, opponent_player)
 
@@ -636,9 +654,8 @@ class SelfPlayEnv(gym.Wrapper):
 
         # Mirror the agent's per-turn budget: the same policy was trained to
         # see an end_turn-only mask once ``max_actions_per_turn`` is used up.
-        max_actions = _MAX_OPPONENT_ACTIONS
-        if base_env.max_actions_per_turn is not None:
-            max_actions = min(max_actions, base_env.max_actions_per_turn)
+        self._opponent_acted = True
+        max_actions = base_env.max_actions_per_turn or _MAX_OPPONENT_ACTIONS
 
         actions_taken = 0
         consecutive_invalid = 0
@@ -650,12 +667,12 @@ class SelfPlayEnv(gym.Wrapper):
             action_dict = base_env._encode_action(action_arr)
             _, is_valid = base_env.execute_game_action(action_dict, opponent_player)
 
+            actions_taken += 1
             if is_valid:
                 consecutive_invalid = 0
-                actions_taken += 1
             else:
                 consecutive_invalid += 1
-                if consecutive_invalid >= _MAX_CONSECUTIVE_INVALID:
+                if base_env.max_actions_per_turn is None and consecutive_invalid >= _MAX_CONSECUTIVE_INVALID:
                     break
 
         if game_state.current_player == opponent_player and not game_state.game_over:
@@ -788,20 +805,7 @@ class SelfPlayEnv(gym.Wrapper):
         embedded in the obs dict (policies consume it through
         ``predict(action_masks=...)``).
         """
-        base_env = self._base_env
-        pad_to: tuple[int, int] | None = None
-        if base_env.pad_height != base_env.grid_height or base_env.pad_width != base_env.grid_width:
-            pad_to = (base_env.pad_height, base_env.pad_width)
-        return build_observation(
-            base_env.game_state,
-            perspective_player=player,
-            action_mask=None,
-            fog_of_war=base_env.fog_of_war,
-            pad_to=pad_to,
-            gold_scale=base_env.gold_scale,
-            turn_scale=base_env.turn_scale,
-            unit_count_scale=base_env.unit_count_scale,
-        )
+        return self._base_env._get_obs(player)
 
     def _get_obs_for_player(self, player: int) -> dict[str, np.ndarray]:
         """Get observation from a specific player's perspective.
@@ -925,15 +929,13 @@ def _make_callback_class():
         This callback:
         1. Pushes a snapshot of the current policy to every opponent at
            training start and every ``update_freq`` calls. The snapshot
-           becomes each env's *latest* opponent at once; whether later
-           episodes keep playing it depends on the pool (see 2).
+           becomes eligible at the next episode boundary.
         2. Optionally adds the model to the opponent pool (and mirrors the
            addition into worker-process pools). Once the pool has entries,
            every episode's opponent is drawn at reset: the latest snapshot
            with probability ``SelfPlayEnv.latest_opponent_prob``, else a
-           pool sample. With the default 0.0 a pushed snapshot is replaced
-           by a pool sample at the next reset, i.e. with a non-empty pool
-           ``update_freq`` only refreshes the episodes in flight.
+           pool sample. With the default 0.0 a non-empty pool supplies every
+           episode's opponent.
         3. Tracks win rates and logs stats (incl. tensorboard when available)
 
         Vectorized envs (DummyVecEnv, SubprocVecEnv, VecMonitor over either,
@@ -972,9 +974,8 @@ def _make_callback_class():
                     ``envs``.
                 update_freq: How often (in calls) to push a snapshot of the
                     current model to the opponents as their latest snapshot.
-                    It is played until the next reset, and after it only
-                    while the pool is empty or when the per-episode draw
-                    picks it (``SelfPlayEnv.latest_opponent_prob``; with the
+                    A new episode plays it while the pool is empty or when
+                    the per-episode draw picks it (``SelfPlayEnv.latest_opponent_prob``; with the
                     default 0.0 a non-empty pool always wins the draw).
                 add_to_pool_freq: How often (in calls) to consider adding
                     the model to the opponent pool
@@ -1014,6 +1015,7 @@ def _make_callback_class():
             # (agent_wins, total_games) at the previous pool check: the pool
             # gate judges the games played since then, not the whole run.
             self._pool_window_start = (0, 0)
+            self._primed = False
 
         # -- target plumbing ------------------------------------------------
 
@@ -1076,8 +1078,10 @@ def _make_callback_class():
 
         # -- lifecycle ----------------------------------------------------
 
-        def _init_callback(self) -> None:
-            """Called by BaseCallback.init_callback() after self.model is set."""
+        def prime_opponents(self, model: Any) -> None:
+            """Publish the initial snapshot before SB3 resets the first training episodes."""
+            self._call("set_opponent_snapshot", policy_snapshot(model))
+            self._primed = True
 
         def _on_training_start(self) -> None:
             """Validate the wiring and initialize opponents with the current model."""
@@ -1104,7 +1108,9 @@ def _make_callback_class():
                 )
             if self.verbose >= 1:
                 logger.info("Initializing self-play opponents with current model...")
-            self._update_opponents(log=False)
+            if not self._primed:
+                self._update_opponents(log=False)
+            self._primed = False
 
         def _on_step(self) -> bool:
             """Called after each env.step() by BaseCallback.on_step()."""

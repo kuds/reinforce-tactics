@@ -17,6 +17,8 @@ from pathlib import Path
 
 import yaml
 
+from reinforcetactics.rl.gym_env import FLAT_ACTION_VERSION_LATEST
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAP = "maps/1v1/beginner.csv"
 
@@ -79,7 +81,7 @@ def test_train_bootstrap_runs_a_tiny_curriculum(tmp_path):
     assert (out / "final_model.zip").exists()
     assert json.loads((out / "run_status.json").read_text())["status"] == "completed_curriculum"
     resolved = yaml.safe_load((out / "resolved_config.yaml").read_text())
-    assert resolved["env"]["flat_action_version"] == 3
+    assert resolved["env"]["flat_action_version"] == FLAT_ACTION_VERSION_LATEST
     stage_record = json.loads((out / "tiny" / "config.json").read_text())
     assert stage_record["env_config"]["fog_of_war"] is True
     assert stage_record["extra"]["n_eval_episodes"] == 1

@@ -485,10 +485,11 @@ class TestSelfPlayRunRecord:
             map_file=MAP, opponent="noop", action_space_type="flat_discrete", max_flat_actions=32, flat_action_version=1
         )
         ckpt = tmp_path / "v1.zip"
-        sb3_contrib.MaskablePPO("MultiInputPolicy", env, n_steps=8, batch_size=8, policy_kwargs={"net_arch": [8]}).save(ckpt)
+        sb3_contrib.MaskablePPO(
+            "MultiInputPolicy", env, gamma=0.91, n_steps=8, batch_size=8, n_epochs=1, policy_kwargs={"net_arch": [8]}
+        ).save(ckpt)
         env.close()
 
-        monkeypatch.setattr(sb3_contrib.MaskablePPO, "learn", lambda self, *args, **kwargs: self)
         args = self_play_script.parse_args(
             [
                 "--map-file", MAP, "--action-space", "flat_discrete", "--max-flat-actions", "32",
@@ -502,6 +503,11 @@ class TestSelfPlayRunRecord:
         assert record["flat_action_version"] == 1
         assert record["env_kwargs"]["flat_action_version"] == 1
         assert record["env_kwargs"]["max_flat_actions"] == 32
+        resumed = sb3_contrib.MaskablePPO.load(log_dir / "final_model.zip", device="cpu")
+        assert record["requested_ppo"]["gamma"] == 0.99
+        assert record["env_kwargs"]["gamma"] == record["gamma"] == resumed.gamma == 0.91
+        assert record["n_steps"] == resumed.n_steps == 8
+        assert record["policy_kwargs"]["net_arch"] == [8]
 
 
 # ---------------------------------------------------------------------------

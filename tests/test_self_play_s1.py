@@ -14,10 +14,12 @@ rlenv-4, rlenv-12, consolidate-4, tests-3.
 
 import copy
 import importlib.util
+import json
 import pickle
 import random
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -275,7 +277,9 @@ class TestOpponentOwnSeat:
             else:
                 per_dim = build_per_dim_masks(gs, base.grid_width, base.grid_height, player=player)[1:]
                 expected = np.concatenate(per_dim)
-            calls.append((player, kwargs.get("action_masks"), expected, obs, build_observation(gs, player)))
+            version = base.flat_action_version if space == "flat_discrete" else None
+            expected_obs = build_observation(gs, player, flat_policy_version=version)
+            calls.append((player, kwargs.get("action_masks"), expected, obs, expected_obs))
             return real_predict(obs, **kwargs)
 
         policy.predict = spy
@@ -305,6 +309,18 @@ class TestOpponentOwnSeat:
         if space == "flat_discrete":
             # Exact masks + its own decode table: every opponent action is legal.
             assert all(ok for _, _, ok in opponent_actions)
+
+    @pytest.mark.parametrize("cap", [4, 60])
+    def test_opponent_gets_the_configured_action_budget(self, cap, monkeypatch):
+        env = make_self_play_env(map_file=MAP, swap_players=False, max_actions_per_turn=cap)
+        env.reset(seed=0)
+        monkeypatch.setattr(env, "_get_opponent_action", lambda player: np.array([1, 0, 0, 0, 0, 1]))
+        env.unwrapped.game_state.end_turn()  # hand play to the snapshot's seat
+        execute = Mock(return_value=({}, True))
+        monkeypatch.setattr(env.unwrapped, "execute_game_action", execute)
+        env.unwrapped.opponent.take_turn()
+        assert execute.call_count == cap
+        assert env.unwrapped.game_state.current_player == env.agent_player
 
     def test_random_fallback_draws_legal_actions_for_the_opponent(self):
         env = make_self_play_env(map_file=MAP, swap_players=False)
@@ -512,11 +528,11 @@ class TestVecEnvWiring:
             callback.init_callback(model)
             callback.on_training_start(locals(), globals())
 
+            vec_env.reset()
             for described in vec_env.env_method("describe_opponent"):
                 assert described["source"] == "latest"
                 assert described["params_checksum"] == pytest.approx(_model_checksum(model))
 
-            vec_env.reset()
             for _ in range(2):  # max_steps=2: every worker finishes an episode
                 vec_env.step(np.array([_flat_end_turn_index(vec_env, i) for i in range(2)]))
             callback._add_to_pool()
@@ -547,6 +563,7 @@ class TestVecEnvWiring:
         callback = SelfPlayCallback(vec_env, verbose=0)
         callback.init_callback(model)
         callback.on_training_start(locals(), globals())
+        vec_env.reset()
         assert [e.describe_opponent()["source"] for e in vec_env.envs[:2]] == ["latest", "latest"]
         with pytest.raises(ValueError):
             make_self_play_vec_env(n_envs=2, map_file=MAP, use_subprocess=False, bot_ratio=0.1)
@@ -650,7 +667,41 @@ class TestTrainSelfPlayScript:
         assert log_dir.name.startswith("mixed_training_")
         assert (log_dir / "final_model.zip").exists()
         assert (log_dir / "final_stats.json").exists()
-        # The first eval is always a new best; it is saved through the atomic
-        # new-best hook to the path SB3's best_model_save_path used.
         assert (log_dir / "best_model" / "best_model.zip").exists()
+        row = json.loads((log_dir / "eval" / "outcomes.jsonl").read_text())
+        assert row["deterministic"] and row["saved_best"]
+        assert row["seats"] == [1, 2] and row["episodes"] == 2
+        with np.load(log_dir / "eval" / "evaluations.npz") as archive:
+            assert list(archive["timesteps"]) == [64]
+            np.testing.assert_array_equal(archive["results"][0], row["rewards"])
         assert not list(log_dir.rglob("*.partial"))
+
+    def test_best_self_play_checkpoint_prefers_wins_over_shaping(self, train_script, tmp_path, monkeypatch):
+        args = train_script.parse_args(["--eval-freq", "10", "--n-eval-episodes", "1"])
+        callback = train_script.SelfPlayEvalCallback(None, tmp_path, args, start_step=0)
+        callback.model = Mock()
+        callback.model.save.side_effect = lambda path: Path(path).write_text(str(callback.num_timesteps))
+        results = iter([(2, -5.0), (0, 10.0)])
+
+        def evaluate(**kwargs):
+            wins, reward = next(results)
+            return {
+                "wins": wins,
+                "losses": 2 - wins,
+                "draws": 0,
+                "win_rate": wins / 2,
+                "avg_reward": reward,
+                "std_reward": 0.0,
+                "avg_turns": 1.0,
+                "avg_length": 1.0,
+                "rewards": [reward, reward],
+                "lengths": [1, 1],
+            }
+
+        monkeypatch.setattr(callback, "_evaluate", evaluate)
+        for step in (10, 20):
+            callback.num_timesteps = step
+            callback._on_step()
+
+        assert (tmp_path / "best_model" / "best_model.zip").read_text() == "10"
+        assert [row["saved_best"] for row in callback.results] == [True, False]
