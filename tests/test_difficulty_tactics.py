@@ -43,6 +43,18 @@ def test_recruits_from_support_only_roster(tier):
     assert game.player_gold[1] == 0
 
 
+@pytest.mark.parametrize("tier", [AdvancedDifficultyBot, MasterDifficultyBot])
+def test_rebuilds_the_frontline_with_an_established_army(tier):
+    game = GameState(make_board())
+    for x, unit_type in enumerate(["W", "M", "A", "R", "S"], start=2):
+        game.place_unit(unit_type, x, 1, 1)
+    game.player_gold[1] = 1000
+
+    tier(game, 1).purchase_units_enhanced()
+
+    assert game.get_unit_at_position(1, 1).type == "W"
+
+
 @pytest.mark.parametrize("tier, prefer_warrior", [(AdvancedDifficultyBot, False), (MasterDifficultyBot, True)])
 def test_two_existing_warriors_change_the_next_recruit_by_tier(tier, prefer_warrior):
     game = GameState(make_board())
@@ -103,3 +115,21 @@ def test_archer_repositions_for_a_lethal_ranged_strike(tier):
 
     assert enemy not in game.units
     assert 2 <= abs(archer.x - 4) + abs(archer.y - 5) <= 3
+
+
+@pytest.mark.parametrize(
+    "archer_cost, mage_cost, budget, expected",
+    [(250, 300, 300, "A"), (1000, 300, 300, "M"), (250, 100, 300, "M"), (250, 0, 0, "M"), (250, 300, 0, None)],
+)
+def test_master_fields_an_affordable_substitute_without_warriors(archer_cost, mage_cost, budget, expected):
+    game = GameState(
+        make_board(),
+        enabled_units=["A", "M", "C"],
+        engine_overrides={"unit_data": {"A": {"cost": archer_cost}, "M": {"cost": mage_cost}}},
+    )
+    game.player_gold[1] = budget
+
+    MasterDifficultyBot(game, 1).purchase_units_enhanced()
+
+    recruit = game.get_unit_at_position(1, 1)
+    assert (recruit.type if recruit else None) == expected
