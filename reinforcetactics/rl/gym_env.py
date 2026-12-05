@@ -346,6 +346,17 @@ def stamp_flat_action_version(obj: Any, version: int) -> None:
     setattr(space, "flat_action_version", version)
 
 
+def sync_policy_env_settings(model: Any, env: Any) -> None:
+    """Carry the active env's inference settings onto SB3's checkpoint action space.
+
+    SB3 retains the archived space when attaching a compatible env on resume.
+    Simple Gym space equality compares dimensions, not these settings.
+    """
+    settings = getattr(getattr(env, "action_space", None), "policy_env_settings", None)
+    if settings is not None:
+        setattr(model.action_space, "policy_env_settings", dict(settings))
+
+
 def checkpoint_metadata(path: str | Any) -> dict[str, Any]:
     """Read an SB3 archive's JSON metadata without loading its weights or pickles."""
     import json
@@ -1088,6 +1099,19 @@ class StrategyGameEnv(gym.Env):
                     self.grid_height,  # to_y
                 ]
             )
+
+        # SB3 serializes the action space with the weights, including these
+        # values that cannot be inferred from a policy's tensor shapes.
+        setattr(
+            self.action_space,
+            "policy_env_settings",
+            {
+                "gold_scale": self.gold_scale,
+                "turn_scale": self.turn_scale,
+                "unit_count_scale": self.unit_count_scale,
+                "max_actions_per_turn": self.max_actions_per_turn,
+            },
+        )
 
         # Rendering
         self.render_mode = render_mode

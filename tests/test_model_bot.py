@@ -299,7 +299,8 @@ class TestBuildFlatActionsSharedContract:
 
 
 class TestRealCheckpointIntegration:
-    def test_flat_padded_maskableppo_checkpoint_plays_a_turn(self, tmp_path, caplog):
+    @pytest.mark.parametrize("legacy_sidecar", [False, True])
+    def test_flat_padded_maskableppo_checkpoint_plays_a_turn(self, tmp_path, caplog, legacy_sidecar):
         # The production configuration: MaskablePPO + flat_discrete + padded
         # observations (a curriculum spanning multiple map sizes always
         # pads). Untrained weights are fine -- the assertions are about the
@@ -307,6 +308,7 @@ class TestRealCheckpointIntegration:
         sb3_contrib = pytest.importorskip("sb3_contrib")
         from reinforcetactics.rl.masking import make_maskable_env
 
+        settings = {"max_actions_per_turn": 60, "gold_scale": 500, "turn_scale": 30, "unit_count_scale": 10}
         env = make_maskable_env(
             map_file=BEGINNER_MAP,
             opponent="noop",
@@ -315,6 +317,7 @@ class TestRealCheckpointIntegration:
             pad_to_size=(8, 8),
             enabled_units=["W"],
             seed=0,
+            **settings,
         )
         model = sb3_contrib.MaskablePPO(
             "MultiInputPolicy",
@@ -327,12 +330,17 @@ class TestRealCheckpointIntegration:
             device="cpu",
         )
         ckpt = tmp_path / "flat_padded.zip"
+        if legacy_sidecar:
+            delattr(model.action_space, "policy_env_settings")
         model.save(str(ckpt))
         env.close()
+        (tmp_path / "config.json").write_text(json.dumps({"env_kwargs": settings}))
+        if not legacy_sidecar:
+            detached = tmp_path / "export" / "model.zip"
+            detached.parent.mkdir()
+            ckpt = ckpt.rename(detached)
 
         gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2, enabled_units=["W"])
-        settings = {"max_actions_per_turn": 60, "gold_scale": 500, "turn_scale": 30, "unit_count_scale": 10}
-        (tmp_path / "config.json").write_text(json.dumps({"env_kwargs": settings}))
         bot = ModelBot(gs, player=2, model_path=str(ckpt))
         from reinforcetactics.rl.observation import build_observation
 

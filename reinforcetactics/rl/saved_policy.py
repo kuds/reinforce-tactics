@@ -138,6 +138,7 @@ def make_saved_policy_env(
     # Notebook env records can also carry training-only settings (e.g. n_envs).
     env_params = inspect.signature(make_maskable_env).parameters.keys() - {"render_mode", "seed"}
     kwargs = {k: v for k, v in env_kwargs.items() if k in env_params}
+    kwargs.update(getattr(model.action_space, "policy_env_settings", {}))
     if map_file is not None:
         kwargs["map_file"] = map_file
     if not kwargs.get("map_file") and seed is not None:

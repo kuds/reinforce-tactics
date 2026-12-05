@@ -56,6 +56,7 @@ from reinforcetactics.rl.gym_env import (
     parse_agent_seat,
     resolve_flat_action_version,
     stamp_flat_action_version,
+    sync_policy_env_settings,
 )
 from reinforcetactics.rl.masking import make_maskable_env
 
@@ -284,6 +285,7 @@ def train_self_play(args) -> Path:
         # --flat-action-version), record that on the model so the
         # checkpoints saved from here on decode (ModelBot) with the table
         # the policy actually plays.
+        sync_policy_env_settings(model, vec_env)
         env_version = env_kwargs["flat_action_version"]
         if args.action_space_type == "flat_discrete" and flat_action_version_of(model) != env_version:
             logger.info(

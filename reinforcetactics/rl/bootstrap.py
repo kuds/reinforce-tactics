@@ -1657,6 +1657,7 @@ def run_curriculum(
         save_model_atomically,
         set_learning_rate,
     )
+    from reinforcetactics.rl.gym_env import sync_policy_env_settings
     from reinforcetactics.rl.purchase_exploration import (
         PurchaseExploreScheduleCallback,
         install_purchase_explore_hook,
@@ -1851,6 +1852,7 @@ def run_curriculum(
                 )
             model.set_env(vec_env)
 
+        sync_policy_env_settings(model, vec_env)
         ent_coef = stage.resolve_ent_coef(cfg.ppo)
         ent_schedule = stage.resolve_ent_coef_schedule()
         purchase_eps = stage.resolve_purchase_explore_eps(cfg.ppo)
