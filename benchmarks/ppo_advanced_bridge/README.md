@@ -2,6 +2,29 @@
 
 The bridge gives the learner a public Advanced opponent in 25% of Beginner-map training episodes. Promotion depends on winning against that opponent from both seats. This experiment compares the public-Advanced bridge with a control that draws historical Advanced at the same rate. The remaining 75% of episodes use public Medium in both arms. [Opt-in curriculum](../../configs/ppo/bootstrap_advanced_bridge.yaml) · [Fixed-budget pilot](../../configs/ppo/advanced_bridge_pilot.yaml)
 
+## Results
+
+**Neither bridge produced a win or draw against pure public Advanced in four PPO updates.** At every training seed, each final policy lost all 60 games in each seat, in both policy modes. A single 0/60 seat result has a two-sided 95% Wilson upper bound of 6.0%. All checkpoints reused the same evaluation seeds. The independent training comparisons are the three matched seed pairs.
+
+The records below are wins–draws–losses. Each arm sums its three frozen checkpoints. The incoming column scores the common starting checkpoint once.
+
+| Map and evaluated opponent | Policy | Incoming | 25% historical Advanced | 25% public Advanced |
+| --- | --- | ---: | ---: | ---: |
+| Beginner · public Advanced | Stochastic | 0–0–120 | 0–0–360 | 0–0–360 |
+| Beginner · public Advanced | Greedy | 0–0–120 | 0–0–360 | 0–0–360 |
+| Beginner · public Medium | Stochastic | 2–1–37 | 56–2–62 | 51–2–67 |
+| Beginner · public Medium | Greedy | 40–0–0 | 120–0–0 | 120–0–0 |
+| Beginner · historical Advanced | Stochastic | 0–0–40 | 1–1–118 | 1–0–119 |
+| Beginner · historical Advanced | Greedy | 39–0–1 | 117–0–3 | 117–0–3 |
+| Starter · historical Medium | Stochastic | 7–6–27 | 66–26–28 | 57–21–42 |
+| Starter · historical Medium | Greedy | 40–0–0 | 120–0–0 | 120–0–0 |
+
+Both arms improved stochastic play against Medium on Beginner and Starter. On Starter the public bridge won nine fewer games than the control in aggregate. Across individual training seeds the public bridge’s difference ranged from 30 percentage points lower to 12.5 points higher. Every one of the 3,360 held-out games completed with zero invalid actions. [Per-seat results and checkpoint hashes](results.csv) · [Individual game outcomes, turns and action counts](games.csv.gz)
+
+**The learner had less practice against public Advanced than the episode mix suggests.** Across 196,608 training steps per arm, historical Advanced supplied 26,152 decisions (13.3%) and public Advanced supplied 18,438 (9.4%). Both appeared in about 26.5% of completed training episodes. The public-Advanced games ended sooner. [Training exposure by seed, seat and opponent](exposure.csv)
+
+**Curriculum decision.** Keep the bridge opt-in. The archived policy started below the current predecessor threshold, and this four-update pilot gives no evidence for replacing the canonical progression. To assess the full bridge, use a checkpoint that earned a fresh confirmation on the current `beginner_mixed_50` stage, run matched seeds for the full stage budget, and check pure-Advanced wins and Starter retention at the same training steps. The handoff config starts at the bridge and preserves the remaining 15 stages. [Full-budget handoff](../../configs/ppo/advanced_bridge_handoff.yaml)
+
 ## Starting strength on the current rules
 
 In a separate entry check, the frozen incoming policy played the stage immediately before the bridge, `beginner_mixed_50`, which draws Simple or Medium with equal probability. The stochastic policy went **12–30–78** (wins–draws–losses), with 1 win as Player 1 and 11 as Player 2. Its pooled one-sided 95% Wilson lower bound was **0.063**, below the current stage’s **0.53** threshold. The greedy policy won all 120 games. PPO screens the stochastic policy, so this archive would have stalled before the bridge on this block. The 240 entry-check games are separate from the matched comparison.
