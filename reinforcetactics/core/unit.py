@@ -111,7 +111,10 @@ class Unit:
         Returns:
             Attack damage value
         """
-        distance = abs(self.x - target_x) + abs(self.y - target_y)
+        return self.attack_damage_at_distance(abs(self.x - target_x) + abs(self.y - target_y), on_mountain)
+
+    def attack_damage_at_distance(self, distance, on_mountain=False):
+        """Base damage at a range, also used when considering a move before an attack."""
         min_range, max_range = self.get_attack_range(on_mountain)
         if not min_range <= distance <= max_range:
             return 0

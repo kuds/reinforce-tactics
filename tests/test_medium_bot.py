@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from reinforcetactics.core.game_state import GameState
-from reinforcetactics.game.bot import AdvancedBot, MediumBot, SimpleBot
+from reinforcetactics.game.bot import AdvancedBot, MasterBot, MediumBot, SimpleBot
 from reinforcetactics.tournament import (
     BotDescriptor,
     BotType,
@@ -93,6 +93,15 @@ class TestMediumBotPurchasing:
         # Should have purchased something
         assert final_gold <= initial_gold
 
+    @pytest.mark.parametrize("tier", [SimpleBot, MediumBot, AdvancedBot, MasterBot])
+    def test_buys_discounted_legal_unit(self, tier):
+        board = [["h_1", "b_1", "p"], ["p", "b_2", "h_2"]]
+        game = GameState(board, enabled_units=["W"], engine_overrides={"unit_data": {"W": {"cost": 5}}})
+        game.player_gold[1] = 10
+        tier(game, player=1).take_turn()
+        assert [(u.type, u.player) for u in game.units] == [("W", 1)]
+        assert game.player_gold[1] == 5
+
 
 class TestMediumBotStructurePriority:
     """Test MediumBot structure prioritization."""
@@ -152,35 +161,69 @@ class TestMediumBotCoordinatedAttacks:
 
         killable = bot.find_killable_targets(bot_units)
 
-        # Should identify the low-health enemy as killable (or may not be killable depending on exact positions)
-        _ = len(killable)  # Check computed without error
+        assert len(killable) == 1
+        target, attackers = killable[0]
+        assert target is enemy
+        assert len(attackers) == 1 and attackers[0] in bot_units
+
+    @pytest.mark.parametrize("tier", [MediumBot, AdvancedBot, MasterBot])
+    def test_archer_steps_back_to_execute_projected_kill(self, simple_game, tier):
+        archer = simple_game.place_unit("A", 3, 3, 1)
+        enemy = simple_game.place_unit("W", 3, 4, 2)
+        enemy.health = 1
+        bot = tier(simple_game, player=1)
+        assert bot.find_killable_targets([archer]) == [(enemy, [archer])]
+        bot.coordinate_attacks([archer])
+        assert enemy not in simple_game.units
+        assert [a["type"] for a in simple_game.action_history] == ["move", "attack"]
+
+    @pytest.mark.parametrize("damage_model", ["flat", "hp_scaled"])
+    def test_armoured_warrior_survives_predicted_hit(self, damage_model):
+        game = GameState(FileIO.load_map("maps/1v1/beginner.csv"), engine_overrides={"damage_model": damage_model})
+        attacker = game.place_unit("W", 2, 2, 1)
+        defender = game.place_unit("W", 2, 3, 2)
+        attacker.health = 12
+        defender.health = 10
+        bot = MediumBot(game, player=1)
+        predicted = bot.projected_damage(attacker, defender)
+        assert bot.find_killable_targets([attacker]) == []
+        assert bot.calculate_attack_value(attacker, defender) < 1000
+        result = game.attack(attacker, defender)
+        assert result["target_alive"] and result["counter_damage"] > 0
+        assert result["damage"] == predicted
+
+    @pytest.mark.parametrize("charge_rule,expected", [("path", True), ("displacement", False)])
+    def test_projected_knight_hit_matches_real_landing(self, charge_rule, expected):
+        board = [["p"] * 5, ["p", "w", "p", "p", "p"], ["p"] * 5]
+        game = GameState(board, engine_overrides={"charge_distance": charge_rule})
+        knight = game.place_unit("K", 0, 1, 1)
+        target = game.place_unit("W", 3, 1, 2)
+        target.defence_buff_turns = 1
+        knight.attack_buff_turns = 1
+        bot = AdvancedBot(game, player=1)
+        prediction = bot.projected_damage(knight, target, (2, 1))
+        assert game.move_unit(knight, 2, 1)
+        result = game.attack(knight, target)
+        assert result["charge_bonus"] is expected
+        assert result["damage"] == prediction
 
 
 class TestMediumBotContestedStructures:
-    """Test MediumBot's ability to detect and respond to contested structures."""
-
-    def test_finds_contested_structures(self):
-        """Test that MediumBot can find structures being captured."""
-        map_data = FileIO.load_map("maps/1v1/beginner.csv")
-        game = GameState(map_data, num_players=2)
-
+    def test_finds_our_hq_under_active_capture(self, simple_game):
+        game = simple_game
+        enemy = game.place_unit("W", 9, 9, 1)
+        hq = game.grid.get_tile(9, 9)
+        assert not game.seize(enemy)["captured"]
+        game.end_turn()
         bot = MediumBot(game, player=2)
+        assert bot.find_contested_structures() == [(hq, enemy, 1 - hq.health / hq.max_health)]
 
-        # Get a structure owned by player 1
-        p1_structures = [tile for row in game.grid.tiles for tile in row if tile.is_capturable() and tile.player == 1]
-
-        if p1_structures:
-            structure = p1_structures[0]
-            # Simulate partial capture
-            structure.health = structure.max_health - 5
-
-            # Place enemy unit on structure
-            game.place_unit("W", structure.x, structure.y, 1)
-
-            contested = bot.find_contested_structures()
-
-            # Should find the contested structure
-            assert len(contested) >= 1
+    def test_defender_reoccupying_its_damaged_hq_is_not_capturing(self, simple_game):
+        game = simple_game
+        defender = game.place_unit("W", 0, 0, 1)
+        hq = game.grid.get_tile(defender.x, defender.y)
+        hq.health -= 5
+        assert MediumBot(game, player=2).find_contested_structures() == []
 
 
 class TestMediumBotVsSimpleBot:

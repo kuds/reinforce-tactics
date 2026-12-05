@@ -10,14 +10,10 @@ from typing import Any
 from reinforcetactics.game.bot_base import BaseBot, BotUnitMixin
 from reinforcetactics.rules import (
     BUFF_RANGE,
-    CHARGE_BONUS,
     CHARGE_MIN_DISTANCE,
-    COUNTER_ATTACK_MULTIPLIER,
-    FLANK_BONUS,
     HASTE_RANGE,
     ROGUE_EVADE_CHANCE,
     ROGUE_FOREST_EVADE_BONUS,
-    UNIT_DATA,
 )
 
 # Maximum recursion depth for haste-triggered re-actions
@@ -318,13 +314,7 @@ class SimpleBot(BotUnitMixin, BaseBot):
             if not create_actions:
                 break
 
-            available_gold = self.game_state.player_gold[self.bot_player]
-
-            # Filter to affordable units
-            affordable = [a for a in create_actions if UNIT_DATA[a["unit_type"]]["cost"] <= available_gold]
-            if not affordable:
-                break
-
+            affordable = create_actions.copy()
             # Apply Warrior composition cap. Counts live units (newly built
             # ones from earlier iterations of this loop are included), so the
             # ratio updates as we go.
@@ -343,7 +333,9 @@ class SimpleBot(BotUnitMixin, BaseBot):
             # affordable warriors on different spawn tiles) tiebreak randomly
             # when stochastic mode is enabled.
             self._maybe_shuffle(affordable)
-            affordable.sort(key=lambda a: (self.UNIT_PRIORITIES.get(a["unit_type"], 99), UNIT_DATA[a["unit_type"]]["cost"]))
+            affordable.sort(
+                key=lambda a: (self.UNIT_PRIORITIES.get(a["unit_type"], 99), self.game_state.unit_data[a["unit_type"]]["cost"])
+            )
 
             action = affordable[0]
             # Stop if the engine refuses (e.g. called outside this bot's
@@ -749,16 +741,7 @@ class MediumBot(BotUnitMixin, BaseBot):
             if not create_actions:
                 break
 
-            # Available gold
-            available_gold = self.game_state.player_gold[self.bot_player]
-
-            # Find affordable units
-            affordable_actions = [
-                action for action in create_actions if UNIT_DATA[action["unit_type"]]["cost"] <= available_gold
-            ]
-
-            if not affordable_actions:
-                break
+            affordable_actions = create_actions.copy()
 
             # Warrior composition cap. Same shape as SimpleBot but with a
             # higher threshold (0.6) so MediumBot is allowed to go heavier
@@ -781,7 +764,7 @@ class MediumBot(BotUnitMixin, BaseBot):
             # other types keep their relative ordering behind it.
             def unit_priority(action):
                 unit_type = action["unit_type"]
-                cost = UNIT_DATA[unit_type]["cost"]
+                cost = self.game_state.unit_data[unit_type]["cost"]
                 priority = self.UNIT_PRIORITIES.get(unit_type, (99, "unknown"))[0]
                 if counter_unit is not None and unit_type == counter_unit:
                     priority = -1
@@ -848,38 +831,13 @@ class MediumBot(BotUnitMixin, BaseBot):
             # we don't underestimate Knights moving in.
             potential = []  # list of (attacker, damage)
             for unit in available_units:
-                if not (unit.can_move or unit.can_attack):
+                if not unit.can_attack or not self.game_state.is_enemy_attackable_by_unit(unit, enemy):
                     continue
-
-                # Direct attack: zero move distance, no charge bonus.
-                if self.in_attack_reach(unit, enemy):
-                    tile = self.game_state.grid.get_tile(unit.x, unit.y)
-                    damage = unit.get_attack_damage(enemy.x, enemy.y, tile.type == "m")
-                    potential.append((unit, damage))
-                    continue
-
-                # Move-then-attack: pick the position with highest projected
-                # damage. Under fog of war an enemy hidden now is out of
-                # reach after the move too (see in_attack_reach).
-                best_damage = 0
-                if id(unit) not in reach:
-                    reach[id(unit)] = self.get_reachable(unit)
-                # A tile farther from the enemy than the unit's longest reach
-                # (an Archer's on a mountain) can't hit it: skip the check.
-                max_reach = unit.get_attack_range(on_mountain=True)[1]
-                for pos in reach[id(unit)]:
-                    if self.manhattan_distance(pos[0], pos[1], enemy.x, enemy.y) > max_reach:
-                        continue
-                    move_distance = self.manhattan_distance(unit.x, unit.y, pos[0], pos[1])
-                    old_x, old_y = unit.x, unit.y
-                    unit.x, unit.y = pos[0], pos[1]
-                    if self.in_attack_reach(unit, enemy):
-                        d = unit.get_attack_damage(enemy.x, enemy.y, self.known_tile_type(*pos) == "m")
-                        if unit.type == "K" and self.has_charge_units() and move_distance >= CHARGE_MIN_DISTANCE:
-                            d = int(d * (1 + CHARGE_BONUS))
-                        if d > best_damage:
-                            best_damage = d
-                    unit.x, unit.y = old_x, old_y
+                best_damage = self.projected_damage(unit, enemy)
+                if not best_damage:
+                    if id(unit) not in reach:
+                        reach[id(unit)] = self.get_reachable(unit)
+                    _, best_damage = self._focus_fire_landing(unit, enemy, reach[id(unit)])
 
                 if best_damage > 0:
                     potential.append((unit, best_damage))
@@ -941,10 +899,9 @@ class MediumBot(BotUnitMixin, BaseBot):
 
         def target_priority(item):
             enemy, attackers = item
-            tile = self.game_state.grid.get_tile(enemy.x, enemy.y)
-            if tile.is_capturable() and not self._is_friendly(tile.player) and tile.health < tile.max_health:
+            if self._enemy_is_capturing(enemy):
                 return (0,)
-            cost = UNIT_DATA[enemy.type]["cost"]
+            cost = self.game_state.unit_data[enemy.type]["cost"]
             return (1, -cost, len(attackers))
 
         attempted: set = set()
@@ -966,6 +923,18 @@ class MediumBot(BotUnitMixin, BaseBot):
             enemy, attackers = killable[0]
             attempted.add(id(enemy))
             self._execute_focus_fire(enemy, attackers)
+
+    def _focus_fire_landing(self, unit, enemy, destinations):
+        """Highest-damage firing position, shared by the planner and its executor."""
+        best_position, best_damage = None, 0
+        max_range = unit.get_attack_range(on_mountain=True)[1]
+        for pos in destinations:
+            if self.manhattan_distance(*pos, enemy.x, enemy.y) > max_range:
+                continue
+            damage = self.projected_damage(unit, enemy, pos)
+            if damage > best_damage:
+                best_position, best_damage = pos, damage
+        return best_position, best_damage
 
     def _execute_focus_fire(self, enemy, attackers):
         """Run one focus-fire group: each attacker swings at ``enemy`` until
@@ -989,7 +958,7 @@ class MediumBot(BotUnitMixin, BaseBot):
                 # Move-then-attack. The engine applies the Knight charge
                 # bonus automatically based on distance_moved set by
                 # move_unit.
-                target_pos = self.find_best_move_position(attacker, enemy.x, enemy.y)
+                target_pos, _ = self._focus_fire_landing(attacker, enemy, self.get_reachable(attacker))
                 if target_pos is None or not self.try_move(attacker, target_pos[0], target_pos[1]):
                     continue
             if self.in_attack_reach(attacker, enemy):
@@ -1007,17 +976,13 @@ class MediumBot(BotUnitMixin, BaseBot):
 
     def _scan_contested_structures(self):
         contested = []
-        enemies = {(unit.x, unit.y): unit for unit in self.live_enemies()}
-        for tile in self.capturable_structures():
-            if self._is_friendly(tile.player) or tile.health >= tile.max_health:
-                continue
-            enemy = enemies.get((tile.x, tile.y))
-            if enemy is not None:
-                progress = 1.0 - (tile.health / tile.max_health)
-                contested.append((tile, enemy, progress))
+        for enemy in self.live_enemies():
+            if self._enemy_is_capturing(enemy):
+                tile = self.game_state.grid.get_tile(enemy.x, enemy.y)
+                contested.append((tile, enemy, 1.0 - tile.health / tile.max_health))
         return contested
 
-    def calculate_attack_value(self, attacker, target, move_distance: int | None = None):
+    def calculate_attack_value(self, attacker, target, move_distance: int | None = None, position=None):
         """
         Evaluate attack efficiency considering damage dealt, received, and abilities.
 
@@ -1032,55 +997,28 @@ class MediumBot(BotUnitMixin, BaseBot):
         Returns:
             Value score (higher is better)
         """
-        if move_distance is None:
-            move_distance = getattr(attacker, "distance_moved", 0)
-
-        # Calculate damage attacker would deal
-        attacker_terrain = self.known_tile_type(attacker.x, attacker.y)
-        damage_dealt = attacker.get_attack_damage(target.x, target.y, attacker_terrain == "m")
-
-        # Apply Knight charge bonus if applicable
-        if attacker.type == "K" and self.has_charge_units():
-            if move_distance >= CHARGE_MIN_DISTANCE:
-                damage_dealt = int(damage_dealt * (1 + CHARGE_BONUS))
-
-        # Apply Rogue flank bonus if applicable
-        if attacker.type == "R" and self.has_flank_units():
-            if self._can_flank(attacker, target):
-                damage_dealt = int(damage_dealt * (1 + FLANK_BONUS))
-
-        # Check if this kills the target (no counter-attack)
+        pos = position or (attacker.x, attacker.y)
+        damage_dealt = self.projected_damage(attacker, target, pos, move_distance)
+        if damage_dealt <= 0:
+            return -float("inf")
         if damage_dealt >= target.health:
-            # Killing is very valuable - no counter-attack
             return 1000 + damage_dealt
 
-        # Calculate counter-attack damage if target survives
-        counter_damage = 0
-        # Check if target can counter-attack
-        target_tile = self.game_state.grid.get_tile(target.x, target.y)
-        target_on_mountain = target_tile.type == "m"
-        target_damage = target.get_attack_damage(attacker.x, attacker.y, target_on_mountain)
-
-        # Archers can't be counter-attacked by melee units
-        distance = self.manhattan_distance(attacker.x, attacker.y, target.x, target.y)
-        if distance > 1 and target.type not in ["M", "A", "S"]:
-            # Target can't counter-attack ranged attacker
-            counter_damage = 0
-        elif target_damage > 0:
-            # Counter-attacks deal reduced damage
-            counter_damage = int(target_damage * COUNTER_ATTACK_MULTIPLIER)
-
-            # Rogue evade reduces expected counter-damage
-            if attacker.type == "R" and self.has_flank_units():
-                evade_chance = ROGUE_EVADE_CHANCE
-                if attacker_terrain == "f":  # Forest
-                    evade_chance += ROGUE_FOREST_EVADE_BONUS
-                counter_damage = int(counter_damage * (1 - evade_chance))
+        distance = self.manhattan_distance(*pos, target.x, target.y)
+        range_damage = target.attack_damage_at_distance(distance, self.known_tile_type(target.x, target.y) == "m")
+        counter_damage = self.game_state.mechanics.counter_hit_damage(
+            target, attacker, range_damage, target.health - damage_dealt, self.game_state.damage_model
+        )
+        if attacker.type == "R":
+            evade_chance = ROGUE_EVADE_CHANCE
+            if self.known_tile_type(*pos) == "f":
+                evade_chance += ROGUE_FOREST_EVADE_BONUS
+            counter_damage = int(counter_damage * (1 - evade_chance))
 
         # Value = damage dealt - damage received
         # Also consider unit costs
-        attacker_cost = int(UNIT_DATA[attacker.type]["cost"])
-        target_cost = int(UNIT_DATA[target.type]["cost"])
+        attacker_cost = int(self.game_state.unit_data[attacker.type]["cost"])
+        target_cost = int(self.game_state.unit_data[target.type]["cost"])
 
         # Suicide guard: don't die to land a non-killing hit. Prior versions
         # of this function let value go positive when raw damage was high
@@ -1198,8 +1136,7 @@ class MediumBot(BotUnitMixin, BaseBot):
         # finish off an enemy in range right now (a killing blow is worth
         # more than one turn of healing).
         if self.should_retreat_to_heal(unit):
-            on_mountain = self.game_state.grid.get_tile(unit.x, unit.y).type == "m"
-            can_finish = any(unit.get_attack_damage(e.x, e.y, on_mountain) >= e.health for e in self.attackable_enemies(unit))
+            can_finish = any(self.projected_damage(unit, e) >= e.health for e in self.attackable_enemies(unit))
             if not can_finish and self.try_retreat_to_heal(unit):
                 self.finish_unit_action(unit, self.act_with_unit, _depth)
                 return
@@ -1704,11 +1641,7 @@ class AdvancedBot(MediumBot):
             if not create_actions:
                 break
 
-            available_gold = self.game_state.player_gold[self.bot_player]
-            affordable_actions = [a for a in create_actions if UNIT_DATA[a["unit_type"]]["cost"] <= available_gold]
-
-            if not affordable_actions:
-                break
+            affordable_actions = create_actions.copy()
 
             # Find unit type most below its target ratio
             best_action = None
@@ -1748,7 +1681,7 @@ class AdvancedBot(MediumBot):
                     # Prefer cheaper units for economy. Shuffle so units
                     # at the same cost tier tiebreak randomly.
                     self._maybe_shuffle(affordable_actions)
-                    affordable_actions.sort(key=lambda a: UNIT_DATA[a["unit_type"]]["cost"])
+                    affordable_actions.sort(key=lambda a: self.game_state.unit_data[a["unit_type"]]["cost"])
                     action = affordable_actions[0]
                     if self.game_state.create_unit(action["unit_type"], action["x"], action["y"], self.bot_player) is None:
                         break
@@ -1850,8 +1783,7 @@ class AdvancedBot(MediumBot):
         # is in range. Uses per-archetype thresholds and safety-aware tile
         # scoring (see find_retreat_tile override).
         if self.should_retreat_to_heal(unit):
-            on_mountain = self.game_state.grid.get_tile(unit.x, unit.y).type == "m"
-            can_finish = any(unit.get_attack_damage(e.x, e.y, on_mountain) >= e.health for e in self.attackable_enemies(unit))
+            can_finish = any(self.projected_damage(unit, e) >= e.health for e in self.attackable_enemies(unit))
             if not can_finish and self.try_retreat_to_heal(unit):
                 self.finish_unit_action(unit, act, _depth)
                 return
@@ -1950,8 +1882,7 @@ class AdvancedBot(MediumBot):
                 if self.in_attack_reach(unit, enemy):
                     value = self.calculate_attack_value(unit, enemy)
                     # Bonus for killing
-                    on_mountain = self.game_state.grid.get_tile(unit.x, unit.y).type == "m"
-                    damage = unit.get_attack_damage(enemy.x, enemy.y, on_mountain)
+                    damage = self.projected_damage(unit, enemy)
                     if damage >= enemy.health:
                         value += 500
 
@@ -2022,7 +1953,7 @@ class AdvancedBot(MediumBot):
 
         for pos in reachable:
             # Calculate move distance
-            move_distance = self.manhattan_distance(unit.x, unit.y, pos[0], pos[1])
+            move_distance = self.projected_move_distance(unit, pos)
             if move_distance < CHARGE_MIN_DISTANCE:
                 continue  # Not a valid charge
 
@@ -2031,7 +1962,7 @@ class AdvancedBot(MediumBot):
                 attack_distance = self.manhattan_distance(pos[0], pos[1], enemy.x, enemy.y)
                 if attack_distance == 1:  # Knight is melee
                     # Calculate value with charge bonus
-                    value = self.calculate_attack_value(unit, enemy, move_distance)
+                    value = self.calculate_attack_value(unit, enemy, move_distance, position=pos)
                     if value > best_value:
                         best_value = value
                         best_charge = (pos, enemy, move_distance)
@@ -2097,7 +2028,7 @@ class AdvancedBot(MediumBot):
             for enemy in flankable:
                 # Check if we can attack enemy from this position (distance 1 for melee)
                 if self.manhattan_distance(pos[0], pos[1], enemy.x, enemy.y) == 1:
-                    value = self.calculate_attack_value(unit, enemy)
+                    value = self.calculate_attack_value(unit, enemy, position=pos)
                     # Bonus for forest positions (evade bonus)
                     if self.known_tile_type(*pos) == "f":
                         value += 50  # Forest bonus
@@ -2537,10 +2468,9 @@ class MasterBot(AdvancedBot):
 
         def target_priority(item):
             enemy, attackers = item
-            tile = self.game_state.grid.get_tile(enemy.x, enemy.y)
-            if tile.is_capturable() and not self._is_friendly(tile.player) and tile.health < tile.max_health:
+            if self._enemy_is_capturing(enemy):
                 return (0,)
-            cost = UNIT_DATA[enemy.type]["cost"]
+            cost = self.game_state.unit_data[enemy.type]["cost"]
             return (1, -cost, len(attackers))
 
         attempted: set = set()
@@ -2682,13 +2612,12 @@ class MasterBot(AdvancedBot):
         for k in [a for a in candidates if a.type == "K" and a.can_attack]:
             reachable = self.get_reachable(k)
             for pos in reachable:
-                if self.manhattan_distance(k.x, k.y, pos[0], pos[1]) < CHARGE_MIN_DISTANCE:
+                if self.projected_move_distance(k, pos) < CHARGE_MIN_DISTANCE:
                     continue
                 for e in self.live_enemies():
                     if self.manhattan_distance(pos[0], pos[1], e.x, e.y) != 1:
                         continue
-                    on_mountain = self.known_tile_type(*pos) == "m"
-                    damage = int(k.get_attack_damage(e.x, e.y, on_mountain) * (1 + CHARGE_BONUS))
+                    damage = self.projected_damage(k, e, pos)
                     if damage >= e.health and self.try_action("haste", unit, k):
                         self._record("sorcerer_haste")
                         self._record("master_haste_combo_knight_kill")

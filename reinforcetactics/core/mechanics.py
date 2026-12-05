@@ -360,27 +360,39 @@ class GameMechanics:
         return unit.get_attack_damage(target_x, target_y, GameMechanics._on_mountain(unit, grid)) > 0
 
     @staticmethod
-    def _calculate_counter_damage(unit, target_x, target_y, grid, damage_model="flat"):
-        """
-        Calculate counter-attack damage for a unit.
+    def hit_damage(attacker, target, range_damage, damage_model, charge=False, flank=False):
+        """Damage of a strike before mutating either unit. Zero denotes an out-of-range attack."""
+        if range_damage <= 0:
+            return 0
+        damage = range_damage * GameMechanics._hp_damage_scale(attacker, damage_model)
+        if charge:
+            damage = int(damage * (1 + CHARGE_BONUS))
+        if flank:
+            damage = int(damage * (1 + FLANK_BONUS))
+        return GameMechanics._modified_hit(damage, attacker, target)
 
-        Args:
-            unit: The unit that would counter-attack
-            target_x: X coordinate of the target
-            target_y: Y coordinate of the target
-            grid: TileGrid instance (optional, for checking mountain tiles)
-            damage_model: "flat" or "hp_scaled" (see ``attack_unit``). Under
-                "hp_scaled" the counter is scaled by the counter-attacker's
-                HP fraction -- and because counters are computed *after* the
-                unit has taken the incoming hit, a freshly-wounded defender
-                counters weaker, which is what makes focus-fire pay off.
+    @staticmethod
+    def counter_hit_damage(defender, attacker, range_damage, remaining_hp, damage_model):
+        """Counter damage if it lands, using the defender's HP after the primary hit."""
+        if remaining_hp <= 0 or range_damage <= 0 or defender.is_paralyzed():
+            return 0
+        if attacker.type == "A" and defender.type not in ("A", "M", "S"):
+            return 0
+        damage = range_damage * COUNTER_ATTACK_MULTIPLIER
+        if damage_model == "hp_scaled" and defender.max_health:
+            damage *= remaining_hp / defender.max_health
+        return GameMechanics._modified_hit(int(damage), defender, attacker)
 
-        Returns:
-            Counter-attack damage as integer
-        """
-        base = unit.get_attack_damage(target_x, target_y, GameMechanics._on_mountain(unit, grid)) * COUNTER_ATTACK_MULTIPLIER
-        base = base * GameMechanics._hp_damage_scale(unit, damage_model)
-        return int(base)
+    @staticmethod
+    def _modified_hit(damage, attacker, target):
+        if attacker.has_attack_buff():
+            damage = int(damage * (1 + SORCERER_ATTACK_BUFF_AMOUNT))
+        # A legal hit lands for at least one HP even if a wounded unit's
+        # damage rounded to zero before defence reduction.
+        damage = max(1, GameMechanics.apply_defence_reduction(damage, target.defence))
+        if target.has_defence_buff():
+            damage = max(1, int(damage * (1 - SORCERER_DEFENCE_BUFF_AMOUNT)))
+        return damage
 
     @staticmethod
     def attack_unit(attacker, target, grid=None, units=None, damage_model="flat", rng=None, teams=None):
@@ -431,106 +443,28 @@ class GameMechanics:
                 "defence_buff": False,
             }
 
-        # Calculate base attack damage. Under "hp_scaled" the base is reduced
-        # by the attacker's current HP fraction *before* ability bonuses and
-        # defence reduction, so a wounded unit hits proportionally weaker
-        # (makes focus-fire decisive and discourages the even-attrition
-        # stalemate flat damage produces). "flat" scales by 1.0 (legacy).
-        base_attack_damage = range_damage * GameMechanics._hp_damage_scale(attacker, damage_model)
-
-        # Apply special ability bonuses
-        charge_applied = False
-        flank_applied = False
-        evade_applied = False
-        attack_buff_applied = False
-        defence_buff_applied = False
-
-        # Knight's Charge: +50% damage if moved 3+ tiles
-        if attacker.type == "K" and attacker.distance_moved >= CHARGE_MIN_DISTANCE:
-            base_attack_damage = int(base_attack_damage * (1 + CHARGE_BONUS))
-            charge_applied = True
-
-        # Rogue's Flank: +50% damage if enemy is adjacent to another friendly unit
-        if attacker.type == "R" and units:
-            if GameMechanics.is_enemy_flanked(attacker, target, units, teams):
-                base_attack_damage = int(base_attack_damage * (1 + FLANK_BONUS))
-                flank_applied = True
-
-        # Sorcerer's Attack Buff: +50% damage if attacker has attack buff
-        if attacker.has_attack_buff():
-            base_attack_damage = int(base_attack_damage * (1 + SORCERER_ATTACK_BUFF_AMOUNT))
-            attack_buff_applied = True
-
-        # Apply defence reduction to attack damage. The attacker reaches, so
-        # this is a hit and lands for at least 1: under "hp_scaled" a bonus's
-        # int() can truncate a badly wounded unit's base to 0, which
-        # apply_defence_reduction (rightly, for a miss) would turn into 0.
-        # Callers rely on it: an executed attack always has damage >= 1.
-        attack_damage = max(1, GameMechanics.apply_defence_reduction(base_attack_damage, target.defence))
-
-        # Sorcerer's Defence Buff: -50% damage taken if target has defence buff
-        if target.has_defence_buff():
-            attack_damage = max(1, int(attack_damage * (1 - SORCERER_DEFENCE_BUFF_AMOUNT)))
-            defence_buff_applied = True
-
+        charge_applied = attacker.type == "K" and attacker.distance_moved >= CHARGE_MIN_DISTANCE
+        flank_applied = attacker.type == "R" and bool(units) and GameMechanics.is_enemy_flanked(attacker, target, units, teams)
+        attack_buff_applied = attacker.has_attack_buff()
+        defence_buff_applied = target.has_defence_buff()
+        attack_damage = GameMechanics.hit_damage(attacker, target, range_damage, damage_model, charge_applied, flank_applied)
         target_alive = target.take_damage(attack_damage)
-
         attacker_alive = True
+        evade_applied = False
         counter_damage = 0
-
-        # Counter-attack logic with Archer restrictions
-        if target_alive and not target.is_paralyzed():
-            # Determine if counter-attack is allowed
-            can_counter = True
-
-            # If attacker is an Archer, only Archers, Mages, and Sorcerers can counter
-            if attacker.type == "A":
-                if target.type not in ["A", "M", "S"]:
-                    can_counter = False
-
-            # A defender that cannot reach the attacker cannot counter (a
-            # Warrior hit by a Mage at range 2, an Archer hit point-blank).
-            # Checked before the Rogue evade roll: with no counter coming
-            # there is nothing to evade, so no roll is spent or reported.
-            if can_counter and not GameMechanics.can_reach(target, attacker.x, attacker.y, grid):
-                can_counter = False
-
-            # Rogue's Evade: ROGUE_EVADE_CHANCE to dodge counter-attacks,
-            # plus ROGUE_FOREST_EVADE_BONUS when the Rogue stands in forest.
-            if can_counter and attacker.type == "R":
+        if target_alive:
+            counter_base = target.get_attack_damage(attacker.x, attacker.y, GameMechanics._on_mountain(target, grid))
+            counter_damage = GameMechanics.counter_hit_damage(target, attacker, counter_base, target.health, damage_model)
+            if counter_damage and attacker.type == "R":
                 evade_chance = ROGUE_EVADE_CHANCE
-                # Check if Rogue is in forest for bonus evade chance
-                if grid:
-                    rogue_tile = grid.get_tile(attacker.x, attacker.y)
-                    if rogue_tile.type == "f":  # Forest tile
-                        evade_chance += ROGUE_FOREST_EVADE_BONUS
+                if grid and grid.get_tile(attacker.x, attacker.y).type == "f":
+                    evade_chance += ROGUE_FOREST_EVADE_BONUS
                 evade_rng = rng if rng is not None else random.Random()
                 if evade_rng.random() < evade_chance:
-                    can_counter = False
+                    counter_damage = 0
                     evade_applied = True
-
-            if can_counter:
-                # Calculate base counter damage
-                base_counter_damage = GameMechanics._calculate_counter_damage(
-                    target, attacker.x, attacker.y, grid, damage_model=damage_model
-                )
-
-                # Apply attack buff to counter-attacker (target)
-                if target.has_attack_buff():
-                    base_counter_damage = int(base_counter_damage * (1 + SORCERER_ATTACK_BUFF_AMOUNT))
-
-                # Apply defence reduction to counter damage. The defender
-                # reaches, so this is a hit: floor at 1 as for the primary
-                # (the int() in _calculate_counter_damage can truncate a
-                # wounded or weak defender's base to 0).
-                counter_damage = max(1, GameMechanics.apply_defence_reduction(base_counter_damage, attacker.defence))
-
-                # Apply defence buff to attacker receiving counter damage
-                if attacker.has_defence_buff():
-                    counter_damage = max(1, int(counter_damage * (1 - SORCERER_DEFENCE_BUFF_AMOUNT)))
-
-                if counter_damage > 0:
-                    attacker_alive = attacker.take_damage(counter_damage)
+            if counter_damage:
+                attacker_alive = attacker.take_damage(counter_damage)
 
         return {
             "attacker_alive": attacker_alive,
