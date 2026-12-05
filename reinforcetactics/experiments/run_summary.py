@@ -260,8 +260,15 @@ def _read_csv_rows(path: Path) -> list[dict[str, Any]]:
         reader = csv.DictReader(fh)
         rows = []
         for raw in reader:
-            row = {(k or "").replace("\\_", "_").strip(): _num(v) for k, v in raw.items()}
-            rows.append({k: v for k, v in row.items() if v is not None})
+            row = {}
+            for key, cell in raw.items():
+                key = (key or "").replace("\\_", "_").strip()
+                # Python accepts underscores and leading zeros in numeric strings,
+                # including ordinary timestamp run IDs such as 20261128_100003.
+                value = (cell or None) if key in ("run_id", "stage", "stage_name") else _num(cell)
+                if value is not None:
+                    row[key] = value
+            rows.append(row)
     return rows
 
 
@@ -276,12 +283,40 @@ def _stage_settings(stage: Mapping[str, Any], config: Mapping[str, Any] | None) 
         "map_file": stage.get("map_file"),
         "opponent": stage.get("opponent"),
         "opponent_kwargs": stage.get("opponent_kwargs") or {},
+        "eval_opponent": stage.get("eval_opponent"),
+        "eval_opponent_kwargs": stage.get("eval_opponent_kwargs") or {},
+        "seat_aggregate": stage.get("eval_seat_aggregate") or ev.get("seat_aggregate", "mean" if config else None),
         "max_turns": max_turns,
         "promotion_win_rate": stage.get("promotion_win_rate"),
         "patience": stage.get("patience"),
         "max_timesteps": stage.get("max_timesteps"),
         "n_eval_episodes": n_eval,
         "eval_freq": ev.get("eval_freq"),
+    }
+
+
+def _apply_identity(settings: dict[str, Any], logged: Mapping[str, Any]) -> None:
+    """Accept either run JSON records or the equivalent columns of a results CSV."""
+    for key in ("opponent", "eval_opponent", "seat_aggregate"):
+        if logged.get(key) is not None:
+            settings[key] = logged[key]
+    for key in ("opponent_kwargs", "eval_opponent_kwargs"):
+        if key in logged:
+            value = logged[key]
+            settings[key] = json.loads(value) if isinstance(value, str) else (value or {})
+
+
+def _effective_identity(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Archived runs evaluated the training opponent with its training kwargs."""
+    training = settings.get("opponent")
+    kwargs = settings.get("opponent_kwargs") or {}
+    override = settings.get("eval_opponent")
+    return {
+        "opponent": training,
+        "opponent_kwargs": kwargs,
+        "eval_opponent": override or training,
+        "eval_opponent_kwargs": (settings.get("eval_opponent_kwargs") or {}) if override else kwargs,
+        "seat_aggregate": settings.get("seat_aggregate"),
     }
 
 
@@ -295,6 +330,7 @@ def _apply_record_settings(settings: dict[str, Any], record: Mapping[str, Any]) 
         settings["opponent"] = record.get("opponent")
     if "opponent_kwargs" in env_cfg:
         settings["opponent_kwargs"] = env_cfg.get("opponent_kwargs") or {}
+    _apply_identity(settings, extra)
     if env_cfg.get("max_turns") is not None:
         settings["max_turns"] = env_cfg.get("max_turns")
     for key in ("promotion_win_rate", "patience", "max_timesteps", "n_eval_episodes", "eval_freq"):
@@ -395,6 +431,9 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
                 rows, source = jsonl, "eval_results.jsonl"
             elif csv_rows.get(name):
                 rows, source = csv_rows[name], "bootstrap_results.csv"
+        if rows:
+            _apply_identity(settings, rows[-1])
+            settings["map_file"] = settings.get("map_file") or rows[-1].get("map_file")
         stages.append(
             StageRecord(
                 name=name,
@@ -445,11 +484,13 @@ def read_results_csv(path: str | Path) -> RunRecord:
         hint = "cleared" if index < len(names) - 1 else None
         if hint is None and rows and isinstance(rows[-1].get("gate_passed"), bool):
             hint = "cleared" if rows[-1]["gate_passed"] else "unknown"
+        settings = {"map_file": first.get("map_file")}
+        _apply_identity(settings, first)
         stages.append(
             StageRecord(
                 name=name,
                 index=index,
-                settings={"map_file": first.get("map_file"), "opponent": first.get("opponent"), "opponent_kwargs": {}},
+                settings=settings,
                 rows=rows,
                 rows_source="bootstrap_results.csv",
                 outcome_hint=hint or "unknown",
@@ -484,6 +525,8 @@ def read_runs_per_stage(path: str | Path, run_id: str) -> RunRecord:
             )
             if r.get(col) is not None
         }
+        identity = {"opponent_kwargs": kwargs}
+        _apply_identity(identity, r)
         outcome = str(r.get("outcome") or "unknown")
         # Only the stage's last eval survives in this table (its win rate,
         # greedy for the archive); a stand-in row carries it.
@@ -499,8 +542,7 @@ def read_runs_per_stage(path: str | Path, run_id: str) -> RunRecord:
                 index=index,
                 settings={
                     "map_file": r.get("map_file"),
-                    "opponent": r.get("opponent"),
-                    "opponent_kwargs": kwargs,
+                    **identity,
                     "max_turns": r.get("max_turns"),
                     "promotion_win_rate": r.get("promotion_win_rate"),
                     "patience": r.get("patience"),
@@ -763,7 +805,7 @@ def stage_metrics(
         "stage": stage.name,
         "index": stage.index,
         "map_file": settings.get("map_file"),
-        "opponent": settings.get("opponent"),
+        **_effective_identity(settings),
         "outcome": outcome,
         "reached": outcome != "not_reached",
         "cleared": outcome == "cleared",
@@ -1149,11 +1191,17 @@ def aggregate(run_summaries: Sequence[Mapping[str, Any]], *, label: str = "group
             for key, r in zip(keys, run_summaries, strict=True)
         ]
         reached = [(lab, s) for lab, s in per_run if s is not None and s["reached"]]
+        identities = [_effective_identity(s) for _, s in reached]
+        common_identity = {
+            k: identities[0][k] if all(s[k] == identities[0][k] for s in identities) else None
+            for k in (identities[0] if identities else {})
+        }
         entry: dict[str, Any] = {
             "stage": name,
             "index": index,
             "map_file": next((s.get("map_file") for _, s in reached if s.get("map_file")), None),
-            "opponent": next((s.get("opponent") for _, s in reached if s.get("opponent")), None),
+            **common_identity,
+            "opponents_or_seat_rule_vary": any(s != identities[0] for s in identities),
             "n_runs": len(run_summaries),
             "n_reached": len(reached),
             "n_cleared": sum(1 for _, s in reached if s["cleared"]),
@@ -1206,9 +1254,9 @@ def _norm_value(value: Any) -> Any:
 
 
 def _norm_setting(key: str, value: Any) -> Any:
-    if key == "opponent":
+    if key in ("opponent", "eval_opponent"):
         return _norm_opponent(value)
-    if key == "opponent_kwargs":
+    if key in ("opponent_kwargs", "eval_opponent_kwargs"):
         return _norm_value(value or {})
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -1219,9 +1267,16 @@ def stage_comparability(base: Mapping[str, Any] | None, group: Mapping[str, Any]
     """``(comparable, differing fields, unverified fields)`` of two stages' settings."""
     base, group = base or {}, group or {}
     differing, unverified = [], []
-    for key in COMPARABLE_FIELDS:
+    base = {**base, **_effective_identity(base)}
+    group = {**group, **_effective_identity(group)}
+    fields = [*COMPARABLE_FIELDS, "seat_aggregate"]
+    # Older gates used their training policy. Its difference, if any, is already reported.
+    for key in ("opponent", "opponent_kwargs"):
+        if any(_norm_setting(key, s[key]) != _norm_setting(key, s[f"eval_{key}"]) for s in (base, group)):
+            fields.append(f"eval_{key}")
+    for key in fields:
         a, b = base.get(key), group.get(key)
-        if key != "opponent_kwargs" and (a is None or b is None):
+        if key not in ("opponent_kwargs", "eval_opponent_kwargs") and (a is None or b is None):
             unverified.append(key)
             continue
         if _norm_setting(key, a) != _norm_setting(key, b):
@@ -1293,7 +1348,7 @@ def _stage_settings_map(runs: Sequence[RunRecord]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for run in runs:
         for stage in run.stages:
-            out.setdefault(stage.name, dict(stage.settings))
+            out.setdefault(stage.name, {**stage.settings, **_effective_identity(stage.settings)})
     return out
 
 
@@ -1332,12 +1387,18 @@ def side_from_summary(label: str, summary: Mapping[str, Any], source: str) -> Si
     stages = summary.get("stages") or []
     agg = {"label": label, "n_runs": group.get("n_runs"), "stage_order": [s["stage"] for s in stages], "stages": list(stages)}
     runs = [dict(r) for r in summary.get("runs") or []]
+    config = group.get("config")
+    settings = {}
+    for name, values in (group.get("stage_settings") or {}).items():
+        # Schema 1 summaries from before stage-specific gates store the global rule in config.
+        seat_rule = ((config or {}).get("eval") or {}).get("seat_aggregate", "mean" if config else None)
+        settings[name] = {"seat_aggregate": seat_rule, **values}
     return Side(
         label=label,
         agg=agg,
         runs=runs,
-        settings=dict(group.get("stage_settings") or {}),
-        config=group.get("config"),
+        settings=settings,
+        config=config,
         legacy=False,
         git=runs[0].get("git") if runs else None,
         created_at=runs[0].get("created_at") if runs else None,
@@ -1361,6 +1422,9 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
         b = base_stages[name]
         g = next(s for s in group.agg["stages"] if s["stage"] == name)
         comparable, differing, unverified = stage_comparability(baseline.settings.get(name), group.settings.get(name))
+        if b.get("opponents_or_seat_rule_vary") or g.get("opponents_or_seat_rule_vary"):
+            comparable = False
+            differing.append("opponents or seat rules vary within the seed group")
         b_steps = _metric(b, "steps_to_promotion", "median")
         g_steps = _metric(g, "steps_to_promotion", "median")
         b_greedy = _metric(b, "greedy_win_rate")
@@ -1373,6 +1437,8 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
                 "comparable": comparable,
                 "differing": differing,
                 "unverified": unverified,
+                "baseline_eval_opponent": _effective_identity(baseline.settings.get(name) or {})["eval_opponent"],
+                "group_eval_opponent": g.get("eval_opponent"),
                 "baseline_n_runs": b.get("n_runs"),
                 "baseline_n_reached": b.get("n_reached"),
                 "baseline_n_cleared": b.get("n_cleared"),
@@ -1687,6 +1753,26 @@ def render_report(summary: Mapping[str, Any]) -> str:
 
     out.append("## 2. Per stage across seeds")
     out.append("")
+    gate_rows = []
+    for run in runs:
+        for stage in run["stages"]:
+            if stage.get("eval_opponent") and (
+                stage["eval_opponent"] != stage.get("opponent")
+                or stage.get("eval_opponent_kwargs") != stage.get("opponent_kwargs")
+                or stage.get("seat_aggregate") == "min"
+            ):
+                train = stage["opponent"]
+                if stage.get("opponent_kwargs"):
+                    train += " " + json.dumps(stage["opponent_kwargs"], sort_keys=True)
+                measured = stage["eval_opponent"]
+                if stage.get("eval_opponent_kwargs"):
+                    measured += " " + json.dumps(stage["eval_opponent_kwargs"], sort_keys=True)
+                gate_rows.append([run["label"], stage["stage"], train, measured, stage.get("seat_aggregate") or "unknown"])
+    if gate_rows:
+        out.append("Win rates pool outcomes against the evaluation opponent. A minimum-seat gate uses the weaker seat.")
+        out.append("")
+        out += _table(["run", "stage", "training opponent", "evaluation opponent", "gate seat rule"], gate_rows)
+        out.append("")
     out.append(
         "Mean [min–max] over the seeds that reached the stage; steps: median [min–max] over the seeds that cleared it. "
         "Captures per episode are tower/building/HQ in the gate-mode eval. t-intervals are in per_stage.csv and summary.json."
@@ -2053,6 +2139,10 @@ _STAGE_COLUMNS = (
     "index",
     "map_file",
     "opponent",
+    "opponent_kwargs",
+    "eval_opponent",
+    "eval_opponent_kwargs",
+    "seat_aggregate",
     "outcome",
     "gate_mode",
     "n_evals",
@@ -2160,11 +2250,33 @@ def write_outputs(summary: Mapping[str, Any], out_dir: str | Path) -> dict[str, 
     stat_cols = ("n", "mean", "sd", "min", "max", "median", "ci95_lo", "ci95_hi")
     _write_csv(
         paths["per_stage.csv"],
-        ("stage", "index", "n_runs", "n_reached", "n_cleared", "seed_sensitive", "metric", *stat_cols, "values"),
+        (
+            "stage",
+            "index",
+            "opponent",
+            "opponent_kwargs",
+            "eval_opponent",
+            "eval_opponent_kwargs",
+            "seat_aggregate",
+            "opponents_or_seat_rule_vary",
+            "n_runs",
+            "n_reached",
+            "n_cleared",
+            "seed_sensitive",
+            "metric",
+            *stat_cols,
+            "values",
+        ),
         (
             [
                 st["stage"],
                 st["index"],
+                st.get("opponent"),
+                st.get("opponent_kwargs"),
+                st.get("eval_opponent"),
+                st.get("eval_opponent_kwargs"),
+                st.get("seat_aggregate"),
+                st.get("opponents_or_seat_rule_vary"),
                 st["n_runs"],
                 st["n_reached"],
                 st["n_cleared"],
@@ -2180,6 +2292,8 @@ def write_outputs(summary: Mapping[str, Any], out_dir: str | Path) -> dict[str, 
     comp_cols = (
         "stage",
         "comparable",
+        "baseline_eval_opponent",
+        "group_eval_opponent",
         "baseline_n_cleared",
         "baseline_n_reached",
         "baseline_steps",

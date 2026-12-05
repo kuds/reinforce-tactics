@@ -263,7 +263,10 @@ def _print_stage_table(cfg) -> None:
     stages = cfg.curriculum.stages
     print(f"Config stages: {len(stages)} | enabled_units={cfg.env.enabled_units} | n_envs={cfg.env.n_envs} | seed={cfg.seed}")
     for s in stages:
-        print(f"  {s.name:<30s} opp={s.opponent:<10s} WR>={s.promotion_win_rate:>4.0%} budget={s.max_timesteps:>12,}")
+        gate = f" eval_opp={s.for_evaluation().opponent}" if s.eval_opponent else ""
+        if s.eval_seat_aggregate:
+            gate += f" seat_aggregate={s.eval_seat_aggregate}"
+        print(f"  {s.name:<30s} opp={s.opponent:<10s}{gate} WR>={s.promotion_win_rate:>4.0%} budget={s.max_timesteps:>12,}")
     budget = sum(s.max_timesteps for s in stages)
     worst = sum(s.max_timesteps * (1 + s.resolve_max_retries(cfg.curriculum)) for s in stages)
     print(f"  total budget: {budget:,} env steps ({worst:,} if every stage used all its retries)")
@@ -455,9 +458,11 @@ def _snapshot_stage_checkpoints(result, cfg, output_dir: Path):
             _copy_atomically(stage_dir / "stage_final.zip", flat_final)
         if (stage_dir / "best_model.zip").exists():
             _copy_atomically(stage_dir / "best_model.zip", flat_best)
+        stage = next(s for s in cfg.curriculum.stages if s.name == stage_name)
         stage_checkpoints[stage_name] = {
-            "map_file": next(s.map_file for s in cfg.curriculum.stages if s.name == stage_name),
-            "opponent": next(s.opponent for s in cfg.curriculum.stages if s.name == stage_name),
+            "map_file": stage.map_file,
+            "opponent": stage.opponent,
+            "eval_opponent": stage.for_evaluation().opponent,
             "stage_final": str(flat_final) if flat_final.exists() else None,
             "best_model": str(flat_best) if flat_best.exists() else None,
             "promoted": h["promoted"],
@@ -526,37 +531,60 @@ def _final_sanity_eval(result, cfg, episodes: int) -> None:
     from sb3_contrib import MaskablePPO
 
     from reinforcetactics.rl.bootstrap import make_stage_env
-    from reinforcetactics.rl.evaluation import evaluate_model
+    from reinforcetactics.rl.callbacks import gate_statistic
+    from reinforcetactics.rl.evaluation import evaluate_model, z_for_confidence
 
     last_stage_name = result["history"][-1]["stage"]
     stage = next(s for s in cfg.curriculum.stages if s.name == last_stage_name)
-    # Build through the single forwarding point rather than by hand: a
-    # hand-rolled make_maskable_env here silently dropped engine_overrides,
-    # max_flat_actions, max_actions_per_turn, gamma and the observation scale
-    # factors, so from v50 onward this "sanity check" was evaluating on default
-    # engine rules and its WR was not comparable to the in-training evals it
-    # exists to cross-check.
-    env = make_stage_env(stage, cfg.env, seed=cfg.seed + 9999, gamma=cfg.ppo.gamma)
-    model = MaskablePPO.load(result["final_model_path"])
+    eval_stage = stage.for_evaluation()
+    env = make_stage_env(eval_stage, cfg.env, seed=cfg.seed + 9999, gamma=cfg.ppo.gamma)
     seats = cfg.eval.resolve_eval_seats(cfg.env)
+    gate = stage.resolve_promotion(cfg.curriculum)
+    aggregate = stage.resolve_seat_aggregate(cfg.eval)
     # The gate's mode first, then the other one: both win rates, as every
     # in-training eval records them (review rltrain-4).
     modes = [cfg.eval.eval_deterministic]
     if cfg.eval.eval_both_modes:
         modes.append(not cfg.eval.eval_deterministic)
     try:
+        model = MaskablePPO.load(result["final_model_path"])
         for deterministic in modes:
             metrics = evaluate_model(
-                model, env, n_episodes=episodes, seed=cfg.seed + 9999, deterministic=deterministic, seats=seats
+                model,
+                env,
+                n_episodes=episodes,
+                seed=cfg.seed + 9999,
+                deterministic=deterministic,
+                seats=seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
             )
             per_seat = ""
             if len(metrics.get("by_seat") or {}) > 1:
                 per_seat = "  " + " ".join(f"P{s}={v['win_rate']:.1%}" for s, v in metrics["by_seat"].items())
             print(
-                f"Sanity eval ({stage.name}, {'greedy' if deterministic else 'stochastic'}, n={metrics['episodes']}): "
-                f"WR={metrics['win_rate']:.1%} reward={metrics['avg_reward']:+.1f} "
+                f"Sanity eval ({stage.name} vs {eval_stage.opponent}, "
+                f"{'greedy' if deterministic else 'stochastic'}, n={metrics['episodes']}): "
+                f"pooled WR={metrics['win_rate']:.1%} reward={metrics['avg_reward']:+.1f} "
                 f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}"
             )
+            if deterministic == cfg.eval.eval_deterministic:
+                score = gate_statistic(
+                    metrics,
+                    criterion=gate["criterion"],
+                    score=gate["score"],
+                    z=z_for_confidence(gate["confidence"]) if gate["criterion"] == "wilson" else 0.0,
+                    seat_aggregate=aggregate,
+                )
+                if gate["criterion"] == "rolling" and gate["rolling_k"] > 1:
+                    print(
+                        f"  Sanity block score {score:.1%}. The rolling gate compares the mean of "
+                        f"{gate['rolling_k']} evaluation blocks with {gate['threshold']:.1%}."
+                    )
+                elif score < gate["threshold"]:
+                    print(
+                        f"  WARNING: Sanity block score {score:.1%} is below the stage threshold "
+                        f"{gate['threshold']:.1%} ({gate['criterion']}, {gate['score']}, seat aggregate={aggregate})."
+                    )
     finally:
         env.close()
 

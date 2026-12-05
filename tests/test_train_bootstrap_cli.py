@@ -506,3 +506,66 @@ def test_sigterm_mid_stage_then_the_identical_command_completes(tmp_path):
     # Once more: the run is finished, so nothing runs.
     again = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=300, check=False)
     assert again.returncode == 0 and "already complete" in again.stdout
+
+
+@pytest.mark.parametrize(
+    ("criterion", "seat_rule", "expected"),
+    [
+        ("point", "mean", None),
+        ("point", "min", "WARNING: Sanity block score 50.0%"),
+        ("wilson", "min", "WARNING: Sanity block score 31.2%"),
+        ("rolling", "min", "rolling gate compares the mean of 3 evaluation blocks"),
+    ],
+)
+def test_final_sanity_matches_gate_score_both_seat_rules_and_rolling_window(
+    train_bootstrap, monkeypatch, capsys, criterion, seat_rule, expected
+):
+    from unittest.mock import Mock
+
+    from sb3_contrib import MaskablePPO
+
+    from reinforcetactics.rl import bootstrap, evaluation
+    from reinforcetactics.rl.config import load_config
+
+    cfg = load_config(CONFIG)
+    stage = next(s for s in cfg.curriculum.stages if s.opponent == "mixed")
+    stage.eval_opponent = "difficulty_advanced"
+    stage.eval_seat_aggregate = seat_rule
+    stage.promotion_criterion = criterion
+    stage.promotion_score = "win_plus_half_draw"
+    stage.promotion_confidence = 0.9
+    stage.promotion_rolling_k = 3
+    stage.promotion_win_rate = 0.65
+    cfg.eval.eval_seats = [1, 2]
+    cfg.eval.eval_deterministic = False
+    cfg.eval.eval_both_modes = True
+    cfg.eval.pair_seat_seeds = False
+    env = Mock()
+    factory = Mock(return_value=env)
+    monkeypatch.setattr(bootstrap, "make_stage_env", factory)
+    monkeypatch.setattr(MaskablePPO, "load", lambda path: object())
+    row = {
+        "episodes": 20,
+        "win_rate": 0.6,
+        "avg_reward": 0.0,
+        "wins": 12,
+        "losses": 3,
+        "draws": 5,
+        "by_seat": {
+            1: {"wins": 9, "draws": 1, "episodes": 10, "win_rate": 0.9},
+            2: {"wins": 3, "draws": 4, "episodes": 10, "win_rate": 0.3},
+        },
+    }
+    evaluate = Mock(return_value=row)
+    monkeypatch.setattr(evaluation, "evaluate_model", evaluate)
+    train_bootstrap._final_sanity_eval({"final_model_path": "model.zip", "history": [{"stage": stage.name}]}, cfg, 10)
+    out = capsys.readouterr().out
+    assert factory.call_args.args[0].opponent == "difficulty_advanced"
+    assert [c.kwargs["deterministic"] for c in evaluate.call_args_list] == [False, True]
+    assert all(c.kwargs["seats"] == [1, 2] and c.kwargs["pair_seat_seeds"] is False for c in evaluate.call_args_list)
+    assert out.count("pooled WR=60.0%") == 2
+    if expected:
+        assert out.count(expected) == 1
+    if expected is None or criterion == "rolling":
+        assert "WARNING" not in out
+    env.close.assert_called_once()

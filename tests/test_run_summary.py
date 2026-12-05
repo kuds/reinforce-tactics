@@ -341,6 +341,13 @@ class TestLegacyLayout:
         assert [s["outcome"] for s in metrics["stages"]] == ["cleared", "cleared", "unknown"]
         assert metrics["stages"][0]["greedy_win_rate"] == 1.0 and metrics["stages"][0]["steps_to_promotion"] == 200
 
+    def test_csv_stage_identifiers_preserve_leading_zeros(self, tmp_path):
+        path = tmp_path / "bootstrap_results.csv"
+        path.write_text("stage,timesteps,win_rate\n001,10,0.5\n1,20,0.8\n")
+        run = rs.read_results_csv(path)
+        assert [stage.name for stage in run.stages] == ["001", "1"]
+        assert run.stages[0].rows[0]["win_rate"] == 0.5
+
     def test_runs_per_stage_rows(self, tmp_path):
         path = tmp_path / "runs_per_stage.csv"
         with path.open("w", newline="") as fh:
@@ -536,6 +543,65 @@ class TestReplicateCheck:
 
 
 class TestComparison:
+    def test_bridge_gate_identity_survives_csv_and_archived_summary(self, tmp_path):
+        settings = {"easy": "medium", "hard": "difficulty_advanced", "p_hard": 0.25}
+        stages = [stage("A", _rows(0, [(8, 1, 1)]), opponent="mixed", opponent_kwargs=settings, promoted=True)]
+        run_dir = write_run(tmp_path, "bridge", stages, seed=42, status="completed")
+        historical = rs.build_summary([rs.read_run(run_dir)])
+        # Historical schema 1 summaries stored the training opponent and only the global seat rule.
+        for key in ("eval_opponent", "eval_opponent_kwargs", "seat_aggregate"):
+            historical["group"]["stage_settings"]["A"].pop(key)
+        baseline = rs.side_from_summary("historical", historical, "summary.json")
+        record_path = run_dir / "A" / "config.json"
+        record = json.loads(record_path.read_text())
+        record["extra"].update(eval_opponent="difficulty_advanced", eval_opponent_kwargs={}, seat_aggregate="min")
+        record_path.write_text(json.dumps(record))
+
+        summary = rs.build_summary([rs.read_run(run_dir)], baselines=[baseline])
+        metrics = summary["runs"][0]["stages"][0]
+        assert (metrics["opponent"], metrics["opponent_kwargs"]) == ("mixed", settings)
+        assert (metrics["eval_opponent"], metrics["eval_opponent_kwargs"], metrics["seat_aggregate"]) == (
+            "difficulty_advanced",
+            {},
+            "min",
+        )
+        comparison = summary["comparisons"][0]["stages"][0]
+        assert not comparison["comparable"]
+        assert ("mixed", "difficulty_advanced") == (comparison["baseline_eval_opponent"], comparison["group_eval_opponent"])
+        assert any("eval_opponent:" in s for s in comparison["differing"])
+        assert any("seat_aggregate:" in s for s in comparison["differing"])
+        paths = rs.write_outputs(summary, tmp_path / "out")
+        assert "difficulty_advanced | min |" in paths["report.md"].read_text()
+        for name in ("per_seed_stage.csv", "per_stage.csv"):
+            with paths[name].open() as fh:
+                row = next(csv.DictReader(fh))
+            assert (row["opponent"], row["eval_opponent"], json.loads(row["opponent_kwargs"])) == (
+                "mixed",
+                "difficulty_advanced",
+                settings,
+            )
+
+        # A portable results CSV and an interrupted run's JSONL carry the same measured identity.
+        row = _rows(0, [(8, 1, 1)])[0]
+        identity = {
+            "opponent": "mixed",
+            "opponent_kwargs": settings,
+            "eval_opponent": "difficulty_advanced",
+            "eval_opponent_kwargs": {},
+            "seat_aggregate": "min",
+        }
+        (run_dir / "A" / "eval_results.json").unlink()
+        record_path.unlink()
+        (run_dir / "A" / "eval_results.jsonl").write_text(json.dumps({**row, **identity}) + "\n")
+        with (run_dir / "bootstrap_results.csv").open("w") as fh:
+            cells = {k: json.dumps(v) if isinstance(v, dict) else v for k, v in identity.items()}
+            writer = csv.DictWriter(fh, fieldnames=["stage", "map_file", "timesteps", *identity])
+            writer.writeheader()
+            writer.writerow({"stage": "A", "map_file": MAP, "timesteps": 100, **cells})
+        for source in (run_dir, run_dir / "bootstrap_results.csv"):
+            loaded = rs.read_run(source)
+            assert {k: loaded.stages[0].settings[k] for k in identity} == identity
+
     def test_mixed_vs_random_and_reward_deltas(self, tmp_path):
         group = [rs.read_run(p) for p in _write_group(tmp_path / "g")]
         summary = rs.build_summary(group, baselines=[rs.baseline_side("v52a", str(_write_legacy(tmp_path / "b")))])

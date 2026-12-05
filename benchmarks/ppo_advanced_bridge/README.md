@@ -1,0 +1,53 @@
+# PPO bridge from Medium to public Advanced
+
+The bridge gives the learner a public Advanced opponent in 25% of Beginner-map training episodes. Promotion depends on winning against that opponent from both seats. This experiment compares the public-Advanced bridge with a control that draws historical Advanced at the same rate. The remaining 75% of episodes use public Medium in both arms. [Opt-in curriculum](../../configs/ppo/bootstrap_advanced_bridge.yaml) · [Fixed-budget pilot](../../configs/ppo/advanced_bridge_pilot.yaml)
+
+## Protocol
+
+All six runs started from the same MaskablePPO checkpoint and optimizer state. The archived v52a checkpoint had cleared `beginner_mixed_50` at 2,950,000 training steps under older damage and unit-cost rules. The study used the current game rules, standard roster, original v1 flat action decoder, 512 actions and 10 × 12 observation padding. Its legal action tables and observations matched the archived implementation at 200 sampled positions. Only users with the archived weights can reproduce this exact starting point. Compatible checkpoints can run the same comparison.
+
+| Setting | Value |
+| --- | --- |
+| Incoming checkpoint SHA-256 | `2382ac7cba1d990a7854b5291ae8c643c80fee2e28c1b9595cf089263c32ed67` |
+| Training seeds in each arm | 42, 1042, 2042 |
+| Training per checkpoint | 65,536 environment steps, four rollouts of 8 environments × 2,048 steps |
+| PPO updates | 10 epochs per rollout, minibatch size 256, learning rate 0.0003, entropy coefficient 0.05 |
+| Training and evaluation | CPU, one Torch thread, eight in-process environments, random training seats |
+| Software | Python 3.12.14, PyTorch 2.15.0+cpu, Stable-Baselines3 and sb3-contrib 2.9.2, NumPy 2.3.5 |
+
+The study scored the frozen endpoint after the fourth update. Both arms spent the full budget. The benchmark bypasses screening and early stopping during training. The full curriculum selects checkpoints on stochastic play against pure public Advanced and separately confirms the selected checkpoint on fresh games.
+
+Each checkpoint plays the same 480 held-out games. Stochastic evaluation samples from the policy that PPO trains. Greedy evaluation takes its highest-probability legal action. Each seat receives a disjoint block of episode seeds, reused across checkpoints and modes. Master is held out of this comparison.
+
+| Evaluation opponent | Map and turn cap | Games per seat per mode | First seed for P1 | First seed for P2 |
+| --- | --- | ---: | ---: | ---: |
+| Public Advanced | Beginner, 75 | 60 | 18435000 | 18435060 |
+| Public Medium | Beginner, 75 | 20 | 18445000 | 18445020 |
+| Historical Advanced | Beginner, 75 | 20 | 18455000 | 18455020 |
+| Historical Medium (retention) | Starter, 20 | 20 | 18465000 | 18465020 |
+
+## Reproduce the comparison
+
+From the repository root with the RL dependencies installed, set `CHECKPOINT` to the incoming v1 MaskablePPO archive and `OUT` to a new output directory. In-process batched evaluation and one numerical thread are part of the reproduction protocol.
+
+```bash
+export PYTHONHASHSEED=0
+study=benchmarks/ppo_advanced_bridge/reproduce.py
+python "$study" eval --checkpoint "$CHECKPOINT" --out "$OUT/incoming"
+for seed in 42 1042 2042; do
+  for arm in control treatment; do
+    run="$OUT/${arm}_${seed}"
+    python "$study" train --checkpoint "$CHECKPOINT" --arm "$arm" --seed "$seed" --out "$run"
+    python "$study" eval --checkpoint "$run/endpoint.zip" --out "$run/panel"
+  done
+done
+```
+
+To run the bridge inside the standard trainer with screening and confirmation enabled, select the full curriculum. Use the pilot config to exercise a fixed budget from a saved checkpoint.
+
+```bash
+python scripts/train/train_bootstrap.py --config configs/ppo/advanced_bridge_pilot.yaml \
+  --set "warm_start_path=$CHECKPOINT" --seed 42 --strict --output-dir "$OUT/pilot"
+```
+
+The pilot allows only one eligible screen at 65,536 steps, so its two-screen promotion rule ends the run with exit code 3. Its fixed-budget weights are in `beginner_public_advanced_bridge_25/stage_final.zip`. A production bridge stage has a three-million-step budget per attempt and screens every 100,000 cumulative steps. [Gate rules and full curriculum command](../../docs/scripted_difficulty.md#impact-on-the-rl-training-pipeline)

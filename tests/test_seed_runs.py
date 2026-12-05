@@ -395,6 +395,15 @@ class TestManifest:
     def test_round_trip_digest_and_mismatches(self, tmp_path):
         cfg = load_config(BOOTSTRAP)
         digest = sr.config_digest(cfg)
+        # A pre-bridge seed group stored the digest without optional per-stage
+        # gate settings. Loading its YAML must still find that exact group.
+        legacy = cfg.to_dict()
+        for stage in legacy["curriculum"]["stages"]:
+            for field in ("eval_opponent", "eval_opponent_kwargs", "eval_seat_aggregate"):
+                stage.pop(field, None)
+        assert sr.config_digest(legacy) == digest
+        legacy["curriculum"]["stages"][0]["eval_opponent"] = "difficulty_advanced"
+        assert sr.config_digest(legacy) != digest
         other_seed = cfg.to_dict()
         other_seed["seed"], other_seed["ppo"]["device"] = 7, "cuda"
         assert sr.config_digest(other_seed) == digest
