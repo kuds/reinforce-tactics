@@ -786,6 +786,10 @@ def _main(argv: list[str] | None = None) -> int:
         # something else (a different curriculum, env, gate, ...) unless told to.
         try:
             differences = bootstrap.resume_config_differences(cfg, resume_dir)
+            if args.force:
+                # Check saved gate evidence while the original resolved config is
+                # still in place, before creating charts or replacing run records.
+                bootstrap._plan_resume(cfg, resume_dir, force=True)
         except bootstrap.ResumeError as exc:
             raise SystemExit(f"--resume {resume_dir}: {exc}") from None
         if differences and not args.force:

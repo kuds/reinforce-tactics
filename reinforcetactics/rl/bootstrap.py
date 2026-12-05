@@ -1219,6 +1219,91 @@ def _stage_has_output(stage_dir: Path) -> bool:
     return stage_dir.is_dir() and any(p.is_file() for p in stage_dir.rglob("*"))
 
 
+def _archived_matchups(output_dir: Path, curriculum_hash: str | None, cfg: TrainingConfig) -> dict[str, dict[str, Any]]:
+    """Recover stage identities only from a curriculum that matches the saved manifest."""
+    if not curriculum_hash:
+        return {}
+    # A forced CLI resume copies the previous YAML before replacing the main file.
+    paths = [
+        output_dir / "resolved_config.yaml",
+        *sorted(output_dir.glob("resolved_config.before_resume_*.yaml"), reverse=True),
+    ]
+    from yaml import YAMLError
+
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            archived = load_recorded_config(path)
+        except (OSError, TypeError, ValueError, YAMLError):
+            logger.warning("Could not recover curriculum from %s", path, exc_info=True)
+            continue
+        if _curriculum_hash(archived) == curriculum_hash:
+            return {
+                s.name: {**_stage_matchup(s, archived), "eval_seats": archived.eval.resolve_eval_seats(archived.env)}
+                for s in archived.curriculum.stages
+            }
+    if _curriculum_hash(cfg) == curriculum_hash:
+        # Notebook callers may have only a manifest. Its hash covers both
+        # opponents and their kwargs. Global seat settings come from the gate record.
+        return {
+            s.name: {k: v for k, v in _stage_matchup(s, cfg).items() if k != "seat_aggregate"} for s in cfg.curriculum.stages
+        }
+    return {}
+
+
+def _check_active_matchup(
+    stage: CurriculumStage,
+    cfg: TrainingConfig,
+    stage_dir: Path,
+    current: dict[str, Any],
+    rows: list[dict[str, Any]],
+    archived: Mapping[str, Any],
+) -> None:
+    """A forced resume may reuse active gate evidence only for the same evaluation."""
+    promotion = current.get("promotion_state") or {}
+    gate = promotion.get("record") or current.get("gate_record") or {}
+    if not (
+        rows
+        or current.get("evals_at_checkpoint")
+        or promotion.get("promoted")
+        or gate.get("evals_judged")
+        or (stage_dir / "best_model.zip").is_file()
+    ):
+        return
+    measured = {**archived, **(current.get("matchup") or {})}
+    if rows:
+        measured.update(
+            {key: rows[-1][key] for key in ("eval_opponent", "eval_opponent_kwargs", "seat_aggregate") if key in rows[-1]}
+        )
+    if rows and rows[-1].get("by_seat"):
+        measured["eval_seats"] = [int(s) for s in rows[-1]["by_seat"]]
+    if gate.get("seat_aggregate"):
+        measured["seat_aggregate"] = gate["seat_aggregate"]
+    if gate.get("seats"):
+        measured["eval_seats"] = gate["seats"]
+    expected = {**_stage_matchup(stage, cfg), "eval_seats": cfg.eval.resolve_eval_seats(cfg.env)}
+    from reinforcetactics.game.bot_registry import canonical_name
+
+    if (
+        measured.get("eval_opponent")
+        and canonical_name(measured["eval_opponent"]) == canonical_name(expected["eval_opponent"])
+        and (measured.get("eval_opponent_kwargs") or {}) == (expected["eval_opponent_kwargs"] or {})
+        and measured.get("seat_aggregate") == expected["seat_aggregate"]
+        and measured.get("eval_seats") == expected["eval_seats"]
+    ):
+        return
+    checkpoint = next(
+        (stage_dir / name for name in ("latest.zip", "best_model.zip", "stage_start.zip") if (stage_dir / name).is_file()),
+        None,
+    )
+    warm_start = f" with warm_start_path={checkpoint}" if checkpoint else ""
+    raise ResumeError(
+        f"Stage '{stage.name}' already has gate evidence for a different or unverified evaluation opponent or seat rule. "
+        f"Use a new --output-dir{warm_start} to screen and confirm the new matchup."
+    )
+
+
 def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) -> _ResumePlan:
     """Work out where to continue the run in ``output_dir``.
 
@@ -1250,6 +1335,11 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
     manifest = _read_json_lenient(output_dir / MANIFEST_NAME)
     if manifest is not None and not isinstance(manifest, dict):
         manifest = None
+
+    @functools.cache
+    def archived_matchups() -> dict[str, dict[str, Any]]:
+        return _archived_matchups(output_dir, (manifest or {}).get("curriculum_hash"), cfg)
+
     finished_by_manifest: dict[str, dict[str, Any]] = {
         entry["stage"]: entry
         for entry in (manifest or {}).get("completed") or []
@@ -1297,6 +1387,16 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
             why = "is unreadable" if unreadable is not None else "is missing"
             print(f"  note: {config_path} {why}; using {MANIFEST_NAME}'s record of the promoted stage '{stage.name}'")
             extra = {**(entry.get("summary") or {}), "promoted": True}
+            if "eval_opponent" not in extra:
+                # Manifest-only legacy summaries predate stage matchup records. Do not
+                # label their measurements with a future forced resume's settings.
+                recorded = archived_matchups().get(stage.name, {})
+                recovered = {k: recorded.get(k) for k in _stage_matchup(stage, cfg)}
+                gate = extra.get("gate") or {}
+                if gate.get("seat_aggregate"):
+                    recovered["seat_aggregate"] = gate["seat_aggregate"]
+                entry["summary"] = {**recovered, **(entry.get("summary") or {})}
+                extra = {**entry["summary"], "promoted": True}
         elif unreadable is not None:
             raise ResumeError(
                 f"{config_path} is unreadable ({unreadable}) and {MANIFEST_NAME} has no record of stage "
@@ -1334,6 +1434,8 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
     if current.get("stage") == stage.name:
         attempt = int(current.get("attempt", 0))
         rows = _read_jsonl(stage_dir / "eval_results.jsonl")
+        if force:
+            _check_active_matchup(stage, cfg, stage_dir, current, rows, archived_matchups().get(stage.name, {}))
         prior = [r for r in rows if int(r.get("attempt", 0)) < attempt]
         this_attempt = [r for r in rows if int(r.get("attempt", 0)) == attempt]
         if current.get("latest_timesteps") is not None and latest.is_file():
@@ -2155,6 +2257,7 @@ def run_curriculum(
                 # is killed before its first checkpoint: the best / peak and
                 # gate record carried from earlier attempts included.
                 manifest.begin_attempt(
+                    matchup={**matchup, "eval_seats": eval_seats},
                     stage=stage.name,
                     index=stage_index,
                     stage_start_timesteps=stage_start_timesteps,

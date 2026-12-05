@@ -40,17 +40,22 @@ from reinforcetactics.utils.run_config import write_run_config  # noqa: E402
 @dataclass(frozen=True)
 class Panel:
     stage_name: str
-    opponent: str
+    opponent: str | None
     first_seed: int
     episodes_per_seat: int
 
 
-PANELS = {
+STUDY_PANELS = {
     "advanced": Panel("beginner_advanced", "difficulty_advanced", 18_435_000, 60),
     "medium": Panel("beginner_advanced", "difficulty_medium", 18_445_000, 20),
     "historical_advanced": Panel("beginner_advanced", "advanced", 18_455_000, 20),
     "retention": Panel("starter_medium", "medium", 18_465_000, 20),
 }
+
+
+# The separate entry-readiness diagnostic inherits the predecessor's configured
+# opponent and kwargs. The fixed-budget comparison uses only STUDY_PANELS.
+PANELS = {**STUDY_PANELS, "predecessor": Panel("beginner_mixed_50", None, 18_475_000, 60)}
 
 
 def checksum(path: Path) -> str:
@@ -184,7 +189,7 @@ def evaluate(checkpoint: Path, panels: list[str], out: Path) -> None:
             stages[panel.stage_name],
             cfg.env,
             opponent=panel.opponent,
-            opponent_kwargs={},
+            opponent_kwargs={} if panel.opponent is not None else None,
             seed=panel.first_seed,
             gamma=cfg.ppo.gamma,
         )
@@ -225,7 +230,7 @@ def main() -> None:
     training.add_argument("--arm", choices=("control", "treatment"), required=True)
     training.add_argument("--seed", type=int, required=True)
     scoring = sub.add_parser("eval", help="Score the incoming baseline or a trained endpoint in both policy modes")
-    scoring.add_argument("--panel", choices=PANELS, help="Run a single panel (default: all four)")
+    scoring.add_argument("--panel", choices=PANELS, help="Run one panel (default: the four study panels)")
     for command in (training, scoring):
         command.add_argument("--checkpoint", type=Path, required=True, help="Compatible flat v1 MaskablePPO checkpoint zip")
         command.add_argument("--out", type=Path, required=True, help="New output directory")
@@ -239,7 +244,7 @@ def main() -> None:
     if args.command == "train":
         train(checkpoint, args.arm, args.seed, out)
     else:
-        evaluate(checkpoint, [args.panel] if args.panel else list(PANELS), out)
+        evaluate(checkpoint, [args.panel] if args.panel else list(STUDY_PANELS), out)
 
 
 if __name__ == "__main__":

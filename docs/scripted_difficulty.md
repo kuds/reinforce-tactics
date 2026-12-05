@@ -91,6 +91,13 @@ To run the full opt-in curriculum from the beginning, use
 python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_advanced_bridge.yaml --strict
 ```
 
-Use `--check-only` to inspect the stage sequence and budgets. To test just the bridge from a compatible checkpoint, use the one-stage pilot and a fresh output directory. An interrupted historical run resumes with its recorded curriculum. The pilot report covers matched training seeds, pure-Advanced results in each seat and retention on Starter. [Matched experiment and reproduction commands](../benchmarks/ppo_advanced_bridge/README.md)
+Use `--check-only` to inspect the stage sequence and budgets. To continue from a checkpoint that cleared the current `beginner_mixed_50` stage, set `CHECKPOINT` to its confirmed archive and start the following 15 stages in a fresh directory.
+
+```bash
+python scripts/train/train_bootstrap.py --config configs/ppo/advanced_bridge_handoff.yaml \
+  --set "warm_start_path=$CHECKPOINT" --output-dir "$OUT/advanced-bridge" --strict
+```
+
+For a short comparison from the same weights, use the one-stage pilot. An interrupted historical run resumes with its recorded curriculum. The pilot report covers matched training seeds, pure-Advanced results in each seat and retention on Starter. [Matched experiment and reproduction commands](../benchmarks/ppo_advanced_bridge/README.md)
 
 **Self-play and imitation.** The shipped self-play config trains against frozen snapshots on Skirmish and evaluates against `bot`, the historical Simple policy. Use `--eval-opponent difficulty_advanced` to change evaluation. To train against it too, use `--mode mixed --bot-ratio 0.25 --bot-opponent difficulty_advanced`; this ratio allocates workers. A behavior-cloning scenario can independently specify `demonstrator: difficulty_master` and `opponent: difficulty_advanced`. Its MultiDiscrete action head differs from the flat action head used by canonical PPO. [Self-play configuration](../configs/self_play/self_play.yaml) · [Imitation scenarios](../configs/imitation/bc_skirmish_warmstart.yaml)

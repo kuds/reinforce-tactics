@@ -2,6 +2,10 @@
 
 The bridge gives the learner a public Advanced opponent in 25% of Beginner-map training episodes. Promotion depends on winning against that opponent from both seats. This experiment compares the public-Advanced bridge with a control that draws historical Advanced at the same rate. The remaining 75% of episodes use public Medium in both arms. [Opt-in curriculum](../../configs/ppo/bootstrap_advanced_bridge.yaml) · [Fixed-budget pilot](../../configs/ppo/advanced_bridge_pilot.yaml)
 
+## Starting strength on the current rules
+
+In a separate entry check, the frozen incoming policy played the stage immediately before the bridge, `beginner_mixed_50`, which draws Simple or Medium with equal probability. The stochastic policy went **12–30–78** (wins–draws–losses), with 1 win as Player 1 and 11 as Player 2. Its pooled one-sided 95% Wilson lower bound was **0.063**, below the current stage’s **0.53** threshold. The greedy policy won all 120 games. PPO screens the stochastic policy, so this archive would have stalled before the bridge on this block. The 240 entry-check games are separate from the matched comparison.
+
 ## Protocol
 
 All six runs started from the same MaskablePPO checkpoint and optimizer state. The archived v52a checkpoint had cleared `beginner_mixed_50` at 2,950,000 training steps under older damage and unit-cost rules. The study used the current game rules, standard roster, original v1 flat action decoder, 512 actions and 10 × 12 observation padding. Its legal action tables and observations matched the archived implementation at 200 sampled positions. Only users with the archived weights can reproduce this exact starting point. Compatible checkpoints can run the same comparison.
@@ -41,6 +45,12 @@ for seed in 42 1042 2042; do
     python "$study" eval --checkpoint "$run/endpoint.zip" --out "$run/panel"
   done
 done
+```
+
+To check the incoming policy against the current predecessor, use the optional `predecessor` panel. It takes the map, clock, and 50% historical Simple / 50% historical Medium mixture directly from `beginner_mixed_50`. Each mode uses seeds 18475000–18475059 for P1 and 18475060–18475119 for P2.
+
+```bash
+python "$study" eval --checkpoint "$CHECKPOINT" --panel predecessor --out "$OUT/predecessor"
 ```
 
 To run the bridge inside the standard trainer with screening and confirmation enabled, select the full curriculum. Use the pilot config to exercise a fixed budget from a saved checkpoint.

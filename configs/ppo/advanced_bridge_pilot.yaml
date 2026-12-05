@@ -1,20 +1,11 @@
 # Start both arms at the same incoming checkpoint, supplied via warm_start_path.
 # The control changes only opponent_kwargs.hard to historical advanced.
-extends: bootstrap_advanced_bridge.yaml
+extends: advanced_bridge_handoff.yaml
 eval:
   eval_freq: 32768
   checkpoint_freq: 32768
 curriculum:
   drop_stages:
-    - starter_simple
-    - starter_mixed_random_simple
-    - starter_random
-    - starter_mixed_random_medium
-    - starter_medium
-    - beginner_balanced_random
-    - beginner_random_10
-    - beginner_random_15
-    - beginner_mixed_50
     - beginner_public_advanced
     - intermediate_balanced_random
     - intermediate_mixed_br_simple

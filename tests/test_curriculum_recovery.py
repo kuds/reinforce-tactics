@@ -42,7 +42,7 @@ from reinforcetactics.rl.callbacks import (
     RegressionGuardCallback,
     RollingCheckpointCallback,
 )
-from reinforcetactics.rl.config import TrainingConfig, config_from_dict
+from reinforcetactics.rl.config import TrainingConfig, config_from_dict, save_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAP = "maps/1v1/beginner.csv"
@@ -573,6 +573,38 @@ class TestResume:
         with pytest.raises(ResumeError, match="stalled"):
             _plan_resume(cfg, tmp_path)
 
+    def test_manifest_only_legacy_stage_keeps_archived_matchup_after_forced_resume(self, tmp_path):
+        mix = {"easy": "medium", "hard": "advanced", "p_hard": 0.25}
+        old = _cfg(_stage("bridge", opponent="mixed", opponent_kwargs=mix))
+        new = _cfg(
+            _stage("bridge", opponent="difficulty_medium", eval_opponent="difficulty_advanced", eval_seat_aggregate="min")
+        )
+        # This is the CLI's filesystem after it replaced the YAML and before run_curriculum.
+        archive = tmp_path / "resolved_config.before_resume_20261205_120000.yaml"
+        save_config(old, archive)
+        save_config(new, tmp_path / "resolved_config.yaml")
+        stage = tmp_path / "bridge"
+        stage.mkdir()
+        (stage / "stage_final.zip").touch()
+        (stage / "config.json").write_text("{")
+        summary = {"gate": {"seat_aggregate": "mean"}}
+        manifest = {
+            "curriculum_hash": bootstrap._curriculum_hash(old),
+            "completed": [{"stage": "bridge", "promoted": True, "summary": summary}],
+        }
+        (tmp_path / "run_manifest.json").write_text(json.dumps(manifest))
+        recovered = _plan_resume(new, tmp_path, force=True)
+        row = recovered.history[0]
+        assert (row["opponent"], row["eval_opponent"]) == ("mixed", "mixed")
+        assert row["opponent_kwargs"] == row["eval_opponent_kwargs"] == mix
+        assert row["seat_aggregate"] == "mean"
+        assert recovered.manifest["completed"][0]["summary"]["eval_opponent"] == "mixed"
+        # Without a matching archive the old gate can still vouch for its seat rule.
+        archive.unlink()
+        unknown = _plan_resume(new, tmp_path, force=True).history[0]
+        assert unknown["opponent"] is None and unknown["eval_opponent"] is None
+        assert unknown["seat_aggregate"] == "mean"
+
     def test_resume_config_check(self, tmp_path):
         cfg = _cfg(_stage("a"))
         resolved = bootstrap.resolve_config(cfg)
@@ -604,6 +636,68 @@ class TestResumeCli:
     def _write(self, path: Path, data: dict[str, Any]) -> Path:
         path.write_text(yaml.safe_dump(data), encoding="utf-8")
         return path
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"eval_opponent": "difficulty_advanced"},
+            {"eval_opponent_kwargs": {"max_actions": 3}},
+            {"eval_seat_aggregate": "min"},
+            {"eval_seats": [1]},
+        ],
+    )
+    def test_forced_resume_preserves_inflight_gate_evidence(self, train_bootstrap, tmp_path, change):
+        stage = _stage("bridge", opponent="mixed", eval_opponent="random")
+        old = _cfg(stage, eval={"eval_seats": [1, 2]})
+        run = tmp_path / "run"
+        folder = run / "bridge"
+        folder.mkdir(parents=True)
+        save_config(old, run / "resolved_config.yaml")
+        latest = folder / "latest.zip"
+        latest.write_bytes(b"recorded weights")
+        current = {
+            "stage": "bridge",
+            "latest_timesteps": 20,
+            "evals_at_checkpoint": 1,
+            "promotion_state": {"promoted": True, "record": {"seat_aggregate": "mean", "seats": [1, 2]}},
+        }
+        if "eval_opponent" in change:
+            # A committed confirmation can precede the callback consuming its result.
+            current["promotion_state"]["promoted"] = False
+            pending = {
+                "timesteps": 20,
+                "eval_opponent": "random",
+                "eval_opponent_kwargs": None,
+                "seat_aggregate": "mean",
+                "confirmation": {"passed": True},
+            }
+            (folder / "eval_results.jsonl").write_text(json.dumps(pending) + "\n")
+        (run / "run_manifest.json").write_text(
+            json.dumps(
+                {
+                    "curriculum_hash": bootstrap._curriculum_hash(old),
+                    "current": current,
+                }
+            )
+        )
+        if "eval_seats" in change:
+            new = _cfg(stage, eval={"eval_seats": change["eval_seats"]})
+        else:
+            new = _cfg({**stage, **change}, eval={"eval_seats": [1, 2]})
+        # Unrelated rollout-only changes are valid: the pending pure gate is unchanged.
+        equivalent = _cfg({**stage, "opponent": "medium", "eval_opponent_kwargs": {}}, eval={"eval_seats": [1, 2]})
+        assert _plan_resume(equivalent, run, force=True).model_path == latest
+
+        config = tmp_path / "changed.yaml"
+        save_config(new, config)
+        before = {p: p.read_bytes() for p in (run / "resolved_config.yaml", run / "run_manifest.json", latest)}
+        with pytest.raises(ResumeError, match="new --output-dir"):
+            _plan_resume(new, run, force=True)
+        with pytest.raises(SystemExit, match="new --output-dir") as caught:
+            train_bootstrap.main(["--resume", str(run), "--config", str(config), "--force", "--device", "cpu"])
+        assert str(latest) in str(caught.value)
+        assert not list(run.glob("resolved_config.before_resume_*.yaml"))
+        assert {p: p.read_bytes() for p in before} == before
 
     def test_refuses_a_different_config_unless_forced(self, train_bootstrap, monkeypatch, tmp_path):
         calls: list[dict[str, Any]] = []
