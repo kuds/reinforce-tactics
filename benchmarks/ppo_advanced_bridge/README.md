@@ -61,3 +61,20 @@ python scripts/train/train_bootstrap.py --config configs/ppo/advanced_bridge_pil
 ```
 
 The pilot allows only one eligible screen at 65,536 steps, so its two-screen promotion rule ends the run with exit code 3. Its fixed-budget weights are in `beginner_public_advanced_bridge_25/stage_final.zip`. A production bridge stage has a three-million-step budget per attempt and screens every 100,000 cumulative steps. [Gate rules and full curriculum command](../../docs/scripted_difficulty.md#impact-on-the-rl-training-pipeline)
+
+## Recruitment diagnostic
+
+A separate 320-game evaluation isolated the two changes from historical to public Advanced. The archived incoming checkpoint played on Beginner with a 75-turn limit. Each opponent and policy mode used the same 20 seeds per seat, 18485000–18485019 for P1 and 18485020–18485039 for P2. The table shows the learner’s wins–draws–losses.
+
+| Opponent | Greedy P1 | Greedy P2 | Stochastic P1 | Stochastic P2 |
+| --- | ---: | ---: | ---: | ---: |
+| Historical Advanced | 20–0–0 | 20–0–0 | 0–0–20 | 0–0–20 |
+| Warrior priority only | 20–0–0 | 20–0–0 | 0–0–20 | 0–0–20 |
+| Post-movement recruitment only | 0–0–20 | 0–0–20 | 0–0–20 | 0–0–20 |
+| Full public Advanced | 0–0–20 | 0–0–20 | 0–0–20 | 0–0–20 |
+
+Under greedy play, enabling a second recruitment pass after movement changed all 40 matched wins into losses, with either set of purchase priorities. Giving Warriors higher priority while fewer than two were fielded left every greedy outcome unchanged. Neither single-change opponent provided an intermediate win rate for this frozen stochastic policy.
+
+```bash
+PYTHONHASHSEED=0 python "$study" ablate --checkpoint "$CHECKPOINT" --out "$OUT/recruitment"
+```

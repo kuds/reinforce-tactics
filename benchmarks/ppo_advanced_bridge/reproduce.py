@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -28,6 +29,9 @@ import torch  # noqa: E402
 from stable_baselines3.common.callbacks import BaseCallback  # noqa: E402
 from stable_baselines3.common.utils import check_for_correct_spaces  # noqa: E402
 
+from reinforcetactics.game.bot import AdvancedBot  # noqa: E402
+from reinforcetactics.game.bot_registry import SCRIPTED_BOTS  # noqa: E402
+from reinforcetactics.game.difficulty import AdvancedDifficultyBot  # noqa: E402
 from reinforcetactics.rl import bootstrap  # noqa: E402
 from reinforcetactics.rl.callbacks import save_model_atomically  # noqa: E402
 from reinforcetactics.rl.config import TrainingConfig, load_config, save_config  # noqa: E402
@@ -175,15 +179,14 @@ def train(checkpoint: Path, arm: str, seed: int, out: Path) -> None:
     print(f"Saved {model.num_timesteps:,}-transition endpoint to {endpoint}")
 
 
-def evaluate(checkpoint: Path, panels: list[str], out: Path) -> None:
+def evaluate(checkpoint: Path, panels: dict[str, Panel], out: Path) -> None:
     cfg = pilot_config(checkpoint)
     canonical = load_config(ROOT / "configs/ppo/bootstrap.yaml")
     stages = {stage.name: stage for stage in canonical.curriculum.stages}
     model = load_saved_policy(checkpoint, device="cpu")
     digest = checksum(checkpoint)
     out.mkdir(parents=True, exist_ok=False)
-    for name in panels:
-        panel = PANELS[name]
+    for name, panel in panels.items():
         build = partial(
             bootstrap.make_stage_env,
             stages[panel.stage_name],
@@ -223,6 +226,27 @@ def evaluate(checkpoint: Path, panels: list[str], out: Path) -> None:
                 print(f"{target}: {result['wins']} wins, {result['draws']} draws, {result['losses']} losses", flush=True)
 
 
+class WarriorPriorityOnly(AdvancedDifficultyBot):
+    """Public Warrior priorities with the historical single recruitment pass."""
+
+    move_and_act_units_enhanced = AdvancedBot.move_and_act_units_enhanced
+
+
+class PostMovementRecruitmentOnly(AdvancedDifficultyBot):
+    """Public post-movement recruitment with historical purchase priorities."""
+
+    _purchase_targets = AdvancedBot._purchase_targets
+
+
+def ablate(checkpoint: Path, out: Path) -> None:
+    # Only this in-process benchmark can select these two partial policies.
+    variants = {"warrior_priority_only": WarriorPriorityOnly, "post_movement_recruitment_only": PostMovementRecruitmentOnly}
+    opponents = {"historical": "advanced", **{name: name for name in variants}, "full_public": "difficulty_advanced"}
+    panels = {name: Panel("beginner_advanced", opponent, 18_485_000, 20) for name, opponent in opponents.items()}
+    with patch.dict(SCRIPTED_BOTS, variants):
+        evaluate(checkpoint, panels, out)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -231,7 +255,8 @@ def main() -> None:
     training.add_argument("--seed", type=int, required=True)
     scoring = sub.add_parser("eval", help="Score the incoming baseline or a trained endpoint in both policy modes")
     scoring.add_argument("--panel", choices=PANELS, help="Run one panel (default: the four study panels)")
-    for command in (training, scoring):
+    diagnostic = sub.add_parser("ablate", help="Isolate Warrior priority and post-movement recruitment on the Beginner map")
+    for command in (training, scoring, diagnostic):
         command.add_argument("--checkpoint", type=Path, required=True, help="Compatible flat v1 MaskablePPO checkpoint zip")
         command.add_argument("--out", type=Path, required=True, help="New output directory")
     args = parser.parse_args()
@@ -243,8 +268,10 @@ def main() -> None:
     logging.getLogger("reinforcetactics").setLevel(logging.ERROR)
     if args.command == "train":
         train(checkpoint, args.arm, args.seed, out)
+    elif args.command == "ablate":
+        ablate(checkpoint, out)
     else:
-        evaluate(checkpoint, [args.panel] if args.panel else list(STUDY_PANELS), out)
+        evaluate(checkpoint, {args.panel: PANELS[args.panel]} if args.panel else STUDY_PANELS, out)
 
 
 if __name__ == "__main__":
