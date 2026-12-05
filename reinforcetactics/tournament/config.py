@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
-from .bots import BotDescriptor, BotType
+from .bots import SCRIPTED_TOURNAMENT_TYPES, BotDescriptor, BotType
 from .schedule import MapConfig
 
 
@@ -295,7 +295,7 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
         name = bot_config.get("name", "Bot")
         bot_type = bot_config.get("type", "simple")
 
-        if bot_type in ("simple", "medium", "advanced"):
+        if bot_type in SCRIPTED_TOURNAMENT_TYPES:
             bots.append(
                 BotDescriptor(
                     name=name,

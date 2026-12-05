@@ -6,6 +6,7 @@ labels every replay's players. Its aliases and classifications had no direct
 tests, so drift (a missing tier, a misclassified bot) went unnoticed.
 """
 
+import json
 import random
 
 import numpy as np
@@ -34,7 +35,13 @@ from reinforcetactics.game.bot_registry import (
     resolve_scripted,
     validate_scripted_kwargs,
 )
-from reinforcetactics.tournament.bots import BotType
+from reinforcetactics.game.difficulty import (
+    AdvancedDifficultyBot,
+    BeginnerDifficultyBot,
+    MasterDifficultyBot,
+    MediumDifficultyBot,
+)
+from reinforcetactics.tournament.bots import BotDescriptor, BotType, create_bot_instance
 
 EXPECTED = {
     "simple": SimpleBot,
@@ -45,6 +52,10 @@ EXPECTED = {
     "random": RandomBot,
     "balanced_random": BalancedRandomBot,
     "noop": NoopBot,
+    "difficulty_beginner": BeginnerDifficultyBot,
+    "difficulty_medium": MediumDifficultyBot,
+    "difficulty_advanced": AdvancedDifficultyBot,
+    "difficulty_master": MasterDifficultyBot,
 }
 
 
@@ -73,13 +84,12 @@ def test_bot_is_the_historic_alias_of_simple():
     assert resolve_scripted("bot") is SimpleBot
 
 
-@pytest.mark.parametrize(
-    "member,name",
-    [(BotType.SIMPLE, "simple"), (BotType.MEDIUM, "medium"), (BotType.ADVANCED, "advanced"), (BotType.MASTER, "master")],
-)
-def test_tournament_bot_types_resolve(member, name):
-    assert canonical_name(member) == name
-    assert resolve_scripted(member) is EXPECTED[name]
+@pytest.mark.parametrize("member", [kind for kind in BotType if kind not in (BotType.LLM, BotType.MODEL)])
+def test_tournament_bot_types_resolve(game, member):
+    assert canonical_name(member) == member.value
+    assert resolve_scripted(member) is EXPECTED[member.value]
+    instance = create_bot_instance(BotDescriptor(name="Guest", bot_type=member), game, player=2)
+    assert type(instance) is EXPECTED[member.value]
 
 
 @pytest.mark.parametrize("unknown", ["nope", "", "llm", "model", "ModelBot", "OpenAIBot", BotType.LLM, BotType.MODEL])
@@ -112,6 +122,24 @@ def test_build_scripted_forwards_extra_kwargs(game):
     assert build_scripted("random", game, player=1, max_actions=3).max_actions == 3
     mixed = build_scripted("mixed", game, player=2, rng=random.Random(0), easy="medium", hard="master", p_hard=1.0)
     assert isinstance(mixed._inner, MasterBot)
+    mixed = build_scripted("mixed", game, player=2, rng=random.Random(0), easy="medium", hard="difficulty_medium", p_hard=1.0)
+    assert type(mixed._inner) is MediumDifficultyBot
+
+
+@pytest.mark.parametrize(
+    "suffix,legacy", [("beginner", "SimpleBot"), ("medium", "MediumBot"), ("advanced", "AdvancedBot"), ("master", "MasterBot")]
+)
+def test_saved_computer_opponents_reopen_with_their_original_strategy(game, suffix, legacy):
+    from reinforcetactics.app.bot_factory import create_bots_from_config
+
+    identifier = f"difficulty_{suffix}"
+    game.player_configs = [{"type": "computer", "bot_type": key} for key in (legacy, identifier)]
+    restored = GameState.from_dict(json.loads(json.dumps(game.to_dict())))
+    bots = create_bots_from_config(restored, restored.player_configs, settings=None)
+    assert [cfg["bot_type"] for cfg in restored.player_configs] == [legacy, identifier]
+    assert type(bots[1]) is EXPECTED[canonical_name(legacy)]
+    assert type(bots[2]) is EXPECTED[identifier]
+    assert bots[2].bot_player == 2 and bots[2].game_state is restored
 
 
 @pytest.mark.parametrize(

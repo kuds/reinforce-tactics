@@ -366,9 +366,9 @@ class TestPlayerConfigMenu:
         assert menu.player_configs[0]["type"] == "human"
         assert menu.player_configs[0]["bot_type"] is None
 
-        # Player 2 should be computer (SimpleBot) by default
+        # Player 2 should be computer (Beginner) by default
         assert menu.player_configs[1]["type"] == "computer"
-        assert menu.player_configs[1]["bot_type"] == "SimpleBot"
+        assert menu.player_configs[1]["bot_type"] == "difficulty_beginner"
 
     def test_player_config_menu_initialization_2v2(self, pygame_init):
         """Test that PlayerConfigMenu initializes correctly for 2v2 mode."""
@@ -383,10 +383,10 @@ class TestPlayerConfigMenu:
         assert menu.player_configs[0]["type"] == "human"
         assert menu.player_configs[0]["bot_type"] is None
 
-        # Players 2-4 should be computer (SimpleBot) by default
+        # Players 2-4 should be computer (Beginner) by default
         for i in range(1, 4):
             assert menu.player_configs[i]["type"] == "computer"
-            assert menu.player_configs[i]["bot_type"] == "SimpleBot"
+            assert menu.player_configs[i]["bot_type"] == "difficulty_beginner"
 
     def test_player_config_toggle_type(self, pygame_init):
         """Test toggling player type between human and computer."""
@@ -412,7 +412,7 @@ class TestPlayerConfigMenu:
         # Toggle to computer
         menu.handle_input(event)
         assert menu.player_configs[0]["type"] == "computer"
-        assert menu.player_configs[0]["bot_type"] == "SimpleBot"
+        assert menu.player_configs[0]["bot_type"] == "difficulty_beginner"
 
         # Toggle back to human
         menu.handle_input(event)
@@ -436,9 +436,36 @@ class TestPlayerConfigMenu:
             assert config["type"] in ["human", "computer"]
             assert "bot_type" in config
             if config["type"] == "computer":
-                assert config["bot_type"] in ["SimpleBot", "MediumBot", "AdvancedBot", "NormalBot", "HardBot", None]
+                assert config["bot_type"] == "difficulty_beginner"
             else:
                 assert config["bot_type"] is None
+
+    def test_player_selects_all_four_localized_difficulties(self, pygame_init):
+        from unittest.mock import patch
+
+        from reinforcetactics.ui.menus import PlayerConfigMenu
+        from reinforcetactics.utils.language import Language
+
+        menu = PlayerConfigMenu()
+        menu.lang = Language("french")
+        menu.available_llm_bots = {}
+        menu.modelbot_available = False
+        expected = [
+            ("difficulty_beginner", "Débutant"),
+            ("difficulty_medium", "Intermédiaire"),
+            ("difficulty_advanced", "Avancé"),
+            ("difficulty_master", "Maître"),
+        ]
+        for identifier, label in expected:
+            assert menu._get_result()["players"][1]["bot_type"] == identifier
+            with patch.object(menu, "_draw_button", wraps=menu._draw_button) as draw:
+                menu.draw()
+            labels = [call.args[2] for call in draw.call_args_list if call.args[3:5] == ("difficulty_select", 1)]
+            assert labels == [label]
+            button = next(e for e in menu.interactive_elements if e["type"] == "difficulty_select")
+            click = pygame.event.Event(pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": button["rect"].center})
+            menu.handle_input(click)
+        assert menu.player_configs[1]["bot_type"] == expected[0][0]
 
     def test_player_config_start_game_button(self, pygame_init):
         """Test that start game button returns configuration."""
@@ -614,8 +641,7 @@ class TestPlayerConfigMenu:
                 if menu.player_configs[1]["bot_type"] == "ModelBot":
                     break
 
-            # If modelbot_available is True, should be able to select it
-            # (This might not always work if there are many LLM bots configured)
+            assert menu.player_configs[1]["bot_type"] == "ModelBot"
 
     def test_player_config_modelbot_validation_required(self, pygame_init):
         """Test that ModelBot without model path prevents game start."""

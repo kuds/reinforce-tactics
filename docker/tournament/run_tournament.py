@@ -3,7 +3,7 @@
 Docker Tournament Runner for Reinforce Tactics.
 
 Reads tournament configuration from config.json and runs a round-robin tournament
-between specified bots. Supports built-in bots (simple, medium, advanced) and
+between specified bots. Supports built-in scripted bots and
 LLM bots (OpenAI, Anthropic, Google).
 
 Features:
@@ -38,6 +38,7 @@ from reinforcetactics.tournament import (
     TournamentConfig,
     TournamentRunner,
 )
+from reinforcetactics.tournament.bots import SCRIPTED_TOURNAMENT_TYPES
 from reinforcetactics.tournament.schedule import CompletedMatchInfo
 
 # Configure logging
@@ -218,7 +219,7 @@ def create_bots_from_config(config: dict[str, Any]) -> list[BotDescriptor]:
         name = bot_config["name"]
         bot_type = bot_config["type"]
 
-        if bot_type in ("simple", "medium", "advanced"):
+        if bot_type in SCRIPTED_TOURNAMENT_TYPES:
             bots.append(BotDescriptor(name=name, bot_type=BotType(bot_type)))
         elif bot_type == "llm":
             provider = bot_config.get("provider")

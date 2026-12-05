@@ -71,7 +71,7 @@ class TestThreePlayerConfig:
 
         assert menu.num_players == 3
         assert [c["type"] for c in menu.player_configs] == ["human", "computer", "computer"]
-        assert [c["bot_type"] for c in menu.player_configs] == [None, "SimpleBot", "SimpleBot"]
+        assert [c["bot_type"] for c in menu.player_configs] == [None, "difficulty_beginner", "difficulty_beginner"]
 
         result = menu._get_result()
         assert result is not None

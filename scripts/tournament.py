@@ -4,7 +4,7 @@
 Round-robin tournament script for Reinforce Tactics bots.
 
 Runs tournaments between all configured bots, including:
-- Built-in SimpleBot, MediumBot, AdvancedBot
+- Built-in SimpleBot, MediumBot, AdvancedBot, MasterBot (plus the GUI levels with --include-difficulty-tiers)
 - LLM bots (if API keys configured and working)
 - Trained model bots (from models/ directory)
 
@@ -19,7 +19,7 @@ Example usage:
     python scripts/tournament.py
 
     # Run with multiple maps
-    python scripts/tournament.py --maps maps/1v1/6x6_beginner.csv maps/1v1/8x8_islands.csv
+    python scripts/tournament.py --maps maps/1v1/beginner.csv maps/1v1/island_fortress.csv
 
     # Run with all maps from a directory
     python scripts/tournament.py --map-dir maps/1v1/ --map-pool-mode all
@@ -75,6 +75,11 @@ def main():
         "--conversation-log-dir", help="Directory for conversation logs (default: output_dir/llm_conversations/)"
     )
     parser.add_argument("--concurrent", type=int, default=1, help="Number of concurrent games (default: 1, sequential)")
+    parser.add_argument(
+        "--include-difficulty-tiers",
+        action="store_true",
+        help="Add the Beginner through Master game levels to the comparison roster",
+    )
     parser.add_argument("--no-llm", action="store_true", help="Skip LLM bot discovery")
     parser.add_argument("--no-models", action="store_true", help="Skip trained model bot discovery")
 
@@ -99,7 +104,7 @@ def main():
             sys.exit(1)
         maps = [args.map]
     else:
-        maps = ["maps/1v1/6x6_beginner.csv"]
+        maps = ["maps/1v1/beginner.csv"]
 
     # Validate all map files exist
     for map_file in maps:
@@ -132,6 +137,7 @@ def main():
         test_models=True,
         include_llm=include_llm,
         include_models=include_models,
+        include_difficulty_tiers=args.include_difficulty_tiers,
     )
 
     # Add test bots if requested

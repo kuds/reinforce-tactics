@@ -256,6 +256,30 @@ class TestParseBots:
         bots = parse_bots_from_config(data)
         assert bots[0].bot_type == BotType.ADVANCED
 
+    def test_scripted_rosters_discover_and_round_trip_separate_types(self, monkeypatch):
+        import json
+        import runpy
+        import sys
+        from pathlib import Path
+
+        from reinforcetactics.tournament.bots import BotDescriptor, discover_builtin_bots
+
+        legacy = ["simple", "medium", "advanced", "master"]
+        tiers = ["difficulty_beginner", "difficulty_medium", "difficulty_advanced", "difficulty_master"]
+        assert [bot.bot_type.value for bot in discover_builtin_bots()] == legacy
+        discovered = discover_builtin_bots(include_difficulty_tiers=True)
+        assert [bot.bot_type.value for bot in discovered] == legacy + tiers
+        cfg = {"bots": [bot.to_dict() for bot in discovered]}
+        docker_dir = Path(__file__).resolve().parents[1] / "docker" / "tournament"
+        schema = json.loads((docker_dir / "config.schema.json").read_text())
+        assert set(schema["properties"]["bots"]["items"]["properties"]["type"]["enum"]) == {kind.value for kind in BotType}
+        # The Docker entry point adds its container workdir to the import path.
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        docker_runner = runpy.run_path(str(docker_dir / "run_tournament.py"))
+        assert docker_runner["create_bots_from_config"](cfg) == parse_bots_from_config(cfg) == discovered
+        for descriptor in discovered:
+            assert BotDescriptor.from_dict(descriptor.to_dict()) == descriptor
+
     def test_parse_llm_bot(self):
         """Parse an LLM bot config."""
         data = {
