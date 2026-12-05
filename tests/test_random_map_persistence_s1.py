@@ -15,9 +15,14 @@ from pathlib import Path
 import pandas as pd
 import pygame
 import pytest
+import torch
+from sb3_contrib import MaskablePPO
 
 from reinforcetactics.app import game_loop
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.game.model_bot import ModelBot
+from reinforcetactics.rl.gym_env import StrategyGameEnv
+from reinforcetactics.ui.menus.game_setup.player_config_menu import PlayerConfigMenu
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu
 from reinforcetactics.ui.menus.save_load.load_game_menu import LoadGameMenu
 from reinforcetactics.ui.menus.save_load.save_game_menu import SaveGameMenu
@@ -189,6 +194,64 @@ class TestRandomMapSaveLoadThroughTheGui:
 
         assert loaded["result"] == "main_menu"
         assert "game" not in loaded, "no session should start on made-up terrain"
+
+
+def test_curriculum_checkpoint_plays_on_selected_gui_map_and_reloads(gui_env, monkeypatch, tmp_path):
+    """A saved padded policy should see its training coordinates through both GUI entry points."""
+    env = StrategyGameEnv(map_file=str(BEGINNER_MAP), action_space_type="flat_discrete", pad_to_size=(10, 12))
+    model = MaskablePPO("MultiInputPolicy", env)
+    # Always select the first legal action: a purchase on beginner's opening board.
+    with torch.no_grad():
+        model.policy.action_net.weight.zero_()
+        model.policy.action_net.bias.zero_()
+        model.policy.action_net.bias[0] = 10
+    checkpoint = tmp_path / "best_model.zip"
+    model.save(checkpoint)
+    env.close()
+
+    menu = PlayerConfigMenu(selected_map=str(BEGINNER_MAP))
+    config = menu.player_configs[0]
+    config.update(type="computer", bot_type="ModelBot", model_path=str(checkpoint))
+    menu.model_validation[0] = menu._validate_model(str(checkpoint))
+    assert menu._get_result() is not None
+    menu._activate({"type": "fog_of_war_toggle", "player_idx": None})
+    assert menu._get_result() is None
+    menu._activate({"type": "fog_of_war_toggle", "player_idx": None})
+    assert menu._get_result() is not None
+    assert not PlayerConfigMenu(selected_map="random")._validate_model(str(checkpoint))["valid"]
+
+    played = []
+    observed = {}
+
+    def inspect_session(session):
+        played.append(session)
+        if len(played) == 1:
+            # Click a visible building in the framed window, then let the
+            # policy play on the same logical coordinates it saw in training.
+            renderer = session.renderer
+            renderer.render()
+            observed["corner"] = renderer.screen_to_grid((0, 0))
+            click = renderer.tile_rect(1, 0).center
+            session.input_handler._handle_grid_click(click, 0)
+            observed["building"] = session.input_handler.active_menu.building_pos
+            session.game.move_listeners.clear()
+            session.bots[1].take_turn()
+        return "main_menu"
+
+    monkeypatch.setattr(game_loop.GameSession, "run", inspect_session)
+    game_loop.start_new_game(mode="1v1", selected_map=str(BEGINNER_MAP), player_configs=menu.player_configs)
+    (session,) = played
+    assert isinstance(session.bots[1], ModelBot)
+    assert session.game.initial_map_data == FileIO.load_map(str(BEGINNER_MAP)).values.tolist()
+    assert observed == {"corner": (-9, -9), "building": (1, 0)}
+    assert session.game.current_player == 2 and any(u.player == 1 for u in session.game.units)
+    save = json.loads(json.dumps(session.game.to_dict()))
+    game_loop.load_saved_game(save)
+    assert len(played) == 2
+    restored = played[1]
+    assert isinstance(restored.bots[1], ModelBot)
+    assert _terrain(restored.game) == _terrain(session.game)
+    assert _units(restored.game) == _units(session.game)
 
 
 class TestRandomMapReplays:

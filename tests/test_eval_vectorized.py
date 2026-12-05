@@ -156,6 +156,34 @@ class _PredictingModel(_HashPolicy):
 
 
 class TestPerSeatEvaluation:
+    @pytest.mark.parametrize("vectorized", [False, True])
+    @pytest.mark.parametrize("paired", [False, True])
+    def test_actual_reset_seeds_in_both_seats(self, monkeypatch, vectorized, paired):
+        seen = []
+        envs = [_env() for _ in range(2 if vectorized else 1)]
+        for env in envs:
+
+            def reset(*, seed, env=env, original_reset=env.reset):
+                seen.append((env.agent_seat, seed))
+                return original_reset(seed=seed)
+
+            monkeypatch.setattr(env, "reset", reset)
+        kwargs = dict(n_episodes=2, seats=[1, 2], seed=42, pair_seat_seeds=paired)
+        if vectorized:
+            pool = EvalEnvPool.from_envs(envs)
+            try:
+                evaluate_model_vec(_HashPolicy(), pool, **kwargs)
+            finally:
+                pool.close()
+        else:
+            try:
+                evaluate_model(_HashPolicy(), envs[0], **kwargs)
+            finally:
+                envs[0].close()
+
+        seat_two_seed = 42 if paired else 44
+        assert sorted(seen) == [(1, 42), (1, 43), (2, seat_two_seed), (2, seat_two_seed + 1)]
+
     def test_both_seats_play_every_seed(self):
         env = _env(opponent="noop", agent_seat="random")
         result = evaluate_model(_HashPolicy(), env, n_episodes=3, seed=1, seats=[1, 2])

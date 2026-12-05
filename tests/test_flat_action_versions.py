@@ -324,7 +324,7 @@ class TestVersionValidation:
     def test_unknown_version_rejected(self):
         gs, player, _ = _truncating_state()
         with pytest.raises(ValueError, match="flat_action_version"):
-            build_flat_actions(gs, player, 8, version=4)
+            build_flat_actions(gs, player, 8, version=FLAT_ACTION_VERSION_LATEST + 1)
         with pytest.raises(ValueError, match="flat_action_version"):
             StrategyGameEnv(map_file=BEGINNER_MAP, opponent=None, action_space_type="flat_discrete", flat_action_version=0)
 
@@ -336,8 +336,8 @@ class TestVersionValidation:
             build_flat_actions(gs, player, 0)
 
     def test_versions_tuple(self):
-        assert FLAT_ACTION_VERSIONS == (1, 2, 3)
-        assert FLAT_ACTION_VERSION_LEGACY == 1 and FLAT_ACTION_VERSION_LATEST == 3
+        assert FLAT_ACTION_VERSIONS == (1, 2, 3, 4)
+        assert FLAT_ACTION_VERSION_LEGACY == 1 and FLAT_ACTION_VERSION_LATEST == 4
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +346,37 @@ class TestVersionValidation:
 
 
 class TestEnvVersionAndDiagnostics:
+    @pytest.mark.parametrize("version", [1, 2, 3, 4])
+    def test_own_movement_readiness_disambiguates_equal_masks(self, version):
+        env = StrategyGameEnv(
+            map_file=BEGINNER_MAP, opponent="noop", action_space_type="flat_discrete", flat_action_version=version
+        )
+        env.reset(seed=1)
+        gs = env.game_state
+        left = gs.place_unit("W", 2, 0, 1)
+        right = gs.place_unit("W", 3, 0, 1)
+        left.can_move = False
+        gs._invalidate_cache()
+        first_obs = env._get_obs()
+        first_mask = env.action_masks()[0]
+        first_table = np.stack(env._current_actions)
+
+        left.can_move, right.can_move = True, False
+        gs._invalidate_cache()
+        second_obs = env._get_obs()
+        np.testing.assert_array_equal(first_mask, env.action_masks()[0])
+        assert not np.array_equal(first_table, env._current_actions)
+        if version == 4:
+            assert first_obs["units"][0, 2, 10] == pytest.approx(2 / 3)
+            assert second_obs["units"][0, 2, 10] == 0
+            assert first_obs["units"][0, 3, 10] == 0
+            assert second_obs["units"][0, 3, 10] == pytest.approx(2 / 3)
+            assert env._get_obs(player=2)["units"][0, 3, 10] == 0
+        else:
+            for key in first_obs:
+                np.testing.assert_array_equal(first_obs[key], second_obs[key])
+        env.close()
+
     def test_new_envs_default_to_latest_and_stamp_their_action_space(self):
         env = StrategyGameEnv(map_file=BEGINNER_MAP, opponent=None, action_space_type="flat_discrete", max_flat_actions=32)
         assert env.flat_action_version == FLAT_ACTION_VERSION_LATEST
@@ -496,7 +527,9 @@ class TestCheckpointVersion:
         model = sb3_contrib.MaskablePPO.load(str(path), device="cpu")
         assert flat_action_version_of(model) == 2
 
-    @pytest.mark.parametrize(("version", "strip", "expected"), [(3, False, 3), (2, False, 2), (1, False, 1), (2, True, 1)])
+    @pytest.mark.parametrize(
+        ("version", "strip", "expected"), [(4, False, 4), (3, False, 3), (2, False, 2), (1, False, 1), (2, True, 1)]
+    )
     def test_model_bot_decodes_with_the_checkpoint_version(self, tmp_path, monkeypatch, version, strip, expected):
         from reinforcetactics.core.game_state import GameState
         from reinforcetactics.utils.file_io import FileIO
@@ -515,5 +548,8 @@ class TestCheckpointVersion:
 
         monkeypatch.setattr(gym_env, "build_flat_actions", spy)
         gs.end_turn()
+        warrior = gs.place_unit("W", 2, 2, 2)
+        warrior.can_move = False
+        assert bot._get_observation()["units"][2, 2, 10] == pytest.approx(2 / 3 if expected == 4 else 0)
         bot.take_turn()
         assert seen_versions and set(seen_versions) == {expected}

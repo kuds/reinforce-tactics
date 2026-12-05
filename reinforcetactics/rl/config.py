@@ -81,7 +81,8 @@ class EnvConfig:
     enabled_units: list[str] | None = None
     action_space_type: str = "multi_discrete"
     max_flat_actions: int = 512
-    # Ordering and truncation of flat_discrete actions (gym_env.FLAT_ACTION_VERSIONS).
+    # Flat policy encoding (gym_env.FLAT_ACTION_VERSIONS): action ordering and
+    # truncation, and the own-unit action readiness observable since version 4.
     # ``None`` (default) means: the version of the checkpoint a run warm
     # starts or resumes from, so its policy keeps the table it was trained
     # on, else ``gym_env.FLAT_ACTION_VERSION_LATEST``. The resolved value is
@@ -1005,6 +1006,8 @@ class EvalConfig:
 
     eval_freq: int = 10000
     n_eval_episodes: int = 10
+    # Fresh episodes per seat to confirm a candidate promotion. Zero keeps the historical gate.
+    confirmation_episodes: int = 0
     # Curriculum: stage-relative env steps between rolling checkpoints
     # (``<stage>/latest.zip`` plus ``run_manifest.json``), the point
     # ``train_bootstrap.py --resume`` continues an interrupted stage from.
@@ -1039,11 +1042,13 @@ class EvalConfig:
     # TensorBoard and config.json carry both ``win_rate_stochastic`` and
     # ``win_rate_greedy``. Doubles eval time; False evaluates the gate mode only.
     eval_both_modes: bool = True
-    # Seats each eval plays (episodes per seat = n_eval_episodes, same seeds
-    # per seat): [1], [2] or [1, 2]. ``None`` follows ``env.agent_seat``
+    # Seats each eval plays (episodes per seat = n_eval_episodes): [1], [2] or [1, 2]. ``None`` follows ``env.agent_seat``
     # (1 -> [1], 2 -> [2], random -> [1, 2]); resolve_config records the
     # resolved list. Per-seat win rates land in every eval row.
     eval_seats: list[int] | None = None
+    # Historical evaluations pair seeds across seats. Independent seat blocks
+    # support a pooled binomial gate without counting both games on one seed.
+    pair_seat_seeds: bool = True
     # How per-seat results combine into the gate when several seats are
     # evaluated: ``mean`` (all episodes pooled) or ``min`` (the weakest seat).
     seat_aggregate: str = "mean"
@@ -1220,6 +1225,7 @@ class TrainingConfig:
 
         # -- eval -----------------------------------------------------------
         _require(ev.eval_freq > 0, f"eval.eval_freq must be > 0, got {ev.eval_freq}")
+        _require(ev.confirmation_episodes >= 0, "eval.confirmation_episodes must be >= 0")
         _require(ev.n_eval_episodes > 0, f"eval.n_eval_episodes must be > 0, got {ev.n_eval_episodes}")
         _require(ev.checkpoint_freq > 0, f"eval.checkpoint_freq must be > 0, got {ev.checkpoint_freq}")
         _require(ev.seed_offset >= 0, f"eval.seed_offset must be >= 0, got {ev.seed_offset}")

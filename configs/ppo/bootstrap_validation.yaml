@@ -9,7 +9,8 @@
 #   * max_timesteps / anneal_horizon are cut to about half (per stage below);
 #   * eval.eval_freq is 50_000, not 100_000, so short stages get 3+ evals;
 #   * curriculum.max_retries is 0: a stall ends the probe.
-# Keep everything else in sync with bootstrap.yaml
+# These eight opponents and their thresholds passed the updated scripted ladder checks.
+# See docs/ppo_ladder_update.md. Keep everything else in sync with bootstrap.yaml
 # (tests/test_shipped_configs.py checks it). Rationale for the settings:
 # docs/validation_run_config.md.
 #
@@ -118,7 +119,11 @@ eval:
   # Per seat: 60 x 2 seats = 120 pooled episodes, as in bootstrap.yaml
   # (the thresholds are matched to n = 120).
   n_eval_episodes: 60
+  # Verify the checkpoint that will enter the next stage on fresh episodes per seat.
+  confirmation_episodes: 60
   eval_seats: [1, 2]
+  # The pooled Wilson gate needs independent games across the two seats.
+  pair_seat_seeds: false
   seat_aggregate: mean
   eval_deterministic: false
   eval_both_modes: false

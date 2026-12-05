@@ -78,8 +78,8 @@ class MainMenu(Menu):
 
             elif step == 3:
                 # Configure players
-                assert selected_mode is not None
-                player_config_menu = PlayerConfigMenu(self.screen, game_mode=selected_mode)
+                assert selected_mode is not None and selected_map is not None
+                player_config_menu = PlayerConfigMenu(self.screen, game_mode=selected_mode, selected_map=selected_map)
                 player_config_result = player_config_menu.run()
                 drain_events()
                 if player_config_result:

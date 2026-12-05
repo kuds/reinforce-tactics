@@ -815,7 +815,7 @@ class TestStatefulConversation:
 class TestLLMCoordinatesAreTheGrids:
     """The LLM sees and answers in the game's own grid coordinates.
 
-    A GUI game is played on the UI-padded map (FileIO.load_map(for_ui=True)),
+    A legacy GUI save can contain a UI-padded map (FileIO.load_map(for_ui=True)),
     so its prompt coordinates include that padding; map_width/map_height
     describe the same padded grid, and whatever the LLM sends back is read on
     it. There is no second coordinate frame to convert to or from.
@@ -823,7 +823,7 @@ class TestLLMCoordinatesAreTheGrids:
 
     @pytest.fixture
     def padded_game(self):
-        """A 6x6 map padded the way the GUI pads it (to 20x20, then a 2-tile border)."""
+        """A 6x6 map padded the way older GUI saves stored it (to 20x20, then a 2-tile border)."""
         small_map = np.array([["p" for _ in range(6)] for _ in range(6)], dtype=object)
         small_map[0][0] = "h_1"
         small_map[5][5] = "h_2"

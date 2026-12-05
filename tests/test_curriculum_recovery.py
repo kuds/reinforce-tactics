@@ -312,7 +312,10 @@ class TestRegressionGuard:
         stub.results.append({"win_rate": 0.6})
         guard.on_step()
         assert model.set_parameters_calls == []  # applied at the next rollout, not mid-rollout
-        guard.on_rollout_start()
+        resumed = RegressionGuardCallback(stub, 2, 0.2, best, verbose=0, initial_state=guard.state_dict())
+        resumed.init_callback(model)
+        resumed.on_rollout_start()
+        resumed.on_rollout_start()
         assert model.set_parameters_calls == [str(best)]
 
 

@@ -29,6 +29,8 @@ def mock_game():
 def mock_renderer():
     """Create a mock renderer for testing."""
     renderer = Mock()
+    renderer.board_rect = pygame.Rect(0, 0, 320, 320)
+    renderer.screen_to_grid.side_effect = lambda pos: (pos[0] // TILE_SIZE, pos[1] // TILE_SIZE)
     renderer.screen = Mock()
     renderer.end_turn_button = pygame.Rect(0, 0, 100, 50)
     renderer.resign_button = pygame.Rect(0, 60, 100, 50)

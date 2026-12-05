@@ -11,6 +11,8 @@ The feudal (.pt) loading path is covered separately in
 ``test_model_bot_feudal.py``.
 """
 
+import json
+
 import numpy as np
 import pytest
 from gymnasium import spaces
@@ -297,7 +299,8 @@ class TestBuildFlatActionsSharedContract:
 
 
 class TestRealCheckpointIntegration:
-    def test_flat_padded_maskableppo_checkpoint_plays_a_turn(self, tmp_path, caplog):
+    @pytest.mark.parametrize("legacy_sidecar", [False, True])
+    def test_flat_padded_maskableppo_checkpoint_plays_a_turn(self, tmp_path, caplog, legacy_sidecar):
         # The production configuration: MaskablePPO + flat_discrete + padded
         # observations (a curriculum spanning multiple map sizes always
         # pads). Untrained weights are fine -- the assertions are about the
@@ -305,6 +308,7 @@ class TestRealCheckpointIntegration:
         sb3_contrib = pytest.importorskip("sb3_contrib")
         from reinforcetactics.rl.masking import make_maskable_env
 
+        settings = {"max_actions_per_turn": 60, "gold_scale": 500, "turn_scale": 30, "unit_count_scale": 10}
         env = make_maskable_env(
             map_file=BEGINNER_MAP,
             opponent="noop",
@@ -313,6 +317,7 @@ class TestRealCheckpointIntegration:
             pad_to_size=(8, 8),
             enabled_units=["W"],
             seed=0,
+            **settings,
         )
         model = sb3_contrib.MaskablePPO(
             "MultiInputPolicy",
@@ -325,11 +330,23 @@ class TestRealCheckpointIntegration:
             device="cpu",
         )
         ckpt = tmp_path / "flat_padded.zip"
+        if legacy_sidecar:
+            delattr(model.action_space, "policy_env_settings")
         model.save(str(ckpt))
         env.close()
+        (tmp_path / "config.json").write_text(json.dumps({"env_kwargs": settings}))
+        if not legacy_sidecar:
+            detached = tmp_path / "export" / "model.zip"
+            detached.parent.mkdir()
+            ckpt = ckpt.rename(detached)
 
         gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2, enabled_units=["W"])
         bot = ModelBot(gs, player=2, model_path=str(ckpt))
+        from reinforcetactics.rl.observation import build_observation
+
+        assert bot._max_actions_per_turn == 60
+        expected = build_observation(gs, 2, pad_to=(8, 8), gold_scale=500, turn_scale=30, unit_count_scale=10)
+        np.testing.assert_array_equal(bot._get_observation()["global_features"], expected["global_features"])
         assert bot._action_mode == "flat"
         assert bot._max_flat_actions == 64
         assert bot._pad_to == (8, 8)
@@ -342,3 +359,27 @@ class TestRealCheckpointIntegration:
         assert gs.current_player == 1 or gs.game_over
         # Pre-fix signature: every predict produced "Invalid action format".
         assert not any("Invalid action format" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("cap", [4, 60])
+def test_model_bot_uses_configured_actions_before_ending_turn(monkeypatch, cap):
+    gs = _make_game_state()
+    bot = ModelBot(gs, player=1)
+    bot.model = _RecordingMaskedModel(_obs_space(6, 6), spaces.Discrete(64))
+    bot._max_actions_per_turn = cap
+    moves = []
+    monkeypatch.setattr(bot, "_predict_sb3", lambda obs: [1, 0, 0, 0, 0, 1])
+    monkeypatch.setattr(bot, "_execute_action", lambda action: moves.append(action) is None)
+    bot.take_turn()
+    assert len(moves) == cap
+    assert gs.current_player == 2
+
+
+def test_model_bot_executes_discounted_purchase_from_legal_mask():
+    game = GameState([["b_1", "h_1", "h_2"]], engine_overrides={"unit_data": {"W": {"cost": 5}}})
+    game.player_gold[1] = 10
+    bot = ModelBot(game, player=1)
+    assert game.get_create_actions(1) == [{"unit_type": "W", "x": 0, "y": 0}]
+    assert bot._execute_action(np.array([0, 0, 0, 0, 0, 0]))
+    assert game.player_gold[1] == 5
+    assert game.get_unit_at_position(0, 0).type == "W"

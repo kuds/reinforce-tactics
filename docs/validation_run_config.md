@@ -1,5 +1,7 @@
 # Validation-run configuration — 2026-09
 
+The September plan and calibration are recorded below. The current scripted-bot results, including both seats, are in the updated ladder. [Scripted-bot calibration](ppo_ladder_update.md)
+
 This is the configuration for the 3-seed validation run in
 [`REVIEW_full_2026-09-26.md`](REVIEW_full_2026-09-26.md) §2.1: `bootstrap.yaml`
 with the reward back-port, on the fixed code (opponent-freeze fix, legal-only
@@ -39,7 +41,7 @@ python scripts/train/run_seeds.py --config configs/ppo/bootstrap.yaml --n-seeds 
 ```
 
 The seeds are 42, 1042 and 2042. Consecutive seeds (42, 43, 44) would share
-7 of the 8 training env streams and 59 of the 60 eval episodes per seat, and
+7 of the 8 training env streams and 119 of the 120 evaluation episode seeds, and
 the launcher refuses them. Each seed runs `train_bootstrap.py --seed N
 --resume-if-exists`, so continuing the group (`run_seeds.py --group <id>`,
 runbook §6) resumes a killed seed from its rolling checkpoint (written every
@@ -214,7 +216,9 @@ batch 256, γ 0.99, GAE 0.95, clip 0.2, ent 0.05, `SpatialFeatureExtractor`.
 
 ---
 
-## 3. Curriculum: 24 stages ordered by the ladder
+## 3. September curriculum and scripted-bot measurements
+
+The following stage table, head-to-head records and gate ceilings describe the September bots. The combat and capture fixes changed several matchups. Use the current configuration for stage names, opponents and promotion thresholds, and the updated measurements when comparing scripted strength. [Current curriculum](../configs/ppo/bootstrap.yaml) · [Updated ladder](ppo_ladder_update.md)
 
 After the rule-bot legality fix, 5 of the 33 old stages faced an opponent
 weaker than the previous stage's on the same map. Three more added no
@@ -416,9 +420,17 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
 ## 4. Promotion gate and evaluation
 
 - **Gate: `promotion_criterion: wilson`, one-sided 95%, `promotion_score:
-  win_rate`, patience 2.** A stage promotes when the Wilson lower bound of the
-  pooled two-seat win rate reaches T on two consecutive evals. Draws count
-  as losses.
+  win_rate`, patience 2.** Two consecutive screening evals with a pooled
+  Wilson lower bound at least T nominate a checkpoint. Promotion requires
+  that checkpoint to reach T again on 60 fresh episodes per seat. Draws
+  count as losses. Each new nomination uses a separate batch, reserved by
+  stage, retry, and evaluation block. The held-out evaluator excludes
+  those seeds. A failed confirmation resets patience and records the
+  policy-weight fingerprint. If the screening leader has already failed,
+  a subsequent nomination tests the current policy. Identical rejected
+  weights receive no additional confirmation trials. The accepted
+  checkpoint in the gate record determines the handoff and final model
+  after an interruption as well as in an uninterrupted run.
 - **Thresholds.** With n = 60 episodes per seat × 2 seats = 120:
   T = round(`wilson_lower_bound(ceil(120·t), 120, z_for_confidence(0.95))`, 2).
 
@@ -472,7 +484,9 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
   biased upward, which is why the four MediumBot bridges sit at t 0.60,
   below both seed sets, rather than at the 0.70 the cache alone would
   allow for two of them.
-- **Gate power.** Modelled as 120 Bernoulli episodes per eval, with the
+- **Primary-screen power.** These historical estimates cover screening only.
+  The independent confirmation adds another threshold crossing before promotion.
+  Modelled as 120 Bernoulli episodes per eval, with the
   repo's `wilson_lower_bound`:
   - a policy at exactly t passes one eval 46–47% of the time, and 55% at
     t 0.80 (`starter_simple`). Elsewhere rounding T to two decimals raises
@@ -481,15 +495,16 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
   - at t + 0.05, 84–95%;
   - at t + 0.10, two consecutive passes 97–100%.
   - A policy at t − 0.05 passes one eval with probability 0.07–0.12, and
-    promotes within a 10-eval (1M-step) plateau with probability
-    0.035–0.115. At t − 0.10 it essentially never promotes.
+    earns a nomination within a 10-eval (1M-step) plateau with probability
+    0.035–0.115. At t − 0.10 it essentially never earns a nomination.
   - For comparison, the old point gate at 80 episodes passed a policy
     sitting at its threshold 55–58% of the time, about as often. But it
     promoted a policy 0.05 below the threshold within 10 evals 20–29% of the
     time (the review's `rltrain-12`).
 - **Both seats.** `env.agent_seat: random` trains the agent as player 1 in
   half the episodes and as player 2 in the other half. `eval_seats: [1, 2]`
-  evaluates 60 episodes per seat on the same seeds.
+  evaluates 60 episodes per seat. The two seats use disjoint seed blocks so
+  the pooled gate counts 120 independent games.
   - The review (`critic-gaps-2`) found every archived checkpoint was trained
     and gated as the first mover only, but deployed in both seats.
   - **`seat_aggregate: mean`, not `min`.** MediumBot moving first is rarely
@@ -503,7 +518,7 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
 - **Stochastic only.** `eval_deterministic: false` and
   `eval_both_modes: false`.
   - Eval was 72–94% of v52a's wall-clock.
-  - Recording the greedy number too takes the expected run from about 24 h
+  - For training and screening alone, recording the greedy number too takes the historical estimate from about 24 h
     to about 42 h per seed.
   - Get the greedy comparison from a post-run eval of each `best_model.zip`
     (§1).
@@ -531,7 +546,7 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
   20% on map-entry stages: about 21M steps per seed. There is no data on
   the fixed bots yet: in v52a, the scripted-bot stages promoted within 100k
   steps because the bots were crippled then.
-- **Wall-clock model** for one L4 with 12 vCPUs and 8 training envs.
+- **Wall-clock model** for training and primary screening on one L4 with 12 vCPUs and 8 training envs. Add one 120-episode eval at the stage’s map-specific cost for each distinct policy submitted to confirmation. Additional training after a failed nomination also increases the run time.
   - It is fitted to v52a's run: 5.85M training steps and 12.74M serial
     greedy eval agent-steps in 14.7 h.
   - Assumptions: about 1000 training steps/s; 270 agent-steps/s for serial
@@ -554,7 +569,7 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
 
   | Setting | Wall-clock per seed |
   |---|---|
-  | 100k stochastic only (shipped) | 24 h |
+  | 100k stochastic primary screening only | 24 h |
   | 100k, both modes | 42 h |
   | 50k, both modes | 72 h |
   | v52a-style (50k, 80 greedy episodes, seat 1, serial) | 61 h |
@@ -851,7 +866,7 @@ these config changes):
    - For long maps, `n_eval_episodes: 40` per seat on skirmish/corner (with
      T recomputed at n = 80: 0.85 → 0.77, 0.70 → 0.61, 0.65 → 0.56,
      0.60 → 0.51, 0.50 → 0.41) saves about a third of their eval cost. But a policy
-     0.05 below t would then promote about 20–50% of the time instead of
+     0.05 below t would then clear the primary screen about 20–50% of the time instead of
      about 10%.
 10. **Non-transitive map tops.**
     - Skirmish ends at advanced, with no MediumBot stage, though MediumBot

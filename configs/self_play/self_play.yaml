@@ -127,10 +127,10 @@ self_play:
 
 eval:
   # Skirmish games run ~1000-2500 agent steps (the old 10_000-step cadence
-  # was sized for 200-step episodes). 20 deterministic episodes, each in a
-  # randomly drawn seat (env.agent_seat).
+  # was sized for 200-step episodes). Play each of 10 seeds in both seats
+  # and select the best greedy policy by wins across all 20 games.
   eval_freq: 100000
-  n_eval_episodes: 20
+  n_eval_episodes: 10
   checkpoint_freq: 50000
 
 logging:

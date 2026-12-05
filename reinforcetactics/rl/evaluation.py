@@ -13,9 +13,10 @@ Usage:
     results = evaluate_model(model, env, n_episodes=50)
     print(f"Win rate: {results['win_rate']:.1%}")
 
-Both evaluators play the same episodes for the same arguments: episode
-``i`` of seat ``s`` is reset with ``seed + i`` after the env's seat is set to
-``s``, and every per-episode quantity is aggregated in episode order, so the
+Both evaluators play the same episodes for the same arguments. By default
+each seat plays episode seeds starting at ``seed``. With ``pair_seat_seeds=False``
+each seat uses the next disjoint block of seeds. Results are aggregated in
+episode order, so the
 serial and the vectorized path return identical results whenever the
 policy's actions are a deterministic function of the observation
 (``deterministic=True``).
@@ -500,14 +501,18 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
     return result
 
 
-def _episode_plan(n_episodes: int, seats: Sequence[int] | None) -> list[tuple[int | None, int]]:
-    """``(seat, i)`` per episode: ``n_episodes`` per seat, seat-major, the same ``i`` (seed) per seat."""
+def _episode_plan(n_episodes: int, seats: Sequence[int] | None, pair_seat_seeds: bool = True) -> list[tuple[int | None, int]]:
+    """Seat and seed offset for each episode, in seat-major order."""
     if seats is None:
         return [(None, i) for i in range(n_episodes)]
     seats = [int(s) for s in seats]
     if not seats or any(s not in (1, 2) for s in seats) or len(set(seats)) != len(seats):
         raise ValueError(f"seats must be a non-empty list of distinct seats from (1, 2), got {seats!r}")
-    return [(seat, i) for seat in seats for i in range(n_episodes)]
+    return [
+        (seat, i if pair_seat_seeds else seat_index * n_episodes + i)
+        for seat_index, seat in enumerate(seats)
+        for i in range(n_episodes)
+    ]
 
 
 def _trace_settings(trace_dir: str | Path | None, trace_end_reasons: tuple | None) -> tuple[Path | None, set]:
@@ -536,6 +541,7 @@ def evaluate_model(
     seats: Sequence[int] | None = None,
     render: bool = False,
     replay_dir: Path | None = None,
+    pair_seat_seeds: bool = True,
 ) -> dict[str, Any]:
     """
     Evaluate a trained model and return summary statistics.
@@ -564,9 +570,11 @@ def evaluate_model(
             and ``reward_components``. Disabled by default to keep the hot
             path lean; the per-step ``info`` dict is read either way.
         seats: Seats to evaluate, e.g. ``[1, 2]``: ``n_episodes`` per seat
-            with the same seeds, the env's seat set with
+            with the env's seat set with
             ``set_agent_seat`` before each reset (and restored after).
             ``None`` plays the env's own seat (the historical behaviour).
+        pair_seat_seeds: Reuse episode seeds in each seat. False assigns consecutive
+            disjoint blocks to the seats for pooled outcome statistics.
 
     Returns:
         Dict with keys: win_rate, avg_reward, std_reward, avg_length,
@@ -620,7 +628,7 @@ def evaluate_model(
     from reinforcetactics.rl.gym_env import check_flat_action_version
 
     check_flat_action_version(model, env, what="the evaluation env")
-    plan = _episode_plan(n_episodes, seats)
+    plan = _episode_plan(n_episodes, seats, pair_seat_seeds)
     trace_dir_path, trace_triggers = _trace_settings(trace_dir, trace_end_reasons)
     seat_tag = seats is not None and len(seats) > 1
     # Only forward action masks to ``model.predict`` when the model itself
@@ -923,11 +931,12 @@ def evaluate_model_vec(
     trace_dir: str | Path | None = None,
     trace_end_reasons: tuple | None = ("max_steps_truncate",),
     seats: Sequence[int] | None = None,
+    pair_seat_seeds: bool = True,
 ) -> dict[str, Any]:
     """:func:`evaluate_model` over the K envs of ``pool``, one batched ``predict`` per step.
 
     Every episode of :func:`evaluate_model`'s plan (``n_episodes`` per seat,
-    episode ``i`` reset with ``seed + i``) goes, in order, to whichever env
+    with the same seed layout as serial evaluation) goes, in order, to whichever env
     is free next; the K in-play observations (and action masks) are stacked
     into one ``model.predict`` call per step. Results are aggregated in
     episode order, so the returned dict -- keys, per-episode lists and all
@@ -944,7 +953,7 @@ def evaluate_model_vec(
     from reinforcetactics.rl.gym_env import check_flat_action_version
 
     check_flat_action_version(model, pool, what="the evaluation envs")
-    plan = _episode_plan(n_episodes, seats)
+    plan = _episode_plan(n_episodes, seats, pair_seat_seeds)
     trace_dir_path, trace_triggers = _trace_settings(trace_dir, trace_end_reasons)
     seat_tag = seats is not None and len(seats) > 1
     probe = pool._probe

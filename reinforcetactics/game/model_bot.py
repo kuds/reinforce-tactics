@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from reinforcetactics.game.bot_base import BaseBot
-from reinforcetactics.rules import ALL_UNIT_TYPES, UNIT_DATA
+from reinforcetactics.rules import ALL_UNIT_TYPES
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -36,6 +36,8 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         self.game_state = game_state
         self.bot_player = player
         self.model_path = model_path
+        self._max_actions_per_turn = 50  # Fallback for checkpoints without a recorded limit.
+        self._observation_scales: dict[str, float] = {}
         self.model: Any | None = None
         # Set when loading a .pt feudal checkpoint. Take-turn flow branches on this.
         # Typed as Any rather than ``Optional["FeudalRLAgent"]`` to avoid pulling
@@ -89,10 +91,20 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             return
 
         # Keep RL imports lazy so scripted games can run without loading torch.
-        from reinforcetactics.rl.saved_policy import load_saved_policy
+        from reinforcetactics.rl.saved_policy import load_saved_policy, recorded_env_kwargs
 
         self.model = load_saved_policy(path, device="auto")
         self._configure_from_sb3_model()
+        settings = getattr(self.model.action_space, "policy_env_settings", None)
+        if settings is None:
+            settings, _ = recorded_env_kwargs(path)
+        if settings.get("max_actions_per_turn") is not None:
+            self._max_actions_per_turn = int(settings["max_actions_per_turn"])
+        self._observation_scales = {
+            key: float(settings[key])
+            for key in ("gold_scale", "turn_scale", "unit_count_scale")
+            if settings.get(key) is not None
+        }
         logger.info("Loaded %s checkpoint: %s", type(self.model).__name__, path)
 
     def _configure_from_sb3_model(self) -> None:
@@ -299,10 +311,9 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
 
         try:
             # Keep taking actions until we decide to end turn or hit invalid actions
-            max_actions_per_turn = 50  # Safety limit
             actions_taken = 0
 
-            while actions_taken < max_actions_per_turn:
+            while actions_taken < self._max_actions_per_turn and not self.game_state.game_over:
                 # Get observation from current game state
                 obs = self._get_observation()
 
@@ -435,7 +446,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         """
         # Lazy import: reinforcetactics.game is imported before reinforcetactics.rl
         # during package init, so a top-level import would be circular.
-        from reinforcetactics.rl.observation import build_observation
+        from reinforcetactics.rl.observation import GOLD_SCALE, TURN_SCALE, UNIT_COUNT_SCALE, build_observation
 
         # ``action_mask`` is no longer part of the PPO observation space;
         # the policy receives the mask via ``predict(action_masks=...)``.
@@ -444,6 +455,10 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             perspective_player=self.bot_player,
             action_mask=None,
             pad_to=self._pad_to,
+            gold_scale=self._observation_scales.get("gold_scale", GOLD_SCALE),
+            turn_scale=self._observation_scales.get("turn_scale", TURN_SCALE),
+            unit_count_scale=self._observation_scales.get("unit_count_scale", UNIT_COUNT_SCALE),
+            flat_policy_version=self._flat_action_version if self._action_mode == "flat" else None,
         )
 
     def _compute_action_mask(self) -> np.ndarray:
@@ -606,11 +621,6 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             if hasattr(self.game_state, "is_unit_type_enabled"):
                 if not self.game_state.is_unit_type_enabled(unit_code):
                     return False
-
-            # Check if we have enough gold
-            cost = UNIT_DATA[unit_code]["cost"]
-            if self.game_state.player_gold.get(self.bot_player, 0) < cost:
-                return False
 
             # Check if location is valid for creation
             if not (0 <= x < self.game_state.grid.width and 0 <= y < self.game_state.grid.height):

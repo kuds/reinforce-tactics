@@ -22,7 +22,10 @@ Observation contract (1v1 only, agent-relative):
                       ("empty cell" = all-zero across these eight channels)
         channel  8    owner == self
         channel  9    owner == opp
-        channel  10   own_exhausted: 1.0 iff this is an own unit with no
+        channel  10   In flat policy version 4, own action readiness: 0 for both
+                      move and attack ready, 1/3 for move only, 2/3 for attack
+                      only, 1 for neither. Opponent units and empty tiles are 0.
+                      For other policies, own_exhausted: 1.0 iff this is an own unit with no
                       actions left this turn (``not (can_move or
                       can_attack)``); always 0.0 for opponent units (they
                       don't act on our turn). Captures every way a unit
@@ -104,6 +107,7 @@ GRID_CHANNELS = NUM_TILE_TYPES + 2 + 1  # 11: 8 tile + 2 owner (self/opp) + 1 hp
 # *consequences* of an opponent's buff/debuff on units it already sees.
 UNIT_CHANNELS = NUM_UNIT_TYPES + 2 + 1 + 1 + 4
 GLOBAL_FEATURES_DIM = 5
+FLAT_POLICY_READINESS_VERSION = 4
 
 # Status-effect channel indices into the per-cell unit feature vector.
 # Kept as named constants so the slicing in build_observation and any
@@ -149,6 +153,7 @@ def build_observation(
     gold_scale: float = GOLD_SCALE,
     turn_scale: float = TURN_SCALE,
     unit_count_scale: float = UNIT_COUNT_SCALE,
+    flat_policy_version: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Build an RL observation from ``perspective_player``'s viewpoint.
 
@@ -158,6 +163,9 @@ def build_observation(
             ``global_features`` and whose units / structures populate the
             "self" owner channel. Under fog of war, only this player's
             visibility is applied to grid and units.
+        flat_policy_version: Saved flat-discrete policy version. From version 4,
+            unit channel 10 distinguishes remaining movement and attack actions.
+            None uses the observation for non-flat policies.
         action_mask: Optional precomputed legal-action mask. When provided,
             it is included verbatim under the ``"action_mask"`` key for
             back-compat with MCTS / AlphaZero callers. The PPO observation
@@ -207,10 +215,10 @@ def build_observation(
 
     opp = 3 - perspective_player
 
-    if fog_of_war:
-        state_arrays = game_state.to_numpy(for_player=perspective_player)
-    else:
-        state_arrays = game_state.to_numpy()
+    array_options = {"for_player": perspective_player} if fog_of_war else {}
+    if flat_policy_version is not None and flat_policy_version >= FLAT_POLICY_READINESS_VERSION:
+        array_options["encode_action_readiness"] = True
+    state_arrays = game_state.to_numpy(**array_options)
 
     own_gold = game_state.player_gold.get(perspective_player, 0)
     own_units = sum(1 for u in game_state.units if u.player == perspective_player)

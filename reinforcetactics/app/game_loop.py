@@ -482,16 +482,9 @@ def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=N
         raise ValueError(f"Got {len(player_configs)} player configs for a {num_players}-player game")
 
     try:
-        # Load or generate map
-        if selected_map == "random":
-            print("Generating random map...")
-            map_data = FileIO.generate_random_map(20, 20, num_players=num_players)
-            map_file_used = None
-        else:
-            print(f"Loading map: {selected_map}")
-            map_data = FileIO.load_map(selected_map, for_ui=True, border_size=2)
-            map_file_used = selected_map
-
+        # Play on the same coordinates used by training and saved policies.
+        # The renderer sizes its board and HUD independently.
+        map_data = FileIO.map_for_new_game(selected_map, num_players)
         if map_data is None:
             print("Failed to load map")
             return "main_menu"
@@ -515,8 +508,8 @@ def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=N
             print("Fog of war enabled!")
 
         # Store map file for saving
-        if map_file_used:
-            game.map_file_used = map_file_used
+        if selected_map != "random":
+            game.map_file_used = selected_map
 
         # Set player configurations
         if player_configs:
@@ -531,7 +524,7 @@ def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=N
                     game.player_configs.append({"type": "computer", "bot_type": "SimpleBot"})
 
         # Create renderer
-        renderer = Renderer(game)
+        renderer = Renderer(game, frame_board=True)
         bot_notices = []
         bots = create_bots_from_config(game, game.player_configs, settings, notices=bot_notices)
 
@@ -569,10 +562,7 @@ def _map_data_for_save(save_data):
 
     The terrain a save records (``GameState.to_dict`` writes ``map_data``) is
     used first: it is exactly the grid the game was played on. Older saves
-    only name their map file, which is reloaded with the UI padding
-    start_new_game applies. The load check used to be ``"map_file" in
-    save_data``, which is always true (random-map saves write ``null``), so
-    every random-map save failed to load.
+    only name their map file and use the historically padded GUI grid.
 
     Args:
         save_data: Parsed save dictionary
@@ -648,7 +638,7 @@ def load_saved_game(save_data=None):
             print("Fog of war enabled!")
 
         # Create renderer
-        renderer = Renderer(game)
+        renderer = Renderer(game, frame_board=True)
 
         # If game is already over, show game over screen directly
         if game.game_over:

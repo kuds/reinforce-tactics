@@ -8,7 +8,7 @@ Usage:
     python main.py --mode train --algorithm ppo --timesteps 100000
 
     # Evaluate trained agent
-    python main.py --mode evaluate --model models/ppo_model.zip --episodes 10
+    python main.py --mode evaluate --model models/ppo_final.zip --episodes 10
 
     # Play manually (GUI mode)
     python main.py --mode play
@@ -38,7 +38,7 @@ def main():
     settings.ensure_directories()
 
     parser = argparse.ArgumentParser(
-        description="Reinforce Tactics - Turn-Based Strategy with RL",
+        description="Reinforce Tactics - Play, train single-opponent baselines, and evaluate checkpoints",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -77,7 +77,7 @@ Examples:
         type=str,
         default=None,
         choices=accepted_names(),
-        help="Scripted opponent (bot registry name)",
+        help="Single scripted training opponent, or override the saved evaluation opponent",
     )
     parser.add_argument("--map-file", type=str, default=None, help="Path to map file (None for random)")
     parser.add_argument("--model-name", type=str, default=None, help="Name for saved model")
@@ -96,8 +96,8 @@ Examples:
 
     args = parser.parse_args()
 
-    # Check dependencies
-    if not check_dependencies():
+    # Pygame is optional for headless training and evaluation.
+    if (args.mode == "play" or (args.mode == "evaluate" and args.render)) and not check_dependencies():
         sys.exit(1)
 
     # Route to appropriate mode

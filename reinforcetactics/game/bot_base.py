@@ -21,13 +21,13 @@ Provides:
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from reinforcetactics.core.actions import ACTOR_KEYS
-from reinforcetactics.core.legal_actions import find_paths
+from reinforcetactics.core.legal_actions import find_paths, move_paths
 from reinforcetactics.core.mechanics import same_side
 from reinforcetactics.core.tile import Tile
-from reinforcetactics.rules import ABILITY_RANGES, UNIT_DATA
+from reinforcetactics.rules import ABILITY_RANGES, CHARGE_MIN_DISTANCE
 
 # Strategic categories used by bot decision logic to bucket unit types by
 # role. Kept as tuples so they're immutable shared constants.
@@ -638,10 +638,35 @@ class BotUnitMixin:
         terrain_reach = self._planning_paths(unit, blocked=set())
         return not any(self.manhattan_distance(x, y, target_x, target_y) < here for x, y in terrain_reach)
 
-    def _is_capturing_us(self, enemy) -> bool:
+    def projected_move_distance(self, unit, position):
+        """Distance used for a charge from a candidate legal destination."""
+        if position == (unit.x, unit.y):
+            return unit.distance_moved
+        if unit.type == "K" and self.game_state.terrain_rules.charge_distance == "path":
+            paths = self._memo(("move_paths", id(unit)), lambda: move_paths(self.game_state, unit))
+            return paths[position]
+        return self.manhattan_distance(unit.x, unit.y, *position)
+
+    def projected_damage(self, unit, enemy, position=None, move_distance=None):
+        """Engine hit damage from a known or candidate origin, without moving the unit or drawing RNG."""
+        pos = position or (unit.x, unit.y)
+        distance = self.manhattan_distance(*pos, enemy.x, enemy.y)
+        base = unit.attack_damage_at_distance(distance, self.known_tile_type(*pos) == "m")
+        if not base:
+            return 0
+        mechanics = self.game_state.mechanics
+        if move_distance is None:
+            move_distance = self.projected_move_distance(unit, pos)
+        charge = unit.type == "K" and move_distance >= CHARGE_MIN_DISTANCE
+        flank = unit.type == "R" and mechanics.is_enemy_flanked(unit, enemy, self.planning_units(), self._teams())
+        return mechanics.hit_damage(unit, enemy, base, self.game_state.damage_model, charge, flank)
+
+    def _enemy_is_capturing(self, enemy) -> bool:
         """True if ``enemy`` stands on a capturable tile we want back."""
         tile = self.game_state.grid.get_tile(enemy.x, enemy.y)
-        return tile.is_capturable() and not self._is_friendly(tile.player) and tile.health < tile.max_health
+        return (
+            tile.is_capturable() and not same_side(tile.player, enemy.player, self._teams()) and tile.health < tile.max_health
+        )
 
     # ------------------------------------------------------------------
     # Per-unit ability flows (used by SimpleBot+ via composition)
@@ -702,13 +727,10 @@ class BotUnitMixin:
         if not in_range:
             return False
 
-        # UNIT_DATA values are heterogeneous (the ``attack`` field is a
-        # dict for ranged casters) so mypy widens the lookup to ``object``;
-        # cast to int for the cost field, which is always int.
         def _unit_cost(e: Any) -> int:
-            return cast(int, UNIT_DATA[e.type]["cost"])
+            return self.game_state.unit_data[e.type]["cost"]
 
-        capturing = [e for e in in_range if self._is_capturing_us(e)]
+        capturing = [e for e in in_range if self._enemy_is_capturing(e)]
         if capturing:
             # Equal-cost enemies tiebreak randomly under stochastic mode.
             self._maybe_shuffle(capturing)
@@ -719,13 +741,7 @@ class BotUnitMixin:
             return True
 
         # Skip paralyze if a normal attack would already kill the best target.
-        tile = self.game_state.grid.get_tile(unit.x, unit.y)
-        on_mountain = tile.type == "m"
-
-        def survives_attack(enemy):
-            return unit.get_attack_damage(enemy.x, enemy.y, on_mountain) < enemy.health
-
-        worth_paralyzing = [e for e in in_range if survives_attack(e)]
+        worth_paralyzing = [e for e in in_range if self.projected_damage(unit, e) < e.health]
         if not worth_paralyzing:
             return False
 

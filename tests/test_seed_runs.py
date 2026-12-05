@@ -121,29 +121,44 @@ class TestSeedCollisions:
         cfg = load_config(BOOTSTRAP)
         found = sr.seed_collisions([42, 43, 44], cfg)
         assert any("42 and 43: the training envs share 7 of 8" in f for f in found)
-        assert any("42 and 43: the gate evals share 59 of 60" in f for f in found)
+        assert any("42 and 43: the gate evals share 119 of 120" in f for f in found)
         assert any("42 and 44: the training envs share 6 of 8" in f for f in found)
 
     def test_between_n_envs_and_n_eval(self):
         found = sr.seed_collisions([42, 92], load_config(BOOTSTRAP))
-        assert found == [
-            "seeds 42 and 92: the gate evals share 10 of 60 episode seeds per seat, "
-            "policy-sampling streams included (difference 50 < n_eval_episodes 60)"
-        ]
+        assert found == ["seeds 42 and 92: the gate evals share 70 of 120 episode seeds (difference 50 < gate seed range 120)"]
+
+    def test_archived_config_keeps_paired_seat_seed_range(self):
+        cfg = load_config(BOOTSTRAP).to_dict()
+        del cfg["eval"]["pair_seat_seeds"]
+        assert sr.seed_streams(cfg).n_eval == 60
+        assert sr.seed_collisions([42, 112], cfg) == []
 
     def test_default_seeds_do_not_collide_with_bootstrap_yaml(self):
         cfg = load_config(BOOTSTRAP)
         assert sr.seed_collisions([42, 1042, 2042], cfg) == []
         assert sr.seed_collisions(sr.seeds_from_stride(cfg.seed, 3), cfg.to_dict()) == []
 
+    def test_zero_seed_confirmation_is_above_another_runs_screening_games(self):
+        cfg = load_config(BOOTSTRAP)
+        cfg.seed = 0
+        first_confirmation = min(batch.start for batch in sr.confirmation_seed_ranges(cfg).values())
+        streams = sr.seed_streams(cfg)
+        # The old reservation began at 2**32, precisely the screening base
+        # for the other valid run seed 2**32 - 1_000_000.
+        other_seed = 2**32 - streams.seed_offset
+        assert sr.seed_collisions([0, other_seed], cfg) == []
+        assert first_confirmation >= other_seed + streams.seed_offset + streams.n_eval
+        assert first_confirmation >= (2**32 - 1) + streams.seed_offset + streams.n_eval
+
     def test_resampled_eval_sets_collide_on_the_1000_residue(self):
         cfg = load_config(BOOTSTRAP).to_dict()
         cfg["eval"]["resample_eval_seeds"] = True
         found = sr.seed_collisions([42, 1042], cfg)
         assert len(found) == 1 and "d mod 1000 = 0" in found[0]
-        assert sr.seed_collisions([42, 542], cfg) == []  # 542 - 42 = 500: in [60, 940]
-        assert sr.seed_collisions([42, 1112], cfg) == []  # residue 70: in [60, 940]
-        assert sr.seed_collisions([42, 1092], cfg)  # residue 50 < 60
+        assert sr.seed_collisions([42, 542], cfg) == []  # 542 - 42 = 500: in [120, 880]
+        assert sr.seed_collisions([42, 1172], cfg) == []  # residue 130: in [120, 880]
+        assert sr.seed_collisions([42, 1112], cfg)  # residue 70 < 120
 
     def test_training_envs_meeting_another_seeds_eval_set(self):
         cfg = {"env": {"n_envs": 4}, "eval": {"n_eval_episodes": 10, "seed_offset": 1_000_000}}
@@ -224,6 +239,13 @@ class TestClassifyRun:
         assert sr.seed_state(run, {}) == sr.STALLED
         sr.release_run_lock(run)
         assert sr.run_lock_held(run) is False
+
+    @pytest.mark.skipif(not Path("/proc/self/cmdline").is_file(), reason="Linux procfs")
+    @pytest.mark.parametrize("cmdline, expected", [(b"python\0--output-dir\0/tmp/run-7\0", True), (b"other-task\0", False)])
+    def test_empty_cmdline_during_exec_is_rechecked(self, monkeypatch, cmdline, expected):
+        reads = iter([b"", cmdline])
+        monkeypatch.setattr(Path, "read_bytes", lambda path: next(reads))
+        assert sr._pid_runs(os.getpid(), Path("/tmp/run-7")) is expected
 
     def test_a_live_unlocked_child_is_found_by_its_pid(self, tmp_path):
         """A trainer that takes no lock: the launcher's record, its pid alive and naming the run dir."""

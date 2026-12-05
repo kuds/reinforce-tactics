@@ -12,7 +12,7 @@ from reinforcetactics.utils.fonts import get_display_font, get_font
 class UnitActionMenu:
     """In-game overlay menu for unit actions."""
 
-    def __init__(self, screen: pygame.Surface, game_state: Any, unit: Any) -> None:
+    def __init__(self, screen: pygame.Surface, game_state: Any, unit: Any, board_origin: tuple[int, int] = (0, 0)) -> None:
         """
         Initialize unit action menu.
 
@@ -21,6 +21,7 @@ class UnitActionMenu:
             game_state: Game state object
             unit: The unit to show actions for
         """
+        self.board_origin = board_origin
         self.screen = screen
         self.game_state = game_state
         self.unit = unit
@@ -106,8 +107,8 @@ class UnitActionMenu:
         menu_height = header_height + len(self.actions) * action_height + 20
 
         # Convert unit position to screen coordinates
-        unit_screen_x = self.unit.x * TILE_SIZE
-        unit_screen_y = self.unit.y * TILE_SIZE
+        unit_screen_x = self.board_origin[0] + self.unit.x * TILE_SIZE
+        unit_screen_y = self.board_origin[1] + self.unit.y * TILE_SIZE
 
         # Position menu to the right of the unit
         menu_x = unit_screen_x + TILE_SIZE + 10

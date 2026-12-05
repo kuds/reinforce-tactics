@@ -59,7 +59,7 @@ python3 scripts/train/run_seeds.py --config configs/ppo/bootstrap.yaml --seeds 4
     --set 'curriculum.stages[*].promotion_win_rate=0' \
     --set 'curriculum.stages[*].patience=1' \
     --set 'curriculum.stages[*].min_timesteps_before_promotion=0' \
-    --set eval.n_eval_episodes=4
+    --set eval.n_eval_episodes=4 --set eval.confirmation_episodes=4
 python3 scripts/eval/summarize_seeds.py \
     --group-manifest benchmarks/bootstrap/_groups/<smoke group>/seed_group.json
 ```
@@ -74,9 +74,9 @@ afterwards. Expected here, and not a problem:
 
 - every stage flagged `skip_ahead` (it promotes at its first eval);
 - `flat_truncated` on `corner_points_balanced_random` and
-  `corner_points_mixed_50`: an untrained policy meets 770–805 legal actions
-  on that map, and 15–17% of its decision points were cut to 512 in the
-  2026-09-28 smoke test (§5 says when to act on it);
+  the current bridge, `corner_points_mixed_random_medium`. In the September smoke
+  test the earlier bridge, `corner_points_mixed_50`, and Balanced Random produced
+  770–805 legal actions at peak. The table cut 15–17% of decision points to 512 (§5).
 - `draw_breakeven` on the first corner_points stages (for example
   `corner_points_balanced_random`, +450 to +560 per draw in the smoke
   test): over 200 turns an untrained policy's seize stream alone pays more
@@ -134,9 +134,8 @@ the config's map paths resolve).
 
 Pass the seeds explicitly (there is no default count): `--n-seeds 3` uses a
 stride of 1000 from the config's seed, giving **42, 1042, 2042** (42 for continuity with the archive). Consecutive seeds
-(42, 43, 44) would share 7 of 8 training env streams and 59 of 60 gate-eval
-episode seeds per seat (policy-sampling streams included); the launcher
-refuses seeds whose streams overlap unless `--allow-seed-overlap`.
+(42, 43, 44) would share 7 of 8 training env streams and 119 of 120 gate-eval
+episode seeds. The launcher refuses seeds whose streams overlap unless `--allow-seed-overlap`.
 
 ### 4.1 Local workstation
 
@@ -391,8 +390,25 @@ Afterwards: archive the run dirs and the `_groups/<group>/` folder to Drive
 ### Evaluate a checkpoint on held-out episodes
 
 Run this from the checkout containing the maps. For a completed curriculum,
-point `--checkpoint` at `final_model.zip`. Repeat `--stage` to measure
-retention on earlier stages with exactly the same policy.
+point `--checkpoint` at `final_model.zip`. At a map handoff, score the frozen
+checkpoint on the last stage visited on **each map reached so far**. Add a
+compatible unseen board to test transfer using the milestone's same opponent,
+clock, and rewards. For example, at the end of the starter block:
+
+```bash
+RUN=benchmarks/bootstrap/example_run
+MILESTONE=starter_medium
+python3 scripts/eval/evaluate_checkpoint.py \
+    --run-dir "$RUN" --through-stage "$MILESTONE" \
+    --transfer-map maps/1v1/difficult_terrain.csv \
+    --episodes 60 --mode both --seed 100000 --output "$RUN/retention-$MILESTONE.json"
+```
+
+Compare the same earlier stages across successive checkpoints using the same
+evaluation seeds. Inspect wins, draws and losses in each seat and mode,
+wins by HQ capture and elimination, captures by structure type, and how
+often legal actions were truncated. Keep the final release panel on separate
+seeds. To evaluate specific matchups, repeat `--stage`:
 
 ```bash
 RUN=benchmarks/bootstrap/example_run  # replace with the run directory
@@ -402,9 +418,10 @@ python3 scripts/eval/evaluate_checkpoint.py \
     --episodes 60 --mode both --seed 100000 --output "$RUN/held_out.json"
 ```
 
-For a stage handoff, evaluate the file whose weights the trainer carried
-forward. With `restore_best_checkpoint_between_stages` enabled, that is
-`<stage>/best_model.zip` when present. Otherwise use `<stage>/stage_final.zip`.
+With `--run-dir --through-stage`, the evaluator follows the recorded promotion
+decision and loads the same weights that entered the next stage. For an older
+run it follows that run’s best/final checkpoint preference. An explicit
+`--checkpoint` overrides this choice.
 Use the same held-out seeds for each checkpoint in a comparison. The report
 records the checkpoint hash and timestep, decoder version, map hashes,
 evaluation revision, and per-seat outcomes and win-rate intervals. It also

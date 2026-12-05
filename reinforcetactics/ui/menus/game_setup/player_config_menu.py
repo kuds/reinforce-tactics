@@ -29,13 +29,14 @@ except ImportError:
 class PlayerConfigMenu(ScreenBootstrapMixin):
     """Menu for configuring players (Human vs Computer) with difficulty settings."""
 
-    def __init__(self, screen: pygame.Surface | None = None, game_mode: str = "1v1") -> None:
+    def __init__(self, screen: pygame.Surface | None = None, game_mode: str = "1v1", selected_map: str = "random") -> None:
         """
         Initialize player configuration menu.
 
         Args:
             screen: Optional pygame surface. If None, creates its own.
             game_mode: Game mode ("1v1", "1v1v1" or "2v2")
+            selected_map: Map path or "random", as passed to start_new_game.
 
         Raises:
             ValueError: If game_mode is not a mode in GAME_MODE_PLAYER_COUNTS
@@ -47,6 +48,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
         self._init_screen(screen)
 
+        self.selected_map = selected_map
         self.game_mode = game_mode
         self.num_players = num_players
 
@@ -140,17 +142,15 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             # Try to load the model with ModelBot
             from reinforcetactics.core.game_state import GameState
             from reinforcetactics.game.model_bot import ModelBot
+            from reinforcetactics.utils.file_io import FileIO
 
-            # Create a dummy game state for testing
-            # Use a simple 6x6 map for validation
-            dummy_map = [["p" for _ in range(6)] for _ in range(6)]
-            dummy_map[0][0] = "h_1"  # HQ for player 1
-            dummy_map[5][5] = "h_2"  # HQ for player 2
-
-            dummy_state = GameState(dummy_map, num_players=2)
-
-            # Try to create the bot - this will load the model
-            bot = ModelBot(dummy_state, player=2, model_path=str(model_path))
+            # Validation uses the selected board shape and visibility channels.
+            # A local seed for a random map leaves the real game's RNG alone.
+            terrain = FileIO.map_for_new_game(self.selected_map, self.num_players, seed=0)
+            if terrain is None:
+                return {"valid": False, "error": "Could not read the selected map"}
+            game = GameState(terrain, num_players=self.num_players, fog_of_war=self.fog_of_war)
+            bot = ModelBot(game, player=2, model_path=str(model_path))
 
             if bot.model is None:
                 return {"valid": False, "error": "Failed to load model"}
@@ -318,6 +318,10 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
         elif element_type == "fog_of_war_toggle":
             self.fog_of_war = not self.fog_of_war
+            for idx, config in enumerate(self.player_configs):
+                if config.get("bot_type") == "ModelBot" and config.get("model_path"):
+                    self.model_validation[idx] = self._validate_model(config["model_path"])
+            self.status_message = self._blocking_reason()
 
         elif element_type == "start_button":
             result = self._get_result()

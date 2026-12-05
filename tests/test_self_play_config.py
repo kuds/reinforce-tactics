@@ -181,6 +181,25 @@ def _env_with_pool_and_newer_latest(latest_opponent_prob: float):
 
 
 class TestLatestOpponentProb:
+    @pytest.mark.parametrize("probability", [0.0, 1.0])
+    def test_midgame_push_keeps_opponent_until_reset(self, probability):
+        env, pool_sum, _ = _env_with_pool_and_newer_latest(probability)
+        env.reset(seed=0)
+        original = env.describe_opponent()
+        model = _tiny_model(env)
+        with torch.no_grad():
+            for parameter in model.policy.parameters():
+                parameter.add_(2.0)
+        snapshot = policy_snapshot(model)
+        env.set_opponent_snapshot(snapshot)
+        assert env.describe_opponent() == original
+        assert params_checksum(policy_snapshot(env._opponent_policy)["state_dict"]) == pytest.approx(
+            original["params_checksum"]
+        )
+        env.reset(seed=1)
+        expected = params_checksum(snapshot["state_dict"]) if probability else pool_sum
+        assert env.describe_opponent()["params_checksum"] == pytest.approx(expected)
+
     def test_default_plays_a_pool_sample_every_episode(self):
         env, pool_sum, _ = _env_with_pool_and_newer_latest(0.0)
         assert env.latest_opponent_prob == 0.0

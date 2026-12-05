@@ -264,6 +264,8 @@ def build_structured_masks(
 #     (cells in row-major order), with end_turn last. Sorting before the v2
 #     truncation makes both indices and the retained set independent of the
 #     order in which units were created.
+#   4: the v3 table, paired with a four-state own-unit readiness observable.
+#     The existing stamp keeps older policies on their binary exhausted flag.
 #
 # ``StrategyGameEnv`` defaults to FLAT_ACTION_VERSION_LATEST and stamps the
 # version on its Discrete action space (``flat_action_version``), which SB3
@@ -272,8 +274,8 @@ def build_structured_masks(
 # functions default to the legacy layout so every existing caller keeps its
 # exact behaviour until it passes a version.
 FLAT_ACTION_VERSION_LEGACY = 1
-FLAT_ACTION_VERSION_LATEST = 3
-FLAT_ACTION_VERSIONS: tuple[int, ...] = (FLAT_ACTION_VERSION_LEGACY, 2, FLAT_ACTION_VERSION_LATEST)
+FLAT_ACTION_VERSION_LATEST = 4
+FLAT_ACTION_VERSIONS: tuple[int, ...] = (FLAT_ACTION_VERSION_LEGACY, 2, 3, FLAT_ACTION_VERSION_LATEST)
 
 # The seats ``StrategyGameEnv(agent_seat=...)`` / ``set_agent_seat`` accept:
 # a fixed seat, or "random" (drawn from np_random on every reset).
@@ -316,7 +318,7 @@ def _check_flat_action_version(version: int) -> int:
 
 
 def flat_action_version_of(obj: Any) -> int:
-    """The flat_discrete table version recorded on a model, env or action space.
+    """The flat policy encoding version recorded on a model, env or action space.
 
     Reads the ``flat_action_version`` attribute ``StrategyGameEnv`` stamps on
     its Discrete action space (for a model or env, on ``obj.action_space``).
@@ -344,8 +346,37 @@ def stamp_flat_action_version(obj: Any, version: int) -> None:
     setattr(space, "flat_action_version", version)
 
 
+def sync_policy_env_settings(model: Any, env: Any) -> None:
+    """Carry the active env's inference settings onto SB3's checkpoint action space.
+
+    SB3 retains the archived space when attaching a compatible env on resume.
+    Simple Gym space equality compares dimensions, not these settings.
+    """
+    settings = getattr(getattr(env, "action_space", None), "policy_env_settings", None)
+    if settings is not None:
+        setattr(model.action_space, "policy_env_settings", dict(settings))
+
+
+def checkpoint_metadata(path: str | Any) -> dict[str, Any]:
+    """Read an SB3 archive's JSON metadata without loading its weights or pickles."""
+    import json
+    import os
+    import zipfile
+
+    path = os.fspath(path)
+    if not os.path.isfile(path) and os.path.isfile(f"{path}.zip"):
+        path = f"{path}.zip"
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"checkpoint '{path}' does not exist")
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return json.loads(archive.read("data").decode())
+    except (zipfile.BadZipFile, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"'{path}' is not a Stable-Baselines3 checkpoint: {exc}") from exc
+
+
 def checkpoint_flat_action_version(path: str | Any) -> int:
-    """The flat_discrete table version an SB3 ``.zip`` checkpoint was trained with.
+    """The flat policy encoding version an SB3 ``.zip`` checkpoint was trained with.
 
     Reads only the checkpoint's metadata (the pickled action space in its
     ``data`` entry), not its weights, so the version can decide how the
@@ -360,21 +391,10 @@ def checkpoint_flat_action_version(path: str | Any) -> int:
         ValueError: ``path`` is not an SB3 checkpoint with an action space.
     """
     import json
-    import os
-    import zipfile
 
     from stable_baselines3.common.save_util import json_to_data
 
-    path = os.fspath(path)
-    if not os.path.isfile(path) and os.path.isfile(f"{path}.zip"):
-        path = f"{path}.zip"
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"checkpoint '{path}' does not exist")
-    try:
-        with zipfile.ZipFile(path) as archive:
-            entries = json.loads(archive.read("data").decode())
-    except (zipfile.BadZipFile, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"'{path}' is not a Stable-Baselines3 checkpoint: {exc}") from exc
+    entries = checkpoint_metadata(path)
     # Deserialize the action space alone: the other entries (schedules,
     # policy classes) need not even be importable here.
     space = json_to_data(json.dumps({"action_space": entries.get("action_space")})).get("action_space")
@@ -389,7 +409,7 @@ def resolve_flat_action_version(
     action_space_type: str,
     checkpoint_path: str | None = None,
 ) -> int:
-    """The flat_discrete table version a run's envs should use.
+    """The flat policy encoding version a run's envs should use.
 
     ``configured`` (a config's ``env.flat_action_version``) wins when set.
     ``None`` means: the version of the checkpoint the run continues
@@ -410,7 +430,7 @@ class FlatActionVersionMismatch(ValueError):
 
 
 def env_flat_action_version(env: Any) -> int | None:
-    """The flat_discrete table version ``env`` decodes action indices with.
+    """The flat policy encoding version used for observations and action indices.
 
     ``env`` is a :class:`StrategyGameEnv`, any gymnasium wrapper over one
     (``ActionMaskedEnv``, ``SelfPlayEnv``, ...), or an SB3 VecEnv of them.
@@ -547,7 +567,7 @@ def _round_robin_keep(actions: list[np.ndarray], indices: list[int], budget: int
     round until the budget runs out, so every unit keeps some options
     instead of the units listed last losing all of theirs. Within a source
     the kept entries are spread across its list (move search order in
-    version 2 and row-major target order in version 3).
+    version 2 and row-major target order from version 3).
     """
     if budget <= 0:
         return set()
@@ -699,10 +719,10 @@ def build_flat_actions(
     (GUI / tournament) without constructing an env around it. The exact
     per-index legality mask is "first ``len(actions)`` entries True".
 
-    Versions 1 and 2 follow engine enumeration order. Version 3 orders
+    Versions 1 and 2 follow engine enumeration order. Versions 3 and 4 order
     entries by action type, source cell, target cell and purchase type.
     All versions deduplicate entries and place end turn last. When the
-    legal set exceeds ``max_flat_actions``, versions 2 and 3 drop moves
+    legal set exceeds ``max_flat_actions``, versions 2 through 4 drop moves
     first and share the remaining move slots across units.
 
     Args:
@@ -771,7 +791,7 @@ class StrategyGameEnv(gym.Env):
         turn_scale: float = TURN_SCALE,  # tanh divisor for turn_number in global_features
         unit_count_scale: float = UNIT_COUNT_SCALE,  # tanh divisor for own_units/opp_units
         engine_overrides: dict[str, Any] | None = None,  # sparse overlay over rules.py (balance sweeps)
-        flat_action_version: int = FLAT_ACTION_VERSION_LATEST,  # flat_discrete decode-table layout
+        flat_action_version: int = FLAT_ACTION_VERSION_LATEST,  # flat policy encoding
         agent_seat: int | str = 1,  # 1, 2 or "random" (drawn per reset); see set_agent_seat
         map_seed: int | None = None,
     ):
@@ -807,9 +827,10 @@ class StrategyGameEnv(gym.Env):
                 'flat_discrete' (exact per-action masks, eliminates invalid actions)
             max_flat_actions: Upper bound on legal actions per step for flat_discrete
                 (the Discrete action-space size, >= 1).
-            flat_action_version: The flat_discrete decode-table layout
+            flat_action_version: The flat_discrete policy encoding
                 (:data:`FLAT_ACTION_VERSIONS`); determines action ordering and
-                which actions are dropped above ``max_flat_actions``.
+                which actions are dropped above ``max_flat_actions``, and
+                how remaining move and attack actions appear in the observation.
                 Default :data:`FLAT_ACTION_VERSION_LATEST`; pass
                 :data:`FLAT_ACTION_VERSION_LEGACY` (or
                 ``flat_action_version_of(model)``) to keep training or
@@ -1079,6 +1100,19 @@ class StrategyGameEnv(gym.Env):
                 ]
             )
 
+        # SB3 serializes the action space with the weights, including these
+        # values that cannot be inferred from a policy's tensor shapes.
+        setattr(
+            self.action_space,
+            "policy_env_settings",
+            {
+                "gold_scale": self.gold_scale,
+                "turn_scale": self.turn_scale,
+                "unit_count_scale": self.unit_count_scale,
+                "max_actions_per_turn": self.max_actions_per_turn,
+            },
+        )
+
         # Rendering
         self.render_mode = render_mode
         self.renderer = None
@@ -1182,8 +1216,8 @@ class StrategyGameEnv(gym.Env):
             return self.max_flat_actions
         return 10 * self.grid_width * self.grid_height
 
-    def _get_obs(self) -> dict[str, np.ndarray]:
-        """Get current observation from the agent's perspective.
+    def _get_obs(self, player: int | None = None) -> dict[str, np.ndarray]:
+        """Get the configured observation for a seat (the agent by default).
 
         The action mask is intentionally not included in the returned dict;
         callers needing it should use :meth:`action_masks` (MaskablePPO) or
@@ -1194,7 +1228,8 @@ class StrategyGameEnv(gym.Env):
             pad_to = (self.pad_height, self.pad_width)
         return build_observation(
             self.game_state,
-            perspective_player=self.agent_player,
+            perspective_player=self.agent_player if player is None else player,
+            flat_policy_version=self.flat_action_version if self.action_space_type == "flat_discrete" else None,
             action_mask=None,
             fog_of_war=self.fog_of_war,
             pad_to=pad_to,

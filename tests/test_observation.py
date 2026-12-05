@@ -286,6 +286,20 @@ def test_own_exhausted_channel_reflects_remaining_actions(game):
     assert obs["units"][4, 4, ch] == 0.0
 
 
+@pytest.mark.parametrize(
+    ("can_move", "can_attack", "expected"),
+    [(True, True, 0.0), (True, False, 1 / 3), (False, True, 2 / 3), (False, False, 1.0)],
+)
+def test_flat_v4_readiness_for_both_seats_under_fog(game_fow, can_move, can_attack, expected):
+    for player, x in [(1, 3), (2, 4)]:
+        unit = game_fow.place_unit("W", x, 3, player)
+        unit.can_move, unit.can_attack = can_move, can_attack
+    for player, own_x, other_x in [(1, 3, 4), (2, 4, 3)]:
+        obs = build_observation(game_fow, player, flat_policy_version=4)
+        assert obs["units"][3, own_x, NUM_UNIT_TYPES + 2] == pytest.approx(expected)
+        assert obs["units"][3, other_x, NUM_UNIT_TYPES + 2] == 0
+
+
 def test_own_exhausted_reflects_in_place_attack(game):
     """Regression: a unit that attacks without moving is exhausted even
     though ``has_moved`` stays False, so the channel must read 1.0."""
@@ -412,7 +426,8 @@ def test_status_channels_visible_on_opponent_units(game):
     assert obs["units"][5, 5, UNIT_CH_DEFENCE_BUFF] == pytest.approx(1.0)
 
 
-def test_status_channels_zero_under_fog_for_invisible_enemy(game_fow):
+@pytest.mark.parametrize("flat_policy_version", [None, 4])
+def test_status_channels_zero_under_fog_for_invisible_enemy(game_fow, flat_policy_version):
     """Under fog of war, invisible enemy units have all unit channels --
     including status -- zeroed so the policy can't peek at hidden buffs."""
     from reinforcetactics.core.unit import Unit
@@ -421,13 +436,14 @@ def test_status_channels_zero_under_fog_for_invisible_enemy(game_fow):
     # the random map's visibility radius can't reveal it. The fixture
     # generates a 10x10 map; opposite corner is safely out of sight.
     enemy = Unit("M", 9, 9, player=2)
+    enemy.can_move, enemy.can_attack = False, True
     enemy.paralyzed_turns = PARALYZE_DURATION
     enemy.attack_buff_turns = SORCERER_BUFF_DURATION
     game_fow.units.append(enemy)
     game_fow.update_visibility()
     if game_fow.is_position_visible(9, 9, player=1):
         pytest.skip("random map happened to reveal (9, 9); status-FOW test needs an invisible cell")
-    obs = build_observation(game_fow, perspective_player=1)
+    obs = build_observation(game_fow, perspective_player=1, flat_policy_version=flat_policy_version)
     # All unit channels at the hidden cell must be zero -- the type
     # one-hots, the owner channels, and the status channels.
     assert np.all(obs["units"][9, 9, :] == 0.0)

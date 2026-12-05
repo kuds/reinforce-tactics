@@ -212,7 +212,8 @@ def seed_streams(cfg: Any) -> SeedStreams:
       every stage (the vec env is rebuilt);
     * gate-eval episode i resets with ``s + eval.seed_offset + i``
       (i < the largest per-stage ``n_eval_episodes``), the same seeds for
-      each seat; with ``eval.resample_eval_seeds``, plus ``1000 * block``
+      each seat by default. With pair_seat_seeds false the seats use consecutive
+      blocks of equal size. With ``eval.resample_eval_seeds``, add ``1000 * block``
       where block = cumulative steps // ``eval.eval_freq`` (bounded by the
       whole curriculum's budget with every retry used);
     * the stochastic eval's policy stream is derived from each episode seed.
@@ -243,12 +244,47 @@ def seed_streams(cfg: Any) -> SeedStreams:
         seats = [1, 2] if env.get("agent_seat") == "random" else [1]
     return SeedStreams(
         n_envs=max(1, int(pick(env, "n_envs", _DEFAULTS["n_envs"]))),
-        n_eval=max(1, n_eval),
+        n_eval=max(1, n_eval) * (1 if ev.get("pair_seat_seeds", True) else len(seats)),
         n_seats=len(seats),
         seed_offset=int(pick(ev, "seed_offset", _DEFAULTS["seed_offset"])),
         resample=bool(ev.get("resample_eval_seeds")),
         max_blocks=math.ceil(budget / eval_freq),
     )
+
+
+def confirmation_seed_ranges(cfg: Any) -> dict[tuple[str, int], range]:
+    """First episode seed of each possible confirmation, by stage and attempt.
+
+    Each eval block reserves one batch, including the carry-in eval and a
+    final PPO rollout that overshoots the step budget. Distinct training
+    seeds running this curriculum get separate reservations. The raw seed
+    belongs to the Gymnasium environment's SeedSequence (not a uint32).
+    """
+    n = cfg.eval.confirmation_episodes
+    if not n:
+        return {}
+    if not cfg.eval.pair_seat_seeds:
+        n *= len(cfg.eval.resolve_eval_seats(cfg.env))
+    frequency = cfg.eval.eval_freq
+    rollout = cfg.ppo.n_steps * cfg.env.n_envs
+    slots = {
+        (stage.name, attempt): 1 + (stage.max_timesteps + rollout + frequency - 1) // frequency
+        for stage in cfg.curriculum.stages
+        for attempt in range(1 + stage.resolve_max_retries(cfg.curriculum))
+    }
+    streams = seed_streams(cfg)
+    max_gate_seed = streams.seed_offset + streams.n_eval
+    if streams.resample:
+        max_gate_seed += 1000 * sum(slots.values())
+    width = sum(slots.values()) * n
+    # A different run in the group can start near the largest uint32 PPO
+    # seed. Its screening and worker offsets still extend above 2**32.
+    cursor = 2**32 + max(max_gate_seed, streams.n_envs) + cfg.seed * (width + 1)
+    batches = {}
+    for key, count in slots.items():
+        batches[key] = range(cursor, cursor + count * n, n)
+        cursor += count * n
+    return batches
 
 
 # TrainingConfig defaults of the fields seed_streams reads (rl/config.py;
@@ -281,8 +317,8 @@ def seed_collisions(seeds: Sequence[int], cfg: Any) -> list[str]:
     d mod 1000 falls outside [n_eval, 1000 - n_eval] within the block range.
     A run's training envs meeting another run's eval seeds (d near
     ``seed_offset``) is reported too. Consecutive seeds (42, 43) share
-    n_envs - 1 training streams and n_eval - 1 eval episode seeds per seat
-    (under bootstrap.yaml, 7 of 8 and 59 of 60); the default stride of 1000
+    n_envs - 1 training streams and n_eval - 1 distinct eval episode seeds
+    (under bootstrap.yaml, 7 of 8 and 119 of 120); the default stride of 1000
     shares none.
     """
     st = seed_streams(cfg)
@@ -312,8 +348,8 @@ def seed_collisions(seeds: Sequence[int], cfg: Any) -> list[str]:
                     )
             elif d < st.n_eval:
                 out.append(
-                    f"seeds {a} and {b}: the gate evals share {st.n_eval - d} of {st.n_eval} episode seeds per seat, "
-                    f"policy-sampling streams included (difference {d} < n_eval_episodes {st.n_eval})"
+                    f"seeds {a} and {b}: the gate evals share {st.n_eval - d} of {st.n_eval} episode seeds "
+                    f"(difference {d} < gate seed range {st.n_eval})"
                 )
             for x, y, dd in ((a, b, d - st.seed_offset), (b, a, -d - st.seed_offset)):
                 if _hits(dd, -st.n_envs, st.n_eval, step, 0, eval_blocks):
@@ -516,11 +552,20 @@ def _pid_runs(pid: Any, run_dir: Path) -> bool:
         return False
     cmdline = Path(f"/proc/{pid}/cmdline")
     if cmdline.parent.parent.is_dir():  # Linux: a reused pid runs some other command
-        try:
-            args = cmdline.read_bytes().split(b"\0")
-        except OSError:
-            return False
-        return any(os.fsencode(run_dir.name) in a for a in args)
+        # Linux can expose an empty cmdline just after Popen returns, while
+        # exec is installing the new argument pages. Retry only that transient
+        # value: an unrelated live pid has its own nonempty command line.
+        deadline = time.monotonic() + 0.25
+        while True:
+            try:
+                raw = cmdline.read_bytes()
+            except OSError:
+                return False
+            if raw:
+                return any(os.fsencode(run_dir.name) in arg for arg in raw.split(b"\0"))
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
     return True
 
 

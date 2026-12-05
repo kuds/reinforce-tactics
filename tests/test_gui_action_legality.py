@@ -155,6 +155,8 @@ class TestRefusedActionsKeepTheUnitsAction:
         warrior = game.place_unit("W", 2, 2, player=1)
         far_enemy = game.place_unit("W", 2, 7, player=2)
         renderer = Mock()
+        renderer.board_rect = pygame.Rect(0, 0, 320, 320)
+        renderer.screen_to_grid.side_effect = lambda pos: (pos[0] // TILE_SIZE, pos[1] // TILE_SIZE)
         renderer.screen = screen
         handler = InputHandler(game, renderer, bots={}, num_players=2)
         handler.target_selection_mode = True

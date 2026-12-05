@@ -444,7 +444,7 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
     semantics can't drift between them.
 
     Coordinates in ``action`` are on the replay's recorded ``initial_map``
-    (the grid the game was played on, UI padding included for GUI games);
+    (the grid the game was played on, including padding recorded by older GUI games);
     ``translate_fn`` maps them onto ``game_state``, which the playback path
     built from that map with display padding of its own.
     ``schema_version`` selects between v3 (id-based lookup), v2 (apply

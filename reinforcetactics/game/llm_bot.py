@@ -1151,8 +1151,7 @@ Respond with your strategic plan in JSON format."""
         legal_actions = self.game_state.get_legal_actions(self.bot_player)
 
         # Serialize player's units with IDs. Every coordinate the LLM sees or
-        # sends is on the game's grid (for a GUI game the UI-padded map), the
-        # same one map_width/map_height describe.
+        # sends is on the grid described by map_width and map_height.
         player_units = []
         unit_id = 0
         unit_id_map = {}  # Map unit objects to IDs for later reference
