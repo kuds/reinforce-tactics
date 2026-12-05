@@ -9,7 +9,8 @@
 #   * max_timesteps / anneal_horizon are cut to about half (per stage below);
 #   * eval.eval_freq is 50_000, not 100_000, so short stages get 3+ evals;
 #   * curriculum.max_retries is 0: a stall ends the probe.
-# Keep everything else in sync with bootstrap.yaml
+# These eight opponents and their thresholds passed the updated scripted ladder checks.
+# See docs/ppo_ladder_update.md. Keep everything else in sync with bootstrap.yaml
 # (tests/test_shipped_configs.py checks it). Rationale for the settings:
 # docs/validation_run_config.md.
 #

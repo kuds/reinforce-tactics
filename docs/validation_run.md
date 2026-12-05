@@ -74,9 +74,9 @@ afterwards. Expected here, and not a problem:
 
 - every stage flagged `skip_ahead` (it promotes at its first eval);
 - `flat_truncated` on `corner_points_balanced_random` and
-  `corner_points_mixed_50`: an untrained policy meets 770–805 legal actions
-  on that map, and 15–17% of its decision points were cut to 512 in the
-  2026-09-28 smoke test (§5 says when to act on it);
+  the current bridge, `corner_points_mixed_random_medium`. In the September smoke
+  test the earlier bridge, `corner_points_mixed_50`, and Balanced Random produced
+  770–805 legal actions at peak. The table cut 15–17% of decision points to 512 (§5).
 - `draw_breakeven` on the first corner_points stages (for example
   `corner_points_balanced_random`, +450 to +560 per draw in the smoke
   test): over 200 turns an untrained policy's seize stream alone pays more

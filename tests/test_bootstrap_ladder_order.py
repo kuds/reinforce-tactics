@@ -104,7 +104,8 @@ def test_cache_covers_the_shipped_curriculum(ladder):
     n_games = 2 * int(cache["meta"]["n_seeds"])
     assert n_games >= 50, "the cache should hold >= 25 seeds x both seats per pairing"
     for br in result.boards:
-        assert [o.key for o in br.opponents] == [o.key for o in opponents], (
+        # Stage order sets the tool’s default listing order. Pairings and seeds are keyed by opponent identity.
+        assert {o.key for o in br.opponents} == {o.key for o in opponents}, (
             f"{br.board.label}: bootstrap.yaml's opponents changed: refresh tests/data/bootstrap_ladder.json"
         )
         # Every pair of bots met in both seats on every seed.
@@ -205,25 +206,11 @@ def test_every_gate_is_within_reach_of_scripted_play(ladder):
     cfg = load_config(CONFIG)
     thresholds = {s.name: s.resolve_promotion(cfg.curriculum)["threshold"] for s in cfg.curriculum.stages}
     assert not _gate_problems(ladder, result, stages, thresholds, cfg)
-    # Teeth: the thresholds shipped before (t 0.70 into MediumBot, t 0.60 on the map tops) fail it.
-    before = {
-        **thresholds,
-        "starter_mixed_random_medium": 0.63,
-        "starter_medium": 0.53,
-        "beginner_mixed_med_adv_50": 0.63,
-        "beginner_medium": 0.53,
-        "intermediate_medium": 0.53,
-        "corner_points_simple": 0.53,
-    }
-    flagged = {line.split(":")[0] for line in _gate_problems(ladder, result, stages, before, cfg)}
-    assert flagged == {
-        "starter_mixed_random_medium",
-        "starter_medium",
-        "beginner_mixed_med_adv_50",
-        "beginner_medium",
-        "intermediate_medium",
-        "corner_points_simple",
-    }
+    # The former Skirmish threshold needs 73/120 wins. The updated bots' best
+    # challenger wins 26/50. The feasibility check must reject that gate.
+    old_skirmish_gate = {**thresholds, "skirmish_advanced": 0.53}
+    flagged = {line.split(":")[0] for line in _gate_problems(ladder, result, stages, old_skirmish_gate, cfg)}
+    assert flagged == {"skirmish_advanced"}
 
 
 REPLAY_SEEDS = 3

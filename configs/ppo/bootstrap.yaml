@@ -3,8 +3,9 @@
 # L4 GPU (high-RAM tier, 12 vCPUs verified via ``!nproc``).
 #
 # Every change from the 33-stage curriculum, with its evidence and the
-# judgment calls worth revisiting, is in docs/validation_run_config.md; how to
-# launch, resume and report the run is in docs/validation_run.md.
+# judgment calls worth revisiting, is in docs/validation_run_config.md. The updated
+# opponent measurements are in docs/ppo_ladder_update.md. Launch and resume
+# instructions are in docs/validation_run.md.
 #
 # Loaded by reinforcetactics.rl.config.load_config into a TrainingConfig.
 # Stages live under curriculum.stages; a stage that exhausts `max_timesteps`
@@ -254,7 +255,7 @@ curriculum:
   # against the stage's opponent in both seats (the ladder cache; checked by
   # tests/test_bootstrap_ladder_order.py): at most the best bot's pooled
   # win rate on a bridge stage, and on a map top at most an even 0.50 unless
-  # a bot does better (docs/validation_run_config.md section 4).
+  # a bot does better (docs/ppo_ladder_update.md).
   promotion_criterion: wilson
   promotion_confidence: 0.95
   promotion_score: win_rate
@@ -265,11 +266,10 @@ curriculum:
   regression_guard_evals: 3
   regression_guard_drop: 0.25
   # Stage order: every stage's opponent rates at least as strong as the
-  # previous stage's on the same map and does not lose their head-to-head,
-  # measured with the scripted-bot ladder (both seats). Evidence per step in
-  # docs/validation_run_config.md; re-check after any bot or engine change:
+  # previous stage's on the same map and has no significant head-to-head loss,
+  # measured with the scripted-bot ladder (both seats). See docs/ppo_ladder_update.md.
   #   python scripts/eval/bot_ladder.py --config configs/ppo/bootstrap.yaml \
-  #       --seeds 25 --fail-on-flag --out-dir <dir>
+  #       --seeds 25 --seed-base 7000 --fail-on-flag --out-dir <dir>
   # Every stage has patience 2 and min_timesteps_before_promotion 25_000
   # (the stage-entry eval of the carry-in policy cannot count toward
   # promotion). anneal_horizon ends each entropy schedule near the steps a
@@ -313,8 +313,6 @@ curriculum:
       map_file: maps/1v1/starter.csv
       opponent: mixed
       opponent_kwargs: {easy: random, hard: medium, p_hard: 0.5}
-      # t 0.60: the best scripted bot wins 0.62-0.66 of its games against
-      # this mix (MediumBot: 0.92 moving first, 0.40 moving second).
       promotion_win_rate: 0.53      # t 0.60
       patience: 2
       max_timesteps: 1_000_000
@@ -322,12 +320,7 @@ curriculum:
       min_timesteps_before_promotion: 25_000
       ent_coef: 0.05
 
-    # Map top. t 0.50 on the MediumBot map tops and on corner_points_simple:
-    # no scripted bot wins more than 0.40 of its games against these
-    # opponents (0.34-0.36 here), and MediumBot moving first is beaten in at
-    # most 24% of games (RandomBot). t 0.50 needs 61 of the 120 pooled wins,
-    # which a policy that wins nearly every seat-1 game reaches; t 0.60 (73)
-    # would need 13+ seat-2 wins even with a perfect seat 1.
+    # Map top. The threshold needs 61 wins across 120 games in both seats.
     - name: starter_medium
       map_file: maps/1v1/starter.csv
       opponent: medium
@@ -351,10 +344,8 @@ curriculum:
       max_steps: 4700
       ent_coef: {start: 0.10, end: 0.03, schedule: linear}
 
-    # RandomBots draw each other (99-100% of games), so their head-to-head
-    # measures nothing. The step shows in how hard each is to beat: the
-    # scripted bots win 0.958 of games against balanced_random, 0.719
-    # against random_10 and 0.610 against random_15.
+    # The random tiers draw their direct games. Across the opponent pool, win rates against
+    # balanced_random, random_10 and random_15 fall from 73% to 46% to 40%.
     - name: beginner_random_10
       map_file: maps/1v1/beginner.csv
       opponent: random
@@ -383,8 +374,6 @@ curriculum:
       max_steps: 4700
       ent_coef: {start: 0.10, end: 0.01, schedule: linear}
 
-    # t 0.60: the best scripted bot wins 0.68-0.70 of its games against this
-    # mix (MediumBot: 1.00 moving first, 0.40 moving second).
     - name: beginner_mixed_50
       map_file: maps/1v1/beginner.csv
       opponent: mixed
@@ -398,10 +387,7 @@ curriculum:
       max_steps: 4700
       ent_coef: 0.05
 
-    # Before beginner_medium: since the rule-bot legality fix MediumBot
-    # beats AdvancedBot, so this mix sits between mix(simple/medium) and
-    # pure MediumBot. t 0.60: the best scripted bot wins 0.60-0.70 of its
-    # games against it (MediumBot: 0.96-1.00 moving first, 0.24-0.40 second).
+    # Adds AdvancedBot in half of episodes before the pure AdvancedBot stage.
     - name: beginner_mixed_med_adv_50
       map_file: maps/1v1/beginner.csv
       opponent: mixed
@@ -415,11 +401,10 @@ curriculum:
       max_steps: 4700
       ent_coef: 0.05
 
-    # Map top (see starter_medium): the best scripted bot wins 0.36-0.40 of
-    # its games against MediumBot here; moving second, at most 16-24%.
-    - name: beginner_medium
+    # AdvancedBot beat the preceding mix 36–14.
+    - name: beginner_advanced
       map_file: maps/1v1/beginner.csv
-      opponent: medium
+      opponent: advanced
       promotion_win_rate: 0.43      # t 0.50
       patience: 2
       max_timesteps: 4_000_000
@@ -446,8 +431,7 @@ curriculum:
       max_steps: 4700
       ent_coef: {start: 0.10, end: 0.03, schedule: linear}
 
-    # Replaces random_20 and mix(random/simple), which were no step: they
-    # draw each other and SimpleBot (0.49-0.52 head to head).
+    # Introduce SimpleBot in half the games before switching to the pure opponent.
     - name: intermediate_mixed_br_simple
       map_file: maps/1v1/intermediate.csv
       opponent: mixed
@@ -475,8 +459,7 @@ curriculum:
       max_steps: 4700
       ent_coef: 0.05
 
-    # Splits the simple -> medium step, the largest on this map. t 0.60: the
-    # best scripted bot wins 0.66-0.70 of its games against this mix.
+    # Bridges SimpleBot and MediumBot.
     - name: intermediate_mixed_simple_medium
       map_file: maps/1v1/intermediate.csv
       opponent: mixed
@@ -490,8 +473,6 @@ curriculum:
       max_steps: 4700
       ent_coef: 0.05
 
-    # Map top (see starter_medium): the best scripted bot wins 0.36-0.38 of
-    # its games against MediumBot here; moving second, at most 4-8%.
     - name: intermediate_medium
       map_file: maps/1v1/intermediate.csv
       opponent: medium
@@ -505,8 +486,8 @@ curriculum:
       ent_coef: 0.05
 
     # ---- skirmish (8x8, 4 neutral buildings, 120 turns) ----
-    # No RandomBot stages: random_10/15/20 draw each other and every strong
-    # bot beats them, so they add no step (v52a cleared them at 1.0).
+    # The archived v52a run cleared the random_10/15/20 stages at 1.0.
+    # This block uses the shorter sequence through SimpleBot and AdvancedBot.
     - name: skirmish_balanced_random
       map_file: maps/1v1/skirmish.csv
       opponent: balanced_random
@@ -558,14 +539,11 @@ curriculum:
       max_steps: 7400
       ent_coef: 0.05
 
-    # Map top. t 0.60, not 0.50: here MediumBot wins 0.66 of its games
-    # against AdvancedBot (0.56 moving second). No MediumBot stage: it beats
-    # AdvancedBot head to head but only ties SimpleBot here, so it rates
-    # below AdvancedBot and the ladder flags it after advanced.
+    # The best scripted challenger won 26 of 50 games against AdvancedBot.
     - name: skirmish_advanced
       map_file: maps/1v1/skirmish.csv
       opponent: advanced
-      promotion_win_rate: 0.53      # t 0.60
+      promotion_win_rate: 0.43      # t 0.50
       patience: 2
       max_timesteps: 4_000_000
       anneal_horizon: 2_000_000
@@ -575,9 +553,6 @@ curriculum:
       ent_coef: 0.05
 
     # ---- corner_points (10x12, 200 turns) ----
-    # BalancedRandomBot, not RandomBot, is the easy side of the mixes here:
-    # its throughput scales with army size, so it keeps pressing on a big
-    # map where RandomBot's units scatter.
     - name: corner_points_balanced_random
       map_file: maps/1v1/corner_points.csv
       opponent: balanced_random
@@ -590,10 +565,10 @@ curriculum:
       max_steps: 12300
       ent_coef: {start: 0.10, end: 0.03, schedule: linear}
 
-    - name: corner_points_mixed_50
+    - name: corner_points_mixed_random_medium
       map_file: maps/1v1/corner_points.csv
       opponent: mixed
-      opponent_kwargs: {easy: balanced_random, hard: simple, p_hard: 0.5}
+      opponent_kwargs: {easy: random, hard: medium, p_hard: 0.5}
       promotion_win_rate: 0.58      # t 0.65
       patience: 2
       max_timesteps: 2_500_000
@@ -603,16 +578,10 @@ curriculum:
       max_steps: 12300
       ent_coef: {start: 0.07, end: 0.03, schedule: linear}
 
-    # Capstone: the hardest bot to beat on this map (the best other scripted
-    # bot wins 0.32-0.34 of its games against it, and at most 0.40 in either
-    # seat), so t 0.50 as on the MediumBot map tops, and no retry. A step of 0.73 over
-    # mix(balanced_random/simple). No MediumBot stage here: the top bots
-    # (medium, simple, advanced, master and their mixes) rate within a few
-    # dozen Elo of each other on this map, so two of them in a row are
-    # ordered by noise, and SimpleBot beats MediumBot head to head (0.74).
-    - name: corner_points_simple
+    # Capstone. MediumBot won 35 of 50 against the preceding mix.
+    - name: corner_points_medium
       map_file: maps/1v1/corner_points.csv
-      opponent: simple
+      opponent: medium
       promotion_win_rate: 0.43      # t 0.50
       patience: 2
       max_timesteps: 4_000_000

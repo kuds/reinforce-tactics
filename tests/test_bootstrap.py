@@ -743,7 +743,7 @@ class TestCurriculumLoading:
             "beginner_random_15",
             "beginner_mixed_50",
             "beginner_mixed_med_adv_50",
-            "beginner_medium",
+            "beginner_advanced",
             "intermediate_balanced_random",
             "intermediate_mixed_br_simple",
             "intermediate_simple",
@@ -755,8 +755,8 @@ class TestCurriculumLoading:
             "skirmish_mixed_simple_advanced",
             "skirmish_advanced",
             "corner_points_balanced_random",
-            "corner_points_mixed_50",
-            "corner_points_simple",
+            "corner_points_mixed_random_medium",
+            "corner_points_medium",
         ]
         assert "starter_noop" not in names, "noop stages broke PPO learning in earlier runs -- removing them was deliberate"
         assert "beginner_noop" not in names

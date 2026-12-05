@@ -1,5 +1,7 @@
 # Validation-run configuration — 2026-09
 
+The September plan and calibration are recorded below. The current scripted-bot results, including both seats, are in the updated ladder. [Scripted-bot calibration](ppo_ladder_update.md)
+
 This is the configuration for the 3-seed validation run in
 [`REVIEW_full_2026-09-26.md`](REVIEW_full_2026-09-26.md) §2.1: `bootstrap.yaml`
 with the reward back-port, on the fixed code (opponent-freeze fix, legal-only
@@ -214,7 +216,9 @@ batch 256, γ 0.99, GAE 0.95, clip 0.2, ent 0.05, `SpatialFeatureExtractor`.
 
 ---
 
-## 3. Curriculum: 24 stages ordered by the ladder
+## 3. September curriculum and scripted-bot measurements
+
+The following stage table, head-to-head records and gate ceilings describe the September bots. The combat and capture fixes changed several matchups. Use the current configuration for stage names, opponents and promotion thresholds, and the updated measurements when comparing scripted strength. [Current curriculum](../configs/ppo/bootstrap.yaml) · [Updated ladder](ppo_ladder_update.md)
 
 After the rule-bot legality fix, 5 of the 33 old stages faced an opponent
 weaker than the previous stage's on the same map. Three more added no
