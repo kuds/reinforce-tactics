@@ -636,6 +636,11 @@ class TestResumeConfigCheck:
         changed = _cfg(_stage("a", patience=1), _stage("b", patience=3, opponent="simple", max_timesteps=1_536))
         with pytest.raises(ResumeError, match="curriculum_hash"):
             _resume(changed, tmp_path, programs, stage_offset=1)
+        with pytest.raises(ResumeError, match="warm_start_path"):
+            _resume(changed, tmp_path, programs, stage_offset=1, force=True)
+        # The training opponent and budget can change while the interrupted
+        # promotion streak continues to measure the same opponent.
+        changed.curriculum.stages[1].eval_opponent = "noop"
         result, _ = _resume(changed, tmp_path, programs, stage_offset=1, force=True)
         assert [h["stage"] for h in result["history"]] == ["a", "b"]
 
