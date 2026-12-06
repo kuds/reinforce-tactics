@@ -242,10 +242,17 @@ def _training_configs() -> list[Path]:
 
 
 @pytest.mark.parametrize("path", _training_configs(), ids=lambda p: p.relative_to(REPO_ROOT / "configs").as_posix())
-def test_shipped_configs_load_as_before(path):
-    """No shipped config uses the new keys, so the tree reader changes nothing about them."""
-    assert read_config_tree(path) == _read_config_file(path)
-    assert load_config(path).to_dict() == config_from_dict(_read_config_file(path)).to_dict()
+def test_shipped_configs_resolve_and_round_trip(path):
+    source = _read_config_file(path)
+    resolved = read_config_tree(path)
+    directives = {"drop_stages", "stage_order"}
+    if "extends" not in source and directives.isdisjoint(source.get("curriculum", {})):
+        assert resolved == source
+    assert "extends" not in resolved
+    assert directives.isdisjoint(resolved.get("curriculum", {}))
+    cfg = load_config(path)
+    assert config_from_dict(resolved) == cfg
+    assert config_from_dict(cfg.to_dict()) == cfg
 
 
 class TestSetStages:

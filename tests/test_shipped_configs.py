@@ -29,6 +29,7 @@ import yaml
 
 from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import TrainingConfig, ignored_config_fields, load_config
+from reinforcetactics.rl.evaluation import wilson_lower_bound, z_for_confidence
 from reinforcetactics.rl.imitation import load_scenarios_from_yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +182,48 @@ def _without(obj, *names: str) -> dict:
     for name in names:
         out.pop(name)
     return out
+
+
+def test_public_advanced_bridge_replaces_only_the_two_beginner_stages():
+    base = load_config(BOOTSTRAP)
+    trial = load_config(CONFIGS / "ppo/bootstrap_advanced_bridge.yaml")
+    assert _without(base, "curriculum") == _without(trial, "curriculum")
+    assert _without(base.curriculum, "stages") == _without(trial.curriculum, "stages")
+    expected = list(base.curriculum.stages)
+    start = next(i for i, s in enumerate(expected) if s.name == "beginner_mixed_med_adv_50")
+    expected[start] = dataclasses.replace(
+        expected[start],
+        name="beginner_public_advanced_bridge_25",
+        opponent_kwargs={"easy": "difficulty_medium", "hard": "difficulty_advanced", "p_hard": 0.25},
+        eval_opponent="difficulty_advanced",
+        eval_seat_aggregate="min",
+        promotion_win_rate=0.10,
+    )
+    expected[start + 1] = dataclasses.replace(
+        expected[start + 1], name="beginner_public_advanced", opponent="difficulty_advanced"
+    )
+    assert trial.curriculum.stages == expected
+    assert trial.eval.eval_seats == [1, 2]
+    assert trial.eval.n_eval_episodes == trial.eval.confirmation_episodes == 60
+    for stage, games, required_wins in [(expected[start], 60, 10), (expected[start + 1], 120, 61)]:
+        gate = stage.resolve_promotion(trial.curriculum)
+        assert (gate["criterion"], gate["score"], gate["patience"]) == ("wilson", "win_rate", 2)
+        z = z_for_confidence(gate["confidence"])
+        assert (
+            wilson_lower_bound(required_wins - 1, games, z) < gate["threshold"] <= wilson_lower_bound(required_wins, games, z)
+        )
+
+    handoff = load_config(CONFIGS / "ppo/advanced_bridge_handoff.yaml")
+    assert handoff.curriculum.stages == trial.curriculum.stages[start:]
+    assert _without(handoff, "curriculum") == _without(trial, "curriculum")
+
+    pilot = load_config(CONFIGS / "ppo/advanced_bridge_pilot.yaml")
+    rollout = pilot.env.n_envs * pilot.ppo.n_steps
+    assert pilot.curriculum.stages == [
+        dataclasses.replace(
+            expected[start], max_timesteps=4 * rollout, min_timesteps_before_promotion=4 * rollout, max_retries=0
+        )
+    ]
 
 
 def test_validation_slice_mirrors_the_canonical_curriculum():

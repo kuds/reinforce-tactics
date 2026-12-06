@@ -380,3 +380,51 @@ class TestShippedConfigs:
     def test_shipped_config_loads(self, path: str):
         cfg = load_config(path)
         cfg.validate()
+
+
+class TestStageEvaluationMatchup:
+    training = {
+        "name": "bridge",
+        "map_file": "maps/1v1/starter.csv",
+        "opponent": "mixed",
+        "opponent_kwargs": {"easy": "difficulty_medium", "hard": "difficulty_advanced", "p_hard": 0.25},
+    }
+
+    def config(self, **fields):
+        return config_from_dict({"curriculum": {"stages": [{**self.training, **fields}]}})
+
+    @pytest.mark.parametrize(
+        "fields,message",
+        [
+            ({"eval_opponent": "self"}, "eval_opponent"),
+            ({"eval_opponent": "unrecognized"}, "eval_opponent"),
+            ({"eval_opponent_kwargs": {}}, "requires eval_opponent"),
+            ({"eval_opponent": "difficulty_advanced", "eval_opponent_kwargs": {"p_hard": 0.25}}, "p_hard"),
+            ({"eval_opponent": "mixed", "eval_opponent_kwargs": {"hard": "unrecognized"}}, "unrecognized"),
+            ({"eval_seat_aggregate": "max"}, "eval_seat_aggregate"),
+        ],
+    )
+    def test_invalid_overrides(self, fields, message):
+        with pytest.raises((TypeError, ValueError), match=message):
+            self.config(**fields)
+
+    def test_explicit_opponents_have_separate_arguments(self):
+        cfg = self.config(eval_opponent="random", eval_opponent_kwargs={"max_actions": "10"}, eval_seat_aggregate="min")
+        stage = cfg.curriculum.stages[0]
+        measured = stage.for_evaluation()
+        assert (measured.name, measured.map_file) == (stage.name, stage.map_file)
+        assert measured.opponent == "random" and measured.opponent_kwargs == {"max_actions": 10}
+        assert stage.opponent_kwargs == self.training["opponent_kwargs"] and stage.opponent == "mixed"
+        assert stage.resolve_seat_aggregate(cfg.eval) == "min" and cfg.eval.seat_aggregate == "mean"
+        assert config_from_dict(cfg.to_dict()) == cfg
+        assert self.config(eval_opponent="difficulty_advanced").curriculum.stages[0].for_evaluation().opponent_kwargs is None
+
+    def test_legacy_stage_measures_its_training_opponent_and_inherits_global_seat_rule(self):
+        cfg = self.config()
+        stage = cfg.curriculum.stages[0]
+        assert stage.for_evaluation() == stage
+        cfg.eval.seat_aggregate = "min"
+        assert stage.resolve_seat_aggregate(cfg.eval) == "min"
+        assert set(cfg.to_dict()["curriculum"]["stages"][0]).isdisjoint(
+            {"eval_opponent", "eval_opponent_kwargs", "eval_seat_aggregate"}
+        )

@@ -81,19 +81,23 @@ python scripts/eval/round_robin_report.py /tmp/rt-all-scripted/ladder.json
 
 The new levels give PPO a graded set of training opponents and a reproducible benchmark. The shipped 24-stage PPO curriculum and its eight-stage validation slice still select their original opponents by name. The public Beginner and Medium use the same strategies as historical Simple and Medium. Public Advanced and Master provide new matchups. Existing checkpoints can play against them directly. Record the opponent identifier alongside the map, turn cap, enabled roster, seed and policy mode when comparing results. [Canonical curriculum](../configs/ppo/bootstrap.yaml) · [Validation slice](../configs/ppo/bootstrap_validation.yaml)
 
-**Bootstrap PPO.** First score a saved checkpoint against each pure level in both seats. Public Advanced’s 640 wins in 640 games against Medium make it a substantial change to an existing stage. A bridge can introduce Advanced on a fraction of episodes. At 25% Advanced, winning every Medium game and losing every Advanced game still gives an expected 75% mixed win rate. Track pure-Advanced wins separately before advancing the learner.
+**Bootstrap PPO.** The opt-in curriculum changes two stages on the Beginner map, immediately after `beginner_mixed_50`. On the bridge, each episode draws public Medium with probability 75% or public Advanced with probability 25%. Both seats train. The pure-Advanced stage follows. The other 22 stages retain their original settings. [Bridge curriculum](../configs/ppo/bootstrap_advanced_bridge.yaml)
 
-This command checks a Beginner-map experiment that introduces public Advanced at 25% of bridge episodes and uses it alone in the following stage:
+Screening and checkpoint selection on the bridge use the stochastic policy against **pure public Advanced**. A policy that wins every Medium game and loses every Advanced game could score 75% on the training mix. Its promotion score is zero. The proposed bridge threshold is the one-sided 95% Wilson lower bound of 0.10 in **each** seat. With 60 games per seat, that takes at least 10 wins per seat. After two qualifying screens, the exact checkpoint selected for handoff must clear the same threshold on fresh seeds. The following pure-Advanced stage uses the existing pooled 0.43 threshold, which requires 61 wins across 120 games. Master stays available for a later evaluation.
+
+To run the full opt-in curriculum from the beginning, use
 
 ```bash
-python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap.yaml --strict --check-only \
-  --set 'curriculum.stages[beginner_mixed_med_adv_50].opponent_kwargs.hard=difficulty_advanced' \
-  --set 'curriculum.stages[beginner_mixed_med_adv_50].opponent_kwargs.p_hard=0.25' \
-  --set 'curriculum.stages[beginner_advanced].opponent=difficulty_advanced'
+python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_advanced_bridge.yaml --strict
 ```
 
-To decide whether to adopt it, fork the same compatible checkpoint for each of three spaced training seeds. Give both branches the same interaction budget and 25% hard-opponent exposure. Use historical Advanced in the control and public Advanced in the other branch. Evaluate both on identical held-out episodes against pure public Advanced, historical Advanced, and earlier map tops, in greedy and stochastic modes. Compare per-seat wins, draws, losses and steps spent. Retain Master as a held-out opponent while testing this transition. The evaluation command and seed protocol are in the [runbook](validation_run.md#evaluate-a-checkpoint-on-held-out-episodes).
+Use `--check-only` to inspect the stage sequence and budgets. To continue from a checkpoint that cleared the current `beginner_mixed_50` stage, set `CHECKPOINT` to its confirmed archive and start the following 15 stages in a fresh directory.
+
+```bash
+python scripts/train/train_bootstrap.py --config configs/ppo/advanced_bridge_handoff.yaml \
+  --set "warm_start_path=$CHECKPOINT" --output-dir "$OUT/advanced-bridge" --strict
+```
+
+For a short comparison from the same weights, use the one-stage pilot. An interrupted historical run resumes with its recorded curriculum. In the matched three-seed pilot, both bridges lost every pure-Advanced game after 65,536 steps per seed. The archived starting checkpoint also fell below the current predecessor threshold. The bridge remains opt-in pending a full-budget comparison from a current confirmed handoff. [Matched experiment and reproduction commands](../benchmarks/ppo_advanced_bridge/README.md)
 
 **Self-play and imitation.** The shipped self-play config trains against frozen snapshots on Skirmish and evaluates against `bot`, the historical Simple policy. Use `--eval-opponent difficulty_advanced` to change evaluation. To train against it too, use `--mode mixed --bot-ratio 0.25 --bot-opponent difficulty_advanced`; this ratio allocates workers. A behavior-cloning scenario can independently specify `demonstrator: difficulty_master` and `opponent: difficulty_advanced`. Its MultiDiscrete action head differs from the flat action head used by canonical PPO. [Self-play configuration](../configs/self_play/self_play.yaml) · [Imitation scenarios](../configs/imitation/bc_skirmish_warmstart.yaml)
-
-A 40-step PPO warm-start smoke run wrote a checkpoint against the new mix and completed 16 held-out games across four opponents, both seats and both policy modes. It verifies the training and evaluation paths. The effect on learned win rate and training time still needs the matched comparison.

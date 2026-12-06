@@ -1,0 +1,14 @@
+# Start a new run here with warm_start_path set to the confirmed beginner_mixed_50 checkpoint.
+# The bridge, pure Advanced stage, and all later stages retain their full budgets and gates.
+extends: bootstrap_advanced_bridge.yaml
+curriculum:
+  drop_stages:
+    - starter_simple
+    - starter_mixed_random_simple
+    - starter_random
+    - starter_mixed_random_medium
+    - starter_medium
+    - beginner_balanced_random
+    - beginner_random_10
+    - beginner_random_15
+    - beginner_mixed_50

@@ -171,11 +171,18 @@ def test_dqn_on_heldout_cli(run, tmp_path):
 def test_map_milestone_retention_scores_only_reached_maps_and_transfer(run, tmp_path):
     cfg, checkpoint, source = run
     beginner, starter = cfg.curriculum.stages
+    starter = replace(
+        starter,
+        opponent="mixed",
+        opponent_kwargs={"easy": "simple", "hard": "difficulty_advanced", "p_hard": 0.25},
+        eval_opponent="difficulty_advanced",
+        eval_seat_aggregate="min",
+    )
     cfg.curriculum.stages = [
         replace(beginner, name="intro"),
         beginner,
         starter,
-        replace(starter, name="future", opponent="medium"),
+        replace(beginner, name="future", map_file=starter.map_file, opponent="medium"),
     ]
     save_config(cfg, source)
     # Mirror a compatible map to get a genuinely different board.
@@ -191,6 +198,13 @@ def test_map_milestone_retention_scores_only_reached_maps_and_transfer(run, tmp_
     rows = json.loads(output.read_text())["stages"]
     assert [row["stage"] for row in rows] == ["beginner", "starter", "transfer:starter"]
     assert rows[-1]["env"] == {**rows[1]["env"], "map_file": str(heldout)}
+    assert rows[0]["env"]["opponent"] == "noop"
+    for row in rows[1:]:
+        assert row["training_opponent"] == "mixed"
+        assert row["training_opponent_kwargs"]["p_hard"] == 0.25
+        assert row["env"]["opponent"] == "difficulty_advanced"
+        assert not row["env"]["opponent_kwargs"]
+        assert row["gate_seat_aggregate"] == "min"
     for row in rows:
         assert set(row["scores"]) == {"greedy", "stochastic"}
         assert row["scores"]["greedy"]["pooled"]["episodes"] == 2

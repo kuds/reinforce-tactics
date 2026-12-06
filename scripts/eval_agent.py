@@ -3,6 +3,7 @@ Evaluation script for trained agents.
 """
 
 import argparse
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -57,6 +58,9 @@ def compare_agents(
         [
             {
                 "Model": Path(r["model_path"]).stem,
+                "Map": r["map_file"],
+                "Opponent": r["opponent"],
+                "Opponent settings": json.dumps(r["opponent_kwargs"], sort_keys=True),
                 "Win Rate": f"{r['win_rate'] * 100:.1f}%",
                 "Avg Reward": f"{r['avg_reward']:.2f}",
                 "Avg Length": f"{r['avg_length']:.1f}",

@@ -1,0 +1,29 @@
+# Start both arms at the same incoming checkpoint, supplied via warm_start_path.
+# The control changes only opponent_kwargs.hard to historical advanced.
+extends: advanced_bridge_handoff.yaml
+eval:
+  eval_freq: 32768
+  checkpoint_freq: 32768
+curriculum:
+  drop_stages:
+    - beginner_public_advanced
+    - intermediate_balanced_random
+    - intermediate_mixed_br_simple
+    - intermediate_simple
+    - intermediate_mixed_simple_medium
+    - intermediate_medium
+    - skirmish_balanced_random
+    - skirmish_mixed_br_simple
+    - skirmish_simple
+    - skirmish_mixed_simple_advanced
+    - skirmish_advanced
+    - corner_points_balanced_random
+    - corner_points_mixed_random_medium
+    - corner_points_medium
+  stages:
+    - name: beginner_public_advanced_bridge_25
+      # Four canonical PPO rollouts. Score stage_final.zip after both arms spend their budget.
+      # Patience 2 cannot complete in the single eligible screening block; exit 3 is expected.
+      min_timesteps_before_promotion: 65536
+      max_timesteps: 65536
+      max_retries: 0

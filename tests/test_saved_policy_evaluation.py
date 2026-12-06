@@ -101,6 +101,30 @@ def test_explicit_map_and_action_version_compatibility(tmp_path):
         make_saved_policy_env(model, map_file=MAP, env_kwargs={"flat_action_version": 2})
 
 
+def test_stage_archive_uses_recorded_gate_opponent_and_drops_training_mix_kwargs(tmp_path):
+    from reinforcetactics.rl.config import load_config, save_config
+
+    cfg = load_config(Path(__file__).resolve().parents[1] / "configs/ppo/bootstrap.yaml")
+    stage = next(s for s in cfg.curriculum.stages if s.opponent == "mixed")
+    stage.eval_opponent = "difficulty_advanced"
+    saved = tmp_path / stage.name / "best_model.zip"
+    saved.parent.mkdir()
+    save_config(cfg, tmp_path / "resolved_config.yaml")
+    settings, _ = recorded_env_kwargs(saved)
+    assert settings["opponent"] == "difficulty_advanced"
+    assert not settings["opponent_kwargs"]
+
+    record = {"env_config": {"opponent": "mixed", "opponent_kwargs": stage.opponent_kwargs}}
+    (saved.parent / "config.json").write_text(json.dumps(record))
+    historical, _ = recorded_env_kwargs(saved)
+    assert historical["opponent"] == "mixed" and historical["opponent_kwargs"] == stage.opponent_kwargs
+    record["extra"] = {"eval_opponent": "difficulty_advanced", "eval_opponent_kwargs": None}
+    (saved.parent / "config.json").write_text(json.dumps(record))
+    settings, _ = recorded_env_kwargs(saved)
+    assert settings["opponent"] == "difficulty_advanced"
+    assert not settings["opponent_kwargs"]
+
+
 def test_run_level_final_checkpoint_selects_source_stage(tmp_path):
     from reinforcetactics.rl.config import load_config
 

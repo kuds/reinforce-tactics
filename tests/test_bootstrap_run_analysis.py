@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from reinforcetactics.experiments.run_summary import read_runs_per_stage
 from tests.helpers.run_dirs import eval_row, stage, write_run
 
 
@@ -39,6 +40,25 @@ def test_interrupted_first_stage_with_torn_journal(tmp_path):
     assert summary["final_stage_outcome"] == "interrupted"
     assert summary["stages"][0]["steps_in_stage"] == 100_000
     assert summary["final_stage_final_wr"] == 0.4
+
+
+def test_csv_export_preserves_gate_opponent_when_training_on_a_mix(tmp_path):
+    mix = {"easy": "medium", "hard": "difficulty_advanced", "p_hard": 0.25}
+    identity = {
+        "opponent": "mixed",
+        "opponent_kwargs": mix,
+        "eval_opponent": "difficulty_advanced",
+        "eval_opponent_kwargs": {},
+        "seat_aggregate": "min",
+    }
+    row = {**eval_row(100, 5, 2, 3), **identity}
+    run = write_run(
+        tmp_path, "20261128_100003", [stage("bridge", [row], promoted=False, opponent="mixed", opponent_kwargs=mix)]
+    )
+    run_notebook(tmp_path)
+    [exported] = read_runs_per_stage(tmp_path / "runs_per_stage.csv", run.name).stages
+    for key, value in identity.items():
+        assert exported.settings[key] == value
 
 
 def test_mixed_stage_sources_and_legacy_csv(tmp_path):

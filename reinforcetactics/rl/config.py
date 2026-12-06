@@ -36,7 +36,7 @@ import numbers
 import types
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
@@ -659,6 +659,12 @@ class CurriculumStage:
     max_retries: int | None = None
     regression_guard_evals: int | None = None
     regression_guard_drop: float | None = None
+    # By default evaluation measures the training opponent. An explicit
+    # evaluation opponent has its own constructor arguments, including when
+    # training uses a MixedBot with kwargs inapplicable to the measured bot.
+    eval_opponent: str | None = None
+    eval_opponent_kwargs: dict[str, Any] | None = None
+    eval_seat_aggregate: str | None = None
 
     def validate(self) -> None:
         """Coerce every field to its annotated type, then check values.
@@ -782,6 +788,37 @@ class CurriculumStage:
             allowed=_CURRICULUM_OPPONENTS,
             kwargs_where=f"stage '{self.name}': opponent_kwargs",
         )
+
+        if self.eval_opponent is None and self.eval_opponent_kwargs is not None:
+            raise ValueError(f"{where}: eval_opponent_kwargs requires eval_opponent")
+        if self.eval_opponent is not None:
+            self.eval_opponent_kwargs = _check_opponent(
+                self.eval_opponent,
+                self.eval_opponent_kwargs,
+                f"{where}: eval_opponent",
+                allowed=_CURRICULUM_OPPONENTS,
+                kwargs_where=f"{where}: eval_opponent_kwargs",
+            )
+        if self.eval_seat_aggregate is not None and self.eval_seat_aggregate not in SEAT_AGGREGATES:
+            raise ValueError(
+                f"{where}: eval_seat_aggregate must be one of {SEAT_AGGREGATES}, got {self.eval_seat_aggregate!r}"
+            )
+
+    def for_evaluation(self) -> CurriculumStage:
+        """The same stage settings with the opponent measured by its promotion gate."""
+        if self.eval_opponent is None:
+            return self
+        return replace(
+            self,
+            opponent=self.eval_opponent,
+            opponent_kwargs=self.eval_opponent_kwargs,
+            eval_opponent=None,
+            eval_opponent_kwargs=None,
+        )
+
+    def resolve_seat_aggregate(self, eval_cfg: EvalConfig) -> str:
+        """How this stage's best checkpoint, promotion, and regression guard compare seats."""
+        return self.eval_seat_aggregate or eval_cfg.seat_aggregate
 
     def resolve_n_eval_episodes(self, eval_cfg: EvalConfig) -> int:
         """Eval episodes for this stage: its own override, else ``eval.n_eval_episodes``."""
@@ -1324,7 +1361,13 @@ class TrainingConfig:
         Tuples (``env.pad_to_size``) become lists, so the dict dumps as
         plain YAML and loads back to the same config.
         """
-        return _plain(asdict(self))
+        data = _plain(asdict(self))
+        # Preserve the serialized identity used by archived curriculum and seed-group resumes.
+        for stage in data["curriculum"]["stages"]:
+            for key in ("eval_opponent", "eval_opponent_kwargs", "eval_seat_aggregate"):
+                if stage.get(key) is None:
+                    stage.pop(key, None)
+        return data
 
 
 _SECTION_TYPES = {

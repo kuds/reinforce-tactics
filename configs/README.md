@@ -12,6 +12,9 @@ Configs are grouped by algorithm:
 | `ppo/maskable_ppo.yaml` | MaskablePPO | Default recommended setup |
 | `ppo/ppo_baseline.yaml` | PPO | Vanilla baseline, no masking |
 | `ppo/bootstrap.yaml` | MaskablePPO | Full multi-stage curriculum (entry point for production training) |
+| [`ppo/bootstrap_advanced_bridge.yaml`](ppo/bootstrap_advanced_bridge.yaml) | MaskablePPO | Full curriculum with a 25% public Advanced bridge on Beginner and a pure-Advanced promotion gate |
+| [`ppo/advanced_bridge_handoff.yaml`](ppo/advanced_bridge_handoff.yaml) | MaskablePPO | Start at the bridge from a confirmed Beginner checkpoint and train the remaining 15 stages with their full budgets |
+| [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |
 | `ppo/bootstrap_sweep/v*.yaml` | MaskablePPO | Per-axis sweep variants of `ppo/bootstrap.yaml` (entropy schedule, etc.) |
 | `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
@@ -70,6 +73,12 @@ informational `total_timesteps`) runs under `--strict`.
 Command-line flags that override a config value are validated like the
 config itself, so `--gamma 1.5` is a usage error. In
 `train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field.
+
+### Stage evaluation opponents
+
+A curriculum stage's `opponent` and `opponent_kwargs` select its training episodes. By default it evaluates against the same opponent with the same arguments. Set `eval_opponent` to select the opponent for checkpoint selection, promotion and fresh confirmation. Supply its constructor arguments through `eval_opponent_kwargs`. A stage can override the global `eval.seat_aggregate` with `eval_seat_aggregate: min` to require both evaluated seats to pass. Select both seats in `eval.eval_seats`. [Worked example](ppo/bootstrap_advanced_bridge.yaml)
+
+To change the measured opponent or seats after an interrupted stage has recorded evaluation results, start a fresh output directory with `warm_start_path` set to its checkpoint. This keeps the two opponents’ screening streaks and confirmations independent.
 
 ### Flat policy checkpoints
 
