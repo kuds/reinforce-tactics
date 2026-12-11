@@ -102,6 +102,7 @@ class MapEditor(ScreenBootstrapMixin):
 
         # Clickable header toolbar buttons (id -> Button)
         self.toolbar_buttons: dict[str, widgets.Button] = {}
+        self._last_title_rect: pygame.Rect = pygame.Rect(0, 0, 0, 0)
         self._mouse_pos: tuple[int, int] = (0, 0)
         self._layout_toolbar()
 
@@ -599,34 +600,44 @@ class MapEditor(ScreenBootstrapMixin):
         lang = get_language()
         screen_width = self.screen.get_width()
 
-        # Draw title
-        title_text = lang.get("map_editor.title", "Map Editor")
+        # Layout clickable header toolbar first so the title knows its horizontal budget
+        self._layout_toolbar()
+        toolbar_left = (
+            min(btn.rect.left for btn in self.toolbar_buttons.values()) if self.toolbar_buttons else screen_width - 285
+        )
+
+        # Draw title (ellipsized before the toolbar while keeping the unsaved '*' indicator)
+        base_title = lang.get("map_editor.title", "Map Editor")
         if self.map_filename:
-            title_text += f" - {Path(self.map_filename).name}"
+            base_title += f" - {Path(self.map_filename).name}"
+        max_title_w = max(80, toolbar_left - 20 - 16)
         if self.modified:
-            title_text += " *"
+            suffix = " *"
+            suffix_w = self.title_font.size(suffix)[0]
+            title_text = ellipsize(base_title, self.title_font, max(40, max_title_w - suffix_w)) + suffix
+        else:
+            title_text = ellipsize(base_title, self.title_font, max_title_w)
 
         title_surface = self.title_font.render(title_text, True, self.title_color)
         title_rect = title_surface.get_rect(x=20, y=20)
+        self._last_title_rect = title_rect
         self.screen.blit(title_surface, title_rect)
 
-        # Draw clickable header toolbar buttons
-        self._layout_toolbar()
         for btn in self.toolbar_buttons.values():
             btn.draw(self.screen, hovered=btn.collidepoint(self._mouse_pos))
 
-        # Draw keyboard shortcuts
+        # Draw keyboard shortcuts (localized strings already include key prefixes)
         shortcuts_x = 20
         shortcuts_y = 60
         shortcuts = [
-            f"[Ctrl+S] {lang.get('map_editor.shortcuts.save', 'Save')}",
-            f"[Ctrl+Shift+S] {lang.get('map_editor.toolbar.save_as', 'Save As')}",
-            f"[Ctrl+Z/Y] {lang.get('map_editor.toolbar.undo', 'Undo')}/{lang.get('map_editor.toolbar.redo', 'Redo')}",
-            f"[G] {lang.get('map_editor.shortcuts.grid', 'Toggle Grid')}",
-            f"[Esc] {lang.get('map_editor.shortcuts.esc', 'Exit')}",
-            "[1-9] Tile",
-            "[+/-] Zoom",
-            "[Arrows/WASD/Wheel] Pan",
+            lang.get("map_editor.shortcuts.save", "Ctrl+S: Save"),
+            f"Ctrl+Shift+S: {lang.get('map_editor.toolbar.save_as', 'Save As')}",
+            f"Ctrl+Z/Y: {lang.get('map_editor.toolbar.undo', 'Undo')}/{lang.get('map_editor.toolbar.redo', 'Redo')}",
+            lang.get("map_editor.shortcuts.grid", "G: Toggle Grid"),
+            lang.get("map_editor.shortcuts.esc", "Esc: Exit"),
+            "1-9: Tile",
+            "+/-: Zoom",
+            "Arrows/WASD/Wheel: Pan",
         ]
 
         current_x = shortcuts_x
@@ -635,7 +646,7 @@ class MapEditor(ScreenBootstrapMixin):
             if current_x + shortcut_surface.get_width() > screen_width - 20:
                 break
             self.screen.blit(shortcut_surface, (current_x, shortcuts_y))
-            current_x += shortcut_surface.get_width() + 16
+            current_x += shortcut_surface.get_width() + 18
 
         # Draw canvas
         self.canvas.draw(self.screen)
@@ -643,9 +654,9 @@ class MapEditor(ScreenBootstrapMixin):
         # Draw palette
         self.palette.draw(self.screen)
 
-        # Draw selected tile info
+        # Draw selected tile info (ellipsized to stay inside the right margin)
         selected_tile = self.palette.get_selected_tile()
-        info_text = f"Selected: {selected_tile}"
+        info_text = ellipsize(f"Selected: {selected_tile}", self.info_font, 250)
         info_surface = self.info_font.render(info_text, True, self.text_color)
         info_rect = info_surface.get_rect(x=screen_width - 270, y=20)
         self.screen.blit(info_surface, info_rect)

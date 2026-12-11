@@ -743,3 +743,81 @@ class TestLocalizedPhase3UI:
         player.restart()
         assert player.notification_text == fr.get("replay_player.restarted")
         player.draw((10, 10))
+
+
+class TestVisualPolishLayoutGuards:
+    def test_four_corner_status_badges_do_not_overlap_at_1x_and_2x_zoom(self):
+        game = _make_game(10, 10)
+        unit = _add_unit(game, "S", 4, 4, player=1)
+        unit.attack_buff_turns = 2
+        unit.defence_buff_turns = 2
+        unit.paralyzed_turns = 2
+        unit.is_hasted = True
+        unit.paralyze_cooldown = 3
+
+        renderer = Renderer(game, frame_board=True)
+        heights_by_zoom: dict[int, int] = {}
+        for zoom in (1, 2):
+            renderer.set_zoom(zoom)
+            renderer.center_on_tile(unit.x, unit.y)
+            tile_rect = renderer.tile_rect(unit.x, unit.y)
+            bar_top = tile_rect.bottom - 6  # HEALTH_BAR_UNIT_HEIGHT(4) + HEALTH_BAR_MARGIN(2)
+
+            rects = [
+                renderer._draw_buff_indicators(unit),
+                renderer._draw_paralysis_indicator(unit),
+                renderer._draw_haste_indicator(unit),
+                renderer._draw_cooldown_indicator(unit),
+            ]
+            assert all(isinstance(r, pygame.Rect) for r in rects)
+            badge_rects: list[pygame.Rect] = [r for r in rects if r is not None]
+            heights_by_zoom[zoom] = badge_rects[0].height
+
+            for r in badge_rects:
+                assert tile_rect.contains(r), f"Badge {r} escaped tile {tile_rect} at zoom {zoom}"
+                assert r.bottom <= bar_top, f"Badge {r} overlapped health bar (y={bar_top}) at zoom {zoom}"
+            for i, r1 in enumerate(badge_rects):
+                for r2 in badge_rects[i + 1 :]:
+                    assert not r1.colliderect(r2), f"Badges {r1} and {r2} overlapped at zoom {zoom}"
+
+        assert heights_by_zoom[2] > heights_by_zoom[1]
+
+    def test_map_editor_header_ellipsizes_long_filename_and_dedupes_shortcuts(self):
+        screen = pygame.display.set_mode((1000, 700))
+        editor = MapEditor(
+            screen=screen,
+            map_data=_make_map(20, 20),
+            map_filename="maps/1v1/very_long_tournament_river_crossing_arena_map.csv",
+            num_players=2,
+        )
+        editor.modified = True
+
+        rendered_title: list[str] = []
+        rendered_shortcuts: list[str] = []
+        orig_title_font = editor.title_font
+        orig_shortcut_font = editor.shortcut_font
+
+        class _SpyFont:
+            def __init__(self, inner, bucket: list[str]):
+                self._inner = inner
+                self._bucket = bucket
+
+            def render(self, text, antialias, color):
+                self._bucket.append(text)
+                return self._inner.render(text, antialias, color)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        editor.title_font = _SpyFont(orig_title_font, rendered_title)
+        editor.shortcut_font = _SpyFont(orig_shortcut_font, rendered_shortcuts)
+        editor.draw()
+
+        undo_btn = editor.toolbar_buttons["undo"]
+        assert editor._last_title_rect.right <= undo_btn.rect.left - 8
+        assert rendered_title and rendered_title[-1].endswith(" *")
+        assert rendered_shortcuts
+        assert not any("[Ctrl+S] Ctrl+S:" in s for s in rendered_shortcuts)
+        assert not any("[G] G:" in s for s in rendered_shortcuts)
+        assert not any("[Esc] Esc:" in s for s in rendered_shortcuts)
+        assert any("Ctrl+S:" in s for s in rendered_shortcuts)

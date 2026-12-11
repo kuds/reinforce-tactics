@@ -1166,25 +1166,52 @@ class Renderer:
         self._draw_cooldown_indicator(unit)
         self._draw_unit_health_bar(unit)
 
+    def _get_status_badge_surface(self, cache_key, text, color):
+        """Build and cache a tight pill surface for a unit status badge at the current zoom."""
+        zoom = self.zoom
+        full_key = ("status_badge", cache_key, zoom)
+        cached = self._text_cache.get(full_key)
+        if cached is not None and cached[0] == (text, color):
+            return cached[1]
+
+        font_size = 9 if zoom <= 1 else 10 + 4 * (zoom - 1)
+        pad_x = 1 if zoom <= 1 else 2 + zoom
+        pad_y = 1 if zoom <= 1 else 2
+        radius = 2 if zoom <= 1 else theme.BORDER_RADIUS_SMALL
+
+        raw = get_font(font_size).render(text, True, color)
+        bbox = raw.get_bounding_rect()
+        glyph = raw.subsurface(bbox).copy() if bbox.width > 0 and bbox.height > 0 else raw
+
+        pill_w = glyph.get_width() + 2 * pad_x + 2
+        pill_h = glyph.get_height() + 2 * pad_y + 2
+        pill = pygame.Surface((pill_w, pill_h), pygame.SRCALPHA)
+        pill_rect = pill.get_rect()
+        pygame.draw.rect(pill, (*theme.TOOLTIP_BG, 235), pill_rect, border_radius=radius)
+        pygame.draw.rect(pill, color, pill_rect, 1, border_radius=radius)
+        pill.blit(glyph, glyph.get_rect(center=pill_rect.center))
+
+        self._text_cache[full_key] = ((text, color), pill)
+        return pill
+
     def _draw_status_badge(self, cache_key, text, color, *, topright=None, bottomleft=None, topleft=None, bottomright=None):
         """Draw a compact status badge: dark pill, colored border and text.
 
-        Sized to stay inside a single tile so badges never spill onto
-        neighbouring tiles or cover the unit sprite.
+        Sized to stay inside a single tile corner so simultaneous badges
+        (buff, paralysis, haste, cooldown) never overlap each other or hide
+        the unit sprite.
         """
-        text_surface = self._cached_text(cache_key, text, get_font(14), color)
+        pill = self._get_status_badge_surface(cache_key, text, color)
         if topright is not None:
-            rect = text_surface.get_rect(topright=topright)
+            rect = pill.get_rect(topright=topright)
         elif topleft is not None:
-            rect = text_surface.get_rect(topleft=topleft)
+            rect = pill.get_rect(topleft=topleft)
         elif bottomright is not None:
-            rect = text_surface.get_rect(bottomright=bottomright)
+            rect = pill.get_rect(bottomright=bottomright)
         else:
-            rect = text_surface.get_rect(bottomleft=bottomleft)
-        bg_rect = rect.inflate(6, 2)
-        pygame.draw.rect(self.screen, theme.TOOLTIP_BG, bg_rect, border_radius=theme.BORDER_RADIUS_SMALL)
-        pygame.draw.rect(self.screen, color, bg_rect, 1, border_radius=theme.BORDER_RADIUS_SMALL)
-        self.screen.blit(text_surface, rect)
+            rect = pill.get_rect(bottomleft=bottomleft)
+        self.screen.blit(pill, rect)
+        return rect
 
     def _draw_paralysis_indicator(self, unit):
         """Draw paralysis indicator if unit is paralyzed (pulsing border)."""
@@ -1192,31 +1219,33 @@ class Renderer:
             return
 
         ts = self.effective_tile_size
+        inset = 1 if self.zoom <= 1 else 3
         tile_rect = pygame.Rect(*self._unit_origin(unit), ts, ts)
         border_color = _lerp_color(theme.STATUS_PARALYSIS, theme.STATUS_PARALYSIS_TINT, _pulse(theme.STATUS_PULSE_MS))
         pygame.draw.rect(self.screen, border_color, tile_rect, 3)
 
-        self._draw_status_badge(
+        return self._draw_status_badge(
             f"paralysis_{unit.paralyzed_turns}",
             f"P{unit.paralyzed_turns}",
             theme.STATUS_PARALYSIS_TINT,
-            topright=(tile_rect.right - 3, tile_rect.top + 3),
+            topright=(tile_rect.right - inset, tile_rect.top + inset),
         )
 
     def _draw_haste_indicator(self, unit):
         """Draw haste indicator if unit is hasted."""
         if not unit.is_hasted:
-            return
+            return None
 
         # Anchored just above the health bar so neither covers the other.
         ts = self.effective_tile_size
+        inset = 1 if self.zoom <= 1 else 3
         left, top = self._unit_origin(unit)
         bar_top = top + ts - theme.HEALTH_BAR_UNIT_HEIGHT - theme.HEALTH_BAR_MARGIN
-        self._draw_status_badge(
+        return self._draw_status_badge(
             "haste",
             "H",
             theme.STATUS_HASTE,
-            bottomleft=(left + 3, bar_top - 2),
+            bottomleft=(left + inset, bar_top - 1),
         )
 
     def _draw_buff_indicators(self, unit):
@@ -1224,14 +1253,14 @@ class Renderer:
         atk_turns = getattr(unit, "attack_buff_turns", 0)
         def_turns = getattr(unit, "defence_buff_turns", 0)
         if atk_turns <= 0 and def_turns <= 0:
-            return
+            return None
+        inset = 1 if self.zoom <= 1 else 3
         left, top = self._unit_origin(unit)
         if atk_turns > 0 and def_turns > 0:
-            self._draw_status_badge("buff_ad", "AD", theme.SELECTED, topleft=(left + 3, top + 3))
-        elif atk_turns > 0:
-            self._draw_status_badge("buff_atk", "A+", theme.STATUS_ATTACK_BUFF, topleft=(left + 3, top + 3))
-        else:
-            self._draw_status_badge("buff_def", "D+", theme.STATUS_DEFENCE_BUFF, topleft=(left + 3, top + 3))
+            return self._draw_status_badge("buff_ad", "AD", theme.SELECTED, topleft=(left + inset, top + inset))
+        if atk_turns > 0:
+            return self._draw_status_badge("buff_atk", "A+", theme.STATUS_ATTACK_BUFF, topleft=(left + inset, top + inset))
+        return self._draw_status_badge("buff_def", "D+", theme.STATUS_DEFENCE_BUFF, topleft=(left + inset, top + inset))
 
     def _draw_cooldown_indicator(self, unit):
         """Draw compact cooldown badge in the bottom-right above the HP bar when an ability is cooling down."""
@@ -1242,15 +1271,16 @@ class Renderer:
             int(getattr(unit, "defence_buff_cooldown", 0) or 0),
         )
         if max_cd <= 0:
-            return
+            return None
         ts = self.effective_tile_size
+        inset = 1 if self.zoom <= 1 else 3
         left, top = self._unit_origin(unit)
         bar_top = top + ts - theme.HEALTH_BAR_UNIT_HEIGHT - theme.HEALTH_BAR_MARGIN
-        self._draw_status_badge(
+        return self._draw_status_badge(
             f"cooldown_{max_cd}",
             f"{max_cd}t",
             theme.STATUS_COOLDOWN,
-            bottomright=(left + ts - 3, bar_top - 2),
+            bottomright=(left + ts - inset, bar_top - 1),
         )
 
     def _get_acted_sprite(self, sprite):
