@@ -176,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Behaviour-cloning warm-start (notebook section 3c-3e). Off by default;
-    # requires an action_space_type=multi_discrete config and BC scenarios.
+    # supports both multi_discrete and flat_discrete (incl. SpatialPointerPolicy).
     p.add_argument("--build-bc", action="store_true", help="Build a BC warm-start before the curriculum")
     p.add_argument(
         "--bc-scenarios", type=str, default="configs/imitation/bc_beginner_warmstart.yaml", help="BC scenarios YAML"
@@ -347,77 +347,28 @@ def _resume_if_exists(args) -> int | None:
 
 def _bc_build(cfg, output_dir: Path, args):
     """Build a BC warm-start checkpoint and point cfg.warm_start_path at it."""
-    from reinforcetactics.rl import load_scenarios_from_yaml, make_maskable_env, make_warm_started_model
-    from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs, resolve_config
-    from reinforcetactics.rl.callbacks import save_model_atomically
+    from reinforcetactics.rl.imitation import build_bc_warmstart_for_config
 
-    resolved = resolve_config(cfg)
-    env_cfg = resolved.env
-
-    scenarios = load_scenarios_from_yaml(args.bc_scenarios)
-    print(f"BC: {len(scenarios)} scenarios from {args.bc_scenarios}; training {args.bc_epochs} epochs")
-
-    first_stage = resolved.curriculum.stages[0]
-    template_env = make_maskable_env(
-        map_file=first_stage.map_file,
-        opponent="medium",  # arbitrary; only used for obs/action shape resolution
-        action_space_type=env_cfg.action_space_type,
-        max_flat_actions=env_cfg.max_flat_actions,
-        flat_action_version=env_cfg.flat_action_version,
-        pad_to_size=env_cfg.pad_to_size,
-        enabled_units=env_cfg.enabled_units,
-        max_turns=first_stage.resolve_max_turns(env_cfg),
-        fog_of_war=env_cfg.fog_of_war,
-        engine_overrides=env_cfg.engine_overrides,
-        gold_scale=env_cfg.gold_scale,
-        turn_scale=env_cfg.turn_scale,
-        unit_count_scale=env_cfg.unit_count_scale,
-        include_action_descriptors=env_cfg.include_action_descriptors,
+    bc_model, bc_dataset, bc_stats, _checkpoint = build_bc_warmstart_for_config(
+        cfg,
+        output_dir,
+        scenarios_path=args.bc_scenarios,
+        n_epochs=args.bc_epochs,
+        batch_size=args.bc_batch_size,
+        learning_rate=args.bc_learning_rate,
+        seed=args.bc_seed,
+        end_turn_weight=args.bc_end_turn_weight,
     )
-
-    # Forward the curriculum's policy_kwargs and device so the BC checkpoint
-    # state dict matches what bootstrap.py loads via set_parameters(exact_match=True).
-    bc_policy_kwargs = _resolve_policy_kwargs(resolved.ppo.policy_kwargs)
-    ppo_kwargs = {
-        "verbose": 0,
-        "device": resolved.ppo.device,
-        **({"policy_kwargs": bc_policy_kwargs} if bc_policy_kwargs else {}),
-    }
-
-    try:
-        bc_model, bc_dataset, bc_stats = make_warm_started_model(
-            env=template_env,
-            n_epochs=args.bc_epochs,
-            batch_size=args.bc_batch_size,
-            learning_rate=args.bc_learning_rate,
-            seed=args.bc_seed,
-            ppo_kwargs=ppo_kwargs,
-            scenarios=scenarios,
-            end_turn_weight=args.bc_end_turn_weight,
-            policy=resolved.ppo.policy,
-            turn_discounting=resolved.ppo.turn_discounting,
-        )
-    finally:
-        template_env.close()
-
-    checkpoint = output_dir / "bc_warmstart.zip"
-    save_model_atomically(bc_model, checkpoint)
-    cfg.warm_start_path = str(checkpoint)
-    if bc_stats:
-        f = bc_stats[-1]
-        print(
-            f"BC: done — demos={len(bc_dataset):,} final_loss={f.loss:.4f} "
-            f"full_action_acc={f.accuracy_full:.3f}; warm_start_path -> {checkpoint}"
-        )
     return bc_model, bc_dataset, bc_stats
 
 
 def _bc_diagnostics(bc_dataset, bc_stats, charts_dir: Path, plt) -> None:
     """BC training-curve + demo-outcome charts (notebook section 3d)."""
+    from reinforcetactics.rl.imitation import save_bc_diagnostics
     from reinforcetactics.rl.viz import plot_bc_demo_outcomes, plot_bc_training_curves
 
-    bc_charts = charts_dir / "bc"
-    bc_charts.mkdir(parents=True, exist_ok=True)
+    saved = save_bc_diagnostics(bc_dataset, bc_stats, charts_dir)
+    bc_charts = saved["charts_dir"]
     if bc_stats:
         _close(plot_bc_training_curves(bc_stats, charts_dir=bc_charts), plt)
     if getattr(bc_dataset, "scenario_stats", None):
@@ -427,12 +378,9 @@ def _bc_diagnostics(bc_dataset, bc_stats, charts_dir: Path, plt) -> None:
 
 def _bc_sanity_eval(cfg, bc_model) -> None:
     """Greedy + sampling eval of the warm-start vs the bot ladder (notebook section 3e)."""
-    from reinforcetactics.rl import evaluate_bc_against_bot_ladder
+    from reinforcetactics.rl.imitation import run_bc_sanity_eval
 
-    for mode, det in (("greedy", True), ("sampling", False)):
-        metrics = evaluate_bc_against_bot_ladder(bc_model, cfg, n_episodes=30, deterministic=det)
-        for opp, m in metrics.items():
-            print(f"  BC ({mode}) vs {opp:10s} WR={m['win_rate']:5.1%} reward={m['avg_reward']:+8.1f}")
+    run_bc_sanity_eval(bc_model, cfg, n_episodes=30)
 
 
 # ---------------------------------------------------------------------------
@@ -441,50 +389,18 @@ def _bc_sanity_eval(cfg, bc_model) -> None:
 
 
 def _copy_atomically(src: Path, dst: Path) -> None:
-    """``shutil.copy2`` via a ``.partial`` sibling, so ``dst`` is never a partial copy.
+    """``shutil.copy2`` via a ``.partial`` sibling, so ``dst`` is never a partial copy."""
+    from reinforcetactics.rl.bootstrap import copy_file_atomically
 
-    A SIGTERM mid-copy raises SystemExit here, and the final upload would
-    otherwise store the truncated zip (see ``save_model_atomically``).
-    """
-    import shutil
-
-    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
-
-    partial = dst.with_name(dst.name + PARTIAL_SUFFIX)
-    try:
-        shutil.copy2(src, partial)
-        os.replace(partial, dst)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    copy_file_atomically(src, dst)
 
 
 def _snapshot_stage_checkpoints(result, cfg, output_dir: Path):
     """Flatten per-stage checkpoints and build the stage_checkpoints map (section 4b)."""
-    checkpoints_dir = output_dir / "checkpoints"
-    checkpoints_dir.mkdir(parents=True, exist_ok=True)
-    stage_checkpoints = {}
-    for h in result["history"]:
-        stage_name = h["stage"]
-        stage_dir = output_dir / stage_name
-        flat_final = checkpoints_dir / f"{stage_name}.zip"
-        flat_best = checkpoints_dir / f"{stage_name}_best.zip"
-        if (stage_dir / "stage_final.zip").exists():
-            _copy_atomically(stage_dir / "stage_final.zip", flat_final)
-        if (stage_dir / "best_model.zip").exists():
-            _copy_atomically(stage_dir / "best_model.zip", flat_best)
-        stage = next(s for s in cfg.curriculum.stages if s.name == stage_name)
-        stage_checkpoints[stage_name] = {
-            "map_file": stage.map_file,
-            "opponent": stage.opponent,
-            "eval_opponent": stage.for_evaluation().opponent,
-            "stage_final": str(flat_final) if flat_final.exists() else None,
-            "best_model": str(flat_best) if flat_best.exists() else None,
-            "confirmed_checkpoint": (h.get("gate") or {}).get("confirmed_checkpoint"),
-            "promoted": h["promoted"],
-            "best_win_rate": h["best_win_rate"],
-        }
-    print(f"Snapshotted {len(stage_checkpoints)} stage checkpoints -> {checkpoints_dir}")
+    from reinforcetactics.rl.bootstrap import snapshot_stage_checkpoints
+
+    stage_checkpoints = snapshot_stage_checkpoints(result, cfg, output_dir)
+    print(f"Snapshotted {len(stage_checkpoints)} stage checkpoints -> {output_dir / 'checkpoints'}")
     return stage_checkpoints
 
 
@@ -498,9 +414,10 @@ def _close(fig, plt) -> None:
             plt.close(f)
 
 
-def _curriculum_plots(result, cfg, charts_dir: Path, plt) -> None:
+def _curriculum_plots(result, cfg, charts_dir: Path, plt, *, output_dir: Path | None = None) -> None:
     """All curriculum + per-stage diagnostic charts (notebook section 5)."""
     from reinforcetactics.rl import viz
+    from reinforcetactics.rl.bootstrap import load_curriculum_train_records
 
     history = result.get("history") or []
     if not history:
@@ -522,8 +439,9 @@ def _curriculum_plots(result, cfg, charts_dir: Path, plt) -> None:
         _close(viz.plot_stage_diagnostics(h["results"], charts_dir=stage_charts, title_suffix=h["stage"]), plt)
 
     # Eval curves across the whole curriculum on the cumulative timestep axis.
-    metrics_callback = result.get("metrics_callback")
-    train_records = metrics_callback.records if metrics_callback is not None else None
+    # Prefer train_metrics.csv on disk so resumed runs include earlier sessions.
+    run_root = output_dir if output_dir is not None else charts_dir.parent
+    train_records = load_curriculum_train_records(run_root, result)
     all_results = [r for h in history for r in h["results"]]
     stage_boundaries = [h["results"][-1]["timesteps"] for h in history[:-1] if h["results"]]
     if all_results:
@@ -542,66 +460,9 @@ def _curriculum_plots(result, cfg, charts_dir: Path, plt) -> None:
 
 def _final_sanity_eval(result, cfg, episodes: int) -> None:
     """Evaluate the final checkpoint on the last trained stage (notebook section 6)."""
-    if episodes <= 0 or not result.get("final_model_path") or not result.get("history"):
-        return
-    from reinforcetactics.rl.bootstrap import make_stage_env
-    from reinforcetactics.rl.callbacks import gate_statistic
-    from reinforcetactics.rl.evaluation import evaluate_model, z_for_confidence
-    from reinforcetactics.rl.saved_policy import load_saved_policy
+    from reinforcetactics.rl.bootstrap import run_final_sanity_eval
 
-    last_stage_name = result["history"][-1]["stage"]
-    stage = next(s for s in cfg.curriculum.stages if s.name == last_stage_name)
-    eval_stage = stage.for_evaluation()
-    env = make_stage_env(eval_stage, cfg.env, seed=cfg.seed + 9999, gamma=cfg.ppo.gamma)
-    seats = cfg.eval.resolve_eval_seats(cfg.env)
-    gate = stage.resolve_promotion(cfg.curriculum)
-    aggregate = stage.resolve_seat_aggregate(cfg.eval)
-    # The gate's mode first, then the other one: both win rates, as every
-    # in-training eval records them (review rltrain-4).
-    modes = [cfg.eval.eval_deterministic]
-    if cfg.eval.eval_both_modes:
-        modes.append(not cfg.eval.eval_deterministic)
-    try:
-        model = load_saved_policy(result["final_model_path"], device=cfg.ppo.device)
-        for deterministic in modes:
-            metrics = evaluate_model(
-                model,
-                env,
-                n_episodes=episodes,
-                seed=cfg.seed + 9999,
-                deterministic=deterministic,
-                seats=seats,
-                pair_seat_seeds=cfg.eval.pair_seat_seeds,
-            )
-            per_seat = ""
-            if len(metrics.get("by_seat") or {}) > 1:
-                per_seat = "  " + " ".join(f"P{s}={v['win_rate']:.1%}" for s, v in metrics["by_seat"].items())
-            print(
-                f"Sanity eval ({stage.name} vs {eval_stage.opponent}, "
-                f"{'greedy' if deterministic else 'stochastic'}, n={metrics['episodes']}): "
-                f"pooled WR={metrics['win_rate']:.1%} reward={metrics['avg_reward']:+.1f} "
-                f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}"
-            )
-            if deterministic == cfg.eval.eval_deterministic:
-                score = gate_statistic(
-                    metrics,
-                    criterion=gate["criterion"],
-                    score=gate["score"],
-                    z=z_for_confidence(gate["confidence"]) if gate["criterion"] == "wilson" else 0.0,
-                    seat_aggregate=aggregate,
-                )
-                if gate["criterion"] == "rolling" and gate["rolling_k"] > 1:
-                    print(
-                        f"  Sanity block score {score:.1%}. The rolling gate compares the mean of "
-                        f"{gate['rolling_k']} evaluation blocks with {gate['threshold']:.1%}."
-                    )
-                elif score < gate["threshold"]:
-                    print(
-                        f"  WARNING: Sanity block score {score:.1%} is below the stage threshold "
-                        f"{gate['threshold']:.1%} ({gate['criterion']}, {gate['score']}, seat aggregate={aggregate})."
-                    )
-    finally:
-        env.close()
+    run_final_sanity_eval(result, cfg, episodes=episodes)
 
 
 def _record_videos(result, cfg, output_dir: Path, stage_checkpoints):

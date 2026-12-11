@@ -539,7 +539,7 @@ def _resolve_dotted(path: str) -> Any:
     return getattr(module, attr)
 
 
-def _resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, Any] | None:
+def resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, Any] | None:
     """Resolve any string-valued class references inside ``policy_kwargs``.
 
     Currently handles ``features_extractor_class`` (the only key whose
@@ -553,6 +553,9 @@ def _resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, An
     if isinstance(fe_class, str):
         resolved["features_extractor_class"] = _resolve_dotted(fe_class)
     return resolved
+
+
+_resolve_policy_kwargs = resolve_policy_kwargs
 
 
 def _ppo_cls(cfg: TrainingConfig) -> Any:
@@ -3024,3 +3027,159 @@ def record_curriculum_replays(
             replay_env.close()
 
     return summaries
+
+
+def copy_file_atomically(src: str | Path, dst: str | Path) -> None:
+    """``shutil.copy2`` via a ``.partial`` sibling so ``dst`` is never half-written."""
+    import os
+    import shutil
+
+    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
+
+    src_p = Path(src)
+    dst_p = Path(dst)
+    partial = dst_p.with_name(dst_p.name + PARTIAL_SUFFIX)
+    try:
+        shutil.copy2(src_p, partial)
+        os.replace(partial, dst_p)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def snapshot_stage_checkpoints(
+    result: Mapping[str, Any],
+    cfg: TrainingConfig,
+    output_dir: str | Path,
+) -> dict[str, dict[str, Any]]:
+    """Flatten per-stage checkpoints into ``output_dir/checkpoints/`` atomically.
+
+    Shared by :mod:`scripts.train.train_bootstrap` and ``notebooks/ppo_bootstrap.ipynb``.
+    Preserves ``confirmed_checkpoint`` from two-stage confirmation gates so
+    :func:`record_curriculum_replays` replays the exact checkpoint that passed.
+    """
+    out_dir = Path(output_dir)
+    checkpoints_dir = out_dir / "checkpoints"
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    stage_checkpoints: dict[str, dict[str, Any]] = {}
+    for h in result.get("history") or []:
+        stage_name = h["stage"]
+        stage_dir = out_dir / stage_name
+        flat_final = checkpoints_dir / f"{stage_name}.zip"
+        flat_best = checkpoints_dir / f"{stage_name}_best.zip"
+        if (stage_dir / "stage_final.zip").exists():
+            copy_file_atomically(stage_dir / "stage_final.zip", flat_final)
+        if (stage_dir / "best_model.zip").exists():
+            copy_file_atomically(stage_dir / "best_model.zip", flat_best)
+        stage = next(s for s in cfg.curriculum.stages if s.name == stage_name)
+        eval_opp = stage.for_evaluation().opponent if hasattr(stage, "for_evaluation") else stage.opponent
+        stage_checkpoints[stage_name] = {
+            "map_file": stage.map_file,
+            "opponent": stage.opponent,
+            "eval_opponent": eval_opp,
+            "stage_final": str(flat_final) if flat_final.exists() else None,
+            "best_model": str(flat_best) if flat_best.exists() else None,
+            "confirmed_checkpoint": (h.get("gate") or {}).get("confirmed_checkpoint"),
+            "promoted": h["promoted"],
+            "best_win_rate": h["best_win_rate"],
+        }
+    return stage_checkpoints
+
+
+def load_curriculum_train_records(
+    output_dir: str | Path,
+    result: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Return full cross-session PPO training records for plotting.
+
+    Prefers ``output_dir / 'train_metrics.csv'`` via
+    :func:`reinforcetactics.rl.viz.load_train_metrics_csv` so resumed runs retain
+    pre-disconnect stages' optimization curves; falls back to in-memory
+    ``result['metrics_callback'].records`` when no CSV is on disk.
+    """
+    from reinforcetactics.rl.viz import load_train_metrics_csv
+
+    csv_path = Path(output_dir) / "train_metrics.csv"
+    if csv_path.is_file():
+        loaded = load_train_metrics_csv(csv_path)
+        if loaded:
+            return loaded
+    if result is not None:
+        metrics_cb = result.get("metrics_callback")
+        if metrics_cb is not None and getattr(metrics_cb, "records", None):
+            return list(metrics_cb.records)
+    return None
+
+
+def run_final_sanity_eval(
+    result: Mapping[str, Any],
+    cfg: TrainingConfig,
+    *,
+    episodes: int = 100,
+) -> list[dict[str, Any]]:
+    """Evaluate the final checkpoint on the last reached stage (both modes when configured).
+
+    Shared by :mod:`scripts.train.train_bootstrap` and ``notebooks/ppo_bootstrap.ipynb``.
+    Returns the list of per-mode evaluation dicts produced by :func:`evaluate_model`.
+    """
+    if episodes <= 0 or not result.get("final_model_path") or not result.get("history"):
+        return []
+    from reinforcetactics.rl.callbacks import gate_statistic
+    from reinforcetactics.rl.evaluation import evaluate_model, z_for_confidence
+    from reinforcetactics.rl.saved_policy import load_saved_policy
+
+    last_stage_name = result["history"][-1]["stage"]
+    stage = next(s for s in cfg.curriculum.stages if s.name == last_stage_name)
+    eval_stage = stage.for_evaluation()
+    env = make_stage_env(eval_stage, cfg.env, seed=cfg.seed + 9999, gamma=cfg.ppo.gamma)
+    seats = cfg.eval.resolve_eval_seats(cfg.env)
+    gate = stage.resolve_promotion(cfg.curriculum)
+    aggregate = stage.resolve_seat_aggregate(cfg.eval)
+    modes = [cfg.eval.eval_deterministic]
+    if cfg.eval.eval_both_modes:
+        modes.append(not cfg.eval.eval_deterministic)
+
+    outputs: list[dict[str, Any]] = []
+    try:
+        model = load_saved_policy(result["final_model_path"], device=cfg.ppo.device)
+        for deterministic in modes:
+            metrics = evaluate_model(
+                model,
+                env,
+                n_episodes=episodes,
+                seed=cfg.seed + 9999,
+                deterministic=deterministic,
+                seats=seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
+            )
+            outputs.append({"deterministic": deterministic, "stage": stage.name, "metrics": metrics})
+            per_seat = ""
+            if len(metrics.get("by_seat") or {}) > 1:
+                per_seat = "  " + " ".join(f"P{s}={v['win_rate']:.1%}" for s, v in metrics["by_seat"].items())
+            print(
+                f"Sanity eval ({stage.name} vs {eval_stage.opponent}, "
+                f"{'greedy' if deterministic else 'stochastic'}, n={metrics['episodes']}): "
+                f"pooled WR={metrics['win_rate']:.1%} reward={metrics['avg_reward']:+.1f} "
+                f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}"
+            )
+            if deterministic == cfg.eval.eval_deterministic:
+                score = gate_statistic(
+                    metrics,
+                    criterion=gate["criterion"],
+                    score=gate["score"],
+                    z=z_for_confidence(gate["confidence"]) if gate["criterion"] == "wilson" else 0.0,
+                    seat_aggregate=aggregate,
+                )
+                if gate["criterion"] == "rolling" and gate["rolling_k"] > 1:
+                    print(
+                        f"  Sanity block score {score:.1%}. The rolling gate compares the mean of "
+                        f"{gate['rolling_k']} evaluation blocks with {gate['threshold']:.1%}."
+                    )
+                elif score < gate["threshold"]:
+                    print(
+                        f"  WARNING: Sanity block score {score:.1%} is below the stage threshold "
+                        f"{gate['threshold']:.1%} ({gate['criterion']}, {gate['score']}, seat aggregate={aggregate})."
+                    )
+    finally:
+        env.close()
+    return outputs

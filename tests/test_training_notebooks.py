@@ -97,3 +97,333 @@ def test_bootstrap_notebook_records_overrides_and_reopens(tmp_path, monkeypatch,
         exec(train, reopened)
     assert calls == [(0.91, run_dir, False), (0.91, run_dir, True)]
     assert record.read_bytes() == recorded
+
+
+def test_sb3_notebooks_install_gui_extra_and_guard_colab_disconnect():
+    """Both SB3 GPU notebooks install -[gui] once (for pygame/video) and guard Colab disconnect locally."""
+    for name in ("ppo_bootstrap", "ppo_training"):
+        cells = json.loads((ROOT / "notebooks" / f"{name}.ipynb").read_text())["cells"]
+        code_cells = ["".join(c["source"]) for c in cells if c["cell_type"] == "code"]
+        setup = _cell(name, 'cwd / "reinforce-tactics"')
+        assert '".[gui]"' in setup
+        # No redundant mid-notebook pygame-ce pip install.
+        assert not any("!pip install -q pygame-ce" in src for src in code_cells)
+        # Disconnect cell runs cleanly outside Colab.
+        disconnect = _cell(name, "DISCONNECT_ON_FINISH")
+        exec(disconnect, {})
+
+
+def test_ppo_bootstrap_unlocks_flat_bc_confirmed_snapshot_and_resume_train_metrics(tmp_path):
+    """Verify Phase B/C1 upgrades in ppo_bootstrap.ipynb and shared bootstrap helpers."""
+    from types import SimpleNamespace
+
+    from reinforcetactics.rl.bootstrap import load_curriculum_train_records, snapshot_stage_checkpoints
+
+    # 1. BC warm-start cell no longer raises multi_discrete-only RuntimeError.
+    bc_cell = _cell("ppo_bootstrap", "BUILD_BC_WARMSTART = False")
+    assert "requires action_space_type=multi_discrete" not in bc_cell
+    assert "build_bc_warmstart_for_config" in bc_cell
+
+    # 2. Replay cell forwards cfg.eval.eval_deterministic.
+    replay_cell = _cell("ppo_bootstrap", "record_curriculum_replays(")
+    assert "deterministic=cfg.eval.eval_deterministic" in replay_cell
+
+    # 3. snapshot_stage_checkpoints preserves two-stage confirmation gate metadata.
+    stage_dir = tmp_path / "stage_a"
+    stage_dir.mkdir()
+    (stage_dir / "stage_final.zip").write_bytes(b"final-bytes")
+    (stage_dir / "best_model.zip").write_bytes(b"best-bytes")
+    cfg = SimpleNamespace(
+        curriculum=SimpleNamespace(
+            stages=[SimpleNamespace(name="stage_a", map_file="maps/1v1/starter.csv", opponent="random")]
+        )
+    )
+    res = {
+        "history": [
+            {
+                "stage": "stage_a",
+                "promoted": True,
+                "best_win_rate": 0.9,
+                "gate": {"confirmed_checkpoint": "stage_final"},
+            }
+        ]
+    }
+    snapped = snapshot_stage_checkpoints(res, cfg, tmp_path)
+    assert snapped["stage_a"]["confirmed_checkpoint"] == "stage_final"
+    assert Path(snapped["stage_a"]["stage_final"]).read_bytes() == b"final-bytes"
+    assert Path(snapped["stage_a"]["best_model"]).read_bytes() == b"best-bytes"
+
+    # 4. load_curriculum_train_records prefers on-disk train_metrics.csv across resumed sessions.
+    csv_path = tmp_path / "train_metrics.csv"
+    csv_path.write_text(
+        "timesteps,stage,attempt,rollout/ep_rew_mean,rollout/ep_len_mean,train/approx_kl,"
+        "train/clip_fraction,train/entropy_loss,train/explained_variance,train/learning_rate,"
+        "train/loss,train/policy_gradient_loss,train/value_loss,train/ent_coef\n"
+        "2048,stage_a,0,12.0,40.0,0.015,0.12,-1.5,0.45,0.0003,0.5,-0.02,1.1,0.05\n",
+        encoding="utf-8",
+    )
+    empty_cb = SimpleNamespace(records=[])
+    loaded = load_curriculum_train_records(tmp_path, {"metrics_callback": empty_cb})
+    assert loaded is not None and len(loaded) == 1
+    assert loaded[0]["timesteps"] == 2048
+    assert loaded[0]["train/approx_kl"] == pytest.approx(0.015)
+
+
+def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, monkeypatch):
+    """Execute ppo_training.ipynb cells end-to-end: cold self-play, resume, and SpatialPointerPolicy hand-off."""
+    from reinforcetactics.rl.callbacks import save_model_atomically
+    from reinforcetactics.rl.config import load_config, save_config
+    from reinforcetactics.rl.masking import make_maskable_vec_env
+    from reinforcetactics.rl.pointer_policy import SpatialPointerPolicy
+    from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+
+    monkeypatch.chdir(ROOT)
+
+    # Create a tiny valid self-play YAML config so execution finishes in a couple seconds.
+    cfg = load_config("configs/self_play/self_play.yaml")
+    cfg.env.map_file = "maps/1v1/starter.csv"
+    cfg.env.pad_to_size = (6, 6)
+    cfg.env.max_turns = 4
+    cfg.env.max_steps = 40
+    cfg.env.max_actions_per_turn = 10
+    cfg.env.n_envs = 2
+    cfg.env.use_subprocess = False
+    cfg.ppo.n_steps = 16
+    cfg.ppo.batch_size = 16
+    cfg.ppo.n_epochs = 1
+    cfg.ppo.device = "cpu"
+    cfg.ppo.policy_kwargs = {"net_arch": {"pi": [16], "vf": [16]}}
+    cfg.total_timesteps = 32
+    cfg.eval.eval_freq = 32
+    cfg.eval.n_eval_episodes = 1
+    cfg.eval.checkpoint_freq = 32
+    cfg.self_play.opponent_update_freq = 16
+    cfg.self_play.add_to_pool_freq = 32
+    cfg.self_play.eval_opponent = "random"
+
+    tiny_cfg_path = tmp_path / "tiny_self_play.yaml"
+    save_config(cfg, tiny_cfg_path)
+
+    imports_src = _cell("ppo_training", "from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO")
+    configure_src = _cell("ppo_training", "BOOTSTRAP_CHECKPOINT = None")
+    envs_src = _cell("ppo_training", "make_self_play_vec_env(")
+    model_src = _cell("ppo_training", "algo_cls = TurnDiscountedMaskablePPO")
+    train_src = _cell("ppo_training", "self_play_callback.prime_opponents(model)").replace(
+        "progress_bar=True", "progress_bar=False"
+    )
+    save_src = _cell("ppo_training", "write_run_config(run_config, config_path)")
+
+    # 1. Cold-start self-play run.
+    ns: dict = {"SAVE_DIR": tmp_path / "out", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(imports_src, ns)
+    exec(configure_src.replace('Path("configs/self_play/self_play.yaml")', f"Path({str(tiny_cfg_path)!r})"), ns)
+    exec(envs_src, ns)
+    exec(model_src, ns)
+    exec(train_src, ns)
+    exec(save_src, ns)
+
+    run_dir = ns["RUN_DIR"]
+    assert ns["RESOLVED_MODE"] == "self_play"
+    assert (run_dir / "resolved_config.yaml").is_file()
+    assert (run_dir / "final_model.zip").is_file()
+    assert (run_dir / "train_metrics.csv").is_file()
+    assert (run_dir / "eval_results.jsonl").is_file()
+    assert (run_dir / "final_stats.json").is_file()
+    assert (run_dir / "config.json").is_file()
+    assert (run_dir / "benchmark_results.json").is_file()
+
+    # 2. Resume the interrupted/completed run via RESUME_DIR (bump total_timesteps).
+    ns_res: dict = {"SAVE_DIR": tmp_path / "out", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(imports_src, ns_res)
+    cfg_res_src = configure_src.replace("RESUME_DIR = None", f"RESUME_DIR = {str(run_dir)!r}").replace(
+        "OVERRIDE_TOTAL_TIMESTEPS = None", "OVERRIDE_TOTAL_TIMESTEPS = 64"
+    )
+    exec(cfg_res_src, ns_res)
+    exec(envs_src, ns_res)
+    exec(model_src, ns_res)
+    exec(train_src, ns_res)
+    exec(save_src, ns_res)
+    assert ns_res["IS_RESUME"] is True
+    assert ns_res["model"].num_timesteps >= 64
+
+    # 3. Phase B bootstrap hand-off (SpatialPointerPolicy + TurnDiscountedMaskablePPO).
+    ptr_env = make_maskable_vec_env(
+        n_envs=1,
+        map_file="maps/1v1/starter.csv",
+        opponent="random",
+        max_steps=40,
+        max_turns=4,
+        max_actions_per_turn=10,
+        action_space_type="flat_discrete",
+        pad_to_size=(6, 6),
+        include_action_descriptors=True,
+        use_subprocess=False,
+    )
+    try:
+        ptr_model = TurnDiscountedMaskablePPO(
+            SpatialPointerPolicy,
+            ptr_env,
+            n_steps=8,
+            batch_size=8,
+            n_epochs=1,
+            device="cpu",
+            policy_kwargs={"channels": 8, "num_res_blocks": 1, "global_hidden_dim": 16, "action_hidden_dim": 8},
+        )
+        handoff_ckpt = tmp_path / "bootstrap_phase_b_final.zip"
+        save_model_atomically(ptr_model, handoff_ckpt)
+    finally:
+        ptr_env.close()
+
+    ns_ho: dict = {"SAVE_DIR": tmp_path / "out_ho", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(imports_src, ns_ho)
+    cfg_ho_src = configure_src.replace('Path("configs/self_play/self_play.yaml")', f"Path({str(tiny_cfg_path)!r})").replace(
+        "BOOTSTRAP_CHECKPOINT = None", f"BOOTSTRAP_CHECKPOINT = {str(handoff_ckpt)!r}"
+    )
+    exec(cfg_ho_src, ns_ho)
+    assert ns_ho["INCLUDE_ACTION_DESCRIPTORS"] is True
+    exec(envs_src, ns_ho)
+    exec(model_src, ns_ho)
+    try:
+        assert isinstance(ns_ho["model"], TurnDiscountedMaskablePPO)
+        assert isinstance(ns_ho["model"].policy, SpatialPointerPolicy)
+    finally:
+        ns_ho["vec_env"].close()
+        ns_ho["eval_env"].close()
+
+
+def test_bootstrap_run_analysis_notebook_uses_run_summary_with_phase_b_c1_fields(tmp_path):
+    """Execute bootstrap_run_analysis.ipynb cells on a synthetic Phase B/C1 run dir."""
+    import pandas as pd
+    import yaml
+
+    run_dir = tmp_path / "20261211_120000_phaseb_s42"
+    stage_dir = run_dir / "starter_random"
+    stage_dir.mkdir(parents=True)
+
+    resolved_cfg = {
+        "algorithm": "maskable_ppo",
+        "seed": 42,
+        "env": {
+            "action_space_type": "flat_discrete",
+            "flat_action_version": 4,
+            "enabled_units": ["W", "M", "C", "A", "K"],
+            "per_turn_potential": True,
+            "include_action_descriptors": True,
+            "reward_config": {"turn_penalty": -1.0},
+        },
+        "ppo": {"policy": "SpatialPointerPolicy", "turn_discounting": True},
+        "eval": {"eval_deterministic": False, "pair_seat_seeds": True, "screen_episodes": 24},
+        "curriculum": {
+            "promotion_criterion": "wilson",
+            "stages": [
+                {
+                    "name": "starter_random",
+                    "map_file": "maps/1v1/starter.csv",
+                    "opponent": "random",
+                    "promotion_win_rate": 0.7,
+                    "patience": 2,
+                    "max_timesteps": 100000,
+                }
+            ],
+        },
+    }
+    (run_dir / "resolved_config.yaml").write_text(yaml.safe_dump(resolved_cfg), encoding="utf-8")
+    (run_dir / "run_status.json").write_text(json.dumps({"status": "completed_curriculum"}), encoding="utf-8")
+    (run_dir / "train_metrics.csv").write_text(
+        "timesteps,stage,attempt,rollout/ep_rew_mean,rollout/ep_len_mean,train/approx_kl,"
+        "train/clip_fraction,train/entropy_loss,train/explained_variance,train/learning_rate,"
+        "train/loss,train/policy_gradient_loss,train/value_loss,train/ent_coef\n"
+        "4096,starter_random,0,25.0,30.0,0.012,0.08,-1.2,0.62,0.0003,0.4,-0.01,0.8,0.05\n",
+        encoding="utf-8",
+    )
+    (stage_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "seed": 42,
+                "env_config": {"enabled_units": ["W", "M", "C", "A", "K"], "reward_config": {"turn_penalty": -1.0}},
+                "extra": {
+                    "promoted": True,
+                    "eval_deterministic": False,
+                    "stage_start_timesteps": 0,
+                    "stage_end_timesteps": 10000,
+                    "promotion": {"criterion": "wilson"},
+                },
+                "meta": {
+                    "git": {"short": "abc1234", "dirty": False},
+                    "libraries": {"reinforcetactics": "0.3.3", "torch": "2.11.0"},
+                    "hardware": {"python": "3.12.0", "gpu_name": "NVIDIA L4"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (stage_dir / "eval_results.json").write_text(
+        json.dumps(
+            [
+                {
+                    "timesteps": 10000,
+                    "episodes": 20,
+                    "wins": 17,
+                    "losses": 2,
+                    "draws": 1,
+                    "win_rate": 0.85,
+                    "avg_reward": 40.0,
+                    "avg_length": 35.0,
+                    "deterministic": False,
+                    "pair_seat_seeds": True,
+                    "by_seat": {
+                        "1": {"episodes": 10, "wins": 9, "losses": 1, "draws": 0, "win_rate": 0.9},
+                        "2": {"episodes": 10, "wins": 8, "losses": 1, "draws": 1, "win_rate": 0.8},
+                    },
+                    "passive_turn_rate": 0.05,
+                    "seize_available_rate": 0.25,
+                    "policy_health": {
+                        "mean_norm_entropy": 0.42,
+                        "greedy_disagreement_rate": 0.15,
+                        "value_mae": 3.5,
+                        "value_bias": -0.2,
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    from reinforcetactics.experiments.run_summary import discover_bootstrap_runs, summarize_run_dirs
+
+    analyse_src = _cell("bootstrap_run_analysis", "summarize_run_dirs(")
+    save_src = _cell("bootstrap_run_analysis", "detail_path = out_root")
+    reach_src = _cell("bootstrap_run_analysis", "reach_view =")
+    health_src = _cell("bootstrap_run_analysis", "health_view =")
+    disconnect_src = _cell("bootstrap_run_analysis", "DISCONNECT_ON_FINISH")
+
+    ns: dict = {
+        "Path": Path,
+        "json": json,
+        "pd": pd,
+        "discover_bootstrap_runs": discover_bootstrap_runs,
+        "summarize_run_dirs": summarize_run_dirs,
+        "DRIVE_BOOTSTRAP_ROOT": str(tmp_path),
+        "OUTPUT_DIR": str(tmp_path / "out"),
+        "CONFIDENCE": 0.95,
+    }
+    exec(analyse_src, ns)
+    exec(save_src, ns)
+    exec(reach_src, ns)
+    exec(health_src, ns)
+    exec(disconnect_src, ns)
+
+    summary_df = ns["summary_df"]
+    assert len(summary_df) == 1
+    row = summary_df.iloc[0]
+    assert row["policy"] == "SpatialPointerPolicy"
+    assert bool(row["turn_discounting"]) is True
+    assert bool(row["per_turn_potential"]) is True
+    assert row["termination"] == "completed"
+    assert row["stages_cleared"] == 1
+    assert row["train_approx_kl_mean"] == pytest.approx(0.012)
+    assert row["final_policy_norm_entropy"] == pytest.approx(0.42)
+    assert row["ci_method"] == "paired_seat_bonferroni_wilson"
+    assert (tmp_path / "out" / "runs_summary.csv").is_file()
+    assert (tmp_path / "out" / "runs_per_stage.csv").is_file()
+    assert (tmp_path / "out" / "runs_detail.json").is_file()
