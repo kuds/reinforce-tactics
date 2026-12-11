@@ -135,6 +135,7 @@ def generate_round_robin_schedule(
     games_per_side: int = 1,
     map_pool_mode: str = "all",
     completed_matches: dict[str, list[CompletedMatchInfo]] | None = None,
+    rng_seed: int | None = None,
 ) -> tuple[list[list[ScheduledGame]], int]:
     """
     Generate a complete round-robin tournament schedule.
@@ -153,6 +154,8 @@ def generate_round_robin_schedule(
             - "random": Random map selection
         completed_matches: Dict of already completed matches (for resume)
             Key format: "bot1|bot2|map_name" (names sorted alphabetically)
+        rng_seed: Optional seed for reproducible random map selection in
+            ``map_pool_mode="random"`` (uses a local ``random.Random``).
 
     Returns:
         Tuple of (schedule_by_round, skipped_games)
@@ -169,7 +172,7 @@ def generate_round_robin_schedule(
     game_id = 0
     skipped_games = 0
 
-    if map_pool_mode == "all" and len(map_configs) > 1:
+    if map_pool_mode == "all":
         # Within each map's round, interleave matchups so each bot's first
         # game against every opponent is scheduled before any second
         # game. This is the key fix for order-dependent incremental Elo:
@@ -244,44 +247,70 @@ def generate_round_robin_schedule(
                 schedule_by_round.append(round_games)
 
     else:
-        # Cycle or random mode - all games in single round
+        # Cycle or random mode - all games in single round.
+        # Pair each seat swap (bot1-as-P1, bot2-as-P1) on the SAME selected map
+        # so seat advantage and map bias are never confounded, and interleave
+        # passes across matchups for better Elo calibration.
+        rng = random.Random(rng_seed) if rng_seed is not None else random.Random()
+        remaining_completed: dict[tuple[str, str, str, str], int] = {}
+        if completed_matches:
+            for key, matches in completed_matches.items():
+                parts = key.split("|", 2)
+                if len(parts) != 3:
+                    continue
+                b_a, b_b, m_name = parts
+                for match in matches:
+                    slot = (b_a, b_b, m_name, match.player1_bot)
+                    remaining_completed[slot] = remaining_completed.get(slot, 0) + 1
+
+        def _consume_completed(p1_name: str, p2_name: str, map_name: str) -> bool:
+            if not remaining_completed:
+                return False
+            b_a, b_b = sorted((p1_name, p2_name))
+            slot = (b_a, b_b, map_name, p1_name)
+            count = remaining_completed.get(slot, 0)
+            if count > 0:
+                remaining_completed[slot] = count - 1
+                return True
+            return False
+
         round_games = []
         map_idx = 0
 
-        for bot1, bot2 in matchups:
-            # Games with bot1 as player 1
-            for game_num in range(games_per_side):
-                map_config = _select_map(map_configs, map_pool_mode, map_idx + game_num)
-                round_games.append(
-                    ScheduledGame(
-                        game_id=game_id,
-                        bot1=bot1,
-                        bot2=bot2,
-                        map_config=map_config,
-                        round_index=0,
-                        game_index=len(round_games),
+        for _ in range(games_per_side):
+            for bot1, bot2 in matchups:
+                map_config = _select_map(map_configs, map_pool_mode, map_idx, rng=rng)
+                map_idx += 1
+
+                if _consume_completed(bot1.name, bot2.name, map_config.name):
+                    skipped_games += 1
+                else:
+                    round_games.append(
+                        ScheduledGame(
+                            game_id=game_id,
+                            bot1=bot1,
+                            bot2=bot2,
+                            map_config=map_config,
+                            round_index=0,
+                            game_index=len(round_games),
+                        )
                     )
-                )
-                game_id += 1
+                    game_id += 1
 
-            map_idx += games_per_side
-
-            # Games with bot2 as player 1
-            for game_num in range(games_per_side):
-                map_config = _select_map(map_configs, map_pool_mode, map_idx + game_num)
-                round_games.append(
-                    ScheduledGame(
-                        game_id=game_id,
-                        bot1=bot2,
-                        bot2=bot1,
-                        map_config=map_config,
-                        round_index=0,
-                        game_index=len(round_games),
+                if _consume_completed(bot2.name, bot1.name, map_config.name):
+                    skipped_games += 1
+                else:
+                    round_games.append(
+                        ScheduledGame(
+                            game_id=game_id,
+                            bot1=bot2,
+                            bot2=bot1,
+                            map_config=map_config,
+                            round_index=0,
+                            game_index=len(round_games),
+                        )
                     )
-                )
-                game_id += 1
-
-            map_idx += games_per_side
+                    game_id += 1
 
         if round_games:
             schedule_by_round.append(round_games)
@@ -289,7 +318,13 @@ def generate_round_robin_schedule(
     return schedule_by_round, skipped_games
 
 
-def _select_map(map_configs: list[MapConfig], mode: str, index: int) -> MapConfig:
+def _select_map(
+    map_configs: list[MapConfig],
+    mode: str,
+    index: int,
+    *,
+    rng: random.Random | None = None,
+) -> MapConfig:
     """Select a map based on mode and index."""
     if len(map_configs) == 1:
         return map_configs[0]
@@ -297,7 +332,8 @@ def _select_map(map_configs: list[MapConfig], mode: str, index: int) -> MapConfi
     if mode == "cycle":
         return map_configs[index % len(map_configs)]
     elif mode == "random":
-        return random.choice(map_configs)
+        chooser = rng if rng is not None else random
+        return chooser.choice(map_configs)
     else:
         return map_configs[0]
 

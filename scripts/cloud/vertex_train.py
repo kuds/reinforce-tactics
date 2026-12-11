@@ -59,6 +59,7 @@ from reinforcetactics.cloud.storage import (  # noqa: E402
     WRAPPER_SYNC_ENV,
     download_tree,
     resolve_output_base,
+    seed_sync_manifest,
     sync_directories,
     wrapper_sync_env,
 )
@@ -252,6 +253,7 @@ def main() -> int:
     # period. Without a sync, make sure the child sees no such promise, even
     # one inherited from an outer process.
     child_env = {key: value for key, value in os.environ.items() if key != WRAPPER_SYNC_ENV}
+    child_env.setdefault("PYTHONUNBUFFERED", "1")
     if base_uri:
         child_env[WRAPPER_SYNC_ENV] = wrapper_sync_env(base_uri, sync_dirs)
 
@@ -259,6 +261,7 @@ def main() -> int:
     # command then finds the run it continues, and nothing is uploaded over
     # the stored copy first.
     restore_dirs = resolve_restore_dirs()
+    manifest: dict = {}  # shared across syncs so unchanged files aren't re-uploaded
     if restore_dirs:
         if not base_uri:
             logger.warning("GCS_RESTORE_DIRS is set but there is no output base to restore from; ignoring it")
@@ -271,22 +274,33 @@ def main() -> int:
                 )
                 return 1
             logger.info("Restored from %s: %s", base_uri, ", ".join(f"{k}={v}" for k, v in restored.items()))
+            # Pre-seed the upload manifest with restored files so the first
+            # periodic sync (and any SIGTERM final sync) uploads only files
+            # newly created or modified during this session.
+            seed_sync_manifest(base_uri, sync_dirs, restore_dirs, manifest=manifest)
 
     logger.info("Running: %s", " ".join(command))
     proc = subprocess.Popen(command, env=child_env)
 
     # Forward termination signals (Vertex sends SIGTERM on cancel/preemption)
     # to the training process so it can checkpoint before we do a final sync.
+    # Avoid logger.* inside the signal handler (not async-signal-safe).
     def _forward(signum: int, _frame: FrameType | None) -> None:
-        logger.info("Received signal %s; forwarding to training process.", signum)
-        proc.send_signal(signum)
+        try:
+            os.write(2, f"[vertex_train] Received signal {signum}; forwarding to training process.\n".encode())
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
 
     signal.signal(signal.SIGTERM, _forward)
     signal.signal(signal.SIGINT, _forward)
 
     sync_lock = threading.Lock()
     stop_event = threading.Event()
-    manifest: dict = {}  # shared across syncs so unchanged files aren't re-uploaded
     sync_thread: threading.Thread | None = None
     if base_uri and interval > 0:
         sync_thread = threading.Thread(
@@ -299,6 +313,10 @@ def main() -> int:
     try:
         returncode = proc.wait()
     finally:
+        # Child has exited: ignore further termination signals so a duplicate
+        # SIGTERM cannot re-enter _forward or abort the final GCS upload.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         stop_event.set()
         if sync_thread is not None:
             sync_thread.join(timeout=30)

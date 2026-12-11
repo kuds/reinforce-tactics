@@ -65,11 +65,11 @@ container. The image entrypoint wraps it with GCS sync.
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
   python3 main.py --mode train --algorithm ppo --timesteps 10000000 --opponent bot
 
-# Feudal RL via the advanced script, with action masking and W&B
-WANDB_API_KEY=$WANDB_API_KEY BUCKET=YOUR_BUCKET \
+# Feudal RL via the advanced script
+BUCKET=YOUR_BUCKET \
   ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_feudal_rl.py --mode feudal --total-timesteps 20000000 \
-    --n-envs 8 --device cuda --use-action-masking --wandb
+    --n-envs 8 --device cuda
 
 # Use a YAML config from configs/
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
@@ -215,7 +215,6 @@ that failed in every session of the run.
 | `RESTORE_DIRS` | *(unset)* | Dirs to download from the output base before the command starts, as `dir=prefix` entries (the `SYNC_DIRS` syntax). Sets `GCS_RESTORE_DIRS`; a resubmitted seed job restores its run dir this way and `train_bootstrap.py --resume-if-exists` continues it. `charts/`, `videos/`, `checkpoints/`, `traces/` and `tensorboard/` are not restored; a failed restore fails the job before the command runs |
 | `RESTART_ON_WORKER_RESTART` | *(unset)* | `1` adds `scheduling.restartJobOnWorkerRestart: true` to the job spec |
 | `SERVICE_ACCOUNT` | *(unset)* | Run the job as this service account |
-| `WANDB_API_KEY` | *(unset)* | Passed through to the container when set |
 
 On success the submit script prints `JOB_RESOURCE=projects/.../customJobs/<id>`,
 which `run_seeds.py` records so that a relaunch checks the job's state before

@@ -1111,9 +1111,6 @@ class LoggingConfig:
     """Logging and experiment tracking."""
 
     log_dir: str = "./logs"
-    wandb: bool = False
-    wandb_project: str = "reinforcetactics"
-    wandb_entity: str | None = None
     tensorboard: bool = True
 
 

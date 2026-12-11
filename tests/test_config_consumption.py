@@ -284,12 +284,16 @@ class TestIgnoredFieldReport:
 
     def test_non_default_unread_fields_are_reported(self):
         cfg = config_from_dict(
-            {"feudal": {"manager_horizon": 3}, "logging": {"wandb": True}, "ppo": {"use_action_masking": False, "gamma": 0.9}}
+            {
+                "feudal": {"manager_horizon": 3},
+                "logging": {"tensorboard": False},
+                "ppo": {"use_action_masking": False, "gamma": 0.9},
+            }
         )
         assert ignored_config_fields(cfg, CONSUMED_CONFIG_FIELDS) == [
             "ppo.use_action_masking",
             "feudal.manager_horizon",
-            "logging.wandb",
+            "logging.tensorboard",
         ]
 
     def test_lr_schedule_and_checkpoint_freq_are_now_read(self):
@@ -401,11 +405,13 @@ class TestOtherEntryPoints:
     def test_feudal_report_depends_on_the_mode(self, tmp_path):
         script = _load_script("train_feudal_rl")
         config = _write_yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "feudal": {"manager_horizon": 3}})
-        # --mode flat (the default) trains the flat baseline: feudal.* is ignored.
-        with pytest.raises(IgnoredConfigFieldError, match="(?s)algorithm.*feudal.manager_horizon"):
-            script.parse_args(["--config", str(config), "--strict"])
-        args = script.parse_args(["--config", str(config), "--strict", "--mode", "feudal"])
+        # Config with algorithm: feudal selects feudal mode automatically.
+        args = script.parse_args(["--config", str(config), "--strict"])
+        assert args.mode == "feudal"
         assert args.manager_horizon == 3
+        # Explicitly forcing --mode flat rejects the feudal.* fields under --strict.
+        with pytest.raises(IgnoredConfigFieldError, match="(?s)algorithm.*feudal.manager_horizon"):
+            script.parse_args(["--config", str(config), "--strict", "--mode", "flat"])
 
     def test_feudal_flat_mode_rejects_self_opponent(self):
         script = _load_script("train_feudal_rl")

@@ -157,6 +157,7 @@ class TournamentRunner:
             games_per_side=self.config.games_per_side,
             map_pool_mode=self.config.map_pool_mode,
             completed_matches=self._completed_matches,
+            rng_seed=self.config.rng_seed,
         )
 
         total_games = sum(len(round_games) for round_games in schedule)
@@ -214,10 +215,11 @@ class TournamentRunner:
         completed_count: int,
         total_games: int,
     ) -> int:
-        """Run games concurrently."""
+        """Run games concurrently and apply results in deterministic game_id order."""
         concurrency = min(self.config.concurrent_games, len(games))
         logger.info(f"  Running with {concurrency} concurrent workers")
 
+        round_results: list[GameResult] = []
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             future_to_game = {executor.submit(self._execute_game, game): game for game in games}
 
@@ -226,7 +228,7 @@ class TournamentRunner:
                 try:
                     result = future.result()
                     with self._results_lock:
-                        self.results.add_game_result(result)
+                        round_results.append(result)
                         completed_count += 1
                         logger.info(
                             f"  [{completed_count}/{total_games}] "
@@ -238,6 +240,11 @@ class TournamentRunner:
                 except Exception as e:
                     logger.error(f"  Error in game {game.game_id}: {e}")
                     completed_count += 1
+
+        # Apply incremental Elo updates in deterministic schedule order so
+        # concurrent tournaments reproduce sequential Elo ratings exactly.
+        for result in sorted(round_results, key=lambda r: r.game_id):
+            self.results.add_game_result(result)
 
         return completed_count
 
@@ -317,35 +324,41 @@ class TournamentRunner:
             )
             os.makedirs(matchup_log_dir, exist_ok=True)
 
-        # Create session ID for logging
-        session_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{bot1_desc.name}_vs_{bot2_desc.name}"
-
-        # Load map and create game state
-        map_data = FileIO.load_map(map_config.path)
-        game_state = GameState(
-            map_data,
-            num_players=2,
-            enabled_units=self.config.enabled_units,
-            seed=self._engine_seed_for_game(scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name),
+        # Create session ID for logging (include game_id to avoid same-second collisions)
+        session_id = (
+            f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_id{scheduled_game.game_id:04d}_{bot1_desc.name}_vs_{bot2_desc.name}"
         )
-        max_turns = map_config.max_turns or self.config.max_turns
-        game_state.max_turns = max_turns
-
-        # Per-game stochastic tiebreak seeds. When the tournament-level
-        # ``rng_seed`` is None every bot stays fully deterministic and the
-        # ``games_per_side > 1`` runs just write duplicate replays.
-        # When it's set, derive a stable per-game seed from
-        # ``(rng_seed, game_id, map_stem, bot_name)`` so:
-        #   * the same tournament re-run with the same seed produces the
-        #     same set of games (reproducibility), and
-        #   * each game gets a distinct seed (independent samples).
-        # Each side gets its own rng so bot1 and bot2 don't share state.
-        bot1_rng, bot2_rng = self._make_per_game_rngs(scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name)
 
         # Check if LLM bots are involved (for API delay)
         has_llm = BotType.LLM in (bot1_desc.bot_type, bot2_desc.bot_type)
+        game_state: GameState | None = None
 
         try:
+            # Load map and create game state inside try so a bad map file
+            # records an errored GameResult instead of aborting the tournament.
+            map_data = FileIO.load_map(map_config.path)
+            game_state = GameState(
+                map_data,
+                num_players=2,
+                enabled_units=self.config.enabled_units,
+                seed=self._engine_seed_for_game(scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name),
+            )
+            max_turns = map_config.max_turns or self.config.max_turns
+            game_state.max_turns = max_turns
+
+            # Per-game stochastic tiebreak seeds. When the tournament-level
+            # ``rng_seed`` is None every bot stays fully deterministic and the
+            # ``games_per_side > 1`` runs just write duplicate replays.
+            # When it's set, derive a stable per-game seed from
+            # ``(rng_seed, game_id, map_stem, bot_name)`` so:
+            #   * the same tournament re-run with the same seed produces the
+            #     same set of games (reproducibility), and
+            #   * each game gets a distinct seed (independent samples).
+            # Each side gets its own rng so bot1 and bot2 don't share state.
+            bot1_rng, bot2_rng = self._make_per_game_rngs(
+                scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name
+            )
+
             # Bots are built inside the try: an LLM bot whose SDK isn't
             # installed raises ImportError here, and a missing key raises
             # ValueError. Outside it, that aborted a sequential tournament
@@ -374,11 +387,35 @@ class TournamentRunner:
             )
             bots = {1: bot1, 2: bot2}
 
-            # Play the game
+            # Play the game; force end_turn if a bot returns without advancing
+            # the turn so buggy bots cannot hang the tournament indefinitely.
+            max_turn_iterations = max_turns * 4 + 10
+            iterations = 0
             while not game_state.game_over and game_state.turn_number < max_turns:
+                if iterations >= max_turn_iterations:
+                    logger.warning(
+                        "Game %d exceeded %d turn iterations without advancing; terminating as draw",
+                        scheduled_game.game_id,
+                        max_turn_iterations,
+                    )
+                    break
+                iterations += 1
                 current_player = game_state.current_player
+                turn_before = game_state.turn_number
                 current_bot = bots[current_player]
                 current_bot.take_turn()
+                if (
+                    not game_state.game_over
+                    and game_state.current_player == current_player
+                    and game_state.turn_number == turn_before
+                ):
+                    stalled_name = bot1_desc.name if current_player == 1 else bot2_desc.name
+                    logger.warning(
+                        "Bot '%s' (player %d) returned from take_turn() without ending turn; forcing end_turn()",
+                        stalled_name,
+                        current_player,
+                    )
+                    game_state.end_turn()
 
             # Determine winner
             if game_state.game_over and game_state.winner:
@@ -429,7 +466,7 @@ class TournamentRunner:
                 bot2_name=bot2_desc.name,
                 winner=0,
                 winner_name="Error",
-                turns=game_state.turn_number,
+                turns=game_state.turn_number if game_state is not None else 0,
                 map_name=map_config.name,
                 error=str(e),
             )

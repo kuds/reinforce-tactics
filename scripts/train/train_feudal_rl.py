@@ -452,20 +452,10 @@ def train_feudal_rl(args):
         print(f"Self-play enabled: snapshot every {args.opponent_snapshot_freq:,} steps, pool={args.opponent_pool_size}")
 
     writer = SummaryWriter(str(log_dir / "tensorboard"))
-    use_wandb = args.wandb
-    if use_wandb:
-        try:
-            import wandb  # pylint: disable=import-outside-toplevel
-        except ImportError:
-            print("wandb requested but not installed — continuing with TensorBoard only")
-            use_wandb = False
-            wandb = None
 
     def _log(metrics: dict, step: int):
         for k, v in metrics.items():
             writer.add_scalar(k, v, step)
-        if use_wandb:
-            wandb.log(metrics, step=step)
 
     def _set_lr(progress_remaining: float) -> float:
         """Apply the chosen LR schedule across both optimizer's param groups.
@@ -703,9 +693,6 @@ _ARG_TO_CONFIG_PATH = {
     "n_eval_episodes": "eval.n_eval_episodes",
     "checkpoint_freq": "eval.checkpoint_freq",
     "log_dir": "logging.log_dir",
-    "wandb": "logging.wandb",
-    "wandb_project": "logging.wandb_project",
-    "wandb_entity": "logging.wandb_entity",
 }
 
 # Config fields read by both modes: the argparse-mapped ones (minus the
@@ -763,7 +750,7 @@ CONSUMED_CONFIG_FIELDS: dict[str, frozenset[str]] = {
 }
 CONSUMED_ALGORITHMS: dict[str, tuple[str, ...]] = {"flat": ("ppo", "maskable_ppo"), "feudal": ("feudal",)}
 IGNORED_FIELD_HINTS: dict[str, str] = {
-    "algorithm": "the training mode is --mode (flat by default), not the config's algorithm",
+    "algorithm": "selected via --mode (algorithm: feudal defaults to --mode feudal unless --mode overrides it)",
     "warm_start_path": "use --resume (feudal mode) to continue a checkpoint",
     "curriculum.*": "read only by train_bootstrap.py",
     "env.use_subprocess": "the flat baseline uses SubprocVecEnv whenever n_envs > 1",
@@ -925,16 +912,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Logging args
     parser.add_argument("--log-dir", type=str, default="./logs", help="Logging directory")
-    parser.add_argument("--wandb", action="store_true", help="Use Weights & Biases logging")
-    parser.add_argument("--wandb-project", type=str, default="reinforcetactics", help="W&B project name")
-    parser.add_argument("--wandb-entity", type=str, default=None, help="W&B entity name")
 
     loaded_cfg = None
     if pre_args.config:
         from reinforcetactics.rl.config import config_to_argparse_defaults, load_config
 
         loaded_cfg = load_config(pre_args.config)
-        parser.set_defaults(**config_to_argparse_defaults(loaded_cfg, _ARG_TO_CONFIG_PATH))
+        defaults = config_to_argparse_defaults(loaded_cfg, _ARG_TO_CONFIG_PATH)
+        if loaded_cfg.algorithm == "feudal":
+            defaults["mode"] = "feudal"
+        parser.set_defaults(**defaults)
 
     args = parser.parse_args(argv)
     # An opponent='self' env without the feudal trainer's snapshot factory
@@ -981,21 +968,6 @@ def main(argv: list[str] | None = None):
     print(f"Total timesteps: {args.total_timesteps:,}")
     print(f"Parallel envs: {args.n_envs}")
 
-    # Initialize W&B if requested
-    if args.wandb:
-        try:
-            import wandb
-
-            wandb.init(
-                project=args.wandb_project,
-                entity=args.wandb_entity,
-                config=vars(args),
-                name=f"{args.mode}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
-            )
-            print("✅ Weights & Biases initialized")
-        except ImportError:
-            print("⚠️  wandb not installed, skipping W&B logging")
-
     # Train
     if args.mode == "flat":
         log_dir = train_flat_baseline(args)
@@ -1004,9 +976,6 @@ def main(argv: list[str] | None = None):
 
     print("\n✅ Training complete!")
     print(f"Logs saved to: {log_dir}")
-
-    if args.wandb:
-        wandb.finish()
 
 
 if __name__ == "__main__":

@@ -146,7 +146,9 @@ def scan_completed_matches(resume_folder: str) -> dict[str, list[CompletedMatchI
         logger.warning(f"Resume folder does not exist: {resume_folder}")
         return completed
 
-    # Look for replay files in multiple possible locations
+    # Look for replay files in multiple possible locations, deduplicating by
+    # resolved path because ``resume_path.rglob(...)`` already descends into
+    # ``replays/`` and ``output/replays/``.
     search_paths = [
         resume_path,
         resume_path / "replays",
@@ -154,9 +156,14 @@ def scan_completed_matches(resume_folder: str) -> dict[str, list[CompletedMatchI
     ]
 
     replay_files: list[Path] = []
+    seen_paths: set[Path] = set()
     for search_path in search_paths:
         if search_path.exists():
-            replay_files.extend(search_path.rglob("game_*.json"))
+            for replay_path in sorted(search_path.rglob("game_*.json")):
+                resolved = replay_path.resolve()
+                if resolved not in seen_paths:
+                    seen_paths.add(resolved)
+                    replay_files.append(replay_path)
 
     logger.info(f"Found {len(replay_files)} replay files to scan")
 
@@ -306,6 +313,7 @@ def main():
         llm_api_delay=tournament_data.get("llm_api_delay", 1.0),
         concurrent_games=tournament_data.get("concurrent_games", 1),
         enabled_units=tournament_data.get("enabled_units"),
+        rng_seed=tournament_data.get("rng_seed"),
     )
 
     # Set up GCS uploader if configured

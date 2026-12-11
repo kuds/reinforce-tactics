@@ -8,7 +8,7 @@
 cd "$(dirname "$0")/.." || exit
 
 # Configuration
-MAP="maps/1v1/6x6_beginner.csv"
+MAP="maps/1v1/beginner.csv"
 OUTPUT_DIR="tournament_results_$(date +%Y%m%d_%H%M%S)"
 GAMES_PER_SIDE=2
 
@@ -39,8 +39,8 @@ if [ $? -eq 0 ]; then
     echo "Results saved to: $OUTPUT_DIR"
     echo ""
     echo "View results:"
-    echo "  CSV:  cat $OUTPUT_DIR/tournament_results.csv"
-    echo "  JSON: cat $OUTPUT_DIR/tournament_results.json"
+    echo "  CSV:  cat $OUTPUT_DIR/tournament_standings_*.csv"
+    echo "  JSON: cat $OUTPUT_DIR/tournament_results_*.json"
     echo ""
     echo "Replay files: $OUTPUT_DIR/replays/"
 else

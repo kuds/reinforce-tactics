@@ -284,9 +284,9 @@ class TestOverrides:
 
     def test_null_sentinel_sets_none(self):
         cfg = TrainingConfig()
-        cfg.logging.wandb_entity = "team"
-        new_cfg = apply_overrides(cfg, {"logging.wandb_entity": "null"})
-        assert new_cfg.logging.wandb_entity is None
+        cfg.env.map_file = "maps/1v1/beginner.csv"
+        new_cfg = apply_overrides(cfg, {"env.map_file": "null"})
+        assert new_cfg.env.map_file is None
 
     def test_string_coerced_to_int(self):
         cfg = TrainingConfig()

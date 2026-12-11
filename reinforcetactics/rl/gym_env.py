@@ -1116,7 +1116,7 @@ class StrategyGameEnv(gym.Env):
         # Rendering
         self.render_mode = render_mode
         self.renderer = None
-        if render_mode == "human":
+        if render_mode in ("human", "rgb_array"):
             from reinforcetactics.ui.renderer import Renderer
 
             self.renderer = Renderer(self.game_state)
@@ -2046,7 +2046,6 @@ class StrategyGameEnv(gym.Env):
 
         # Calculate total reward
         reward, breakdown = self._calculate_reward(action_reward, is_valid, terminated=terminated)
-        self.episode_stats["reward"] += reward
 
         # How the episode ended, for eval/diagnostics (win/loss/draw split by
         # the actual game-over condition) and for the terminal bonus
@@ -2118,6 +2117,7 @@ class StrategyGameEnv(gym.Env):
 
         reward += terminal_bonus
         breakdown["terminal"] = float(terminal_bonus)
+        self.episode_stats["reward"] += reward
 
         # Accumulate the action-space diagnostics into episode_stats so the
         # eval pipeline (which only reads the terminal info dict) can surface
@@ -2303,7 +2303,7 @@ class StrategyGameEnv(gym.Env):
         self._prev_potential = self._compute_potential()
 
         # Reset renderer
-        if self.render_mode == "human" and self.renderer:
+        if self.render_mode in ("human", "rgb_array") and self.renderer:
             from reinforcetactics.ui.renderer import Renderer
 
             self.renderer = Renderer(self.game_state)

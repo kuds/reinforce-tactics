@@ -1727,6 +1727,16 @@ def _finish_completed_run(
     return str(final)
 
 
+def _close_stage_env(env_obj: Any, stage_name: str) -> None:
+    """Best-effort close for a stage's training or evaluation environment."""
+    close = getattr(env_obj, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:  # noqa: BLE001
+            logger.warning("could not close an env of stage '%s'", stage_name, exc_info=True)
+
+
 def run_curriculum(
     cfg: TrainingConfig,
     output_dir: ConfigPath,
@@ -1792,6 +1802,39 @@ def run_curriculum(
         ResumeError: ``resume`` and the run cannot be continued (or, without
             ``force``, not with this ``cfg``).
     """
+    active_envs: list[tuple[Any, str]] = []
+    try:
+        return _run_curriculum_body(
+            cfg,
+            output_dir,
+            train_env_factory=train_env_factory,
+            eval_env_factory=eval_env_factory,
+            model_factory=model_factory,
+            model_loader=model_loader,
+            progress_bar=progress_bar,
+            resume=resume,
+            force=force,
+            _active_envs=active_envs,
+        )
+    finally:
+        while active_envs:
+            env_obj, env_stage = active_envs.pop()
+            _close_stage_env(env_obj, env_stage)
+
+
+def _run_curriculum_body(
+    cfg: TrainingConfig,
+    output_dir: ConfigPath,
+    *,
+    train_env_factory: Callable[[CurriculumStage, TrainingConfig], Any] | None = None,
+    eval_env_factory: Callable[[CurriculumStage, TrainingConfig], Any] | None = None,
+    model_factory: Callable[..., Any] | None = None,
+    model_loader: Callable[..., Any] | None = None,
+    progress_bar: bool = False,
+    resume: bool = False,
+    force: bool = False,
+    _active_envs: list[tuple[Any, str]],
+) -> dict[str, Any]:
     from reinforcetactics.rl.callbacks import (
         EntropyScheduleCallback,
         LRScheduleCallback,
@@ -1800,6 +1843,7 @@ def run_curriculum(
         RegressionGuardCallback,
         RollingCheckpointCallback,
         TrainingMetricsCallback,
+        reset_model_env,
         save_model_atomically,
         set_learning_rate,
     )
@@ -1917,7 +1961,9 @@ def run_curriculum(
         stage_dir.mkdir(parents=True, exist_ok=True)
 
         vec_env = train_env_factory(stage, cfg)
+        _active_envs.append((vec_env, stage.name))
         eval_env = eval_env_factory(stage.for_evaluation(), cfg)
+        _active_envs.append((eval_env, stage.name))
         matchup = _stage_matchup(stage, cfg)
         seat_aggregate = stage.resolve_seat_aggregate(cfg.eval)
         resume_state = plan.stage_state if plan is not None and stage_index == plan.start_index else None
@@ -2287,6 +2333,7 @@ def run_curriculum(
             # Whether this attempt trained (a resumed stage that had already
             # promoted, or had no budget left, does not).
             learned = budget > 0 and not promote_cb.promoted
+            replayed_final_eval = False
             try:
                 if learned:
                     model.learn(
@@ -2295,6 +2342,26 @@ def run_curriculum(
                         reset_num_timesteps=False,
                         progress_bar=progress_bar,
                     )
+                elif (
+                    resume_pending
+                    and not promote_cb.promoted
+                    and int(model.num_timesteps) // cfg.eval.eval_freq > eval_cb._last_eval_block
+                ):
+                    # Preempted during the final eval at budget == 0: replay
+                    # that uncommitted eval before deciding whether the stage
+                    # promoted or stalled.
+                    eval_cb.model = model
+                    eval_cb.num_timesteps = int(model.num_timesteps)
+                    promote_cb.model = model
+                    promote_cb.num_timesteps = int(model.num_timesteps)
+                    promote_cb._on_training_start()
+                    eval_cb._on_training_start()
+                    promote_cb._on_step()
+                    if guard_cb is not None:
+                        guard_cb.model = model
+                        guard_cb.num_timesteps = int(model.num_timesteps)
+                        guard_cb._on_step()
+                    replayed_final_eval = True
             except (KeyboardInterrupt, SystemExit):
                 # SIGTERM reaches here as SystemExit (train_bootstrap.py). A
                 # last checkpoint on the way out, so --resume loses nothing.
@@ -2332,12 +2399,14 @@ def run_curriculum(
             if attempt >= max_retries:
                 break
             # Stall with retries left (review rltrain-7): restore the stage's
-            # best checkpoint (else its starting weights) and give it its
-            # budget again with fresh callbacks.
+            # best checkpoint (else its starting weights), reset the training
+            # envs so the retry starts fresh episodes rather than continuing
+            # mid-game from collapsed states, and give it its budget again.
             attempt += 1
             restore = next((p for p in (stage_dir / "best_model.zip", stage_dir / "stage_start.zip") if p.is_file()), None)
             if restore is not None:
                 model.set_parameters(str(restore), exact_match=True)
+            reset_model_env(model)
             restored_from = str(restore) if restore is not None else None
             why = stall_verdict(eval_cb.peak_win_rate, float(promotion["threshold"]), int(promotion["patience"]), gate_record)
             print(
@@ -2345,7 +2414,10 @@ def run_curriculum(
                 f"attempt {attempt + 1}/{max_retries + 1} from {restore.name if restore is not None else 'the current weights'}"
             )
 
-        if promoted and learned and rolling_cb._last_save != int(model.num_timesteps):
+        if promoted and ((learned and rolling_cb._last_save != int(model.num_timesteps)) or replayed_final_eval):
+            if getattr(rolling_cb, "model", None) is None:
+                rolling_cb.model = model
+                rolling_cb.num_timesteps = int(model.num_timesteps)
             # The promotion is on disk before the stage-end writes start: a
             # kill during them resumes into finishing the stage (the
             # manifest's promotion_state says promoted) rather than
@@ -2450,15 +2522,11 @@ def run_curriculum(
         failures.attempt("write bootstrap_results.csv", _write_results_csv, history, output_dir / "bootstrap_results.csv")
 
         # Best-effort cleanup; vec envs hold subprocess handles when
-        # use_subprocess=True. Don't let close-time errors mask training
-        # outcomes.
-        for env_obj in (vec_env, eval_env):
-            close = getattr(env_obj, "close", None)
-            if close is not None:
-                try:
-                    close()
-                except Exception:  # noqa: BLE001
-                    logger.warning("could not close an env of stage '%s'", stage.name, exc_info=True)
+        # use_subprocess=True. Drain ``_active_envs`` so they aren't closed
+        # a second time in the outer ``finally`` block.
+        while _active_envs:
+            env_obj, env_stage = _active_envs.pop()
+            _close_stage_env(env_obj, env_stage)
 
         # The stage is over: its resume point and retry fallback go.
         # With the summary its history entry needs, so a resume can skip this
@@ -2847,11 +2915,7 @@ def record_curriculum_replays(
         ``plot_individual_game_stats``). Stages whose recording
         failed contribute no entry.
     """
-    try:
-        from sb3_contrib import MaskablePPO
-    except ImportError as exc:
-        raise ImportError("sb3-contrib is required for record_curriculum_replays. Install: pip install sb3-contrib") from exc
-
+    from reinforcetactics.rl.saved_policy import load_saved_policy
     from reinforcetactics.utils.video import record_evaluation_to_video
 
     videos_dir = Path(videos_dir)
@@ -2861,10 +2925,17 @@ def record_curriculum_replays(
     summaries: list[dict[str, Any]] = []
 
     for stage_name, meta in stage_checkpoints.items():
-        # Prefer the best-by-WR snapshot when available; the final
-        # post-promotion checkpoint is the fallback. A stage with no
-        # checkpoint path (rare -- write failure mid-run) is skipped.
-        ckpt_path = (meta.get("best_model") if prefer_best else None) or meta.get("stage_final")
+        # Respect ``confirmed_checkpoint`` when a two-stage confirmation gate
+        # rejected the screening leader and handed off ``stage_final`` instead.
+        # Otherwise prefer the best-by-WR snapshot when ``prefer_best=True``,
+        # falling back to the final post-promotion checkpoint.
+        confirmed = meta.get("confirmed_checkpoint")
+        if confirmed == "stage_final":
+            ckpt_path = meta.get("stage_final") or meta.get("best_model")
+        elif prefer_best:
+            ckpt_path = meta.get("best_model") or meta.get("stage_final")
+        else:
+            ckpt_path = meta.get("stage_final")
         if ckpt_path is None:
             print(f"[{stage_name}] no checkpoint, skipping video")
             continue
@@ -2877,7 +2948,7 @@ def record_curriculum_replays(
         measured = stage.for_evaluation()
         replay_env = make_stage_env(measured, cfg.env, seed=cfg.seed + seed_offset, gamma=cfg.ppo.gamma)
         try:
-            model = MaskablePPO.load(ckpt_path)
+            model = load_saved_policy(ckpt_path, device=cfg.ppo.device)
             video_path = videos_dir / f"{stage_name}.mp4"
             info = record_evaluation_to_video(
                 replay_env,

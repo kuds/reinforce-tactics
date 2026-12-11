@@ -465,6 +465,7 @@ def _snapshot_stage_checkpoints(result, cfg, output_dir: Path):
             "eval_opponent": stage.for_evaluation().opponent,
             "stage_final": str(flat_final) if flat_final.exists() else None,
             "best_model": str(flat_best) if flat_best.exists() else None,
+            "confirmed_checkpoint": (h.get("gate") or {}).get("confirmed_checkpoint"),
             "promoted": h["promoted"],
             "best_win_rate": h["best_win_rate"],
         }
@@ -528,11 +529,10 @@ def _final_sanity_eval(result, cfg, episodes: int) -> None:
     """Evaluate the final checkpoint on the last trained stage (notebook section 6)."""
     if episodes <= 0 or not result.get("final_model_path") or not result.get("history"):
         return
-    from sb3_contrib import MaskablePPO
-
     from reinforcetactics.rl.bootstrap import make_stage_env
     from reinforcetactics.rl.callbacks import gate_statistic
     from reinforcetactics.rl.evaluation import evaluate_model, z_for_confidence
+    from reinforcetactics.rl.saved_policy import load_saved_policy
 
     last_stage_name = result["history"][-1]["stage"]
     stage = next(s for s in cfg.curriculum.stages if s.name == last_stage_name)
@@ -547,7 +547,7 @@ def _final_sanity_eval(result, cfg, episodes: int) -> None:
     if cfg.eval.eval_both_modes:
         modes.append(not cfg.eval.eval_deterministic)
     try:
-        model = MaskablePPO.load(result["final_model_path"])
+        model = load_saved_policy(result["final_model_path"], device=cfg.ppo.device)
         for deterministic in modes:
             metrics = evaluate_model(
                 model,
@@ -596,7 +596,12 @@ def _record_videos(result, cfg, output_dir: Path, stage_checkpoints):
     if not stage_checkpoints:
         return []
     videos_dir = output_dir / "videos"
-    summary = record_curriculum_replays(cfg, stage_checkpoints, videos_dir)
+    summary = record_curriculum_replays(
+        cfg,
+        stage_checkpoints,
+        videos_dir,
+        deterministic=cfg.eval.eval_deterministic,
+    )
     print(f"Saved {len(summary)} replay video(s) -> {videos_dir}")
     return summary
 
@@ -883,11 +888,25 @@ def _main(argv: list[str] | None = None) -> int:
         if result is not None:
             stage_checkpoints = _snapshot_stage_checkpoints(result, cfg, output_dir)
             if not args.skip_plots:
-                _curriculum_plots(result, cfg, charts_dir, plt)
-            _final_sanity_eval(result, cfg, args.sanity_episodes)
-            video_summary = [] if args.skip_videos else _record_videos(result, cfg, output_dir, stage_checkpoints)
-            if not args.skip_plots:
-                _individual_game_stats(video_summary, charts_dir, plt)
+                try:
+                    _curriculum_plots(result, cfg, charts_dir, plt)
+                except Exception as exc:  # noqa: BLE001 - best-effort post-processing
+                    print(f"⚠️  Post-run curriculum plots failed (continuing): {exc}", file=sys.stderr)
+            try:
+                _final_sanity_eval(result, cfg, args.sanity_episodes)
+            except Exception as exc:  # noqa: BLE001 - best-effort post-processing
+                print(f"⚠️  Post-run sanity eval failed (continuing): {exc}", file=sys.stderr)
+            video_summary = []
+            if not args.skip_videos:
+                try:
+                    video_summary = _record_videos(result, cfg, output_dir, stage_checkpoints)
+                except Exception as exc:  # noqa: BLE001 - best-effort post-processing
+                    print(f"⚠️  Post-run video recording failed (continuing): {exc}", file=sys.stderr)
+            if not args.skip_plots and video_summary:
+                try:
+                    _individual_game_stats(video_summary, charts_dir, plt)
+                except Exception as exc:  # noqa: BLE001 - best-effort post-processing
+                    print(f"⚠️  Post-run individual-game stats failed (continuing): {exc}", file=sys.stderr)
             if exit_code == EXIT_STALLED:
                 print(f"\n⚠️  Stalled (exit code {EXIT_STALLED}). Final model: {result.get('final_model_path')}")
             else:

@@ -87,10 +87,14 @@ class SpatialFeatureExtractor(BaseFeaturesExtractor):
         # Pull spatial channel counts from the observation space rather
         # than hardcoding them, so this extractor follows the canonical
         # encoding in ``rl.observation`` even if its channel layout
-        # changes.
+        # changes. When fog of war is enabled, ``visibility`` (0=unexplored,
+        # 1=shrouded, 2=visible) is encoded as two binary spatial planes
+        # (is_explored, is_visible) so unexplored tiles are distinct from
+        # visible plains and shrouded tiles are distinct from visible ones.
         grid_channels = observation_space["grid"].shape[-1]
         unit_channels = observation_space["units"].shape[-1]
-        n_spatial_channels = grid_channels + unit_channels
+        self.has_visibility = "visibility" in observation_space.spaces
+        n_spatial_channels = grid_channels + unit_channels + (2 if self.has_visibility else 0)
 
         self.pool = pool
         self.coord_conv = bool(coord_conv)
@@ -137,9 +141,13 @@ class SpatialFeatureExtractor(BaseFeaturesExtractor):
         # sample so we don't have to hand-compute it for every (H, W).
         with torch.no_grad():
             sample_obs = observation_space.sample()
-            grid = torch.as_tensor(sample_obs["grid"]).float()
-            units = torch.as_tensor(sample_obs["units"]).float()
-            combined = torch.cat([grid, units], dim=-1).permute(2, 0, 1).unsqueeze(0)
+            grid = torch.as_tensor(sample_obs["grid"]).float().unsqueeze(0)
+            units = torch.as_tensor(sample_obs["units"]).float().unsqueeze(0)
+            planes = [grid, units]
+            if self.has_visibility:
+                vis = torch.as_tensor(sample_obs["visibility"]).float().unsqueeze(0)
+                planes.append(self._visibility_planes(vis))
+            combined = torch.cat(planes, dim=-1).permute(0, 3, 1, 2)
             if self.coord_conv:
                 combined = torch.cat([combined, self.get_buffer("coord_planes")], dim=1)
             cnn_out = self.cnn(combined)
@@ -154,6 +162,20 @@ class SpatialFeatureExtractor(BaseFeaturesExtractor):
             nn.Linear(n_flatten + self.n_global, features_dim),
             nn.ReLU(),
         )
+
+    @staticmethod
+    def _visibility_planes(visibility: torch.Tensor) -> torch.Tensor:
+        """Encode (B, H, W) visibility levels {0, 1, 2} into (B, H, W, 2) binary planes.
+
+        Channel 0: is_explored (shrouded or visible, >= 1).
+        Channel 1: is_visible (currently in sight, >= 2).
+        """
+        vis = visibility.float()
+        if vis.ndim == 4 and vis.shape[-1] == 1:
+            vis = vis.squeeze(-1)
+        explored = (vis >= 0.5).float()
+        visible = (vis >= 1.5).float()
+        return torch.stack([explored, visible], dim=-1)
 
     def _live_cell_mask(self, grid: torch.Tensor) -> torch.Tensor:
         """Build a (B, 1, H, W) float mask marking real (non-padded) cells.
@@ -174,7 +196,15 @@ class SpatialFeatureExtractor(BaseFeaturesExtractor):
         grid = observations["grid"]  # (B, H, W, C_grid)
         units = observations["units"]  # (B, H, W, C_units)
 
-        combined = torch.cat([grid, units], dim=-1)  # (B, H, W, C)
+        planes = [grid, units]
+        if self.has_visibility:
+            if "visibility" in observations:
+                planes.append(self._visibility_planes(observations["visibility"]))
+            else:
+                # Defensive fallback if a caller omits visibility despite the space.
+                planes.append(torch.zeros((*grid.shape[:3], 2), dtype=grid.dtype, device=grid.device))
+
+        combined = torch.cat(planes, dim=-1)  # (B, H, W, C)
         combined = combined.permute(0, 3, 1, 2)  # (B, C, H, W)
 
         if self.coord_conv:

@@ -1,15 +1,18 @@
 FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
 
-# Install Python (Ubuntu 24.04 ships Python 3.12)
+# Install Python (Ubuntu 24.04 ships Python 3.12) and headless libs for opencv-python
 RUN apt-get update && apt-get install -y \
     python3 \
     python3-pip \
     git \
+    libgl1 \
+    libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu 24.04 marks the system Python as externally managed (PEP 668);
 # inside a single-purpose container installing straight into it is fine.
-ENV PIP_BREAK_SYSTEM_PACKAGES=1
+ENV PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PYTHONUNBUFFERED=1
 
 # Set working directory
 WORKDIR /app

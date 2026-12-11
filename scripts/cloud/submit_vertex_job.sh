@@ -82,6 +82,10 @@ for _numvar in REPLICA_COUNT ACCELERATOR_COUNT SYNC_INTERVAL; do
     exit 1
   fi
 done
+if [[ "${REPLICA_COUNT}" -ne 1 ]]; then
+  echo "ERROR: REPLICA_COUNT=${REPLICA_COUNT} is not supported; Vertex AI workerPoolSpecs[0] requires replicaCount=1 and trainers are single-node." >&2
+  exit 1
+fi
 
 # Emit a value as a single-quoted YAML scalar. A single-quoted scalar only needs
 # embedded single quotes doubled, so values containing backslashes, ':', '$',
@@ -158,11 +162,6 @@ trap 'rm -f "${CONFIG_FILE}"' EXIT
   if [[ -n "${RT_GIT_COMMIT:-}" ]]; then
     echo "        - name: RT_GIT_COMMIT"
     echo "          value: $(yaml_squote "${RT_GIT_COMMIT}")"
-  fi
-  # Pass W&B credentials through when present so --wandb works on the worker.
-  if [[ -n "${WANDB_API_KEY:-}" ]]; then
-    echo "        - name: WANDB_API_KEY"
-    echo "          value: $(yaml_squote "${WANDB_API_KEY}")"
   fi
   echo "baseOutputDirectory:"
   echo "  outputUriPrefix: $(yaml_squote "${BASE_OUTPUT}")"
