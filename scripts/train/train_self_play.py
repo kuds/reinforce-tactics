@@ -451,9 +451,6 @@ _ARG_TO_CONFIG_PATH = {
     "eval_opponent": "self_play.eval_opponent",
     "checkpoint_freq": "eval.checkpoint_freq",
     "log_dir": "logging.log_dir",
-    "wandb": "logging.wandb",
-    "wandb_project": "logging.wandb_project",
-    "wandb_entity": "logging.wandb_entity",
 }
 
 # Config fields only some modes read (review follow-up: the report used to
@@ -713,11 +710,6 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
     parser.add_argument("--log-dir", type=str, default="./logs", help="Logging directory")
     parser.add_argument("--resume-from", type=str, default=None, help="Path to checkpoint to resume from")
 
-    # Weights & Biases
-    parser.add_argument("--wandb", action="store_true", help="Use Weights & Biases logging")
-    parser.add_argument("--wandb-project", type=str, default="reinforcetactics-selfplay", help="W&B project name")
-    parser.add_argument("--wandb-entity", type=str, default=None, help="W&B entity name")
-
     if cfg is None and config_path:
         from reinforcetactics.rl.config import load_config
 
@@ -813,33 +805,10 @@ def main(argv: list[str] | None = None):
     logger.info("Parallel envs: %d", args.n_envs)
     logger.info("Opponent pool: %s", "enabled" if args.use_opponent_pool else "disabled")
 
-    # Initialize W&B if requested
-    if args.wandb:
-        try:
-            import wandb
-
-            wandb.init(
-                project=args.wandb_project,
-                entity=args.wandb_entity,
-                config=vars(args),
-                name=f"{args.mode}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
-            )
-            logger.info("Weights & Biases initialized")
-        except ImportError:
-            logger.warning("wandb not installed, skipping W&B logging")
-
     # Train
     log_dir = train_self_play(args)
 
     logger.info("Training complete! Logs saved to: %s", log_dir)
-
-    if args.wandb:
-        try:
-            import wandb
-
-            wandb.finish()
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":

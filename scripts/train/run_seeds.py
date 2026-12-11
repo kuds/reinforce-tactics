@@ -409,7 +409,7 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     backend = args.backend or (manifest or {}).get("backend") or "local"
     if continuing and manifest.get("backend") != backend:  # type: ignore[union-attr]
         raise UsageError(f"the group runs on {manifest.get('backend')}; it cannot continue on {backend}")  # type: ignore[union-attr]
-    digest = sr.config_digest(cfg)
+    digest = sr.config_digest(effective)
     git = sr.git_info()
     if not continuing and not args.new_group:
         # Re-running a launch command without --group would start every seed

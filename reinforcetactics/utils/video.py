@@ -207,8 +207,10 @@ def record_evaluation_to_video(
             "opponent_structures": len(gs.grid.get_capturable_tiles(player=opponent_player)),
         }
 
-    # Check whether the env supports action masking (ActionMaskedEnv)
-    _has_masks = hasattr(env, "action_masks") and callable(env.action_masks)
+    # Pass action_masks only when both the env exposes them and the model accepts them.
+    from reinforcetactics.rl.evaluation import _flat_mask, _model_accepts_action_masks
+
+    _has_masks = hasattr(env, "action_masks") and callable(env.action_masks) and _model_accepts_action_masks(model)
 
     obs, info = env.reset()
     # Re-read the seat: an env with agent_seat="random" draws it in reset().
@@ -236,9 +238,9 @@ def record_evaluation_to_video(
         writer.write(last_frame)
 
         while not done and steps < max_steps:
-            predict_kwargs = dict(deterministic=deterministic)
+            predict_kwargs: dict[str, Any] = {"deterministic": deterministic}
             if _has_masks:
-                predict_kwargs["action_masks"] = env.action_masks()
+                predict_kwargs["action_masks"] = _flat_mask(env.action_masks())
             action, _ = model.predict(obs, **predict_kwargs)
             obs, reward, terminated, truncated, info = env.step(action)
             total_reward += reward

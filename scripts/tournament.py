@@ -82,6 +82,7 @@ def main():
     )
     parser.add_argument("--no-llm", action="store_true", help="Skip LLM bot discovery")
     parser.add_argument("--no-models", action="store_true", help="Skip trained model bot discovery")
+    parser.add_argument("--rng-seed", type=int, default=None, help="Optional RNG seed for reproducible games and random maps")
 
     args = parser.parse_args()
 
@@ -124,6 +125,7 @@ def main():
         log_conversations=args.log_conversations,
         conversation_log_dir=args.conversation_log_dir,
         concurrent_games=args.concurrent,
+        rng_seed=args.rng_seed,
     )
 
     # Discover bots

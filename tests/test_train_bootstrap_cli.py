@@ -522,9 +522,7 @@ def test_final_sanity_matches_gate_score_both_seat_rules_and_rolling_window(
 ):
     from unittest.mock import Mock
 
-    from sb3_contrib import MaskablePPO
-
-    from reinforcetactics.rl import bootstrap, evaluation
+    from reinforcetactics.rl import bootstrap, evaluation, saved_policy
     from reinforcetactics.rl.config import load_config
 
     cfg = load_config(CONFIG)
@@ -543,7 +541,7 @@ def test_final_sanity_matches_gate_score_both_seat_rules_and_rolling_window(
     env = Mock()
     factory = Mock(return_value=env)
     monkeypatch.setattr(bootstrap, "make_stage_env", factory)
-    monkeypatch.setattr(MaskablePPO, "load", lambda path: object())
+    monkeypatch.setattr(saved_policy, "load_saved_policy", lambda path, device="cpu": object())
     row = {
         "episodes": 20,
         "win_rate": 0.6,

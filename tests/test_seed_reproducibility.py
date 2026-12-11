@@ -15,7 +15,8 @@ from reinforcetactics.rl.bootstrap import run_curriculum
 from reinforcetactics.rl.config import config_from_dict
 
 # Written per row by the eval callback; not part of what a seed determines.
-_TIMING = ("wall_time", "eval_seconds")
+_TIMING = ("wall_time", "eval_seconds", "primary_eval_seconds")
+_OPTIONAL_TIMING = ("other_mode_seconds", "confirmation_seconds")
 
 
 def _run(tmp_path: Path, seed: int, name: str) -> tuple[list[dict[str, Any]], str]:
@@ -53,6 +54,8 @@ def _run(tmp_path: Path, seed: int, name: str) -> tuple[list[dict[str, Any]], st
         for key in _TIMING:
             assert key in row
             row.pop(key)
+        for key in _OPTIONAL_TIMING:
+            row.pop(key, None)
         row.pop("traces", None)
     return rows, (out / "train_metrics.csv").read_text()
 

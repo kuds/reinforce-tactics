@@ -726,14 +726,22 @@ def draw_return_has_potential(row: Mapping[str, Any] | None) -> bool:
 
 
 def _eval_throughput(rows: Sequence[Mapping[str, Any]]) -> float | None:
-    """Agent steps per second of eval: sum of episode lengths / sum of eval_seconds (single-mode rows)."""
+    """Agent steps per second of primary eval: sum of episode lengths / sum of primary eval seconds."""
     steps = seconds = 0.0
     for r in rows:
-        lengths, secs = r.get("lengths"), r.get("eval_seconds")
-        if r.get("other_mode") or not isinstance(lengths, list) or not isinstance(secs, (int, float)) or secs <= 0:
+        lengths = r.get("lengths")
+        if not isinstance(lengths, list):
             continue
+        primary_secs = r.get("primary_eval_seconds")
+        if isinstance(primary_secs, (int, float)) and primary_secs > 0:
+            secs: float = float(primary_secs)
+        else:
+            raw_secs = r.get("eval_seconds")
+            if r.get("other_mode") or r.get("confirmation") or not isinstance(raw_secs, (int, float)) or raw_secs <= 0:
+                continue
+            secs = float(raw_secs)
         steps += float(sum(lengths))
-        seconds += float(secs)
+        seconds += secs
     return steps / seconds if seconds > 0 else None
 
 
@@ -1429,6 +1437,8 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
         g_steps = _metric(g, "steps_to_promotion", "median")
         b_greedy = _metric(b, "greedy_win_rate")
         g_greedy = _metric(g, "greedy_win_rate")
+        b_stoch = _metric(b, "stoch_win_rate")
+        g_stoch = _metric(g, "stoch_win_rate")
         b_share = _metric(b, "shaping_share_abs")
         g_share = _metric(g, "shaping_share_abs")
         rows.append(
@@ -1447,6 +1457,8 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
                 "baseline_trained_steps": _metric(b, "trained_steps", "median"),
                 "baseline_greedy_wr": b_greedy,
                 "baseline_greedy_draw_rate": _metric(b, "greedy_draw_rate"),
+                "baseline_stoch_wr": b_stoch,
+                "baseline_stoch_draw_rate": _metric(b, "stoch_draw_rate"),
                 "baseline_captures_per_ep": _metric(b, "captures_per_ep_total"),
                 "baseline_shaping_share_abs": b_share,
                 "baseline_cum_steps": _metric(b, "cum_steps_end"),
@@ -1459,13 +1471,15 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
                 "group_greedy_wr": g_greedy,
                 "group_greedy_wr_min": _metric(g, "greedy_win_rate", "min"),
                 "group_greedy_wr_max": _metric(g, "greedy_win_rate", "max"),
-                "group_stoch_wr": _metric(g, "stoch_win_rate"),
+                "group_stoch_wr": g_stoch,
                 "group_stoch_wr_min": _metric(g, "stoch_win_rate", "min"),
                 "group_stoch_wr_max": _metric(g, "stoch_win_rate", "max"),
                 "group_greedy_draw_rate": _metric(g, "greedy_draw_rate"),
+                "group_stoch_draw_rate": _metric(g, "stoch_draw_rate"),
                 "group_captures_per_ep": _metric(g, "captures_per_ep_total"),
                 "group_shaping_share_abs": g_share,
                 "delta_greedy_wr": (g_greedy - b_greedy) if g_greedy is not None and b_greedy is not None else None,
+                "delta_stoch_wr": (g_stoch - b_stoch) if g_stoch is not None and b_stoch is not None else None,
                 "steps_ratio": (g_steps / b_steps) if g_steps is not None and b_steps else None,
                 "delta_shaping_share_abs": (g_share - b_share) if g_share is not None and b_share is not None else None,
             }
@@ -1919,6 +1933,9 @@ def render_report(summary: Mapping[str, Any]) -> str:
                 ([d["field"], json.dumps(d["baseline"]), json.dumps(d["group"])] for d in comp["config_deltas"]),
             )
             out.append("")
+        has_base_stoch = any(r.get("baseline_stoch_wr") is not None for r in comp["stages"])
+        has_base_greedy = any(r.get("baseline_greedy_wr") is not None for r in comp["stages"])
+        use_stoch_cols = has_base_stoch and not has_base_greedy
         rows = []
         for r in comp["stages"]:
             if r["baseline_n_runs"] == 1:
@@ -1939,8 +1956,37 @@ def render_report(summary: Mapping[str, Any]) -> str:
                     )
                 )
             )
-            rows.append(
-                [
+            if use_stoch_cols:
+                rows.append(
+                    [
+                        r["stage"] + ("" if r["comparable"] else " ✗"),
+                        b_out,
+                        b_steps_txt,
+                        _pct(r["baseline_stoch_wr"]),
+                        _pct(r["baseline_stoch_draw_rate"]),
+                        _num_fmt(r["baseline_captures_per_ep"], 1),
+                        _num_fmt(r["baseline_shaping_share_abs"]),
+                        f"{r['group_n_cleared']}/{r['group_n_runs']}",
+                        g_steps,
+                        _range(
+                            {
+                                "mean": r["group_stoch_wr"],
+                                "min": r["group_stoch_wr_min"],
+                                "max": r["group_stoch_wr_max"],
+                                "n": 2,
+                            },
+                            _pct,
+                        ),
+                        _pct(r["group_stoch_draw_rate"]),
+                        _num_fmt(r["group_captures_per_ep"], 1),
+                        _num_fmt(r["group_shaping_share_abs"]),
+                        "—" if r["delta_stoch_wr"] is None else f"{100 * r['delta_stoch_wr']:+.0f} pp",
+                        "—" if r["steps_ratio"] is None else f"{r['steps_ratio']:.2f}×",
+                        "—" if r["delta_shaping_share_abs"] is None else f"{r['delta_shaping_share_abs']:+.2f}",
+                    ]
+                )
+            else:
+                row_vals = [
                     r["stage"] + ("" if r["comparable"] else " ✗"),
                     b_out,
                     b_steps_txt,
@@ -1970,9 +2016,35 @@ def render_report(summary: Mapping[str, Any]) -> str:
                     "—" if r["steps_ratio"] is None else f"{r['steps_ratio']:.2f}×",
                     "—" if r["delta_shaping_share_abs"] is None else f"{r['delta_shaping_share_abs']:+.2f}",
                 ]
-            )
-        out += _table(
-            [
+                if has_base_stoch:
+                    row_vals.extend(
+                        [
+                            _pct(r["baseline_stoch_wr"]),
+                            "—" if r["delta_stoch_wr"] is None else f"{100 * r['delta_stoch_wr']:+.0f} pp",
+                        ]
+                    )
+                rows.append(row_vals)
+        if use_stoch_cols:
+            headers = [
+                "stage",
+                "base outcome",
+                "base steps",
+                "base stoch WR",
+                "base stoch draw",
+                "base captures/ep",
+                "base shaping",
+                "cleared",
+                "steps median",
+                "stoch WR",
+                "stoch draw",
+                "captures/ep",
+                "shaping",
+                "Δ stoch WR",
+                "steps ratio",
+                "Δ shaping",
+            ]
+        else:
+            headers = [
                 "stage",
                 "base outcome",
                 "base steps",
@@ -1990,9 +2062,10 @@ def render_report(summary: Mapping[str, Any]) -> str:
                 "Δ greedy WR",
                 "steps ratio",
                 "Δ shaping",
-            ],
-            rows,
-        )
+            ]
+            if has_base_stoch:
+                headers.extend(["base stoch WR", "Δ stoch WR"])
+        out += _table(headers, rows)
         incomparable = [r for r in comp["stages"] if not r["comparable"]]
         if incomparable:
             out.append("")

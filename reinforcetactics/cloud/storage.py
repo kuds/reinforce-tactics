@@ -150,6 +150,9 @@ class GCSUploader:
             logger.warning("Failed to upload %s to GCS: %s", local_path, e)
             return None
 
+    # Local lockfiles that coordinate same-machine runs must not be mirrored to GCS.
+    _IGNORED_FILENAMES: frozenset[str] = frozenset({".train_bootstrap.lock"})
+
     def upload_directory(
         self,
         local_dir: str,
@@ -161,8 +164,8 @@ class GCSUploader:
         When ``manifest`` is provided, files whose ``(mtime, size)`` signature is
         unchanged since their last upload to the same destination are skipped —
         so a periodic sync does not re-upload gigabytes of unchanged checkpoints
-        every cycle. Files still being written (``PARTIAL_SUFFIX``) are never
-        uploaded.
+        every cycle. Files still being written (``PARTIAL_SUFFIX``) and local
+        lockfiles are never uploaded.
         """
         local_path = Path(local_dir)
         if not local_path.is_dir():
@@ -170,7 +173,7 @@ class GCSUploader:
 
         uploaded = 0
         for file_path in sorted(local_path.rglob("*")):
-            if not file_path.is_file() or file_path.name.endswith(PARTIAL_SUFFIX):
+            if not file_path.is_file() or file_path.name.endswith(PARTIAL_SUFFIX) or file_path.name in self._IGNORED_FILENAMES:
                 continue
 
             relative = file_path.relative_to(local_path).as_posix()
@@ -185,6 +188,71 @@ class GCSUploader:
                 if manifest is not None and signature is not None:
                     manifest[key] = signature
         return uploaded
+
+
+def seed_sync_manifest(
+    base_uri: str | None,
+    sync_dirs: Mapping[str, str],
+    restore_dirs: Mapping[str, str],
+    *,
+    root: str = ".",
+    manifest: Manifest | None = None,
+) -> Manifest:
+    """Record already-restored files in ``manifest`` so sync won't re-upload them unchanged.
+
+    Only entries whose destination URI under ``sync_dirs`` matches the exact
+    ``gs://`` URI they were restored from under ``restore_dirs`` are seeded.
+    If the training process later modifies a restored file, its ``(mtime, size)``
+    signature changes and the next sync uploads the new copy.
+    """
+    seeded: Manifest = {} if manifest is None else manifest
+    if not base_uri or not restore_dirs:
+        return seeded
+    try:
+        bucket, base_prefix = parse_gcs_uri(base_uri)
+    except ValueError:
+        return seeded
+    prefix = f"{base_prefix}/" if base_prefix else ""
+
+    # Map resolved local path -> the gs:// URI it was restored from.
+    restored_uris: dict[Path, str] = {}
+    for local, r_prefix in restore_dirs.items():
+        local_path = Path(os.path.join(root, local))
+        if not local_path.is_dir():
+            continue
+        for file_path in local_path.rglob("*"):
+            if (
+                not file_path.is_file()
+                or file_path.name.endswith(PARTIAL_SUFFIX)
+                or file_path.name in GCSUploader._IGNORED_FILENAMES
+            ):
+                continue
+            relative = file_path.relative_to(local_path).as_posix()
+            remote_path = f"{r_prefix}/{relative}" if r_prefix else relative
+            restored_uris[file_path.resolve()] = f"gs://{bucket}/{prefix}{remote_path}"
+
+    if not restored_uris:
+        return seeded
+
+    for name, remote_prefix in sync_dirs.items():
+        local_path = Path(os.path.join(root, name))
+        if not local_path.is_dir():
+            continue
+        for file_path in local_path.rglob("*"):
+            if (
+                not file_path.is_file()
+                or file_path.name.endswith(PARTIAL_SUFFIX)
+                or file_path.name in GCSUploader._IGNORED_FILENAMES
+            ):
+                continue
+            relative = file_path.relative_to(local_path).as_posix()
+            remote_path = f"{remote_prefix}/{relative}" if remote_prefix else relative
+            dest_uri = f"gs://{bucket}/{prefix}{remote_path}"
+            if restored_uris.get(file_path.resolve()) == dest_uri:
+                signature = _file_signature(file_path)
+                if signature is not None:
+                    seeded[(str(file_path), dest_uri)] = signature
+    return seeded
 
 
 def _file_signature(path: Path) -> tuple[float, int] | None:

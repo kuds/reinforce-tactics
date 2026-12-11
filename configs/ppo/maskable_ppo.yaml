@@ -35,6 +35,4 @@ eval:
 
 logging:
   log_dir: ./logs
-  wandb: false
-  wandb_project: reinforcetactics
   tensorboard: true

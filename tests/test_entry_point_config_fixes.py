@@ -397,11 +397,11 @@ class TestSelfPlayRunsWhatItValidated:
 
     def test_every_written_flag_takes_the_validated_value(self, self_play_script):
         args = self_play_script.parse_args(
-            ["--enabled-units", "W,M", "--pad-to-size", "8", "9", "--wandb-entity", "null", "--max-turns", "7"]
+            ["--enabled-units", "W,M", "--pad-to-size", "8", "9", "--map-file", "null", "--max-turns", "7"]
         )
         assert args.enabled_units == ["W", "M"]  # the config field's shape
         assert args.pad_to_size == (8, 9)
-        assert args.wandb_entity is None  # the "null" sentinel, as validated
+        assert args.map_file is None  # the "null" sentinel, as validated
         assert args.max_turns == 7
         # An unset optional flag stays unset rather than taking the config default.
         assert args.flat_action_version is None and args.engine_overrides is None
@@ -446,7 +446,7 @@ class TestSelfPlayRunsWhatItValidated:
         assert "--resume-from" in capsys.readouterr().err
 
     def test_feudal_and_alphazero_run_with_the_validated_values_too(self, feudal_script, alphazero_script):
-        assert feudal_script.parse_args(["--wandb-entity", "null"]).wandb_entity is None
+        assert feudal_script.parse_args(["--map-file", "null"]).map_file is None
         assert alphazero_script.parse_args(["--map-file", "null"]).map_file is None
 
 
@@ -529,7 +529,7 @@ class TestRunCurriculumReportsIgnoredFields:
         # (eval.checkpoint_freq was the example here until the curriculum
         # started reading it for its rolling resume checkpoint.)
         cfg = config_from_dict(
-            {"ppo": {"use_action_masking": False}, "logging": {"wandb": True}, "curriculum": {"stages": [_stage()]}}
+            {"ppo": {"use_action_masking": False}, "logging": {"tensorboard": False}, "curriculum": {"stages": [_stage()]}}
         )
 
         class _Built(Exception):
@@ -538,7 +538,7 @@ class TestRunCurriculumReportsIgnoredFields:
         def train_env_factory(stage, cfg):
             raise _Built
 
-        with pytest.warns(IgnoredConfigFieldWarning, match="(?s)run_curriculum.*ppo.use_action_masking.*logging.wandb"):
+        with pytest.warns(IgnoredConfigFieldWarning, match="(?s)run_curriculum.*ppo.use_action_masking.*logging.tensorboard"):
             with pytest.raises(_Built):
                 bootstrap.run_curriculum(cfg, tmp_path / "out", train_env_factory=train_env_factory)
 

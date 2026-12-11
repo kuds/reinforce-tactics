@@ -580,9 +580,11 @@ class PeriodicEvalCallback(BaseCallback):
         # episode is easy to map back to the eval row in the printed log.
         trace_dir = self.trace_dir / f"eval_{int(self.num_timesteps):09d}" if self.trace_dir is not None else None
         started = time.perf_counter()
+        primary_started = started
         m = self._evaluate(
             deterministic=self.deterministic, seed=eval_seed, trace_dir=trace_dir, track_breakdown=self.track_breakdown
         )
+        m["primary_eval_seconds"] = time.perf_counter() - primary_started
         m["timesteps"] = int(self.num_timesteps)
         m["eval_seed"] = eval_seed
         m["pair_seat_seeds"] = self.pair_seat_seeds
@@ -592,7 +594,9 @@ class PeriodicEvalCallback(BaseCallback):
         # same seeds (without traces or breakdown: only its outcomes matter).
         mode_wr = {self.deterministic: float(m["win_rate"])}
         if self.eval_both_modes:
+            other_started = time.perf_counter()
             other = self._evaluate(deterministic=not self.deterministic, seed=eval_seed, trace_dir=None, track_breakdown=False)
+            m["other_mode_seconds"] = time.perf_counter() - other_started
             mode_wr[not self.deterministic] = float(other["win_rate"])
             m["other_mode"] = {
                 "deterministic": not self.deterministic,
@@ -628,8 +632,11 @@ class PeriodicEvalCallback(BaseCallback):
             best = (self.best_win_rate, self._best_reward) if self.best_win_rate is not None else None
             new_best = best is None or (gate_wr, m["avg_reward"]) > best
         m["saved_best"] = bool(new_best and self.save_dir is not None)
+        hooks_started = time.perf_counter()
         for hook in self.row_hooks:
             hook(m)
+        if "confirmation" in m:
+            m["confirmation_seconds"] = time.perf_counter() - hooks_started
         m["eval_seconds"] = time.perf_counter() - started
         m["wall_time"] = time.time()
         if new_best and self.save_dir is not None:
@@ -668,60 +675,71 @@ class PeriodicEvalCallback(BaseCallback):
 
     def _log(self, m: Mapping[str, Any]) -> None:
         # Tensorboard: log the most useful scalars so they show up alongside
-        # the SB3-internal train/* and rollout/* curves.
-        self.logger.record("eval/win_rate", m["win_rate"])
-        self.logger.record("eval/gate_win_rate", m["gate_win_rate"])
-        if m.get("win_rate_stochastic") is not None:
-            self.logger.record("eval/win_rate_stochastic", m["win_rate_stochastic"])
-        if m.get("win_rate_greedy") is not None:
-            self.logger.record("eval/win_rate_greedy", m["win_rate_greedy"])
-        if "statistic" in (m.get("confirmation") or {}):
-            self.logger.record("eval/confirmation_statistic", m["confirmation"]["statistic"])
-            self.logger.record("eval/confirmation_passed", float(m["confirmation"]["passed"]))
-        if "draw_rate" in m:
-            self.logger.record("eval/draw_rate", m["draw_rate"])
-            self.logger.record("eval/loss_rate", m.get("loss_rate", 0.0))
-        for seat, wr in (m.get("win_rate_by_seat") or {}).items():
-            self.logger.record(f"eval/win_rate_seat{seat}", wr)
-        self.logger.record("eval/mean_reward", m["avg_reward"])
-        self.logger.record("eval/mean_ep_length", m["avg_length"])
-        self.logger.record("eval/mean_ep_turns", m["avg_turns"])
-        # Action-space diagnostics. ``seize_available_rate`` is the fraction
-        # of decision points where a capture was legal -- a low value means
-        # the policy rarely even reaches a capturable tile (navigation
-        # bottleneck) vs. reaches one but declines (reward/exploration).
-        # ``max_legal_actions`` (counted before truncation) and
-        # ``flat_truncated_rate`` (share of decision points whose
-        # flat_discrete table was cut to max_flat_actions) show when the
-        # cap bites and should be raised.
-        if "seize_available_rate" in m:
-            self.logger.record("eval/seize_available_rate", m["seize_available_rate"])
-        if "max_legal_actions" in m:
-            self.logger.record("eval/max_legal_actions", m["max_legal_actions"])
-        if "flat_truncated_rate" in m:
-            self.logger.record("eval/flat_truncated_rate", m["flat_truncated_rate"])
-        # Army-economy diagnostics: peak/mean army size and unspent gold.
-        # A high peak army with near-zero banked gold means the economy is
-        # funding mass (convert-all-gold-to-units) -- the "slow-walk a big
-        # army" signature -- vs. a small army winning with banked gold to
-        # spare, which is the precise/efficient regime.
-        if "peak_own_units" in m:
-            self.logger.record("eval/peak_own_units", m["peak_own_units"])
-            self.logger.record("eval/mean_own_units", m["mean_own_units"])
-            self.logger.record("eval/peak_gold_banked", m["peak_gold_banked"])
-            self.logger.record("eval/mean_gold_banked", m["mean_gold_banked"])
-        # Structure auto-heal economics (sums over the eval in
-        # ``combat_stats``; normalised per episode here). own_heal_gold is
-        # the agent's silent gold drain from parking wounded units on its
-        # structures; opp_heal_hp is the free durability the opponent's
-        # rebuild economy received -- the meat-wall / draw-machine probe.
-        combat = m.get("combat_stats") or {}
-        heal_eps = max(1, int(m.get("episodes", 0) or self.n_eval_episodes or 1))
-        if "own_heal_gold" in combat:
-            self.logger.record("eval/own_heal_gold_per_ep", combat["own_heal_gold"] / heal_eps)
-            self.logger.record("eval/own_heal_hp_per_ep", combat.get("own_heal_hp", 0.0) / heal_eps)
-            self.logger.record("eval/opp_heal_gold_per_ep", combat.get("opp_heal_gold", 0.0) / heal_eps)
-            self.logger.record("eval/opp_heal_hp_per_ep", combat.get("opp_heal_hp", 0.0) / heal_eps)
+        # the SB3-internal train/* and rollout/* curves. Guard logger access
+        # because a budget==0 resume replay can run before model._setup_learn().
+        try:
+            tb_logger = self.logger if getattr(self, "model", None) is not None else None
+        except AttributeError:
+            tb_logger = None
+        if tb_logger is not None:
+            tb_logger.record("eval/win_rate", m["win_rate"])
+            tb_logger.record("eval/gate_win_rate", m["gate_win_rate"])
+            if m.get("win_rate_stochastic") is not None:
+                tb_logger.record("eval/win_rate_stochastic", m["win_rate_stochastic"])
+            if m.get("win_rate_greedy") is not None:
+                tb_logger.record("eval/win_rate_greedy", m["win_rate_greedy"])
+            if "statistic" in (m.get("confirmation") or {}):
+                tb_logger.record("eval/confirmation_statistic", m["confirmation"]["statistic"])
+                tb_logger.record("eval/confirmation_passed", float(m["confirmation"]["passed"]))
+            if "draw_rate" in m:
+                tb_logger.record("eval/draw_rate", m["draw_rate"])
+                tb_logger.record("eval/loss_rate", m.get("loss_rate", 0.0))
+            for seat, wr in (m.get("win_rate_by_seat") or {}).items():
+                tb_logger.record(f"eval/win_rate_seat{seat}", wr)
+            tb_logger.record("eval/mean_reward", m["avg_reward"])
+            tb_logger.record("eval/mean_ep_length", m["avg_length"])
+            tb_logger.record("eval/mean_ep_turns", m["avg_turns"])
+            # Action-space diagnostics. ``seize_available_rate`` is the fraction
+            # of decision points where a capture was legal -- a low value means
+            # the policy rarely even reaches a capturable tile (navigation
+            # bottleneck) vs. reaches one but declines (reward/exploration).
+            # ``max_legal_actions`` (counted before truncation) and
+            # ``flat_truncated_rate`` (share of decision points whose
+            # flat_discrete table was cut to max_flat_actions) show when the
+            # cap bites and should be raised.
+            if "seize_available_rate" in m:
+                tb_logger.record("eval/seize_available_rate", m["seize_available_rate"])
+            if "max_legal_actions" in m:
+                tb_logger.record("eval/max_legal_actions", m["max_legal_actions"])
+            if "flat_truncated_rate" in m:
+                tb_logger.record("eval/flat_truncated_rate", m["flat_truncated_rate"])
+            # Army-economy diagnostics: peak/mean army size and unspent gold.
+            # A high peak army with near-zero banked gold means the economy is
+            # funding mass (convert-all-gold-to-units) -- the "slow-walk a big
+            # army" signature -- vs. a small army winning with banked gold to
+            # spare, which is the precise/efficient regime.
+            if "peak_own_units" in m:
+                tb_logger.record("eval/peak_own_units", m["peak_own_units"])
+                tb_logger.record("eval/mean_own_units", m["mean_own_units"])
+                tb_logger.record("eval/peak_gold_banked", m["peak_gold_banked"])
+                tb_logger.record("eval/mean_gold_banked", m["mean_gold_banked"])
+            # Structure auto-heal economics (sums over the eval in
+            # ``combat_stats``; normalised per episode here). own_heal_gold is
+            # the agent's silent gold drain from parking wounded units on its
+            # structures; opp_heal_hp is the free durability the opponent's
+            # rebuild economy received -- the meat-wall / draw-machine probe.
+            combat = m.get("combat_stats") or {}
+            heal_eps = max(1, int(m.get("episodes", 0) or self.n_eval_episodes or 1))
+            if "own_heal_gold" in combat:
+                tb_logger.record("eval/own_heal_gold_per_ep", combat["own_heal_gold"] / heal_eps)
+                tb_logger.record("eval/own_heal_hp_per_ep", combat.get("own_heal_hp", 0.0) / heal_eps)
+                tb_logger.record("eval/opp_heal_gold_per_ep", combat.get("opp_heal_gold", 0.0) / heal_eps)
+                tb_logger.record("eval/opp_heal_hp_per_ep", combat.get("opp_heal_hp", 0.0) / heal_eps)
+            # Flush at the exact eval timestep so eval points are neither shifted
+            # to rollout end nor overwritten if two evals fire within one rollout.
+            dump = getattr(tb_logger, "dump", None)
+            if dump is not None:
+                dump(self.num_timesteps)
 
         if self.verbose:
             mode = "greedy" if self.deterministic else "stoch"
@@ -1013,36 +1031,65 @@ class PromotionCallback(BaseCallback):
     def _in_prewindow(self, timesteps: int) -> bool:
         return self.min_timesteps > 0 and int(timesteps) - self._stage_start_step < self.min_timesteps
 
+    def _run_confirmation(self, row: dict) -> dict[str, Any]:
+        assert self.confirmation_seeds is not None
+        frequency = self.eval_callback.eval_freq
+        block = int(row["timesteps"]) // frequency - self._stage_start_step // frequency
+        confirmation = self.eval_callback.confirm_candidate(
+            row,
+            seed=self.confirmation_seeds[block],
+            episodes=self.confirmation_episodes,
+            prefer_best=self.confirm_best,
+            rejected=self.rejected_policies,
+        )
+        # For 'rolling' the fixed-panel rolling mean nominates the
+        # checkpoint. A single independent confirmation measures its point score.
+        if not confirmation.get("skipped"):
+            statistic = self.statistic(confirmation)
+            confirmation.update(statistic=statistic, passed=statistic >= self.threshold)
+        row["confirmation"] = confirmation
+        return confirmation
+
+    def _effective_state_before_row(self) -> tuple[int, list[float]]:
+        """Project (streak, window) across any unconsumed rows already queued (e.g. resumed pending eval)."""
+        streak = self._streak
+        window = list(self._window)
+        results = self.eval_callback.results
+        for pending in results[self._consumed :]:
+            pending_ts = int(pending.get("timesteps", 0))
+            if self._in_prewindow(pending_ts):
+                streak = 0
+                window.clear()
+                continue
+            val = self._row_statistic(pending)
+            _, passed, _, new_window = self._judge(val, window)
+            window = new_window
+            streak = streak + 1 if passed else 0
+            if streak >= self.patience and self.confirmation_seeds is not None:
+                conf = pending.get("confirmation")
+                if isinstance(conf, Mapping) and not conf.get("passed", False):
+                    streak = 0
+                    window.clear()
+        return streak, window
+
     def _annotate(self, row: dict) -> None:
         # Runs inside the eval callback's step, before this callback consumes
-        # the row on the same step, so the window it judges with is the one
-        # the consumption below uses.
+        # the row on the same step. Project across any unconsumed rows (such as
+        # a resumed pending eval appended in _on_training_start) so the window,
+        # streak, and confirmation trigger match _on_step() exactly.
         value = self.statistic(row)
         row["gate_statistic"] = value
         row["gate_criterion"] = self.criterion
         if self._in_prewindow(int(row.get("timesteps", 0))):
             row["gate_value"], row["gate_passed"] = None, False
             return
-        gate_value, passed, compared, _ = self._judge(value, list(self._window))
+        streak_before, window_before = self._effective_state_before_row()
+        gate_value, passed, compared, _ = self._judge(value, window_before)
         # A rolling window still filling compared nothing: no gate value (the
         # partial mean would chart as a comparison that never happened).
         row["gate_value"], row["gate_passed"] = (gate_value if compared else None), bool(passed)
-        if self.confirmation_seeds is not None and passed and self._streak + 1 >= self.patience:
-            frequency = self.eval_callback.eval_freq
-            block = int(row["timesteps"]) // frequency - self._stage_start_step // frequency
-            confirmation = self.eval_callback.confirm_candidate(
-                row,
-                seed=self.confirmation_seeds[block],
-                episodes=self.confirmation_episodes,
-                prefer_best=self.confirm_best,
-                rejected=self.rejected_policies,
-            )
-            # For 'rolling' the fixed-panel rolling mean nominates the
-            # checkpoint. A single independent confirmation measures its point score.
-            if not confirmation.get("skipped"):
-                statistic = self.statistic(confirmation)
-                confirmation.update(statistic=statistic, passed=statistic >= self.threshold)
-            row["confirmation"] = confirmation
+        if self.confirmation_seeds is not None and passed and streak_before + 1 >= self.patience:
+            self._run_confirmation(row)
 
     def state_dict(self) -> dict[str, Any]:
         """Streak, rolling window, promotion and gate record, for a resume (see ``initial_state``)."""
@@ -1076,33 +1123,25 @@ class PromotionCallback(BaseCallback):
             # Restored from a checkpoint taken on the promoting eval: the
             # stage is done (the runner does not even call learn()).
             return False
-        # Pre-window: stage hasn't trained enough yet for promotion to
-        # fire. Advance the consumed pointer past any pre-window evals
-        # (they don't contribute to the post-window streak) and reset
-        # the streak so post-window counting starts fresh. Guards against
-        # the "skip-ahead" failure where a strong carry-in policy passes
-        # threshold on the first eval and promotes a stage with ~0
-        # stage-specific learning. ``min_timesteps`` is stage-relative
-        # (steps since this stage's learn() began), not cumulative.
+        # Consume any results the eval callback has appended since we last
+        # looked. Pre-window filtering is applied per row against each row's
+        # own timestep so an eval logged in _on_training_start inside the
+        # pre-window cannot bypass min_timesteps_before_promotion after step 1.
         results = self.eval_callback.results
-        if self._in_prewindow(int(self.num_timesteps)):
-            while self._consumed < len(results):
-                value = self._row_statistic(results[self._consumed])
-                self._note_pooled(results[self._consumed])
+        while self._consumed < len(results):
+            row = results[self._consumed]
+            row_ts = int(row.get("timesteps", self.num_timesteps))
+            if self._in_prewindow(row_ts):
+                value = self._row_statistic(row)
+                self._note_pooled(row)
                 self._consumed += 1
                 self.prewindow_evals += 1
                 self.prewindow_passes += int(value >= self.threshold)
                 if self.prewindow_peak is None or value > self.prewindow_peak:
                     self.prewindow_peak = value
-            self._streak = 0
-            self._window.clear()
-            return True
-        # Consume any results the eval callback has appended since we last
-        # looked. Iterating handles the unusual case of multiple new results
-        # in a single step (shouldn't happen in practice but is cheap to
-        # support and keeps the streak accounting correct).
-        while self._consumed < len(results):
-            row = results[self._consumed]
+                self._streak = 0
+                self._window.clear()
+                continue
             value = self._row_statistic(row)
             self._note_pooled(row)
             self.last_statistic = value
@@ -1117,11 +1156,13 @@ class PromotionCallback(BaseCallback):
                 self.passes += int(passed)
                 if self.peak_gate_value is None or gate_value > self.peak_gate_value:
                     self.peak_gate_value = gate_value
-                    self.peak_gate_timestep = int(row.get("timesteps", self.num_timesteps))
+                    self.peak_gate_timestep = row_ts
             self.longest_streak = max(self.longest_streak, self._streak)
             if self._streak >= self.patience:
                 if self.confirmation_seeds is not None:
-                    confirmation = row["confirmation"]
+                    confirmation = row.get("confirmation")
+                    if confirmation is None:
+                        confirmation = self._run_confirmation(row)
                     if not confirmation["passed"]:
                         if not confirmation.get("skipped"):
                             self.confirmations_failed += 1
@@ -1137,19 +1178,45 @@ class PromotionCallback(BaseCallback):
                     print(
                         f"  [promote] {what[self.criterion]}{seat} {gate_value:.1%} >= {self.threshold:.0%} for "
                         f"{self._streak} consecutive evals at "
-                        f"{self.num_timesteps:,} steps — advancing"
+                        f"{row_ts:,} steps — advancing"
                     )
                 # Flush the promoting eval to TensorBoard before learn()
                 # returns (review rltrain-19): SB3 dumps before train(), and
                 # there is no train() after this step. (No model: a unit
                 # test driving _on_step directly.)
                 if getattr(self, "model", None) is not None:
-                    self.logger.record("eval/promoted", 1.0)
-                    dump = getattr(self.logger, "dump", None)
-                    if dump is not None:
-                        dump(self.num_timesteps)
+                    try:
+                        tb_logger = self.logger
+                    except AttributeError:
+                        tb_logger = None
+                    if tb_logger is not None:
+                        tb_logger.record("eval/promoted", 1.0)
+                        dump = getattr(tb_logger, "dump", None)
+                        if dump is not None:
+                            dump(self.num_timesteps)
                 return False
         return True
+
+
+def reset_model_env(model: Any) -> None:
+    """Reset ``model.env`` and SB3's rollout cursor so restored weights start fresh episodes.
+
+    Without this, ``set_parameters`` followed by ``learn(reset_num_timesteps=False)``
+    or a rollout-start restore continues mid-episode from board states reached by
+    the collapsed policy.
+    """
+    import numpy as np
+
+    env = getattr(model, "env", None)
+    if env is None or not hasattr(env, "reset"):
+        return
+    reset_out = env.reset()
+    obs = reset_out[0] if isinstance(reset_out, tuple) and len(reset_out) == 2 else reset_out
+    if hasattr(model, "_last_obs"):
+        model._last_obs = obs
+    if hasattr(model, "_last_episode_starts"):
+        n_envs = int(getattr(env, "num_envs", 1))
+        model._last_episode_starts = np.ones((n_envs,), dtype=bool)
 
 
 # ---------------------------------------------------------------------------
@@ -1296,6 +1363,7 @@ class RegressionGuardCallback(BaseCallback):
         if self._pending is None:
             return
         self.model.set_parameters(str(self.best_path), exact_match=True)
+        reset_model_env(self.model)
         event, self._pending = self._pending, None
         event["restored_at"] = int(self.num_timesteps)
         self.restores.append(event)

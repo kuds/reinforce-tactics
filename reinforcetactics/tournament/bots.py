@@ -420,7 +420,7 @@ def discover_model_bots(models_dir: str, test_models: bool = True) -> list[BotDe
         logger.warning(f"Models directory not found: {models_dir}")
         return bots
 
-    model_files = list(models_path.glob("*.zip")) + list(models_path.glob("*.pt"))
+    model_files = sorted(models_path.glob("*.zip")) + sorted(models_path.glob("*.pt"))
 
     for model_file in model_files:
         if not test_models or _test_model_file(model_file):

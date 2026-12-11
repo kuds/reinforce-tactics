@@ -42,6 +42,7 @@ import json
 import logging
 import math
 import multiprocessing as mp
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from statistics import NormalDist
@@ -93,7 +94,7 @@ REWARD_COMPONENTS = ("action", "shaping_delta", "invalid_penalty", "terminal")
 
 # Episode-end reasons emitted in info["end_reason"] by StrategyGameEnv.
 # See gym_env.py for the classification rules.
-END_REASONS = ("hq_capture", "elimination", "max_turns_draw", "max_steps_truncate")
+END_REASONS = ("hq_capture", "elimination", "max_turns_draw", "max_steps_truncate", "resign")
 
 # Unit types tracked by ``info["episode_stats"]["units_built"]``. Mirrors
 # ``reinforcetactics.rules.ALL_UNIT_TYPES`` so this module stays
@@ -274,10 +275,17 @@ class _EpisodeTracker:
                     self.reward_components[k] += float(v)
         if self.trace is not None:
             at_idx = info.get("action_type")
+            action_arr = np.asarray(action)
+            if action_arr.ndim == 0:
+                logged_action: int | list[int] = int(action_arr.item())
+            elif action_arr.size == 1:
+                logged_action = int(action_arr.reshape(-1)[0])
+            else:
+                logged_action = [int(v) for v in action_arr.reshape(-1)]
             self.trace.append(
                 {
                     "step": self.length,
-                    "action_index": int(np.asarray(action).flatten()[0]) if np.ndim(action) else int(action),
+                    "action_index": logged_action,
                     "action_type": int(at_idx) if isinstance(at_idx, (int, np.integer)) else None,
                     "action_type_name": _action_type_name(at_idx),
                     "unit_type": info.get("unit_type"),
@@ -785,10 +793,13 @@ class _LocalEvalPool:
                 close()
 
 
+_WORKER_ERROR = "__eval_pool_worker_error__"
+
+
 def _pool_worker(remote: Any, parent_remote: Any, env_fn_wrapper: Any) -> None:
     parent_remote.close()
-    env = env_fn_wrapper.var()
     try:
+        env = env_fn_wrapper.var()
         while True:
             cmd, data = remote.recv()
             if cmd == "reset":
@@ -806,12 +817,21 @@ def _pool_worker(remote: Any, parent_remote: Any, env_fn_wrapper: Any) -> None:
                 close = getattr(env, "close", None)
                 if close is not None:
                     close()
-                remote.close()
                 break
             else:  # pragma: no cover - protocol error
                 raise NotImplementedError(cmd)
     except (KeyboardInterrupt, EOFError):
         pass
+    except Exception:
+        try:
+            remote.send((_WORKER_ERROR, traceback.format_exc()))
+        except (BrokenPipeError, OSError):
+            pass
+    finally:
+        try:
+            remote.close()
+        except OSError:
+            pass
 
 
 class _ProcessEvalPool:
@@ -846,7 +866,13 @@ class _ProcessEvalPool:
         # their env step in parallel.
         for j, command in commands.items():
             self.remotes[j].send(command)
-        return {j: self.remotes[j].recv() for j in commands}
+        results: dict[int, Any] = {}
+        for j in commands:
+            res = self.remotes[j].recv()
+            if isinstance(res, tuple) and len(res) == 2 and res[0] == _WORKER_ERROR:
+                raise RuntimeError(f"Eval worker {j} failed:\n{res[1]}")
+            results[j] = res
+        return results
 
     def probe(self) -> list[dict[str, Any]]:
         out = self._call({j: ("probe", None) for j in range(self.num_envs)})
@@ -874,6 +900,12 @@ class _ProcessEvalPool:
             process.join(timeout=5)
             if process.is_alive():
                 process.terminate()
+                process.join(timeout=2)
+        for remote in self.remotes:
+            try:
+                remote.close()
+            except OSError:
+                pass
 
 
 class EvalEnvPool:
@@ -893,7 +925,11 @@ class EvalEnvPool:
             self._pool: Any = _ProcessEvalPool(env_fns)
         else:
             self._pool = _LocalEvalPool([fn() for fn in env_fns])
-        self._init_probe()
+        try:
+            self._init_probe()
+        except Exception:
+            self._pool.close()
+            raise
 
     @classmethod
     def from_envs(cls, envs: Sequence[Any]) -> EvalEnvPool:
@@ -903,8 +939,19 @@ class EvalEnvPool:
         return pool
 
     def _init_probe(self) -> None:
+        from reinforcetactics.rl.gym_env import FlatActionVersionMismatch
+
         self._probe = self._pool.probe()
         kinds = {p["action_space_type"] for p in self._probe}
+        flat_versions = {p["flat_action_version"] for p in self._probe if p["action_space_type"] == "flat_discrete"}
+        if len(flat_versions) > 1:
+            raise FlatActionVersionMismatch(
+                f"The eval pool's workers decode with different flat_action_versions {sorted(flat_versions)}"
+            )
+        if "flat_discrete" in kinds and len(kinds) > 1:
+            raise FlatActionVersionMismatch(
+                f"The eval pool mixes flat_discrete with other action_space_types {sorted(str(k) for k in kinds)}"
+            )
         versions = {p["flat_action_version"] for p in self._probe}
         self.action_space_type = kinds.pop() if len(kinds) == 1 else None
         self.flat_action_version = versions.pop() if len(versions) == 1 else None
