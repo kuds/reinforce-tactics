@@ -362,7 +362,7 @@ class LoadGameMenu(ListDetailMenu):
                     tile_code = f"{tile_type}_{tile_player}" if tile_player else tile_type
                     color = get_tile_color(tile_code)
                     if fow_masked and vis_char == "1":
-                        color = tuple(c // 2 for c in color)
+                        color = (color[0] // 2, color[1] // 2, color[2] // 2)
 
                     pygame.draw.rect(preview, color, rect)
 
