@@ -8,14 +8,17 @@ import pygame
 
 from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY, DIFFICULTY_BOTS
 from reinforcetactics.ui import theme, widgets
+from reinforcetactics.ui.assets import PLAYER_COLORS
 from reinforcetactics.ui.menus.base import ScreenBootstrapMixin
-from reinforcetactics.ui.menus.game_setup.modes import players_for_mode
+from reinforcetactics.ui.menus.game_setup.modes import default_teams_for_mode, players_for_mode
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.fonts import get_display_font, get_font
 from reinforcetactics.utils.language import get_language
 
 # Horizontal gap between the buttons that make up one player's row.
 BUTTON_GAP = 16
+# Cycle of selectable turn limits in PlayerConfigMenu (None = unlimited).
+MAX_TURN_CHOICES: tuple[int | None, ...] = (None, 25, 50, 100, 200)
 
 # Import tkinter optionally for file dialog
 try:
@@ -83,6 +86,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
         # Game options
         self.fog_of_war = False  # Fog of war toggle
+        self.max_turns: int | None = None  # Turn limit (None = unlimited)
 
         # Model validation state: {player_idx: {'valid': bool, 'error': str}}
         self.model_validation: dict[int, dict[str, Any]] = {}
@@ -334,6 +338,13 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                     self.model_validation[idx] = self._validate_model(model_path)
             self.status_message = self._blocking_reason()
 
+        elif element_type == "max_turns_toggle":
+            try:
+                cur_idx = MAX_TURN_CHOICES.index(self.max_turns)
+            except ValueError:
+                cur_idx = 0
+            self.max_turns = MAX_TURN_CHOICES[(cur_idx + 1) % len(MAX_TURN_CHOICES)]
+
         elif element_type == "start_button":
             result = self._get_result()
             if result is None:
@@ -392,7 +403,12 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         # num_players travels with the result so the game loop sizes the
         # GameState from the chosen mode instead of guessing it from the
         # mode name (it used to special-case only "2v2").
-        return {"players": self.player_configs, "fog_of_war": self.fog_of_war, "num_players": self.num_players}
+        return {
+            "players": self.player_configs,
+            "fog_of_war": self.fog_of_war,
+            "num_players": self.num_players,
+            "max_turns": self.max_turns,
+        }
 
     def draw(self) -> None:
         """Draw the player configuration menu."""
@@ -412,14 +428,28 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         self.footer_hint_rect = pygame.Rect(0, 0, 0, 0)
         self.fow_label_rect = pygame.Rect(0, 0, 0, 0)
 
-        # Draw title
+        # Draw title + compact mode/map summary subtitle
         title = self.lang.get("player_config.title", "Configure Players")
         title_surface = self.title_font.render(title, True, self.title_color)
-        title_rect = title_surface.get_rect(centerx=screen_width // 2, y=20 if self.num_players > 2 else 24)
+        title_rect = title_surface.get_rect(centerx=screen_width // 2, y=14 if self.num_players > 2 else 20)
         self.screen.blit(title_surface, title_rect)
 
-        # Pre-render player labels so the type toggle column clears longer
-        # translated strings (e.g. French/Spanish) instead of colliding at x=200.
+        subtitle_font = get_font(theme.FONT_SIZE_CAPTION)
+        map_label = (
+            self.lang.get("new_game.random_map", "Random Map")
+            if self.selected_map == "random"
+            else Path(self.selected_map).stem.replace("_", " ").title()
+        )
+        subtitle_text = ellipsize(f"{self.game_mode}  •  {map_label}", subtitle_font, max(120, screen_width - 100))
+        subtitle_surface = subtitle_font.render(subtitle_text, True, theme.TEXT_MUTED)
+        subtitle_rect = subtitle_surface.get_rect(centerx=screen_width // 2, y=title_rect.bottom + 2)
+        self.screen.blit(subtitle_surface, subtitle_rect)
+
+        # Pre-render player labels (+ color swatch & optional 2v2 team badge) so
+        # the type toggle column always clears longer translations cleanly.
+        teams_map = default_teams_for_mode(self.game_mode) or {}
+        badge_font = get_font(theme.FONT_SIZE_MICRO)
+        swatch_w = 18
         player_label_surfaces = [
             self.label_font.render(
                 self.lang.get("player_config.player", "Player {number}").format(number=i + 1),
@@ -428,8 +458,21 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             )
             for i in range(self.num_players)
         ]
-        max_player_label_w = max((s.get_width() for s in player_label_surfaces), default=0)
-        type_x = max(200, 50 + max_player_label_w + BUTTON_GAP)
+        team_badges: list[tuple[pygame.Surface, tuple[int, int, int]] | None] = []
+        max_left_col_w = 0
+        for i, lbl in enumerate(player_label_surfaces):
+            team_id = teams_map.get(i + 1)
+            row_w = swatch_w + lbl.get_width()
+            if team_id is not None:
+                badge_text = f"T{team_id}"
+                badge_color = theme.TITLE if team_id == 1 else theme.STATUS_WARNING
+                badge_surf = badge_font.render(badge_text, True, badge_color)
+                team_badges.append((badge_surf, badge_color))
+                row_w += badge_surf.get_width() + 18
+            else:
+                team_badges.append(None)
+            max_left_col_w = max(max_left_col_w, row_w)
+        type_x = max(210, 50 + max_left_col_w + BUTTON_GAP)
 
         # Reserve guaranteed room at the bottom for Game Options, Start/Back
         # buttons, status/blocking message, and the footer hint so 4-player
@@ -439,17 +482,17 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         has_modelbot = any(c["bot_type"] == "ModelBot" for c in self.player_configs)
         compact_actions = self.num_players > 2 or screen_height < 640
 
-        start_y = title_rect.bottom + (12 if self.num_players > 2 else 16)
+        start_y = subtitle_rect.bottom + (10 if self.num_players > 2 else 14)
         btn_row_h = self.option_font.get_height() + 20
         status_reserve = hint_font.get_height() + 14
         actions_height = btn_row_h if compact_actions else (btn_row_h + 60)
-        # Game Options section: divider(10) + header(38) + FOW row(46) + gap(18)
+        # Game Options section: divider(10) + header(38) + FOW/Turn row(46) + gap(18)
         options_block_h = 112
         available_players_h = max(
             self.num_players * 68,
             footer_top - status_reserve - actions_height - options_block_h - start_y - 12,
         )
-        default_spacing = (78 if has_modelbot else 72) if self.num_players > 2 else 100
+        default_spacing = (76 if has_modelbot else 70) if self.num_players > 2 else 98
         spacing_y = min(default_spacing, available_players_h // max(1, self.num_players))
 
         # Draw each player's configuration
@@ -458,10 +501,26 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             config = self.player_configs[i]
             y_pos = start_y + i * spacing_y
 
-            # Player label
+            # Player color swatch pill
+            p_color = PLAYER_COLORS.get(i + 1, theme.TEXT)
             label_surface = player_label_surfaces[i]
-            label_rect = label_surface.get_rect(x=50, y=y_pos)
+            swatch_rect = pygame.Rect(50, y_pos + max(2, (label_surface.get_height() - 22) // 2), 10, 22)
+            pygame.draw.rect(self.screen, p_color, swatch_rect, border_radius=3)
+            pygame.draw.rect(self.screen, theme.TEXT, swatch_rect, width=1, border_radius=3)
+
+            # Player label
+            label_rect = label_surface.get_rect(x=50 + swatch_w, y=y_pos)
             self.screen.blit(label_surface, label_rect)
+
+            # Optional 2v2 team pill beside player label
+            badge_info = team_badges[i]
+            if badge_info is not None:
+                badge_surf, badge_color = badge_info
+                badge_rect = badge_surf.get_rect(midleft=(label_rect.right + 10, label_rect.centery))
+                pill_rect = badge_rect.inflate(10, 4)
+                pygame.draw.rect(self.screen, theme.PANEL_BG, pill_rect, border_radius=theme.BORDER_RADIUS_SMALL)
+                pygame.draw.rect(self.screen, badge_color, pill_rect, width=1, border_radius=theme.BORDER_RADIUS_SMALL)
+                self.screen.blit(badge_surf, badge_rect)
 
             # Type toggle button (Human/Computer)
             if config["type"] == "human":
@@ -565,13 +624,44 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         fow_toggle_x = max(type_x, self.fow_label_rect.right + BUTTON_GAP)
         fow_btn_rect = self._draw_toggle_button(fow_toggle_x, fow_y - 5, fow_status, "fog_of_war_toggle", fow_color)
 
+        # Turn Limit toggle — sits inline to the right of Fog of War on standard screens
+        turn_label_text = self.lang.get("player_config.turn_limit", "Turn Limit")
+        turn_value_text = (
+            str(self.max_turns) if self.max_turns is not None else self.lang.get("player_config.unlimited", "Unlimited")
+        )
+        turn_color = theme.SELECTED if self.max_turns is not None else theme.TEXT_PLACEHOLDER
+        turn_label_surf = self.option_font.render(turn_label_text, True, self.text_color)
+        turn_btn_w = self.option_font.size(turn_value_text)[0] + 40
+        turn_label_x = fow_btn_rect.right + 24
+        options_row_bottom = fow_btn_rect.bottom
+        if turn_label_x + turn_label_surf.get_width() + BUTTON_GAP + turn_btn_w <= screen_width - 30:
+            turn_label_rect = turn_label_surf.get_rect(x=turn_label_x, y=fow_y)
+            self.screen.blit(turn_label_surf, turn_label_rect)
+            turn_btn_rect = self._draw_toggle_button(
+                turn_label_rect.right + BUTTON_GAP, fow_y - 5, turn_value_text, "max_turns_toggle", turn_color
+            )
+            options_row_bottom = max(options_row_bottom, turn_btn_rect.bottom)
+        else:
+            # Compact width fallback: place neatly underneath if room permits
+            next_y = fow_btn_rect.bottom + 8
+            turn_label_rect = turn_label_surf.get_rect(x=50, y=next_y + 4)
+            self.screen.blit(turn_label_surf, turn_label_rect)
+            turn_btn_rect = self._draw_toggle_button(
+                max(fow_toggle_x, turn_label_rect.right + BUTTON_GAP),
+                next_y,
+                turn_value_text,
+                "max_turns_toggle",
+                turn_color,
+            )
+            options_row_bottom = turn_btn_rect.bottom
+
         # Draw Start Game and Back buttons cleanly above status message & footer hint
         start_text = self.lang.get("player_config.start_game", "Start Game")
         back_text = self.lang.get("common.back", "Back")
         blocking_reason = self._blocking_reason()
 
         max_buttons_top = footer_top - status_reserve - actions_height - 6
-        start_y_pos = min(fow_btn_rect.bottom + 18, max_buttons_top)
+        start_y_pos = min(options_row_bottom + 18, max_buttons_top)
         if compact_actions:
             # Side-by-side buttons save ~60px vertically for 3-4 player configs
             start_w = self.option_font.size(start_text)[0] + 40

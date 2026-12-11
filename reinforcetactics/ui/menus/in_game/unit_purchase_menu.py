@@ -13,6 +13,7 @@ from reinforcetactics.rules import UNIT_DATA
 from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.menus.in_game.overlay_popup import OverlayPopupMenu
 from reinforcetactics.ui.widgets.text import ellipsize
+from reinforcetactics.utils.language import get_language
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class UnitPurchaseMenu(OverlayPopupMenu):
         board_origin: tuple[int, int] = (0, 0),
         board_rect: pygame.Rect | None = None,
         icon_getter: Callable[[str, int, int], pygame.Surface | None] | None = None,
+        anchor_screen_rect: pygame.Rect | None = None,
     ) -> None:
         """
         Initialize unit purchase menu.
@@ -43,6 +45,7 @@ class UnitPurchaseMenu(OverlayPopupMenu):
             board_origin: Top-left pixel offset of the logical board
             board_rect: Optional board rectangle used to avoid covering the HUD panel
             icon_getter: Optional ``(unit_type, player, size) -> Surface | None`` lookup
+            anchor_screen_rect: Optional on-screen rect of the anchor tile (for camera/zoom)
         """
         self.building_pos = building_pos
         self._icon_getter = icon_getter
@@ -60,7 +63,8 @@ class UnitPurchaseMenu(OverlayPopupMenu):
             building_pos,
             board_origin=board_origin,
             board_rect=board_rect,
-            title="Purchase Unit",
+            anchor_screen_rect=anchor_screen_rect,
+            title=get_language().get("unit_purchase.title", "Purchase Unit"),
         )
 
         self._load_unit_icons()

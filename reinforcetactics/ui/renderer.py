@@ -11,8 +11,20 @@ from dataclasses import dataclass
 import numpy as np
 import pygame
 
+from reinforcetactics.core.mechanics import GameMechanics
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
-from reinforcetactics.rules import MIN_MAP_SIZE, TILE_TYPES, UNIT_DATA
+from reinforcetactics.rules import (
+    BUILDING_INCOME,
+    HEADQUARTERS_INCOME,
+    HEAL_AMOUNT,
+    MIN_MAP_SIZE,
+    PARALYZE_DURATION,
+    SORCERER_ATTACK_BUFF_AMOUNT,
+    SORCERER_DEFENCE_BUFF_AMOUNT,
+    TILE_TYPES,
+    TOWER_INCOME,
+    UNIT_DATA,
+)
 from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.assets import (
     BASE_SPRITE_COLORS,
@@ -25,7 +37,13 @@ from reinforcetactics.ui.assets import (
     UNIT_ASSETS,
     tile_color,
 )
-from reinforcetactics.ui.sprite_animator import SpriteAnimator, animation_key, recolor_surface, scale_unit_sprite
+from reinforcetactics.ui.sprite_animator import (
+    SpriteAnimator,
+    animation_key,
+    desaturate_surface,
+    recolor_surface,
+    scale_unit_sprite,
+)
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.clipboard import init_clipboard
 from reinforcetactics.utils.fonts import get_display_font, get_font
@@ -71,6 +89,30 @@ class _Walk:
         return self.path[index], self.path[index + 1], into / theme.UNIT_WALK_MS_PER_TILE
 
 
+@dataclass
+class _FloatingText:
+    """Short-lived floating combat/status text rising above a map tile."""
+
+    grid_x: int
+    grid_y: int
+    text: str
+    color: tuple[int, int, int]
+    start_ms: int
+    duration_ms: int = theme.COMBAT_FLOAT_DURATION_MS
+    offset_y: int = 0
+
+
+@dataclass
+class _HitFlash:
+    """Brief translucent flash drawn over a tile when struck or affected."""
+
+    grid_x: int
+    grid_y: int
+    color: tuple[int, int, int]
+    start_ms: int
+    duration_ms: int = theme.COMBAT_FLASH_DURATION_MS
+
+
 def _resolve_bundled_sprites_path():
     """Locate the bundled ``assets/sprites`` directory.
 
@@ -95,6 +137,9 @@ class Renderer:
     """Handles all Pygame rendering."""
 
     FOW_OMNISCIENT = FOW_OMNISCIENT
+    MIN_ZOOM = 1
+    MAX_ZOOM = 3
+    DEFAULT_MAX_VIEWPORT = (960, 768)
 
     def __init__(
         self,
@@ -106,6 +151,8 @@ class Renderer:
         frame_board=False,
         bottom_margin=0,
         min_width=0,
+        max_viewport_size=None,
+        resizable=False,
     ):
         """
         Initialize the renderer.
@@ -123,6 +170,10 @@ class Renderer:
                            ReplayPlayer's info and control bars so they never cover tiles).
             min_width: Minimum play-area width in pixels; wider play areas horizontally
                        centre the board.
+            max_viewport_size: Optional ``(max_w, max_h)`` cap for the board play area so
+                       large maps stay inside the screen and scroll with the camera.
+                       Defaults to ``DEFAULT_MAX_VIEWPORT`` when ``frame_board=True``.
+            resizable: If True (and not headless), open the display with ``pygame.RESIZABLE``.
             pixel_art: Authoritative override for pixel-art rendering.
                      ``None`` (default) uses ``settings.json``: sprites from
                      the configured paths, or the bundled ``assets/sprites/``
@@ -139,27 +190,29 @@ class Renderer:
         self._pixel_art = pixel_art
         self._sprites_override = _resolve_bundled_sprites_path() if pixel_art is True else None
         self._bottom_margin = max(0, int(bottom_margin))
+        self._frame_board = bool(frame_board)
+        self._min_width = max(0, int(min_width))
+        if max_viewport_size is None and self._frame_board:
+            self._max_viewport_size = self.DEFAULT_MAX_VIEWPORT
+        else:
+            self._max_viewport_size = tuple(max_viewport_size) if max_viewport_size is not None else None
+        self._resizable = bool(resizable)
 
         # Initialize Pygame if not already initialized
         if not pygame.get_init():
             pygame.init()
 
-        # Gameplay coordinates always refer to the logical map. The live
-        # GUI centres small boards in its former minimum-size ocean frame.
-        self.board_rect = pygame.Rect(0, 0, game_state.grid.width * TILE_SIZE, game_state.grid.height * TILE_SIZE)
-        self.play_area = self.board_rect.copy()
-        if frame_board:
-            min_side = (MIN_MAP_SIZE + 4) * TILE_SIZE
-            self.play_area.size = (max(min_side, self.board_rect.width), max(min_side, self.board_rect.height))
-            self.board_rect.topleft = (
-                ((self.play_area.width - self.board_rect.width) // (2 * TILE_SIZE)) * TILE_SIZE,
-                ((self.play_area.height - self.board_rect.height) // (2 * TILE_SIZE)) * TILE_SIZE,
-            )
-        if min_width > self.play_area.width:
-            extra_x = (int(min_width) - self.play_area.width) // 2
-            self.play_area.width = int(min_width)
-            self.board_rect.x += extra_x
+        # Camera state: integer zoom (1..MAX_ZOOM) and pixel scroll offset into the scaled board.
+        self.zoom = 1
+        self.camera_x = 0
+        self.camera_y = 0
+        self._custom_play_area_size = None
+        self._zoom_tile_cache = {}
+        self._zoom_sprite_cache = {}
+        self._acted_sprite_cache = {}
+
         self.has_hud_panel = not (headless or replay_mode)
+        self._compute_layout()
 
         # UI elements (lays out the HUD panel, which sets the window size)
         self._setup_ui_elements()
@@ -192,7 +245,14 @@ class Renderer:
                 self.screen = pygame.Surface((screen_width, screen_height))
             self.screen.fill((0, 0, 0))
         else:
-            self.screen = pygame.display.set_mode((screen_width, screen_height))
+            display_flags = pygame.RESIZABLE if self._resizable else 0
+            if (
+                self._frame_board
+                and os.environ.get("SDL_VIDEODRIVER") != "dummy"
+                and bool(get_settings().get("video.fullscreen", False))
+            ):
+                display_flags = pygame.FULLSCREEN
+            self.screen = pygame.display.set_mode((screen_width, screen_height), display_flags)
             pygame.display.set_caption("Reinforce Tactics")
 
         # Initialize clipboard support
@@ -225,20 +285,7 @@ class Renderer:
         self._known_units = {}
 
         # Pre-allocate tile-sized overlay surfaces used every frame.
-        self._fog_shrouded = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
-        self._fog_shrouded.fill(theme.OVERLAY_FOG_SHROUDED)
-
-        self._move_overlay = pygame.Surface((TILE_SIZE, TILE_SIZE))
-        self._move_overlay.set_alpha(theme.OVERLAY_MOVEMENT_ALPHA)
-        self._move_overlay.fill(theme.OVERLAY_MOVEMENT)
-
-        self._target_overlay = pygame.Surface((TILE_SIZE, TILE_SIZE))
-        self._target_overlay.set_alpha(theme.OVERLAY_TARGET_ALPHA)
-        self._target_overlay.fill(theme.OVERLAY_TARGET)
-
-        self._attack_range_overlay = pygame.Surface((TILE_SIZE, TILE_SIZE))
-        self._attack_range_overlay.set_alpha(theme.OVERLAY_ATTACK_RANGE_ALPHA)
-        self._attack_range_overlay.fill(theme.OVERLAY_ATTACK_RANGE)
+        self._rebuild_overlay_surfaces()
 
         # Blend overlay cache (for unit tinting)
         self._overlay_cache = {}
@@ -252,6 +299,192 @@ class Renderer:
 
         # Per-overlay fade-in state: kind -> (signature, start_ticks)
         self._overlay_anim = {}
+
+        # Transient tactical VFX & turn phase banner (no-op until triggered)
+        self._floating_texts: list[_FloatingText] = []
+        self._hit_flashes: list[_HitFlash] = []
+        self._turn_banner: tuple[int, int, int, int] | None = None
+        self._forecast_cache = None
+        self._last_terrain_info_rect = pygame.Rect(0, 0, 0, 0)
+
+    @property
+    def effective_tile_size(self) -> int:
+        """Rendered tile size in pixels at the active integer zoom level."""
+        return TILE_SIZE * self.zoom
+
+    def _compute_layout(self, play_area_size=None):
+        """Compute ``play_area``, ``viewport_rect``, and ``board_rect`` for the active camera."""
+        ts = self.effective_tile_size
+        world_w = self.game_state.grid.width * ts
+        world_h = self.game_state.grid.height * ts
+
+        if play_area_size is not None:
+            pa_w, pa_h = int(play_area_size[0]), int(play_area_size[1])
+        else:
+            pa_w, pa_h = world_w, world_h
+            if self._frame_board:
+                min_side = (MIN_MAP_SIZE + 4) * TILE_SIZE
+                pa_w = max(min_side, pa_w)
+                pa_h = max(min_side, pa_h)
+            if self._max_viewport_size is not None:
+                pa_w = min(pa_w, int(self._max_viewport_size[0]))
+                pa_h = min(pa_h, int(self._max_viewport_size[1]))
+            if self._min_width > pa_w:
+                pa_w = self._min_width
+
+        self.play_area = pygame.Rect(0, 0, pa_w, pa_h)
+        self.viewport_rect = self.play_area.copy()
+
+        if world_w <= pa_w:
+            if self._frame_board and play_area_size is None and self._min_width == 0 and self.zoom == 1:
+                bx = ((pa_w - world_w) // (2 * TILE_SIZE)) * TILE_SIZE
+            else:
+                bx = (pa_w - world_w) // 2
+            bw = world_w
+        else:
+            bx = 0
+            bw = pa_w
+
+        if world_h <= pa_h:
+            if self._frame_board and play_area_size is None and self.zoom == 1:
+                by = ((pa_h - world_h) // (2 * TILE_SIZE)) * TILE_SIZE
+            else:
+                by = (pa_h - world_h) // 2
+            bh = world_h
+        else:
+            by = 0
+            bh = pa_h
+
+        self.board_rect = pygame.Rect(bx, by, bw, bh)
+        self._clamp_camera()
+
+    def _clamp_camera(self):
+        """Keep camera scroll offsets within the scaled board bounds."""
+        ts = self.effective_tile_size
+        max_cx = max(0, self.game_state.grid.width * ts - self.board_rect.width)
+        max_cy = max(0, self.game_state.grid.height * ts - self.board_rect.height)
+        self.camera_x = max(0, min(int(self.camera_x), max_cx))
+        self.camera_y = max(0, min(int(self.camera_y), max_cy))
+
+    def _rebuild_overlay_surfaces(self):
+        """Allocate per-tile overlay surfaces at the active zoom level."""
+        ts = self.effective_tile_size
+        self._fog_shrouded = pygame.Surface((ts, ts), pygame.SRCALPHA)
+        self._fog_shrouded.fill(theme.OVERLAY_FOG_SHROUDED)
+
+        self._move_overlay = pygame.Surface((ts, ts))
+        self._move_overlay.set_alpha(theme.OVERLAY_MOVEMENT_ALPHA)
+        self._move_overlay.fill(theme.OVERLAY_MOVEMENT)
+
+        self._target_overlay = pygame.Surface((ts, ts))
+        self._target_overlay.set_alpha(theme.OVERLAY_TARGET_ALPHA)
+        self._target_overlay.fill(theme.OVERLAY_TARGET)
+
+        self._attack_range_overlay = pygame.Surface((ts, ts))
+        self._attack_range_overlay.set_alpha(theme.OVERLAY_ATTACK_RANGE_ALPHA)
+        self._attack_range_overlay.fill(theme.OVERLAY_ATTACK_RANGE)
+
+    def _scaled_tile(self, surface):
+        """Return ``surface`` scaled to ``effective_tile_size`` (nearest-neighbour cached)."""
+        if self.zoom == 1 or surface is None:
+            return surface
+        key = (id(surface), self.zoom)
+        cached = self._zoom_tile_cache.get(key)
+        if cached is None:
+            ts = self.effective_tile_size
+            cached = pygame.transform.scale(surface, (ts, ts))
+            self._zoom_tile_cache[key] = cached
+        return cached
+
+    def _scaled_sprite(self, surface):
+        """Return a unit sprite scaled by ``self.zoom`` (nearest-neighbour cached)."""
+        if self.zoom == 1 or surface is None:
+            return surface
+        key = (id(surface), self.zoom)
+        cached = self._zoom_sprite_cache.get(key)
+        if cached is None:
+            w, h = surface.get_size()
+            cached = scale_unit_sprite(surface, (w * self.zoom, h * self.zoom), nearest=True)
+            self._zoom_sprite_cache[key] = cached
+        return cached
+
+    def pan_camera(self, dx: int, dy: int) -> tuple[int, int]:
+        """Pan the board camera by ``(dx, dy)`` pixels and clamp to board bounds."""
+        self.camera_x += int(dx)
+        self.camera_y += int(dy)
+        self._clamp_camera()
+        return (self.camera_x, self.camera_y)
+
+    def set_zoom(self, zoom: int, anchor_screen_pos: tuple[int, int] | None = None) -> int:
+        """Set integer board zoom (1..MAX_ZOOM), keeping ``anchor_screen_pos`` stationary."""
+        new_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, int(zoom)))
+        if new_zoom == self.zoom:
+            return self.zoom
+
+        old_ts = self.effective_tile_size
+        anchor = anchor_screen_pos if anchor_screen_pos is not None else self.board_rect.center
+        world_x = (anchor[0] - self.board_rect.x + self.camera_x) / old_ts
+        world_y = (anchor[1] - self.board_rect.y + self.camera_y) / old_ts
+
+        self.zoom = new_zoom
+        self._zoom_tile_cache.clear()
+        self._zoom_sprite_cache.clear()
+        self._acted_sprite_cache.clear()
+        self._rebuild_overlay_surfaces()
+        self._compute_layout(play_area_size=self._custom_play_area_size or self.play_area.size)
+
+        new_ts = self.effective_tile_size
+        self.camera_x = round(world_x * new_ts - (anchor[0] - self.board_rect.x))
+        self.camera_y = round(world_y * new_ts - (anchor[1] - self.board_rect.y))
+        self._clamp_camera()
+        return self.zoom
+
+    def zoom_in(self, anchor_screen_pos: tuple[int, int] | None = None) -> int:
+        """Increase integer zoom by 1 step."""
+        return self.set_zoom(self.zoom + 1, anchor_screen_pos=anchor_screen_pos)
+
+    def zoom_out(self, anchor_screen_pos: tuple[int, int] | None = None) -> int:
+        """Decrease integer zoom by 1 step."""
+        return self.set_zoom(self.zoom - 1, anchor_screen_pos=anchor_screen_pos)
+
+    def reset_camera(self) -> None:
+        """Reset camera zoom to 1x and scroll offset to origin."""
+        self.camera_x = 0
+        self.camera_y = 0
+        if self.zoom != 1:
+            self.set_zoom(1)
+        else:
+            self._clamp_camera()
+
+    def center_on_tile(self, grid_x: int, grid_y: int) -> tuple[int, int]:
+        """Center the viewport on logical tile ``(grid_x, grid_y)``."""
+        ts = self.effective_tile_size
+        target_cx = grid_x * ts + ts // 2 - self.board_rect.width // 2
+        target_cy = grid_y * ts + ts // 2 - self.board_rect.height // 2
+        self.camera_x = target_cx
+        self.camera_y = target_cy
+        self._clamp_camera()
+        return (self.camera_x, self.camera_y)
+
+    def handle_resize(self, width: int, height: int) -> None:
+        """Reflow play area, camera clamping, and HUD panel after a window resize."""
+        if self.headless:
+            return
+        hud_w = theme.HUD_PANEL_WIDTH if self.has_hud_panel else 0
+        min_pa_w = max(TILE_SIZE * 4, self._min_width)
+        min_pa_h = TILE_SIZE * 4
+        pa_w = max(min_pa_w, int(width) - hud_w)
+        pa_h = max(min_pa_h, int(height) - self._bottom_margin)
+        self._custom_play_area_size = (pa_w, pa_h)
+        self._compute_layout(play_area_size=self._custom_play_area_size)
+        self._setup_ui_elements()
+        flags = self.screen.get_flags() & (pygame.RESIZABLE | pygame.FULLSCREEN)
+        self.screen = pygame.display.set_mode(self.window_size, flags)
+        self._ocean_frame = self._make_ocean_frame()
+
+    def is_point_on_board(self, pos: tuple[int, int]) -> bool:
+        """Whether screen pixel ``pos`` lies inside the visible board viewport."""
+        return bool(self.board_rect.collidepoint(pos))
 
     def _use_sprites(self):
         """Whether to load sprites at all (False draws coloured tiles and letters)."""
@@ -427,7 +660,7 @@ class Renderer:
 
     def _make_ocean_frame(self):
         """Cache decorative ocean around the board without adding tiles to the game."""
-        if self.board_rect == self.play_area:
+        if not self._frame_board and self.board_rect == self.play_area:
             return None
         frame = pygame.Surface(self.play_area.size)
         frame.fill(tile_color("o", None))
@@ -440,6 +673,9 @@ class Renderer:
 
     def reload_sprites(self):
         """Reload sprites after settings change."""
+        self._zoom_tile_cache.clear()
+        self._zoom_sprite_cache.clear()
+        self._acted_sprite_cache.clear()
         self.tile_images = self._load_tile_images()
         self._ocean_frame = self._make_ocean_frame()
         self.unit_images = self._load_unit_images()
@@ -534,8 +770,8 @@ class Renderer:
     def get_unit_icon(self, unit_type: str, player: int, size: int = 22) -> pygame.Surface | None:
         """Return a scaled team-colored idle sprite icon for ``unit_type``, or None in letter mode."""
         frame = None
-        animator = getattr(self, "sprite_animator", None)
-        if animator is not None and animator.has_animation(unit_type):
+        animator = getattr(self, "animator", None)
+        if animator is not None and animator.has_animations(unit_type):
             unit_frames = animator.team_sheets.get((unit_type, player)) or animator.sprite_sheets.get(unit_type)
             if unit_frames:
                 idle_frames = unit_frames.get("idle") or next(iter(unit_frames.values()), None)
@@ -550,11 +786,25 @@ class Renderer:
 
     def tile_rect(self, x, y):
         """Pixel rectangle of a logical map tile in this window."""
-        return pygame.Rect(self.board_rect.x + x * TILE_SIZE, self.board_rect.y + y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+        ts = self.effective_tile_size
+        return pygame.Rect(
+            self.board_rect.x + x * ts - self.camera_x,
+            self.board_rect.y + y * ts - self.camera_y,
+            ts,
+            ts,
+        )
+
+    def grid_to_screen(self, x, y):
+        """Top-left screen pixel of logical map tile ``(x, y)``."""
+        return self.tile_rect(x, y).topleft
 
     def screen_to_grid(self, pos):
         """Map coordinates at a pixel (outside the map when the pointer is in the frame)."""
-        return (pos[0] - self.board_rect.x) // TILE_SIZE, (pos[1] - self.board_rect.y) // TILE_SIZE
+        ts = self.effective_tile_size
+        return (
+            (pos[0] - self.board_rect.x + self.camera_x) // ts,
+            (pos[1] - self.board_rect.y + self.camera_y) // ts,
+        )
 
     def render(self):
         """Render the entire game state."""
@@ -570,24 +820,45 @@ class Renderer:
         self._forget_removed_units()
         self._update_walks()
 
-        # Draw grid
-        self._draw_grid()
+        prev_clip = self.screen.get_clip()
+        self.screen.set_clip(self.play_area)
+        try:
+            # Draw grid
+            self._draw_grid()
 
-        # Draw units
-        self._draw_units()
+            # Draw units
+            self._draw_units()
+
+            # Draw hit flashes and floating combat numbers when active
+            if self._hit_flashes or self._floating_texts:
+                self._draw_combat_effects()
+        finally:
+            self.screen.set_clip(prev_clip)
 
         # Draw UI
         self._draw_ui()
 
+        # Draw transient turn phase banner across play area when active
+        if self._turn_banner is not None:
+            self._draw_turn_banner()
+
         # Note: pygame.display.flip() is called by the main game loop
 
     def _draw_grid(self):
-        """Draw the tile grid."""
+        """Draw visible tiles in the grid (culled to the camera viewport)."""
         # Determine which player's perspective to use for fog of war
         fow_player = self._get_fow_player()
+        ts = self.effective_tile_size
+        if self.board_rect.width <= 0 or self.board_rect.height <= 0:
+            return
 
-        for y in range(self.game_state.grid.height):
-            for x in range(self.game_state.grid.width):
+        min_x = max(0, self.camera_x // ts)
+        max_x = min(self.game_state.grid.width, (self.camera_x + self.board_rect.width + ts - 1) // ts + 1)
+        min_y = max(0, self.camera_y // ts)
+        max_y = min(self.game_state.grid.height, (self.camera_y + self.board_rect.height + ts - 1) // ts + 1)
+
+        for y in range(min_y, max_y):
+            for x in range(min_x, max_x):
                 tile = self.game_state.grid.tiles[y][x]
                 self._draw_tile(tile, fow_player)
 
@@ -671,7 +942,7 @@ class Renderer:
             tile_surface = self.tile_images.get(tile_type_name)
 
         if tile_surface:
-            self.screen.blit(tile_surface, rect)
+            self.screen.blit(self._scaled_tile(tile_surface), rect)
         else:
             color = tile_color(tile.type, shown_owner)
             pygame.draw.rect(self.screen, color, rect)
@@ -740,8 +1011,9 @@ class Renderer:
 
     def _draw_structure_health_bar(self, tile):
         """Draw health bar for structures."""
+        ts = self.effective_tile_size
         margin = theme.HEALTH_BAR_MARGIN
-        bar_width = TILE_SIZE - 2 * margin
+        bar_width = ts - 2 * margin
         bar_height = theme.HEALTH_BAR_STRUCTURE_HEIGHT
         rect = self.tile_rect(tile.x, tile.y)
         bar_x, bar_y = rect.x + margin, rect.y + margin
@@ -809,6 +1081,7 @@ class Renderer:
         if vis_map is None or not vis_map.last_seen_units:
             return
 
+        ts = self.effective_tile_size
         ghost_font = get_font(18)
         for (gx, gy), snap in vis_map.last_seen_units.items():
             if (gx, gy) in live_positions or self._is_ally_or_self(snap.owner, fow_player):
@@ -817,15 +1090,17 @@ class Renderer:
                 continue
 
             rect = self.tile_rect(gx, gy)
-            ghost = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
+            if not rect.colliderect(self.play_area):
+                continue
+            ghost = pygame.Surface((ts, ts), pygame.SRCALPHA)
             player_color = PLAYER_COLORS.get(snap.owner, (200, 200, 200))
-            inner = pygame.Rect(4, 4, TILE_SIZE - 8, TILE_SIZE - 8)
+            inner = pygame.Rect(4, 4, ts - 8, ts - 8)
             pygame.draw.rect(ghost, (*player_color[:3], 65), inner, border_radius=4)
             pygame.draw.rect(ghost, (*player_color[:3], 150), inner, 1, border_radius=4)
 
             label = ghost_font.render(f"{snap.unit_type}?", True, (220, 220, 220))
             label.set_alpha(180)
-            ghost.blit(label, label.get_rect(center=(TILE_SIZE // 2, TILE_SIZE // 2)))
+            ghost.blit(label, label.get_rect(center=(ts // 2, ts // 2)))
             self.screen.blit(ghost, rect.topleft)
 
     def _unit_in_sight(self, unit, player):
@@ -846,9 +1121,10 @@ class Renderer:
         if step is None:
             return self.tile_rect(unit.x, unit.y).topleft
         (x0, y0), (x1, y1), t = step
+        ts = self.effective_tile_size
         return (
-            self.board_rect.x + round((x0 + (x1 - x0) * t) * TILE_SIZE),
-            self.board_rect.y + round((y0 + (y1 - y0) * t) * TILE_SIZE),
+            self.board_rect.x + round((x0 + (x1 - x0) * t) * ts) - self.camera_x,
+            self.board_rect.y + round((y0 + (y1 - y0) * t) * ts) - self.camera_y,
         )
 
     def _draw_unit(self, unit):
@@ -886,9 +1162,11 @@ class Renderer:
         """Draw a unit's status badges and health bar, anchored to its tile (or its step while walking)."""
         self._draw_paralysis_indicator(unit)
         self._draw_haste_indicator(unit)
+        self._draw_buff_indicators(unit)
+        self._draw_cooldown_indicator(unit)
         self._draw_unit_health_bar(unit)
 
-    def _draw_status_badge(self, cache_key, text, color, *, topright=None, bottomleft=None):
+    def _draw_status_badge(self, cache_key, text, color, *, topright=None, bottomleft=None, topleft=None, bottomright=None):
         """Draw a compact status badge: dark pill, colored border and text.
 
         Sized to stay inside a single tile so badges never spill onto
@@ -897,6 +1175,10 @@ class Renderer:
         text_surface = self._cached_text(cache_key, text, get_font(14), color)
         if topright is not None:
             rect = text_surface.get_rect(topright=topright)
+        elif topleft is not None:
+            rect = text_surface.get_rect(topleft=topleft)
+        elif bottomright is not None:
+            rect = text_surface.get_rect(bottomright=bottomright)
         else:
             rect = text_surface.get_rect(bottomleft=bottomleft)
         bg_rect = rect.inflate(6, 2)
@@ -909,7 +1191,8 @@ class Renderer:
         if not unit.is_paralyzed():
             return
 
-        tile_rect = pygame.Rect(*self._unit_origin(unit), TILE_SIZE, TILE_SIZE)
+        ts = self.effective_tile_size
+        tile_rect = pygame.Rect(*self._unit_origin(unit), ts, ts)
         border_color = _lerp_color(theme.STATUS_PARALYSIS, theme.STATUS_PARALYSIS_TINT, _pulse(theme.STATUS_PULSE_MS))
         pygame.draw.rect(self.screen, border_color, tile_rect, 3)
 
@@ -926,8 +1209,9 @@ class Renderer:
             return
 
         # Anchored just above the health bar so neither covers the other.
+        ts = self.effective_tile_size
         left, top = self._unit_origin(unit)
-        bar_top = top + TILE_SIZE - theme.HEALTH_BAR_UNIT_HEIGHT - theme.HEALTH_BAR_MARGIN
+        bar_top = top + ts - theme.HEALTH_BAR_UNIT_HEIGHT - theme.HEALTH_BAR_MARGIN
         self._draw_status_badge(
             "haste",
             "H",
@@ -935,40 +1219,86 @@ class Renderer:
             bottomleft=(left + 3, bar_top - 2),
         )
 
+    def _draw_buff_indicators(self, unit):
+        """Draw compact ATK+/DEF+ buff badge in the top-left corner of the tile."""
+        atk_turns = getattr(unit, "attack_buff_turns", 0)
+        def_turns = getattr(unit, "defence_buff_turns", 0)
+        if atk_turns <= 0 and def_turns <= 0:
+            return
+        left, top = self._unit_origin(unit)
+        if atk_turns > 0 and def_turns > 0:
+            self._draw_status_badge("buff_ad", "AD", theme.SELECTED, topleft=(left + 3, top + 3))
+        elif atk_turns > 0:
+            self._draw_status_badge("buff_atk", "A+", theme.STATUS_ATTACK_BUFF, topleft=(left + 3, top + 3))
+        else:
+            self._draw_status_badge("buff_def", "D+", theme.STATUS_DEFENCE_BUFF, topleft=(left + 3, top + 3))
+
+    def _draw_cooldown_indicator(self, unit):
+        """Draw compact cooldown badge in the bottom-right above the HP bar when an ability is cooling down."""
+        max_cd = max(
+            int(getattr(unit, "paralyze_cooldown", 0) or 0),
+            int(getattr(unit, "haste_cooldown", 0) or 0),
+            int(getattr(unit, "attack_buff_cooldown", 0) or 0),
+            int(getattr(unit, "defence_buff_cooldown", 0) or 0),
+        )
+        if max_cd <= 0:
+            return
+        ts = self.effective_tile_size
+        left, top = self._unit_origin(unit)
+        bar_top = top + ts - theme.HEALTH_BAR_UNIT_HEIGHT - theme.HEALTH_BAR_MARGIN
+        self._draw_status_badge(
+            f"cooldown_{max_cd}",
+            f"{max_cd}t",
+            theme.STATUS_COOLDOWN,
+            bottomright=(left + ts - 3, bar_top - 2),
+        )
+
+    def _get_acted_sprite(self, sprite):
+        """Return a cached desaturated copy of ``sprite`` for acted/exhausted units."""
+        key = (id(sprite), self.zoom)
+        cached = self._acted_sprite_cache.get(key)
+        if cached is None:
+            cached = desaturate_surface(sprite)
+            self._acted_sprite_cache[key] = cached
+        return cached
+
     def _draw_unit_sprite(self, unit, sprite):
         """Draw a unit using its sprite image."""
-        needs_effect = (not unit.can_move and not unit.can_attack) or unit.is_paralyzed()
+        scaled_sprite = self._scaled_sprite(sprite)
+        is_exhausted = not unit.can_move and not unit.can_attack
+        is_paralyzed = unit.is_paralyzed()
 
-        if needs_effect:
-            # Only copy when we actually need to tint
-            display_sprite = sprite.copy()
-
-            if not unit.can_move and not unit.can_attack:
+        if is_exhausted:
+            display_sprite = self._get_acted_sprite(scaled_sprite)
+            if is_paralyzed:
+                display_sprite = display_sprite.copy()
                 display_sprite.blit(
-                    self._get_overlay(sprite.get_size(), theme.STATUS_DISABLED_TINT),
+                    self._get_overlay(scaled_sprite.get_size(), theme.STATUS_PARALYSIS_TINT),
                     (0, 0),
                     special_flags=pygame.BLEND_MULT,
                 )
-
-            if unit.is_paralyzed():
-                display_sprite.blit(
-                    self._get_overlay(sprite.get_size(), theme.STATUS_PARALYSIS_TINT),
-                    (0, 0),
-                    special_flags=pygame.BLEND_MULT,
-                )
+        elif is_paralyzed:
+            display_sprite = scaled_sprite.copy()
+            display_sprite.blit(
+                self._get_overlay(scaled_sprite.get_size(), theme.STATUS_PARALYSIS_TINT),
+                (0, 0),
+                special_flags=pygame.BLEND_MULT,
+            )
         else:
-            display_sprite = sprite
+            display_sprite = scaled_sprite
 
-        # Draw player-colored border around sprite
+        # Subtle team-colored base bar under the feet (replaces the old 2px full-tile neon box
+        # now that unit palettes recolor Rogue/Sorcerer/Archer/Knight/Mage/Warrior/Cleric cleanly).
+        ts = self.effective_tile_size
         left, top = self._unit_origin(unit)
         player_color = PLAYER_COLORS.get(unit.player, (255, 255, 255))
-        border_rect = pygame.Rect(left + 1, top + 1, TILE_SIZE - 2, TILE_SIZE - 2)
-        pygame.draw.rect(self.screen, player_color, border_rect, 2)
+        base_bar = pygame.Rect(left + 4, top + ts - 2, max(4, ts - 8), 2)
+        pygame.draw.rect(self.screen, player_color, base_bar)
 
         # Stand the sprite on the tile: its bottom edge (the feet line) on the
         # tile's bottom edge, centred horizontally. A sprite larger than the
         # tile overflows it upward and sideways.
-        sprite_rect = display_sprite.get_rect(midbottom=(left + TILE_SIZE // 2, top + TILE_SIZE))
+        sprite_rect = display_sprite.get_rect(midbottom=(left + ts // 2, top + ts))
         self.screen.blit(display_sprite, sprite_rect)
 
     def _get_overlay(self, size, color):
@@ -993,18 +1323,19 @@ class Renderer:
         if unit.is_paralyzed():
             color = tuple(min(int(c * 0.6 + 128 * 0.4), 255) for c in color)
 
-        # Letter + outline surfaces are cached per (type, color); rendering
+        # Letter + outline surfaces are cached per (type, color, zoom); rendering
         # them fresh every frame for every unit is expensive.
-        key = (unit.type, color)
+        ts = self.effective_tile_size
+        key = (unit.type, color, self.zoom)
         cached = self._letter_cache.get(key)
         if cached is None:
-            font = get_font(28)
+            font = get_font(28 * self.zoom)
             cached = (font.render(unit.type, True, color), font.render(unit.type, True, (0, 0, 0)))
             self._letter_cache[key] = cached
         text, outline_text = cached
 
         left, top = self._unit_origin(unit)
-        text_rect = text.get_rect(center=(left + TILE_SIZE // 2, top + TILE_SIZE // 2))
+        text_rect = text.get_rect(center=(left + ts // 2, top + ts // 2))
 
         # Black outline
         for dx, dy in [(-1, -1), (-1, 1), (1, -1), (1, 1), (0, -1), (0, 1), (-1, 0), (1, 0)]:
@@ -1017,12 +1348,13 @@ class Renderer:
 
     def _draw_unit_health_bar(self, unit):
         """Draw health bar for a unit."""
+        ts = self.effective_tile_size
         margin = theme.HEALTH_BAR_MARGIN
-        bar_width = TILE_SIZE - 2 * margin
+        bar_width = ts - 2 * margin
         bar_height = theme.HEALTH_BAR_UNIT_HEIGHT
         left, top = self._unit_origin(unit)
         bar_x = left + margin
-        bar_y = top + TILE_SIZE - bar_height - margin
+        bar_y = top + ts - bar_height - margin
 
         # Background
         pygame.draw.rect(self.screen, theme.HEALTH_BAR_BG, (bar_x, bar_y, bar_width, bar_height))
@@ -1164,8 +1496,15 @@ class Renderer:
     def draw_selected_unit_highlight(self, unit):
         """Draw a pulsing highlight around the currently selected unit."""
         rect = self.tile_rect(unit.x, unit.y)
+        if not rect.colliderect(self.play_area):
+            return
         color = _lerp_color(theme.OVERLAY_MOVEMENT_BORDER, theme.TEXT, _pulse(theme.SELECTION_PULSE_MS))
-        pygame.draw.rect(self.screen, color, rect, 3)
+        prev_clip = self.screen.get_clip()
+        self.screen.set_clip(self.play_area)
+        try:
+            pygame.draw.rect(self.screen, color, rect, 3)
+        finally:
+            self.screen.set_clip(prev_clip)
 
     def draw_movement_overlay(self, unit):
         """Draw movement range overlay for a unit (fades in on selection)."""
@@ -1181,10 +1520,17 @@ class Renderer:
         if movement_positions:
             alpha = self._overlay_alpha("move", (id(unit), unit.x, unit.y), theme.OVERLAY_MOVEMENT_ALPHA)
             self._move_overlay.set_alpha(alpha)
-            for x, y in movement_positions:
-                rect = self.tile_rect(x, y)
-                self.screen.blit(self._move_overlay, rect)
-                pygame.draw.rect(self.screen, theme.OVERLAY_MOVEMENT_BORDER, rect, 1)
+            prev_clip = self.screen.get_clip()
+            self.screen.set_clip(self.play_area)
+            try:
+                for x, y in movement_positions:
+                    rect = self.tile_rect(x, y)
+                    if not rect.colliderect(self.play_area):
+                        continue
+                    self.screen.blit(self._move_overlay, rect)
+                    pygame.draw.rect(self.screen, theme.OVERLAY_MOVEMENT_BORDER, rect, 1)
+            finally:
+                self.screen.set_clip(prev_clip)
 
     def draw_target_overlay(self, valid_targets):
         """
@@ -1196,10 +1542,17 @@ class Renderer:
         signature = tuple(sorted((t.x, t.y) for t in valid_targets))
         alpha = self._overlay_alpha("target", signature, theme.OVERLAY_TARGET_ALPHA)
         self._target_overlay.set_alpha(alpha)
-        for target in valid_targets:
-            rect = self.tile_rect(target.x, target.y)
-            self.screen.blit(self._target_overlay, rect)
-            pygame.draw.rect(self.screen, theme.OVERLAY_TARGET_BORDER, rect, 3)
+        prev_clip = self.screen.get_clip()
+        self.screen.set_clip(self.play_area)
+        try:
+            for target in valid_targets:
+                rect = self.tile_rect(target.x, target.y)
+                if not rect.colliderect(self.play_area):
+                    continue
+                self.screen.blit(self._target_overlay, rect)
+                pygame.draw.rect(self.screen, theme.OVERLAY_TARGET_BORDER, rect, 3)
+        finally:
+            self.screen.set_clip(prev_clip)
 
     def draw_attack_range_overlay(self, positions):
         """
@@ -1210,10 +1563,17 @@ class Renderer:
         """
         alpha = self._overlay_alpha("attack_range", tuple(sorted(positions)), theme.OVERLAY_ATTACK_RANGE_ALPHA)
         self._attack_range_overlay.set_alpha(alpha)
-        for x, y in positions:
-            rect = self.tile_rect(x, y)
-            self.screen.blit(self._attack_range_overlay, rect)
-            pygame.draw.rect(self.screen, theme.OVERLAY_ATTACK_RANGE_BORDER, rect, 2)
+        prev_clip = self.screen.get_clip()
+        self.screen.set_clip(self.play_area)
+        try:
+            for x, y in positions:
+                rect = self.tile_rect(x, y)
+                if not rect.colliderect(self.play_area):
+                    continue
+                self.screen.blit(self._attack_range_overlay, rect)
+                pygame.draw.rect(self.screen, theme.OVERLAY_ATTACK_RANGE_BORDER, rect, 2)
+        finally:
+            self.screen.set_clip(prev_clip)
 
     def draw_unit_tooltip(self, mouse_pos):
         """
@@ -1222,6 +1582,9 @@ class Renderer:
         Args:
             mouse_pos: Tuple of (x, y) mouse position
         """
+        if not self.is_point_on_board(mouse_pos):
+            return
+
         # Convert mouse position to grid coordinates
         grid_x, grid_y = self.screen_to_grid(mouse_pos)
 
@@ -1269,15 +1632,16 @@ class Renderer:
             ]
 
             # Add status indicators
+            lang = get_language()
             status_parts = []
             if unit.can_move:
-                status_parts.append("Can Move")
+                status_parts.append(lang.get("tooltip.can_move", "Can Move"))
             if unit.can_attack:
-                status_parts.append("Can Act")
+                status_parts.append(lang.get("tooltip.can_act", "Can Act"))
             if unit.is_paralyzed():
-                status_parts.append(f"Paralyzed ({unit.paralyzed_turns})")
+                status_parts.append(lang.get("tooltip.paralyzed", "Paralyzed ({turns})").format(turns=unit.paralyzed_turns))
             if getattr(unit, "is_hasted", False):
-                status_parts.append("Hasted")
+                status_parts.append(lang.get("tooltip.hasted", "Hasted"))
             if getattr(unit, "attack_buff_turns", 0) > 0:
                 status_parts.append(f"ATK+ ({unit.attack_buff_turns})")
             if getattr(unit, "defence_buff_turns", 0) > 0:
@@ -1305,11 +1669,12 @@ class Renderer:
             snap = vis_map.last_seen_units.get((grid_x, grid_y)) if vis_map is not None else None
             if snap is None or self._is_ally_or_self(snap.owner, fow_player):
                 return
+            lang = get_language()
             unit_name = UNIT_DATA.get(snap.unit_type, {}).get("name", snap.unit_type)
             lines = [
-                f"{unit_name} (P{snap.owner}) [Last Seen]",
+                f"{unit_name} (P{snap.owner}) {lang.get('tooltip.last_seen', '[Last Seen]')}",
                 f"HP: {snap.health}/{snap.max_health}",
-                f"Seen on Turn {snap.turn_seen + 1}",
+                lang.get("tooltip.seen_on_turn", "Seen on Turn {turn}").format(turn=snap.turn_seen + 1),
             ]
             tooltip_owner = snap.owner
         else:
@@ -1362,6 +1727,436 @@ class Renderer:
         for i, text_surface in enumerate(line_surfaces):
             text_y = tooltip_y + padding + i * line_height
             self.screen.blit(text_surface, (tooltip_x + padding, text_y))
+
+    def spawn_floating_text(
+        self,
+        grid_x: int,
+        grid_y: int,
+        text: str,
+        color: tuple[int, int, int] = theme.COMBAT_DAMAGE_TEXT,
+        duration_ms: int = theme.COMBAT_FLOAT_DURATION_MS,
+        offset_y: int = 0,
+    ) -> None:
+        """Queue a floating combat/status text label rising from ``(grid_x, grid_y)``."""
+        self._floating_texts.append(
+            _FloatingText(
+                grid_x=int(grid_x),
+                grid_y=int(grid_y),
+                text=str(text),
+                color=color,
+                start_ms=pygame.time.get_ticks(),
+                duration_ms=max(1, int(duration_ms)),
+                offset_y=int(offset_y),
+            )
+        )
+
+    def trigger_hit_flash(
+        self,
+        grid_x: int,
+        grid_y: int,
+        color: tuple[int, int, int] = theme.COMBAT_HIT_FLASH,
+        duration_ms: int = theme.COMBAT_FLASH_DURATION_MS,
+    ) -> None:
+        """Queue a brief translucent hit flash over logical tile ``(grid_x, grid_y)``."""
+        self._hit_flashes.append(
+            _HitFlash(
+                grid_x=int(grid_x),
+                grid_y=int(grid_y),
+                color=color,
+                start_ms=pygame.time.get_ticks(),
+                duration_ms=max(1, int(duration_ms)),
+            )
+        )
+
+    def show_turn_banner(
+        self,
+        player: int,
+        turn_number: int,
+        duration_ms: int = theme.TURN_BANNER_DURATION_MS,
+    ) -> None:
+        """Show a transient ``Player N — Turn T`` phase banner across the play area."""
+        self._turn_banner = (int(player), int(turn_number), pygame.time.get_ticks(), max(1, int(duration_ms)))
+
+    def emit_action_feedback(self, record: dict) -> None:
+        """Spawn FOW-safe floating combat text and hit flashes from a ``GameState.action_history`` record."""
+        if not isinstance(record, dict):
+            return
+        action_type = record.get("type")
+        fow_player = self._get_fow_player()
+
+        def visible_xy(pos) -> tuple[int, int] | None:
+            if not pos or len(pos) < 2:
+                return None
+            x, y = int(pos[0]), int(pos[1])
+            if not (0 <= x < self.game_state.grid.width and 0 <= y < self.game_state.grid.height):
+                return None
+            if fow_player is not None and self._get_visibility_state(x, y, fow_player) != VISIBLE:
+                return None
+            return (x, y)
+
+        if action_type == "attack":
+            tpos = visible_xy(record.get("target_pos"))
+            apos = visible_xy(record.get("attacker_pos"))
+            damage = int(record.get("damage", 0) or 0)
+            counter_damage = int(record.get("counter_damage", 0) or 0)
+            if damage > 0 and tpos is not None:
+                suffix = "!" if (record.get("charge_bonus") or record.get("flank_bonus")) else ""
+                self.spawn_floating_text(tpos[0], tpos[1], f"-{damage}{suffix}", theme.COMBAT_DAMAGE_TEXT)
+                self.trigger_hit_flash(tpos[0], tpos[1], theme.COMBAT_HIT_FLASH)
+            if apos is not None:
+                if record.get("evade"):
+                    self.spawn_floating_text(apos[0], apos[1], "EVADE!", theme.STATUS_HASTE, offset_y=-6)
+                elif counter_damage > 0:
+                    self.spawn_floating_text(apos[0], apos[1], f"-{counter_damage}", theme.COMBAT_COUNTER_TEXT, offset_y=-6)
+                    self.trigger_hit_flash(apos[0], apos[1], theme.COMBAT_COUNTER_TEXT)
+
+        elif action_type == "heal":
+            tpos = visible_xy(record.get("target_pos"))
+            amount = int(record.get("amount", 0) or 0)
+            if amount > 0 and tpos is not None:
+                self.spawn_floating_text(tpos[0], tpos[1], f"+{amount}", theme.COMBAT_HEAL_TEXT)
+                self.trigger_hit_flash(tpos[0], tpos[1], theme.COMBAT_HEAL_TEXT)
+
+        elif action_type == "paralyze":
+            tpos = visible_xy(record.get("target_pos"))
+            if tpos is not None:
+                self.spawn_floating_text(tpos[0], tpos[1], "PARALYZED", theme.STATUS_PARALYSIS_TINT)
+                self.trigger_hit_flash(tpos[0], tpos[1], theme.STATUS_PARALYSIS_TINT)
+
+        elif action_type == "cure":
+            tpos = visible_xy(record.get("target_pos"))
+            if tpos is not None:
+                self.spawn_floating_text(tpos[0], tpos[1], "CURED", theme.COMBAT_HEAL_TEXT)
+
+        elif action_type == "haste":
+            tpos = visible_xy(record.get("target_pos"))
+            if tpos is not None:
+                self.spawn_floating_text(tpos[0], tpos[1], "HASTE!", theme.STATUS_HASTE)
+
+        elif action_type == "attack_buff":
+            tpos = visible_xy(record.get("target_pos"))
+            if tpos is not None:
+                self.spawn_floating_text(tpos[0], tpos[1], "ATK+", theme.STATUS_ATTACK_BUFF)
+
+        elif action_type == "defence_buff":
+            tpos = visible_xy(record.get("target_pos"))
+            if tpos is not None:
+                self.spawn_floating_text(tpos[0], tpos[1], "DEF+", theme.STATUS_DEFENCE_BUFF)
+
+        elif action_type == "seize":
+            pos = visible_xy(record.get("position"))
+            if pos is not None:
+                label = "CAPTURED!" if record.get("captured") else "SEIZE"
+                self.spawn_floating_text(pos[0], pos[1], label, theme.COMBAT_CAPTURE_TEXT)
+                if record.get("captured"):
+                    self.trigger_hit_flash(pos[0], pos[1], theme.COMBAT_CAPTURE_TEXT)
+
+    def _draw_combat_effects(self) -> None:
+        """Draw active hit flashes and rising floating combat numbers, pruning expired entries."""
+        now = pygame.time.get_ticks()
+        ts = self.effective_tile_size
+
+        active_flashes: list[_HitFlash] = []
+        for flash in self._hit_flashes:
+            elapsed = now - flash.start_ms
+            if elapsed < 0 or elapsed >= flash.duration_ms:
+                continue
+            active_flashes.append(flash)
+            rect = self.tile_rect(flash.grid_x, flash.grid_y)
+            if not rect.colliderect(self.play_area):
+                continue
+            progress = elapsed / flash.duration_ms
+            alpha = int(175 * (1.0 - progress))
+            overlay = pygame.Surface((ts, ts), pygame.SRCALPHA)
+            overlay.fill((*flash.color[:3], alpha))
+            self.screen.blit(overlay, rect.topleft)
+        self._hit_flashes = active_flashes
+
+        active_texts: list[_FloatingText] = []
+        font = get_font(max(16, 18 * self.zoom))
+        for item in self._floating_texts:
+            elapsed = now - item.start_ms
+            if elapsed < 0 or elapsed >= item.duration_ms:
+                continue
+            active_texts.append(item)
+            rect = self.tile_rect(item.grid_x, item.grid_y)
+            if not rect.colliderect(self.play_area):
+                continue
+            progress = elapsed / item.duration_ms
+            rise = int(round(progress * (ts * 0.85)))
+            alpha = 255 if progress < 0.65 else max(0, int(255 * (1.0 - (progress - 0.65) / 0.35)))
+            fg = font.render(item.text, True, item.color)
+            shadow = font.render(item.text, True, (0, 0, 0))
+            fg.set_alpha(alpha)
+            shadow.set_alpha(alpha)
+            pos = fg.get_rect(centerx=rect.centerx, centery=rect.top + ts // 4 - rise + item.offset_y)
+            self.screen.blit(shadow, (pos.x + 1, pos.y + 1))
+            self.screen.blit(fg, pos)
+        self._floating_texts = active_texts
+
+    def _draw_turn_banner(self) -> None:
+        """Draw the transient ``Player N — Turn T`` phase banner across the play area."""
+        if self._turn_banner is None:
+            return
+        player, turn_number, start_ms, duration_ms = self._turn_banner
+        elapsed = pygame.time.get_ticks() - start_ms
+        if elapsed < 0 or elapsed >= duration_ms:
+            self._turn_banner = None
+            return
+
+        # Smooth fade in (first 160ms) and fade out (last 350ms)
+        if elapsed < 160:
+            alpha_scale = elapsed / 160.0
+        elif elapsed > duration_ms - 350:
+            alpha_scale = max(0.0, (duration_ms - elapsed) / 350.0)
+        else:
+            alpha_scale = 1.0
+
+        lang = get_language()
+        player_label = lang.get("player", "Player")
+        turn_label = lang.get("turn", "Turn")
+        banner_text = f"{player_label} {player} — {turn_label} {turn_number + 1}"
+        player_color = PLAYER_COLORS.get(player, theme.SELECTED)
+
+        title_font = get_display_font(theme.FONT_SIZE_HEADING)
+        max_w = max(120, self.play_area.width - 48)
+        text_surf = title_font.render(ellipsize(banner_text, title_font, max_w), True, theme.TEXT)
+
+        bar_w = min(self.play_area.width - 24, max(220, text_surf.get_width() + 56))
+        bar_h = text_surf.get_height() + 20
+        bar_rect = pygame.Rect(0, 0, bar_w, bar_h)
+        bar_rect.center = (self.play_area.centerx, max(bar_h // 2 + 12, self.play_area.height // 5))
+
+        panel = pygame.Surface(bar_rect.size, pygame.SRCALPHA)
+        bg_alpha = int(215 * alpha_scale)
+        border_alpha = int(255 * alpha_scale)
+        pygame.draw.rect(panel, (*theme.PANEL_BG, bg_alpha), panel.get_rect(), border_radius=theme.BORDER_RADIUS)
+        accent = pygame.Rect(0, 0, theme.HUD_ACCENT_WIDTH, bar_h)
+        pygame.draw.rect(
+            panel,
+            (*player_color[:3], border_alpha),
+            accent,
+            border_top_left_radius=theme.BORDER_RADIUS,
+            border_bottom_left_radius=theme.BORDER_RADIUS,
+        )
+        pygame.draw.rect(
+            panel,
+            (*player_color[:3], border_alpha),
+            panel.get_rect(),
+            width=2,
+            border_radius=theme.BORDER_RADIUS,
+        )
+        text_surf.set_alpha(border_alpha)
+        panel.blit(text_surf, text_surf.get_rect(center=(bar_w // 2 + 2, bar_h // 2)))
+        self.screen.blit(panel, bar_rect.topleft)
+
+    def draw_battle_forecast(self, attacker, action: dict, mouse_pos: tuple[int, int]) -> bool:
+        """Draw a combat or targeted-ability forecast card when hovering a valid target.
+
+        Returns:
+            ``True`` if a forecast card was drawn (caller should suppress the plain
+            unit tooltip so the two cards never overlap), ``False`` otherwise.
+        """
+        if attacker is None or not action or not self.is_point_on_board(mouse_pos):
+            return False
+
+        grid_x, grid_y = self.screen_to_grid(mouse_pos)
+        if not (0 <= grid_x < self.game_state.grid.width and 0 <= grid_y < self.game_state.grid.height):
+            return False
+
+        targets = action.get("targets") or []
+        target = next((u for u in targets if u.x == grid_x and u.y == grid_y), None)
+        if target is None:
+            return False
+
+        action_type = action.get("type", "")
+        lang = get_language()
+        atk_name = UNIT_DATA.get(attacker.type, {}).get("name", attacker.type)
+        tgt_name = UNIT_DATA.get(target.type, {}).get("name", target.type)
+
+        # (text, color) pairs
+        rows: list[tuple[str, tuple[int, int, int]]] = []
+        border_color = theme.OVERLAY_TARGET_BORDER
+
+        if action_type == "attack":
+            forecast = GameMechanics.preview_attack(
+                attacker,
+                target,
+                grid=self.game_state.grid,
+                units=self.game_state.units,
+                damage_model=getattr(self.game_state, "damage_model", "flat"),
+                teams=getattr(self.game_state, "teams", None),
+            )
+            rows.append((f"{atk_name} vs {tgt_name}", theme.SELECTED))
+            dmg = forecast["damage"]
+            hp_after = forecast["target_hp_after"]
+            lethal_word = lang.get("forecast.lethal", "LETHAL!")
+            lethal_tag = f"  {lethal_word}" if forecast["target_lethal"] else ""
+            dmg_color = theme.FORECAST_LETHAL if forecast["target_lethal"] else theme.COMBAT_DAMAGE_TEXT
+            rows.append((f"DMG: -{dmg} ({target.health}->{hp_after}){lethal_tag}", dmg_color))
+
+            ctr = forecast["counter_damage"]
+            if ctr > 0:
+                atk_after = forecast["attacker_hp_after"]
+                ctr_lethal = f"  {lethal_word}" if forecast["attacker_lethal"] else ""
+                ctr_color = theme.FORECAST_LETHAL if forecast["attacker_lethal"] else theme.COMBAT_COUNTER_TEXT
+                rows.append((f"CTR: -{ctr} ({attacker.health}->{atk_after}){ctr_lethal}", ctr_color))
+                if forecast["evade_chance"] > 0:
+                    rows.append((f"Evade: {int(round(forecast['evade_chance'] * 100))}%", theme.STATUS_HASTE))
+            else:
+                rows.append((lang.get("forecast.no_counter", "CTR: None"), theme.TEXT_MUTED))
+
+            mods = []
+            if forecast["charge_bonus"]:
+                mods.append("Charge +50%")
+            if forecast["flank_bonus"]:
+                mods.append("Flank +25%")
+            if forecast["attack_buff"]:
+                mods.append("ATK+")
+            if forecast["defence_buff"]:
+                mods.append("DEF+")
+            if mods:
+                rows.append((" | ".join(mods), theme.TEXT_SECONDARY))
+        elif action_type == "heal":
+            border_color = theme.COMBAT_HEAL_TEXT
+            new_hp = min(target.max_health, target.health + HEAL_AMOUNT)
+            rows.append((f"Heal -> {tgt_name}", theme.COMBAT_HEAL_TEXT))
+            rows.append((f"+{new_hp - target.health} HP ({target.health}->{new_hp})", theme.TEXT_SECONDARY))
+        elif action_type == "paralyze":
+            border_color = theme.STATUS_PARALYSIS_TINT
+            rows.append((f"Paralyze -> {tgt_name}", theme.STATUS_PARALYSIS_TINT))
+            rows.append((f"Stuns for {PARALYZE_DURATION} turns", theme.TEXT_SECONDARY))
+        elif action_type == "cure":
+            border_color = theme.COMBAT_HEAL_TEXT
+            rows.append((f"Cure -> {tgt_name}", theme.COMBAT_HEAL_TEXT))
+            rows.append(("Removes Paralysis", theme.TEXT_SECONDARY))
+        elif action_type == "haste":
+            border_color = theme.STATUS_HASTE
+            rows.append((f"Haste -> {tgt_name}", theme.STATUS_HASTE))
+            rows.append(("Grants extra action", theme.TEXT_SECONDARY))
+        elif action_type == "attack_buff":
+            border_color = theme.STATUS_ATTACK_BUFF
+            pct = int(round(SORCERER_ATTACK_BUFF_AMOUNT * 100))
+            rows.append((f"Attack Buff -> {tgt_name}", theme.STATUS_ATTACK_BUFF))
+            rows.append((f"+{pct}% Attack damage", theme.TEXT_SECONDARY))
+        elif action_type == "defence_buff":
+            border_color = theme.STATUS_DEFENCE_BUFF
+            pct = int(round(SORCERER_DEFENCE_BUFF_AMOUNT * 100))
+            rows.append((f"Defence Buff -> {tgt_name}", theme.STATUS_DEFENCE_BUFF))
+            rows.append((f"-{pct}% Incoming damage", theme.TEXT_SECONDARY))
+        else:
+            return False
+
+        font = get_font(20)
+        cache_key = (tuple(rows), border_color)
+        if self._forecast_cache is not None and self._forecast_cache[0] == cache_key:
+            surfaces = self._forecast_cache[1]
+        else:
+            surfaces = [font.render(text, True, color) for text, color in rows]
+            self._forecast_cache = (cache_key, surfaces)
+
+        padding = 8
+        line_height = font.get_linesize()
+        card_w = max(s.get_width() for s in surfaces) + 2 * padding
+        card_h = len(surfaces) * line_height + 2 * padding
+
+        card_x = mouse_pos[0] + 16
+        card_y = mouse_pos[1] + 16
+        sw, sh = self.screen.get_size()
+        if card_x + card_w > sw:
+            card_x = mouse_pos[0] - card_w - 8
+        if card_y + card_h > sh:
+            card_y = mouse_pos[1] - card_h - 8
+        card_x = max(5, card_x)
+        card_y = max(5, card_y)
+
+        card_rect = pygame.Rect(card_x, card_y, card_w, card_h)
+        pygame.draw.rect(self.screen, theme.TOOLTIP_BG, card_rect, border_radius=6)
+        pygame.draw.rect(self.screen, border_color, card_rect, width=2, border_radius=6)
+        for i, surf in enumerate(surfaces):
+            self.screen.blit(surf, (card_x + padding, card_y + padding + i * line_height))
+        return True
+
+    def draw_terrain_info(self, mouse_pos: tuple[int, int]) -> bool:
+        """Draw a compact FOW-safe terrain readout card in the HUD panel for the hovered tile.
+
+        Skips unexplored tiles under Fog of War and hides live structure HP/ownership
+        when a tile is shrouded. Returns ``True`` if a card was rendered.
+        """
+        self._last_terrain_info_rect = pygame.Rect(0, 0, 0, 0)
+        if not self.has_hud_panel or not self.is_point_on_board(mouse_pos):
+            return False
+
+        grid_x, grid_y = self.screen_to_grid(mouse_pos)
+        if not (0 <= grid_x < self.game_state.grid.width and 0 <= grid_y < self.game_state.grid.height):
+            return False
+
+        fow_player = self._get_fow_player()
+        vis_state = self._get_visibility_state(grid_x, grid_y, fow_player)
+        if vis_state == UNEXPLORED:
+            return False
+
+        pad = theme.HUD_PANEL_PADDING
+        top = self._hud_fow_pos[1] + self._fow_label.get_height() + 18
+        bottom = self.end_turn_button.top - 12
+        avail_h = bottom - top
+        if avail_h < 48:
+            return False
+
+        lang = get_language()
+        tile = self.game_state.grid.tiles[grid_y][grid_x]
+        raw_name = TILE_TYPES.get(tile.type, "TERRAIN").replace("_", " ").title()
+        lines: list[tuple[str, tuple[int, int, int]]] = [
+            (f"{raw_name} ({grid_x},{grid_y})", theme.TEXT),
+        ]
+
+        if tile.is_walkable():
+            terrain_rules = getattr(self.game_state, "terrain_rules", None)
+            move_costs = getattr(terrain_rules, "move_costs", None) or {}
+            cost = move_costs.get(tile.type, 1)
+            cost_str = str(int(cost)) if float(cost).is_integer() else f"{cost:.1f}"
+            lines.append((lang.get("terrain.move_cost", "Move: {cost}").format(cost=cost_str), theme.TEXT_SECONDARY))
+        else:
+            lines.append((lang.get("terrain.impassable", "Impassable"), theme.TEXT_MUTED))
+
+        if tile.type == "m":
+            note = "Archer +1 Rng"
+            if self.game_state.fog_of_war:
+                note += ", +1 Vis"
+            lines.append((note, theme.TITLE))
+        elif tile.type == "f":
+            note = "Rogue +15% Evade"
+            terrain_rules = getattr(self.game_state, "terrain_rules", None)
+            if getattr(terrain_rules, "forest_concealment", False):
+                note += ", Conceal"
+            lines.append((note, theme.STATUS_VALID))
+        elif tile.is_capturable():
+            shown_owner = self._shown_structure_owner(tile, fow_player)
+            income_map = {"h": HEADQUARTERS_INCOME, "b": BUILDING_INCOME, "t": TOWER_INCOME}
+            income = income_map.get(tile.type, 0)
+            owner_str = f"P{shown_owner}" if shown_owner else lang.get("terrain.neutral", "Neutral")
+            owner_color = PLAYER_COLORS.get(shown_owner, theme.TEXT_NEUTRAL) if shown_owner else theme.TEXT_NEUTRAL
+            lines.append((f"{owner_str}  +{income}g", owner_color))
+            if vis_state == VISIBLE and tile.health is not None and tile.max_health:
+                lines.append((f"HP: {tile.health}/{tile.max_health}", theme.HUD_GOLD_TEXT))
+
+        font = get_font(theme.FONT_SIZE_CAPTION)
+        line_h = font.get_linesize()
+        card_w = theme.HUD_PANEL_WIDTH - 2 * pad
+        inner_w = card_w - 14
+        max_lines = max(1, (avail_h - 12) // line_h)
+        shown_lines = lines[:max_lines]
+        card_h = len(shown_lines) * line_h + 12
+        card_rect = pygame.Rect(self.hud_rect.x + pad, top, card_w, card_h)
+        self._last_terrain_info_rect = card_rect
+
+        pygame.draw.rect(self.screen, theme.HUD_CARD_BG, card_rect, border_radius=theme.BORDER_RADIUS_SMALL)
+        pygame.draw.rect(self.screen, theme.PANEL_BORDER, card_rect, width=1, border_radius=theme.BORDER_RADIUS_SMALL)
+        for i, (text, color) in enumerate(shown_lines):
+            clipped = ellipsize(text, font, inner_w)
+            surf = font.render(clipped, True, color)
+            self.screen.blit(surf, (card_rect.x + 7, card_rect.y + 6 + i * line_h))
+        return True
 
     def get_rgb_array(self):
         """Get the current screen as RGB array."""
@@ -1503,6 +2298,7 @@ class Renderer:
         self._setup_ui_elements()
         self._text_cache.clear()
         self._tooltip_cache = None
+        self._forecast_cache = None
         self._letter_cache.clear()
 
     def close(self):

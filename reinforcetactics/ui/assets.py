@@ -60,6 +60,15 @@ BASE_SPRITE_COLORS = [
     (0, 152, 219),  # #0098db
     (79, 143, 186),  # #4f8fba
     (115, 190, 211),  # #73bed3
+    # Rogue cloak, Sorcerer hat/orb, Knight cape shadow, and Archer tunic/feather
+    (23, 32, 56),  # #172038 - Rogue hood/cloak shadow
+    (37, 58, 94),  # #253a5e - Rogue cloak mid / Mage deep robe shadow / HQ dark trim
+    (63, 80, 110),  # #3f506e - Rogue hood/cloak highlight
+    (30, 70, 119),  # #1e4677 - Sorcerer hat shadow
+    (72, 135, 194),  # #4887c2 - Sorcerer hat mid
+    (12, 230, 242),  # #0ce6f2 - Sorcerer staff orb cyan
+    (18, 50, 88),  # #123258 - Knight cape dark shadow
+    (40, 115, 176),  # #2873b0 - Archer feather & tunic mid-blue
 ]
 
 # Per-team replacement palettes (same length / order as BASE_SPRITE_COLORS).
@@ -76,6 +85,15 @@ TEAM_PALETTES = {
         (232, 28, 9),
         (197, 97, 88),
         (224, 134, 126),
+        # Rogue / Sorcerer / Knight / Archer replacements
+        (56, 22, 26),
+        (94, 34, 38),
+        (118, 58, 62),
+        (119, 34, 30),
+        (194, 72, 62),
+        (250, 96, 72),
+        (88, 22, 20),
+        (176, 48, 42),
     ],
     2: None,  # Blue – sprites are already blue, no swap needed
     3: [  # Green
@@ -89,6 +107,15 @@ TEAM_PALETTES = {
         (21, 206, 73),
         (84, 175, 110),
         (117, 198, 140),
+        # Rogue / Sorcerer / Knight / Archer replacements
+        (20, 48, 28),
+        (32, 82, 46),
+        (56, 106, 68),
+        (28, 102, 46),
+        (66, 178, 92),
+        (64, 245, 132),
+        (18, 72, 34),
+        (44, 158, 76),
     ],
     4: [  # Yellow
         (156, 142, 30),
@@ -101,6 +128,15 @@ TEAM_PALETTES = {
         (228, 207, 0),
         (193, 183, 81),
         (219, 210, 119),
+        # Rogue / Sorcerer / Knight / Archer replacements
+        (54, 48, 18),
+        (92, 82, 28),
+        (116, 106, 52),
+        (115, 102, 24),
+        (192, 174, 58),
+        (250, 235, 72),
+        (84, 74, 16),
+        (174, 156, 36),
     ],
 }
 
@@ -117,6 +153,15 @@ NEUTRAL_STRUCTURE_PALETTE = [
     (200, 200, 212),
     (170, 170, 180),
     (192, 192, 205),
+    # Neutrals for Rogue / Sorcerer / Knight / Archer / HQ dark trim
+    (48, 50, 58),
+    (76, 78, 88),
+    (104, 106, 118),
+    (96, 98, 108),
+    (158, 160, 172),
+    (215, 218, 226),
+    (68, 70, 78),
+    (136, 138, 148),
 ]
 
 # Tile type names (from TILE_TYPES values) that should receive team

@@ -545,6 +545,10 @@ class Menu(ScreenBootstrapMixin):
         """Populate option_rects for click detection without drawing to screen."""
         self.option_rects = [bg_rect for _, _, bg_rect in self._layout_visible_options()]
 
+    def _draw_background(self) -> None:
+        """Draw the menu backdrop before title, options, and chrome."""
+        self.screen.fill(self.bg_color)
+
     def _draw_content(self) -> None:
         """Draw the menu content without flipping the display.
 
@@ -552,7 +556,7 @@ class Menu(ScreenBootstrapMixin):
         credits info) and call super()._draw_content() for the base rendering.
         The draw() method calls this then flips the display once.
         """
-        self.screen.fill(self.bg_color)
+        self._draw_background()
 
         screen_width = self.screen.get_width()
         screen_height = self.screen.get_height()

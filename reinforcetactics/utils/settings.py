@@ -36,7 +36,9 @@ class Settings:
         "llm_api_keys": {"openai": "", "anthropic": "", "google": ""},
         "game": {
             # All 8 unit types enabled by default
-            "enabled_units": ["W", "M", "C", "A", "K", "R", "S", "B"]
+            "enabled_units": ["W", "M", "C", "A", "K", "R", "S", "B"],
+            # Ask before ending a turn while own units can still move or act
+            "confirm_end_turn": False,
         },
     }
 

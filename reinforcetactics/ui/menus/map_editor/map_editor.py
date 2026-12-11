@@ -7,17 +7,30 @@ import pandas as pd
 import pygame
 
 from reinforcetactics.rules import MIN_MAP_SIZE
-from reinforcetactics.ui import theme
+from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.menus.base import ScreenBootstrapMixin, drain_events
 from reinforcetactics.ui.menus.game_setup.modes import mode_for_player_count
 from reinforcetactics.ui.menus.map_editor.editor_canvas import EditorCanvas
 from reinforcetactics.ui.menus.map_editor.tile_palette import TilePalette
+from reinforcetactics.ui.menus.text_prompt import TextPromptView
+from reinforcetactics.ui.widgets import TextInput
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.file_io import FileIO
-from reinforcetactics.utils.fonts import get_font
+from reinforcetactics.utils.fonts import get_display_font, get_font
 from reinforcetactics.utils.language import get_language
 
 _STATUS_DURATION_MS = 5000
+_MAX_UNDO_HISTORY = 50
+
+
+def sanitize_map_name(raw_name: str) -> str | None:
+    """Validate and normalize a custom map filename stem (rejects path traversal/separators)."""
+    name = raw_name.strip()
+    if name.lower().endswith(".csv"):
+        name = name[:-4].strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return None
+    return name
 
 
 class MapEditor(ScreenBootstrapMixin):
@@ -49,6 +62,10 @@ class MapEditor(ScreenBootstrapMixin):
         self.num_players = num_players
         self.modified = False
 
+        # Undo / Redo snapshot stacks (each entry is a DataFrame copy)
+        self._undo_stack: list[pd.DataFrame] = []
+        self._redo_stack: list[pd.DataFrame] = []
+
         # Initialize components
         screen_width = self.screen.get_width()
         screen_height = self.screen.get_height()
@@ -67,6 +84,7 @@ class MapEditor(ScreenBootstrapMixin):
         self.title_font = get_font(theme.FONT_SIZE_SUBHEADING)
         self.info_font = get_font(theme.FONT_SIZE_HINT)
         self.shortcut_font = get_font(theme.FONT_SIZE_MICRO)
+        self.toolbar_font = get_font(theme.FONT_SIZE_CAPTION)
 
         # Colors
         self.bg_color = theme.BG
@@ -81,6 +99,82 @@ class MapEditor(ScreenBootstrapMixin):
         self.status_message: str | None = None
         self.status_color = theme.STATUS_VALID
         self.status_expires_at = 0
+
+        # Clickable header toolbar buttons (id -> Button)
+        self.toolbar_buttons: dict[str, widgets.Button] = {}
+        self._mouse_pos: tuple[int, int] = (0, 0)
+        self._layout_toolbar()
+
+        # Optional inline Save As prompt state (non-None while entering custom filename)
+        self._save_as_prompt: TextPromptView | None = None
+        self._save_as_input: TextInput | None = None
+
+    def _layout_toolbar(self) -> None:
+        """Compute clickable header toolbar button rects so clicks work even before first draw()."""
+        lang = get_language()
+        screen_width = self.screen.get_width()
+        specs = [
+            ("undo", lang.get("map_editor.toolbar.undo", "Undo"), bool(self._undo_stack)),
+            ("redo", lang.get("map_editor.toolbar.redo", "Redo"), bool(self._redo_stack)),
+            ("save", lang.get("common.save", "Save"), True),
+            ("save_as", lang.get("map_editor.toolbar.save_as", "Save As"), True),
+            ("grid", lang.get("map_editor.toolbar.grid", "Grid"), True),
+            ("exit", lang.get("map_editor.toolbar.exit", "Exit"), True),
+        ]
+        btn_h = 28
+        gap = 8
+        y = 18
+        right_edge = screen_width - 285
+        buttons: dict[str, widgets.Button] = {}
+        widths = [(key, label, enabled, max(54, self.toolbar_font.size(label)[0] + 18)) for key, label, enabled in specs]
+        total_w = sum(w for _, _, _, w in widths) + gap * (len(widths) - 1)
+        x = max(280, right_edge - total_w)
+        for key, label, enabled, w in widths:
+            if x + w > screen_width - 20:
+                break
+            style = widgets.CANCEL if key == "exit" else widgets.MENU_OPTION_SMALL
+            buttons[key] = widgets.Button(
+                pygame.Rect(x, y, w, btn_h),
+                label,
+                self.toolbar_font,
+                style=style,
+                enabled=enabled,
+                text_padding=6,
+            )
+            x += w + gap
+        self.toolbar_buttons = buttons
+
+    def _push_undo_snapshot(self, snapshot: pd.DataFrame) -> None:
+        """Record a pre-edit map snapshot and clear the redo stack."""
+        self._undo_stack.append(snapshot)
+        if len(self._undo_stack) > _MAX_UNDO_HISTORY:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._layout_toolbar()
+
+    def undo(self) -> bool:
+        """Restore the previous map state from the undo stack."""
+        if not self._undo_stack or self.map_data is None:
+            return False
+        self._redo_stack.append(self.map_data.copy())
+        self.map_data = self._undo_stack.pop()
+        self.canvas.map_data = self.map_data
+        self.modified = True
+        self._layout_toolbar()
+        self._show_status("Undid last edit", theme.TEXT_SECONDARY, duration_ms=2000)
+        return True
+
+    def redo(self) -> bool:
+        """Re-apply the most recently undone map state."""
+        if not self._redo_stack or self.map_data is None:
+            return False
+        self._undo_stack.append(self.map_data.copy())
+        self.map_data = self._redo_stack.pop()
+        self.canvas.map_data = self.map_data
+        self.modified = True
+        self._layout_toolbar()
+        self._show_status("Redid edit", theme.TEXT_SECONDARY, duration_ms=2000)
+        return True
 
     def _show_status(self, message: str, color: tuple[int, int, int], duration_ms: int = _STATUS_DURATION_MS) -> None:
         """Display a transient status/validation banner in the editor."""
@@ -131,6 +225,10 @@ class MapEditor(ScreenBootstrapMixin):
         Args:
             event: Pygame event
         """
+        if self._save_as_prompt is not None:
+            self._handle_save_as_event(event)
+            return
+
         if event.type == pygame.KEYDOWN:
             self._handle_keydown(event)
         elif event.type == pygame.MOUSEMOTION:
@@ -142,6 +240,53 @@ class MapEditor(ScreenBootstrapMixin):
         elif event.type == pygame.MOUSEWHEEL:
             self._handle_mouse_wheel(event)
 
+    def _open_save_as_prompt(self) -> None:
+        """Open the inline Save As prompt using TextPromptView (after validating the map)."""
+        validation_errors = self._validate_map()
+        if validation_errors:
+            self._show_status("Cannot save: " + "; ".join(validation_errors), theme.STATUS_INVALID)
+            return
+        default_stem = Path(self.map_filename).stem if self.map_filename else "custom_map"
+        self._save_as_input = TextInput(text=default_stem, max_length=60)
+        self._save_as_prompt = TextPromptView(self._save_as_input, max_input_width=520)
+
+    def _handle_save_as_event(self, event: pygame.event.Event) -> None:
+        """Route input while the inline Save As TextPromptView is active."""
+        assert self._save_as_prompt is not None and self._save_as_input is not None
+        lang = get_language()
+        action = self._save_as_prompt.handle_event(event)
+        if action == "cancel":
+            self._save_as_prompt = None
+            self._save_as_input = None
+            return
+        if action == "confirm":
+            stem = sanitize_map_name(self._save_as_input.text)
+            if stem is None:
+                self._save_as_prompt.error_message = lang.get("map_editor.save_as.invalid_name", "Invalid map name")
+                return
+            map_type = mode_for_player_count(self.num_players) or "1v1"
+            save_dir = Path(f"maps/{map_type}")
+            save_dir.mkdir(parents=True, exist_ok=True)
+            target = save_dir / f"{stem}.csv"
+            if target.exists():
+                from reinforcetactics.ui.menus.in_game.confirmation_dialog import ConfirmationDialog
+
+                dialog = ConfirmationDialog(
+                    self.screen,
+                    lang.get("map_editor.save_as.overwrite_title", "Overwrite Map"),
+                    lang.get("map_editor.save_as.overwrite_msg", "Overwrite existing map '{name}'?").format(name=target.name),
+                    confirm_text=lang.get("common.save", "Save"),
+                    cancel_text=lang.get("common.cancel", "Cancel"),
+                )
+                confirmed = dialog.run()
+                drain_events()
+                if not confirmed:
+                    return
+            self.map_filename = str(target)
+            self._save_as_prompt = None
+            self._save_as_input = None
+            self._save_map()
+
     def _handle_keydown(self, event: pygame.event.Event) -> None:
         """
         Handle key down event.
@@ -151,17 +296,22 @@ class MapEditor(ScreenBootstrapMixin):
         """
         mod = getattr(event, "mod", 0)
         ctrl_or_meta = bool(mod & (pygame.KMOD_CTRL | pygame.KMOD_META))
+        shift = bool(mod & pygame.KMOD_SHIFT)
 
         # Handle Ctrl/Cmd shortcuts (using event.mod so Alt-Tab never leaves Ctrl stuck)
         if ctrl_or_meta:
             if event.key == pygame.K_s:
-                self._save_map()
-            elif event.key == pygame.K_n:
-                # TODO: New map with confirmation if modified
-                pass
-            elif event.key == pygame.K_o:
-                # TODO: Open map with confirmation if modified
-                pass
+                if shift:
+                    self._open_save_as_prompt()
+                else:
+                    self._save_map()
+            elif event.key == pygame.K_z:
+                if shift:
+                    self.redo()
+                else:
+                    self.undo()
+            elif event.key == pygame.K_y:
+                self.redo()
             return
 
         if event.key == pygame.K_ESCAPE:
@@ -218,6 +368,7 @@ class MapEditor(ScreenBootstrapMixin):
         Args:
             event: Pygame event
         """
+        self._mouse_pos = event.pos
         if self._is_panning and self._pan_last_pos is not None:
             dx = self._pan_last_pos[0] - event.pos[0]
             dy = self._pan_last_pos[1] - event.pos[1]
@@ -227,11 +378,33 @@ class MapEditor(ScreenBootstrapMixin):
 
         self.canvas.handle_mouse_move(event.pos)
 
-        # If painting and mouse is down, continue painting
+        # If painting and mouse is down, continue painting (part of the same undo stroke)
         if self.canvas.is_painting and event.buttons[0]:  # Left button
             tile_code = self.palette.get_selected_tile()
             if self.canvas.handle_mouse_click(event.pos, tile_code):
                 self.modified = True
+
+    def _handle_toolbar_click(self, pos: tuple[int, int]) -> bool:
+        """Dispatch a left-click on a header toolbar button. Returns True if handled."""
+        for key, btn in self.toolbar_buttons.items():
+            if btn.collidepoint(pos):
+                if not btn.enabled:
+                    return True
+                if key == "undo":
+                    self.undo()
+                elif key == "redo":
+                    self.redo()
+                elif key == "save":
+                    self._save_map()
+                elif key == "save_as":
+                    self._open_save_as_prompt()
+                elif key == "grid":
+                    self.canvas.toggle_grid()
+                elif key == "exit":
+                    if self._confirm_exit():
+                        self.running = False
+                return True
+        return False
 
     def _handle_mouse_down(self, event: pygame.event.Event) -> None:
         """
@@ -241,13 +414,20 @@ class MapEditor(ScreenBootstrapMixin):
             event: Pygame event
         """
         if event.button == 1:  # Left click
-            # Check palette first
+            # Check header toolbar buttons first
+            if self._handle_toolbar_click(event.pos):
+                return
+
+            # Check palette next
             if self.palette.handle_click(event.pos):
                 return
 
-            # Then check canvas for painting
+            # Then check canvas for painting (capture pre-stroke snapshot for Undo)
+            pre_snapshot = self.map_data.copy() if self.map_data is not None else None
             tile_code = self.palette.get_selected_tile()
             if self.canvas.handle_mouse_click(event.pos, tile_code):
+                if pre_snapshot is not None:
+                    self._push_undo_snapshot(pre_snapshot)
                 self.modified = True
 
         elif event.button == 2:  # Middle click - drag pan
@@ -256,7 +436,10 @@ class MapEditor(ScreenBootstrapMixin):
                 self._pan_last_pos = event.pos
 
         elif event.button == 3:  # Right click - erase
+            pre_snapshot = self.map_data.copy() if self.map_data is not None else None
             if self.canvas.handle_mouse_click(event.pos, "p"):  # Replace with grass
+                if pre_snapshot is not None:
+                    self._push_undo_snapshot(pre_snapshot)
                 self.modified = True
 
         elif event.button == 4:  # Mouse wheel up (Shift = pan left)
@@ -304,7 +487,6 @@ class MapEditor(ScreenBootstrapMixin):
         if self.map_filename:
             save_path = Path(self.map_filename)
         else:
-            # Ask for filename (for now, use a default)
             # File the map under the mode folder for its player count, so a
             # 3-player map lands in 1v1v1 (it used to go to 2v2, where the
             # New Game flow would seat four players on it).
@@ -394,6 +576,24 @@ class MapEditor(ScreenBootstrapMixin):
 
     def draw(self) -> None:
         """Draw the map editor."""
+        if self._save_as_prompt is not None:
+            lang = get_language()
+            self._save_as_prompt.draw(
+                self.screen,
+                title=lang.get("map_editor.save_as.title", "Save Map As"),
+                title_font=get_display_font(theme.FONT_SIZE_TITLE),
+                instructions=(
+                    lang.get("map_editor.save_as.hint", "Enter map filename (.csv added automatically):"),
+                    lang.get("save_game.instructions", "Press ENTER to save, ESC to cancel"),
+                ),
+                confirm_label=lang.get("common.save", "Save"),
+                cancel_label=lang.get("common.cancel", "Cancel"),
+                bg_color=self.bg_color,
+                title_color=self.title_color,
+            )
+            pygame.display.flip()
+            return
+
         self.screen.fill(self.bg_color)
 
         lang = get_language()
@@ -410,14 +610,21 @@ class MapEditor(ScreenBootstrapMixin):
         title_rect = title_surface.get_rect(x=20, y=20)
         self.screen.blit(title_surface, title_rect)
 
+        # Draw clickable header toolbar buttons
+        self._layout_toolbar()
+        for btn in self.toolbar_buttons.values():
+            btn.draw(self.screen, hovered=btn.collidepoint(self._mouse_pos))
+
         # Draw keyboard shortcuts
         shortcuts_x = 20
         shortcuts_y = 60
         shortcuts = [
             f"[Ctrl+S] {lang.get('map_editor.shortcuts.save', 'Save')}",
+            f"[Ctrl+Shift+S] {lang.get('map_editor.toolbar.save_as', 'Save As')}",
+            f"[Ctrl+Z/Y] {lang.get('map_editor.toolbar.undo', 'Undo')}/{lang.get('map_editor.toolbar.redo', 'Redo')}",
             f"[G] {lang.get('map_editor.shortcuts.grid', 'Toggle Grid')}",
             f"[Esc] {lang.get('map_editor.shortcuts.esc', 'Exit')}",
-            "[1-9] Quick tile select",
+            "[1-9] Tile",
             "[+/-] Zoom",
             "[Arrows/WASD/Wheel] Pan",
         ]
@@ -425,8 +632,10 @@ class MapEditor(ScreenBootstrapMixin):
         current_x = shortcuts_x
         for shortcut in shortcuts:
             shortcut_surface = self.shortcut_font.render(shortcut, True, theme.TEXT_INSTRUCTION)
+            if current_x + shortcut_surface.get_width() > screen_width - 20:
+                break
             self.screen.blit(shortcut_surface, (current_x, shortcuts_y))
-            current_x += shortcut_surface.get_width() + 20
+            current_x += shortcut_surface.get_width() + 16
 
         # Draw canvas
         self.canvas.draw(self.screen)
