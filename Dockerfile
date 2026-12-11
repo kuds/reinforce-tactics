@@ -1,4 +1,4 @@
-FROM nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04
 
 # Install Python (Ubuntu 24.04 ships Python 3.12) and headless libs for opencv-python
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,13 +17,13 @@ ENV PIP_BREAK_SYSTEM_PACKAGES=1 \
 # Set working directory
 WORKDIR /app
 
-# Pre-install PyTorch built for CUDA 12.6 to match the base image (default PyPI
-# torch>=2.15 bundles CUDA 13.2 wheels, duplicating multi-GB CUDA libraries and
-# risking host driver mismatches on Vertex AI). Upgrade setuptools and filelock
-# from PyPI afterwards since PyTorch's index mirrors older versions.
-RUN pip3 install --no-cache-dir --upgrade pip "setuptools>=84.1.0" \
-    && pip3 install --no-cache-dir "torch>=2.11.0" --index-url https://download.pytorch.org/whl/cu126 \
-    && pip3 install --no-cache-dir --upgrade "filelock>=4.3.0"
+# Pre-install PyTorch from PyPI in its own layer for Docker build caching.
+# On Linux, PyPI torch>=2.15 bundles CUDA 13.2 + cuDNN 9 wheels, matching the
+# CUDA 13.2 base image (which provides cuda-compat-13-2 for older Vertex AI
+# drivers) without duplicating system cuDNN/math libraries or pulling the stale
+# setuptools/filelock versions mirrored on download.pytorch.org/whl.
+RUN pip3 install --no-cache-dir --upgrade pip "setuptools>=84.1.0" "filelock>=4.3.0" \
+    && pip3 install --no-cache-dir "torch>=2.11.0"
 
 # Copy requirements
 COPY requirements.txt .
