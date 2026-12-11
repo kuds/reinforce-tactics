@@ -158,7 +158,8 @@
               "difficulty_advanced",
               "difficulty_master",
               "llm",
-              "model"
+              "model",
+              "alphazero"
             ],
             "description": "Bot type"
           },
@@ -175,7 +176,7 @@
             "type": "number",
             "minimum": 0,
             "maximum": 2,
-            "description": "Temperature for LLM sampling"
+            "description": "Temperature for LLM or AlphaZero sampling"
           },
           "max_tokens": {
             "type": "integer",
@@ -184,7 +185,12 @@
           },
           "model_path": {
             "type": "string",
-            "description": "Path to trained model file (for type='model')"
+            "description": "Path to trained model file (for type='model' or type='alphazero')"
+          },
+          "num_simulations": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "MCTS simulations per move (for type='alphazero')"
           }
         },
         "allOf": [
@@ -199,6 +205,14 @@
           {
             "if": {
               "properties": { "type": { "const": "model" } }
+            },
+            "then": {
+              "required": ["model_path"]
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "const": "alphazero" } }
             },
             "then": {
               "required": ["model_path"]

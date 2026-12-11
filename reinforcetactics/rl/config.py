@@ -218,6 +218,10 @@ class FeudalConfig:
     # behavior unchanged; set << 1 (e.g. 0.001 against ±5000 terminals) to
     # keep value-target magnitudes in a sane range.
     reward_scale: float = 1.0
+    # Multiplier on worker intrinsic goal-shaping reward inside collect_rollout.
+    # Keeps intrinsic shaping balanced with scaled extrinsic rewards when
+    # reward_scale << 1 (default 1.0 preserves legacy unscaled intrinsic rewards).
+    intrinsic_reward_scale: float = 1.0
 
 
 @dataclass
@@ -1347,6 +1351,10 @@ class TrainingConfig:
         )
         for name in ("manager_lr_scale", "worker_lr_scale", "reward_scale"):
             _require(getattr(fd, name) > 0, f"feudal.{name} must be > 0, got {getattr(fd, name)}")
+        _require(
+            fd.intrinsic_reward_scale >= 0.0,
+            f"feudal.intrinsic_reward_scale must be >= 0, got {fd.intrinsic_reward_scale}",
+        )
 
         # -- alphazero ------------------------------------------------------
         for name in (

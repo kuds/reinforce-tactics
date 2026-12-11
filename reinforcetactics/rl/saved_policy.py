@@ -13,6 +13,35 @@ from typing import Any
 from gymnasium import spaces
 
 
+def inspect_pt_checkpoint(path_or_ckpt: str | Path | dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Identify a PyTorch ``.pt`` checkpoint as ``'feudal'``, ``'alphazero'``, or ``'unknown'``.
+
+    Returns ``(kind, loaded_dict)`` so callers do not have to run ``torch.load``
+    a second time. Uses ``weights_only=True``.
+    """
+    if isinstance(path_or_ckpt, dict):
+        ckpt = path_or_ckpt
+    else:
+        import torch
+
+        ckpt = torch.load(str(path_or_ckpt), map_location="cpu", weights_only=True)
+
+    if not isinstance(ckpt, dict):
+        return "unknown", {}
+
+    if "feature_extractor" in ckpt and "worker" in ckpt and "manager" in ckpt:
+        return "feudal", ckpt
+
+    state = ckpt.get("model_state_dict")
+    if isinstance(state, dict) and (
+        "config" in ckpt
+        or any(isinstance(k, str) and (k.startswith("res_blocks.") or k.startswith("input_conv.")) for k in state)
+    ):
+        return "alphazero", ckpt
+
+    return "unknown", ckpt
+
+
 def load_saved_policy(path: str | Path | BufferedIOBase, *, device: str = "cpu"):
     """Select the SB3 inference class from archive metadata, independent of the filename."""
     from stable_baselines3 import A2C, DQN, PPO

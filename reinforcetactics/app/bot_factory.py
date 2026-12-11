@@ -46,8 +46,8 @@ def get_player_name(bot, bot_type, model_path=None):
     if bot_type in ("OpenAIBot", "ClaudeBot", "GeminiBot"):
         return getattr(bot, "model", bot_type)
 
-    # For ModelBot, use the base filename from model_path
-    if bot_type == "ModelBot" and model_path:
+    # For ModelBot / AlphaZeroBot, use the base filename from model_path
+    if bot_type in ("ModelBot", "AlphaZeroBot") and model_path:
         return Path(model_path).stem
 
     # Fallback to bot_type
@@ -78,7 +78,7 @@ def create_bot(game, player_num, bot_type, settings, model_path=None):
         player_num: The player number for this bot
         bot_type: String identifier for bot type ('SimpleBot', 'OpenAIBot', etc.)
         settings: Settings instance for API keys
-        model_path: Path to model file (required for ModelBot)
+        model_path: Path to model file (required for ModelBot and AlphaZeroBot)
 
     Returns:
         Bot instance
@@ -111,11 +111,30 @@ def create_bot(game, player_num, bot_type, settings, model_path=None):
     if bot_type == "GeminiBot":
         api_key = settings.get_api_key("google") or None
         return GeminiBot(game, player=player_num, api_key=api_key, **llm_kwargs)
+    if bot_type == "AlphaZeroBot":
+        from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+
+        if not model_path:
+            raise ValueError("model_path is required for AlphaZeroBot")
+        return AlphaZeroBot(game, player=player_num, model_path=model_path)
     if bot_type == "ModelBot":
         from reinforcetactics.game.model_bot import ModelBot
 
         if not model_path:
             raise ValueError("model_path is required for ModelBot")
+        # Route .pt checkpoints by payload so GUI Custom Model selection works
+        # seamlessly for SB3 (.zip), Feudal RL (.pt), and AlphaZero (.pt).
+        path = Path(model_path)
+        if path.suffix == ".pt" and path.is_file():
+            from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
+
+            kind, ckpt = inspect_pt_checkpoint(path)
+            if kind == "alphazero":
+                from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+
+                return AlphaZeroBot(game, player=player_num, model_path=model_path, preloaded_ckpt=ckpt)
+            if kind == "feudal":
+                return ModelBot(game, player=player_num, model_path=model_path, preloaded_feudal_ckpt=ckpt)
         return ModelBot(game, player=player_num, model_path=model_path)
     # Scripted bots ('SimpleBot' .. 'MasterBot' and their short-name
     # aliases) resolve through the registry. GUI bots take no rng — they

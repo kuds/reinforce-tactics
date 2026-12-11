@@ -264,6 +264,25 @@ def create_bots_from_config(config: dict[str, Any]) -> list[BotDescriptor]:
                 bots.append(BotDescriptor(name=name, bot_type=BotType.MODEL, model_path=model_path))
             else:
                 logger.warning(f"Skipping {name}: model file not found at {model_path}")
+        elif bot_type == "alphazero":
+            model_path = bot_config.get("model_path")
+            if model_path and Path(model_path).exists():
+                extra = {
+                    k: v
+                    for k, v in bot_config.items()
+                    if k in ("num_simulations", "c_puct", "eval_batch_size", "reuse_tree", "device") and v is not None
+                }
+                bots.append(
+                    BotDescriptor(
+                        name=name,
+                        bot_type=BotType.ALPHAZERO,
+                        model_path=model_path,
+                        temperature=bot_config.get("temperature"),
+                        extra_kwargs=extra,
+                    )
+                )
+            else:
+                logger.warning(f"Skipping {name}: AlphaZero model file not found at {model_path}")
 
     return bots
 

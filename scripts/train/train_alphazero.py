@@ -28,9 +28,10 @@ import logging
 import sys
 from pathlib import Path
 
-# Add project root to path for imports
-project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root))
+# Add project root to path for imports (scripts/train/train_alphazero.py -> repo root)
+project_root = Path(__file__).resolve().parents[2]
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
 
 from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer  # noqa: E402
 
@@ -276,6 +277,55 @@ def parse_args(argv: list[str] | None = None):
     return args
 
 
+def build_trainer(args) -> AlphaZeroTrainer:
+    """Build or resume an ``AlphaZeroTrainer`` from parsed CLI arguments."""
+    if args.resume:
+        logger.info("Resuming from checkpoint: %s", args.resume)
+        # Preserve checkpoint's saved map_file, enabled_units, lr, architecture,
+        # and iteration counter; only forward explicitly provided overrides.
+        overrides: dict = {
+            "num_iterations": args.iterations,
+            "games_per_iteration": args.games_per_iter,
+            "epochs_per_iteration": args.epochs_per_iter,
+            "checkpoint_dir": args.checkpoint_dir,
+        }
+        if args.map_file is not None:
+            overrides["map_file"] = args.map_file
+        if args.enabled_units is not None:
+            overrides["enabled_units"] = args.enabled_units
+        if args.seed is not None:
+            overrides["seed"] = args.seed
+        return AlphaZeroTrainer.load_checkpoint(
+            args.resume,
+            device=args.device,
+            **overrides,
+        )
+
+    return AlphaZeroTrainer(
+        map_file=args.map_file,
+        num_res_blocks=args.res_blocks,
+        channels=args.channels,
+        num_simulations=args.num_simulations,
+        c_puct=args.c_puct,
+        dirichlet_alpha=args.dirichlet_alpha,
+        replay_buffer_size=args.buffer_size,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        num_iterations=args.iterations,
+        games_per_iteration=args.games_per_iter,
+        epochs_per_iteration=args.epochs_per_iter,
+        max_game_steps=args.max_game_steps,
+        temperature_threshold=args.temperature_threshold,
+        eval_games=args.eval_games,
+        eval_win_threshold=args.eval_threshold,
+        checkpoint_dir=args.checkpoint_dir,
+        device=args.device,
+        enabled_units=args.enabled_units,
+        seed=args.seed,
+    )
+
+
 def main():
     args = parse_args()
 
@@ -283,40 +333,7 @@ def main():
     for key, value in vars(args).items():
         logger.info("  %s: %s", key, value)
 
-    if args.resume:
-        logger.info("Resuming from checkpoint: %s", args.resume)
-        trainer = AlphaZeroTrainer.load_checkpoint(
-            args.resume,
-            device=args.device,
-            num_iterations=args.iterations,
-            games_per_iteration=args.games_per_iter,
-            epochs_per_iteration=args.epochs_per_iter,
-        )
-    else:
-        trainer = AlphaZeroTrainer(
-            map_file=args.map_file,
-            num_res_blocks=args.res_blocks,
-            channels=args.channels,
-            num_simulations=args.num_simulations,
-            c_puct=args.c_puct,
-            dirichlet_alpha=args.dirichlet_alpha,
-            replay_buffer_size=args.buffer_size,
-            batch_size=args.batch_size,
-            lr=args.lr,
-            weight_decay=args.weight_decay,
-            num_iterations=args.iterations,
-            games_per_iteration=args.games_per_iter,
-            epochs_per_iteration=args.epochs_per_iter,
-            max_game_steps=args.max_game_steps,
-            temperature_threshold=args.temperature_threshold,
-            eval_games=args.eval_games,
-            eval_win_threshold=args.eval_threshold,
-            checkpoint_dir=args.checkpoint_dir,
-            device=args.device,
-            enabled_units=args.enabled_units,
-            seed=args.seed,
-        )
-
+    trainer = build_trainer(args)
     history = trainer.train()
 
     # Print summary

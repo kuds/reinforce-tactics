@@ -95,7 +95,7 @@ _SUPPLIED_ARGS = frozenset({"game_state", "player", "rng"})
 _LLM_TYPES = frozenset({"openaibot", "claudebot", "geminibot", "llm"})
 # AlphaZeroBot plays a trained network too (through MCTS), so like ModelBot
 # it is an 'rl' player; it used to fall through to 'bot' (review rulebots-23).
-_RL_TYPES = frozenset({"modelbot", "alphazerobot", "model", "rl"})
+_RL_TYPES = frozenset({"modelbot", "alphazerobot", "alphazero", "model", "rl"})
 
 
 def _key_of(bot_type: Any) -> str:

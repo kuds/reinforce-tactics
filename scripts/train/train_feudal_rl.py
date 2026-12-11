@@ -16,12 +16,13 @@ Usage:
 
 import argparse
 import json
+import signal
 from datetime import datetime
 from pathlib import Path
 
 import torch
 from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
+from stable_baselines3.common.callbacks import EvalCallback
 from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
@@ -249,7 +250,9 @@ def train_flat_baseline(args):
             deterministic=True,
         )
 
-    checkpoint_callback = CheckpointCallback(
+    from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, save_model_atomically
+
+    checkpoint_callback = AtomicCheckpointCallback(
         save_freq=args.checkpoint_freq, save_path=str(checkpoint_dir), name_prefix="flat_ppo"
     )
 
@@ -257,9 +260,9 @@ def train_flat_baseline(args):
     print(f"Training for {args.total_timesteps} timesteps...")
     model.learn(total_timesteps=args.total_timesteps, callback=[eval_callback, checkpoint_callback], progress_bar=True)
 
-    # Save final model
+    # Save final model atomically
     final_path = log_dir / "final_model.zip"
-    model.save(str(final_path))
+    save_model_atomically(model, final_path)
     print(f"\n✅ Training complete! Model saved to {final_path}")
 
     # Save training config
@@ -493,132 +496,171 @@ def train_feudal_rl(args):
     if leftover:
         print(f"Leaving {leftover} transition(s) unused: one vector step advances {args.n_envs} environments.")
 
+    intrinsic_reward_scale = float(getattr(args, "intrinsic_reward_scale", 1.0))
+
     print(f"Manager horizon:        {args.manager_horizon}")
     print(f"Worker reward alpha:    {args.worker_reward_alpha}")
     print(f"Reward scale:           {args.reward_scale}")
+    print(f"Intrinsic reward scale: {intrinsic_reward_scale}")
     print(f"Autoregressive worker:  {args.autoregressive_worker}")
     print(f"LR schedule:            {args.lr_schedule}")
     print(f"Updates to run:         {num_updates}  (starting at {total_timesteps} transitions)")
     print(f"Steps per full update:  {steps_per_update}\n")
 
-    for update_idx in range(num_updates):
-        rollout_steps = min(args.n_steps, per_env_steps - update_idx * args.n_steps)
-        # Apply LR schedule based on progress through total budget.
-        progress_remaining = 1.0 - (total_timesteps / max(args.total_timesteps, 1))
-        lr_mult = _set_lr(progress_remaining)
+    stop_requested = False
 
-        # Collect rollout. With n_envs > 1 use the vectorized path; the
-        # merged buffer holds n_envs * n_steps worker transitions.
-        if args.n_envs > 1:
-            buf = agent.collect_rollout_vec(
-                vec_envs,
-                n_steps=rollout_steps,
-                gamma=args.gamma,
-                gae_lambda=args.gae_lambda,
-                worker_reward_alpha=args.worker_reward_alpha,
-                reward_scale=args.reward_scale,
-            )
-        else:
-            buf = agent.collect_rollout(
-                env,
-                n_steps=rollout_steps,
-                gamma=args.gamma,
-                gae_lambda=args.gae_lambda,
-                worker_reward_alpha=args.worker_reward_alpha,
-                reward_scale=args.reward_scale,
-            )
-        total_timesteps += rollout_steps * args.n_envs
+    def _request_stop(signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+        print(f"\nReceived signal {signum}; finishing current update and saving checkpoint...")
 
-        # PPO update
-        losses = agent.update(
-            buf,
-            n_epochs=args.n_epochs,
-            batch_size=args.batch_size,
-            clip_range=args.clip_range,
-            ent_coef=args.ent_coef,
-            vf_coef=args.vf_coef,
-            max_grad_norm=args.max_grad_norm,
-        )
+    prev_sigterm = None
+    prev_sigint = None
+    installed_signals = False
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _request_stop)
+        prev_sigint = signal.signal(signal.SIGINT, _request_stop)
+        installed_signals = True
+    except (ValueError, OSError):
+        # Signal handlers can only be registered on the main thread.
+        pass
 
-        # Self-play: take a fresh snapshot of the agent every
-        # ``opponent_snapshot_freq`` steps. Future episodes (after the next
-        # env reset) sample from the updated pool via the registered factory.
-        if self_play_enabled and total_timesteps - last_snapshot_step >= args.opponent_snapshot_freq:
-            _add_snapshot(total_timesteps)
-            last_snapshot_step = total_timesteps
+    try:
+        for update_idx in range(num_updates):
+            if stop_requested:
+                break
+            rollout_steps = min(args.n_steps, per_env_steps - update_idx * args.n_steps)
+            # Apply LR schedule based on progress through total budget.
+            progress_remaining = 1.0 - (total_timesteps / max(args.total_timesteps, 1))
+            lr_mult = _set_lr(progress_remaining)
 
-        # Train metrics: losses + per-rollout summary diagnostics. Surface
-        # the env-side reward_breakdown components so the same per-component
-        # diagnostics the PPO notebook shows are visible in TensorBoard / W&B.
-        metrics: dict = {f"train/{k}": v for k, v in losses.items()}
-        metrics["train/manager_segments"] = len(buf.m_rewards)
-        metrics["train/worker_mean_reward"] = float(buf.w_rewards.mean())
-        metrics["train/episode_dones"] = float(buf.w_dones.sum())
-        metrics["train/lr_mult"] = lr_mult
-        # Intrinsic / extrinsic reward split: tells us whether the worker is
-        # being driven mostly by the manager's goal shaping (high intrinsic)
-        # or the env's terminal/per-step reward (high extrinsic). Helps
-        # calibrate worker_reward_alpha.
-        if hasattr(buf, "w_intrinsic"):
-            metrics["train/worker_intrinsic_mean"] = float(buf.w_intrinsic.mean())
-            metrics["train/worker_extrinsic_mean"] = float(buf.w_extrinsic.mean())
-            # Goal-achievement rate: fraction of worker steps where the agent's
-            # nearest unit sat on the manager's goal cell (the +5.0 bonus signal
-            # in compute_intrinsic_reward). A low rate over time means goals
-            # aren't being achieved — either too hard, too far, or the worker
-            # isn't conditioning on them. Track to validate the hierarchy is
-            # actually doing useful work.
-            metrics["train/goal_reached_rate"] = float(buf.w_reached_goal.mean())
-        for k, v in getattr(buf, "reward_breakdown", {}).items():
-            metrics[f"train/reward_{k}"] = float(v)
-        # End-reason histogram per rollout (one counter per reason).
-        for reason in getattr(buf, "end_reasons", []):
-            key = f"train/end_reason_{reason}"
-            metrics[key] = metrics.get(key, 0.0) + 1.0
-        _log(metrics, total_timesteps)
+            # Collect rollout. With n_envs > 1 use the vectorized path; the
+            # merged buffer holds n_envs * n_steps worker transitions.
+            if args.n_envs > 1:
+                buf = agent.collect_rollout_vec(
+                    vec_envs,
+                    n_steps=rollout_steps,
+                    gamma=args.gamma,
+                    gae_lambda=args.gae_lambda,
+                    worker_reward_alpha=args.worker_reward_alpha,
+                    reward_scale=args.reward_scale,
+                    intrinsic_reward_scale=intrinsic_reward_scale,
+                )
+            else:
+                buf = agent.collect_rollout(
+                    env,
+                    n_steps=rollout_steps,
+                    gamma=args.gamma,
+                    gae_lambda=args.gae_lambda,
+                    worker_reward_alpha=args.worker_reward_alpha,
+                    reward_scale=args.reward_scale,
+                    intrinsic_reward_scale=intrinsic_reward_scale,
+                )
+            total_timesteps += rollout_steps * args.n_envs
 
-        # Progress logging
-        if (update_idx + 1) % 10 == 0:
-            reasons = getattr(buf, "end_reasons", [])
-            reason_str = ",".join(reasons) if reasons else "—"
-            print(
-                f"[{total_timesteps:,}] w_policy={losses.get('worker_policy_loss', 0):.3f} "
-                f"m_policy={losses.get('manager_policy_loss', 0):.3f} "
-                f"w_entropy={losses.get('worker_entropy', 0):.3f} "
-                f"w_grad={losses.get('worker_grad_norm', 0):.2f} "
-                f"end={reason_str}"
+            # PPO update
+            losses = agent.update(
+                buf,
+                n_epochs=args.n_epochs,
+                batch_size=args.batch_size,
+                clip_range=args.clip_range,
+                ent_coef=args.ent_coef,
+                vf_coef=args.vf_coef,
+                max_grad_norm=args.max_grad_norm,
             )
 
-        # Periodic evaluation. Use a high-watermark (last_eval_step) instead
-        # of modular arithmetic so the trigger is robust when n_steps doesn't
-        # divide eval_freq cleanly (and won't repeat-fire if eval_freq < n_steps).
-        if total_timesteps - last_eval_step >= args.eval_freq or update_idx == num_updates - 1:
-            last_eval_step = total_timesteps
-            eval_results = agent.evaluate(eval_env, n_episodes=args.n_eval_episodes)
-            _log(
-                {
-                    "eval/mean_reward": eval_results["mean_reward"],
-                    "eval/std_reward": eval_results["std_reward"],
-                    "eval/win_rate": eval_results["win_rate"],
-                },
-                total_timesteps,
-            )
-            print(
-                f"  EVAL [{total_timesteps:,}] reward={eval_results['mean_reward']:.1f} "
-                f"win_rate={eval_results['win_rate']:.2f}"
-            )
+            # Self-play: take a fresh snapshot of the agent every
+            # ``opponent_snapshot_freq`` steps. Future episodes (after the next
+            # env reset) sample from the updated pool via the registered factory.
+            if self_play_enabled and total_timesteps - last_snapshot_step >= args.opponent_snapshot_freq:
+                _add_snapshot(total_timesteps)
+                last_snapshot_step = total_timesteps
 
-            # Best-model selection: prefer higher win_rate, break ties on
-            # mean_reward. For win/loss-dominant envs win_rate is the more
-            # meaningful score; reward fluctuates with shaping noise.
-            wr = eval_results["win_rate"]
-            mr = eval_results["mean_reward"]
-            improved = (wr > best_eval_win_rate) or (wr == best_eval_win_rate and mr > best_eval_reward)
-            if improved:
-                best_eval_win_rate = wr
-                best_eval_reward = mr
+            # Train metrics: losses + per-rollout summary diagnostics. Surface
+            # the env-side reward_breakdown components so the same per-component
+            # diagnostics the PPO notebook shows are visible in TensorBoard.
+            metrics: dict = {f"train/{k}": v for k, v in losses.items()}
+            metrics["train/manager_segments"] = len(buf.m_rewards)
+            metrics["train/worker_mean_reward"] = float(buf.w_rewards.mean())
+            metrics["train/episode_dones"] = float(buf.w_dones.sum())
+            metrics["train/lr_mult"] = lr_mult
+            # Intrinsic / extrinsic reward split: tells us whether the worker is
+            # being driven mostly by the manager's goal shaping (high intrinsic)
+            # or the env's terminal/per-step reward (high extrinsic). Helps
+            # calibrate worker_reward_alpha.
+            if hasattr(buf, "w_intrinsic"):
+                metrics["train/worker_intrinsic_mean"] = float(buf.w_intrinsic.mean())
+                metrics["train/worker_extrinsic_mean"] = float(buf.w_extrinsic.mean())
+                # Goal-achievement rate: fraction of worker steps where an own unit
+                # reached the manager's goal cell. Track to validate the hierarchy
+                # is actually doing useful work.
+                metrics["train/goal_reached_rate"] = float(buf.w_reached_goal.mean())
+            for k, v in getattr(buf, "reward_breakdown", {}).items():
+                metrics[f"train/reward_{k}"] = float(v)
+            # End-reason histogram per rollout (one counter per reason).
+            for reason in getattr(buf, "end_reasons", []):
+                key = f"train/end_reason_{reason}"
+                metrics[key] = metrics.get(key, 0.0) + 1.0
+            _log(metrics, total_timesteps)
+
+            # Progress logging
+            if (update_idx + 1) % 10 == 0:
+                reasons = getattr(buf, "end_reasons", [])
+                reason_str = ",".join(reasons) if reasons else "—"
+                print(
+                    f"[{total_timesteps:,}] w_policy={losses.get('worker_policy_loss', 0):.3f} "
+                    f"m_policy={losses.get('manager_policy_loss', 0):.3f} "
+                    f"w_entropy={losses.get('worker_entropy', 0):.3f} "
+                    f"w_grad={losses.get('worker_grad_norm', 0):.2f} "
+                    f"end={reason_str}"
+                )
+
+            # Periodic evaluation. Use a high-watermark (last_eval_step) instead
+            # of modular arithmetic so the trigger is robust when n_steps doesn't
+            # divide eval_freq cleanly (and won't repeat-fire if eval_freq < n_steps).
+            if total_timesteps - last_eval_step >= args.eval_freq or update_idx == num_updates - 1:
+                last_eval_step = total_timesteps
+                eval_results = agent.evaluate(eval_env, n_episodes=args.n_eval_episodes)
+                _log(
+                    {
+                        "eval/mean_reward": eval_results["mean_reward"],
+                        "eval/std_reward": eval_results["std_reward"],
+                        "eval/win_rate": eval_results["win_rate"],
+                    },
+                    total_timesteps,
+                )
+                print(
+                    f"  EVAL [{total_timesteps:,}] reward={eval_results['mean_reward']:.1f} "
+                    f"win_rate={eval_results['win_rate']:.2f}"
+                )
+
+                # Best-model selection: prefer higher win_rate, break ties on
+                # mean_reward. For win/loss-dominant envs win_rate is the more
+                # meaningful score; reward fluctuates with shaping noise.
+                wr = eval_results["win_rate"]
+                mr = eval_results["mean_reward"]
+                improved = (wr > best_eval_win_rate) or (wr == best_eval_win_rate and mr > best_eval_reward)
+                if improved:
+                    best_eval_win_rate = wr
+                    best_eval_reward = mr
+                    agent.save_checkpoint(
+                        str(log_dir / "best_model" / "best_feudal.pt"),
+                        training_state=_make_training_state(
+                            total_timesteps,
+                            best_eval_reward,
+                            best_eval_win_rate,
+                            last_eval_step,
+                            last_ckpt_step,
+                            last_snapshot_step,
+                        ),
+                    )
+                    print(f"     [BEST] win_rate={best_eval_win_rate:.2f} reward={best_eval_reward:.1f}")
+
+            # Periodic checkpoint (also high-watermark gated).
+            if total_timesteps - last_ckpt_step >= args.checkpoint_freq:
+                last_ckpt_step = total_timesteps
                 agent.save_checkpoint(
-                    str(log_dir / "best_model" / "best_feudal.pt"),
+                    str(checkpoint_dir / f"feudal_{total_timesteps}.pt"),
                     training_state=_make_training_state(
                         total_timesteps,
                         best_eval_reward,
@@ -628,32 +670,25 @@ def train_feudal_rl(args):
                         last_snapshot_step,
                     ),
                 )
-                print(f"     [BEST] win_rate={best_eval_win_rate:.2f} reward={best_eval_reward:.1f}")
+    finally:
+        if installed_signals:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+        # Always save final/preemption checkpoint and config atomically.
+        agent.save_checkpoint(
+            str(log_dir / "final_model.pt"),
+            training_state=_make_training_state(
+                total_timesteps, best_eval_reward, best_eval_win_rate, last_eval_step, last_ckpt_step, last_snapshot_step
+            ),
+        )
+        config = _run_record(args)
+        config_path = log_dir / "config.json"
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+        writer.close()
 
-        # Periodic checkpoint (also high-watermark gated).
-        if total_timesteps - last_ckpt_step >= args.checkpoint_freq:
-            last_ckpt_step = total_timesteps
-            agent.save_checkpoint(
-                str(checkpoint_dir / f"feudal_{total_timesteps}.pt"),
-                training_state=_make_training_state(
-                    total_timesteps, best_eval_reward, best_eval_win_rate, last_eval_step, last_ckpt_step, last_snapshot_step
-                ),
-            )
-
-    # Save final model and config
-    agent.save_checkpoint(
-        str(log_dir / "final_model.pt"),
-        training_state=_make_training_state(
-            total_timesteps, best_eval_reward, best_eval_win_rate, last_eval_step, last_ckpt_step, last_snapshot_step
-        ),
-    )
-    config = _run_record(args)
-    config_path = log_dir / "config.json"
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-
-    writer.close()
-    print(f"\nTraining complete! Model saved to {log_dir / 'final_model.pt'}")
+    status_msg = "Training interrupted cleanly!" if stop_requested else "Training complete!"
+    print(f"\n{status_msg} Model saved to {log_dir / 'final_model.pt'}")
 
     return log_dir
 
@@ -683,6 +718,7 @@ _ARG_TO_CONFIG_PATH = {
     "worker_lr_scale": "feudal.worker_lr_scale",
     "autoregressive_worker": "feudal.autoregressive_worker",
     "reward_scale": "feudal.reward_scale",
+    "intrinsic_reward_scale": "feudal.intrinsic_reward_scale",
     "lr_schedule": "ppo.lr_schedule",
     "max_steps": "env.max_steps",
     "resume": "resume",
@@ -868,6 +904,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1.0,
         help="Multiplier applied to extrinsic rewards inside collect_rollout. "
         "Set to e.g. 0.001 when terminal magnitudes (±5000) blow up value targets.",
+    )
+    parser.add_argument(
+        "--intrinsic-reward-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier applied to worker intrinsic goal-shaping rewards inside collect_rollout. "
+        "Balances intrinsic shaping against scaled extrinsic rewards.",
     )
     parser.add_argument(
         "--lr-schedule",
