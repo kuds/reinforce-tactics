@@ -25,6 +25,7 @@ import csv
 import json
 import math
 import os
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -232,7 +233,7 @@ class RunRecord:
 def _read_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    except (OSError, ValueError):
         return None
 
 
@@ -2793,3 +2794,441 @@ def baseline_side(label: str, spec: str, *, confidence: float = 0.95) -> Side:
         return side_from_summary(label, load_summary(spec), source=spec)
     record = read_run(spec)
     return side_from_runs(label, [record], [run_metrics(record, confidence=confidence)], source=spec)
+
+
+# ---------------------------------------------------------------------------
+# Cross-run directory discovery & consolidated analysis tables
+# ---------------------------------------------------------------------------
+
+_RUN_DIR_RE = re.compile(r"^\d{8}_\d{6}(_[a-z0-9][\w-]*)?$")
+_ALL_DEFAULT_UNITS = ("W", "M", "C", "A", "K", "R", "S", "B")
+
+
+def discover_bootstrap_runs(root: str | Path) -> list[Path]:
+    """Return bootstrap run folders under ``root`` sorted oldest-first by timestamp prefix."""
+    root_p = Path(root)
+    if not root_p.exists():
+        raise FileNotFoundError(f"Bootstrap root not found: {root_p}")
+    return sorted(
+        (p for p in root_p.iterdir() if p.is_dir() and _RUN_DIR_RE.match(p.name)),
+        key=lambda p: p.name,
+    )
+
+
+def _extract_stage_meta_fingerprint(run_dir: Path) -> dict[str, Any]:
+    """Extract git, library, hardware, and runtime env metadata from the first stage config.json."""
+    for meta_path in sorted(run_dir.glob("*/config.json")):
+        payload = _read_json(meta_path)
+        if not isinstance(payload, dict):
+            continue
+        meta = payload.get("meta") or {}
+        git = meta.get("git") or {}
+        libs = meta.get("libraries") or {}
+        hw = meta.get("hardware") or {}
+        env_cfg = payload.get("env_config") or {}
+        reward = env_cfg.get("reward_config") or {}
+        extra = payload.get("extra") or {}
+        return {
+            "has_run_meta": True,
+            "meta_source_stage": meta_path.parent.name,
+            "meta_seed": payload.get("seed"),
+            "meta_created_at": meta.get("created_at"),
+            "meta_enabled_units": env_cfg.get("enabled_units"),
+            "meta_turn_penalty": reward.get("turn_penalty"),
+            "meta_map_file": env_cfg.get("map_file"),
+            "meta_gate_criterion": (extra.get("promotion") or {}).get("criterion", "point"),
+            "git_commit": git.get("commit"),
+            "git_short": git.get("short"),
+            "git_dirty": git.get("dirty"),
+            "lib_reinforcetactics": libs.get("reinforcetactics"),
+            "lib_torch": libs.get("torch"),
+            "lib_numpy": libs.get("numpy"),
+            "lib_gymnasium": libs.get("gymnasium"),
+            "lib_stable_baselines3": libs.get("stable_baselines3"),
+            "lib_sb3_contrib": libs.get("sb3_contrib"),
+            "hw_platform": hw.get("platform"),
+            "hw_python": hw.get("python"),
+            "hw_cpu_count": hw.get("cpu_count"),
+            "hw_ram_gb": hw.get("ram_gb"),
+            "hw_gpu_name": hw.get("gpu_name"),
+            "hw_gpu_count": hw.get("gpu_count"),
+            "hw_torch_cuda_available": hw.get("torch_cuda_available"),
+            "hw_torch_cuda_version": hw.get("torch_cuda_version"),
+        }
+    return {"has_run_meta": False}
+
+
+def _resolve_units_provenance(record: RunRecord, fp: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve enabled unit roster with auditable provenance (config_json > yaml > default)."""
+    if fp.get("has_run_meta") and "meta_enabled_units" in fp:
+        meu = fp.get("meta_enabled_units")
+        if meu is None:
+            eu, explicit = list(_ALL_DEFAULT_UNITS), False
+        else:
+            eu, explicit = sorted(set(str(u) for u in meu)), True
+        source = "config_json"
+    elif isinstance(record.config, Mapping) and isinstance(record.config.get("env"), Mapping):
+        yaml_eu = record.config["env"].get("enabled_units")
+        if yaml_eu is None:
+            eu, explicit = list(_ALL_DEFAULT_UNITS), False
+        else:
+            eu, explicit = sorted(set(str(u) for u in yaml_eu)), True
+        source = "yaml"
+    else:
+        eu, explicit, source = list(_ALL_DEFAULT_UNITS), False, "default"
+    return {
+        "enabled_units": eu,
+        "enabled_units_str": ",".join(eu),
+        "enabled_units_count": len(eu),
+        "enabled_units_explicit": explicit,
+        "enabled_units_source": source,
+    }
+
+
+_TRACE_DIR_RE = re.compile(r"^eval_([0-9]+)$")
+
+
+def _stage_trace_steps(stage_dir: Path) -> list[int]:
+    """Return sorted numeric steps from ``<stage_dir>/traces/eval_<step>/`` directories."""
+    traces_root = stage_dir / "traces"
+    if not traces_root.is_dir():
+        return []
+    steps: list[int] = []
+    for child in traces_root.iterdir():
+        if not child.is_dir():
+            continue
+        match = _TRACE_DIR_RE.fullmatch(child.name)
+        if match:
+            steps.append(int(match.group(1)))
+    return sorted(steps)
+
+
+def _legacy_csv_stage_outcome(
+    rows: Sequence[Mapping[str, Any]],
+    promotion_win_rate: Any,
+    patience: Any,
+) -> str:
+    """Classify a legacy CSV-only stage (no config.json/manifest) from its eval tail."""
+    if not rows:
+        return "not_started"
+    if promotion_win_rate is None:
+        return "unknown"
+    try:
+        threshold = float(promotion_win_rate)
+        pat = max(1, int(patience) if patience is not None else 1)
+    except (TypeError, ValueError):
+        return "unknown"
+    if len(rows) < pat:
+        return "stalled"
+    tail = rows[-pat:]
+    wrs = [r.get("win_rate") for r in tail]
+    if all(isinstance(w, (int, float)) and float(w) >= threshold for w in wrs):
+        return "cleared"
+    return "stalled"
+
+
+def summarize_run_dirs(
+    run_dirs: Sequence[str | Path],
+    *,
+    confidence: float = 0.95,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Analyse a collection of bootstrap run directories via :func:`read_run_dir` + :func:`run_metrics`.
+
+    Returns ``(summary_rows, per_stage_rows, detail_records)`` suitable for
+    writing ``runs_summary.csv``, ``runs_per_stage.csv``, and ``runs_detail.json``
+    in ``notebooks/bootstrap_run_analysis.ipynb`` without requiring torch or SB3.
+    """
+    summary_rows: list[dict[str, Any]] = []
+    per_stage_rows: list[dict[str, Any]] = []
+    detail_records: list[dict[str, Any]] = []
+
+    for raw_dir in run_dirs:
+        run_dir = Path(raw_dir)
+        record = read_run_dir(run_dir)
+        metrics = run_metrics(record, confidence=confidence)
+        fp = _extract_stage_meta_fingerprint(run_dir)
+        units_info = _resolve_units_provenance(record, fp)
+
+        def _as_map(val: Any) -> Mapping[str, Any]:
+            return val if isinstance(val, Mapping) else {}
+
+        cfg = _as_map(record.config)
+        env_cfg = _as_map(cfg.get("env"))
+        ppo_cfg = _as_map(cfg.get("ppo"))
+        eval_cfg = _as_map(cfg.get("eval"))
+        curr_cfg = _as_map(cfg.get("curriculum"))
+        reward_cfg = _as_map(env_cfg.get("reward_config"))
+
+        source_yaml = _source_yaml(run_dir)
+        if record.config_source == "resolved_config.yaml":
+            config_name = source_yaml.stem if source_yaml is not None else "resolved_config"
+        elif record.config_source:
+            config_name = Path(record.config_source).stem
+        else:
+            config_name = None
+
+        manifest_completed: dict[str, Mapping[str, Any]] = {
+            str(entry["stage"]): entry
+            for entry in (record.manifest.get("completed") or [])
+            if isinstance(entry, Mapping) and entry.get("stage")
+        }
+        manifest_current: Mapping[str, Any] = _as_map(record.manifest.get("current"))
+        configured_stage_names = {
+            str(s["name"]) for s in (curr_cfg.get("stages") or []) if isinstance(s, Mapping) and s.get("name")
+        }
+
+        gate_mode = metrics.get("gate_mode")
+        policy_name = ppo_cfg.get("policy", "MultiInputPolicy")
+        stages = metrics["stages"]
+        run_stage_rows: list[dict[str, Any]] = []
+        previous_end = 0
+
+        for st_rec, st in zip(record.stages, stages, strict=True):
+            stage_name = st_rec.name
+            extra = st_rec.extra
+            entry = manifest_completed.get(stage_name) or {}
+            bounds = _as_map(entry.get("summary"))
+            progress = manifest_current if manifest_current.get("stage") == stage_name else {}
+            sorted_rows = _sorted_rows(st_rec.rows)
+            evals_run = len(sorted_rows)
+            ts_values = [int(r["timesteps"]) for r in sorted_rows if isinstance(r.get("timesteps"), (int, float))]
+            first_step = ts_values[0] if ts_values else None
+            last_step = ts_values[-1] if ts_values else None
+            trace_steps = _stage_trace_steps(run_dir / stage_name)
+            first_trace_step = trace_steps[0] if trace_steps else None
+            last_trace_step = trace_steps[-1] if trace_steps else None
+
+            raw_start = extra.get(
+                "stage_start_timesteps",
+                bounds.get("stage_start_timesteps", progress.get("stage_start_timesteps")),
+            )
+            raw_end = extra.get("stage_end_timesteps", bounds.get("stage_end_timesteps"))
+            latest_ts = progress.get("latest_timesteps")
+            known_steps = [
+                int(v)
+                for v in (last_step, raw_end, latest_ts, last_trace_step)
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            end_step = max(known_steps) if known_steps else None
+            start_step = (
+                int(raw_start) if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool) else previous_end
+            )
+            if end_step is not None:
+                previous_end = max(previous_end, end_step)
+            steps_in_stage = max(0, end_step - start_step) if end_step is not None else 0
+
+            promoted = extra.get("promoted", entry.get("promoted"))
+            interrupted_flag = bool(progress) or (
+                not (run_dir / stage_name / "eval_results.json").is_file()
+                and st_rec.rows_source == "eval_results.jsonl"
+                and record.status in ("interrupted", "aborted")
+            )
+            if promoted is not None:
+                outcome = "cleared" if promoted else "stalled"
+            elif interrupted_flag or (evals_run == 0 and last_trace_step is not None):
+                outcome = "interrupted"
+            elif evals_run == 0:
+                outcome = "not_started"
+            elif configured_stage_names and stage_name not in configured_stage_names:
+                outcome = "unknown_in_config"
+            else:
+                outcome = _legacy_csv_stage_outcome(
+                    sorted_rows,
+                    st_rec.settings.get("promotion_win_rate"),
+                    st_rec.settings.get("patience"),
+                )
+
+            st_mode = st.get("gate_mode") or gate_mode
+            last_row = sorted_rows[-1] if sorted_rows else {}
+            st_final_wr = last_row.get("win_rate") if isinstance(last_row.get("win_rate"), (int, float)) else None
+            if st_final_wr is None:
+                st_final_wr = st.get("stoch_win_rate") if st_mode == "stochastic" else st.get("greedy_win_rate")
+                if st_final_wr is None:
+                    st_final_wr = st.get("stoch_win_rate") or st.get("greedy_win_rate")
+            row_wrs = [float(r["win_rate"]) for r in sorted_rows if isinstance(r.get("win_rate"), (int, float))]
+            st_peak_wr = max(row_wrs) if row_wrs else st.get("peak_gate_wr")
+
+            opp_kw = st_rec.settings.get("opponent_kwargs") or {}
+            eval_opp_kw = st_rec.settings.get("eval_opponent_kwargs") or {}
+            eu_ov = st_rec.settings.get("enabled_units_override")
+            seat_agg = st_rec.settings.get("seat_aggregate") or extra.get("seat_aggregate") or last_row.get("seat_aggregate")
+
+            stage_row: dict[str, Any] = {
+                "run_id": record.run_id,
+                "config_name": config_name,
+                "policy": policy_name,
+                "stage_name": stage_name,
+                "stage_index": st_rec.index,
+                "map_file": st.get("map_file") or st_rec.settings.get("map_file"),
+                "opponent": st_rec.settings.get("opponent"),
+                "eval_opponent": st_rec.settings.get("eval_opponent") or st_rec.settings.get("opponent"),
+                "seat_aggregate": seat_agg,
+                "opponent_kwargs": json.dumps(opp_kw, sort_keys=True),
+                "eval_opponent_kwargs": json.dumps(eval_opp_kw, sort_keys=True),
+                "opponent_max_actions": opp_kw.get("max_actions") if isinstance(opp_kw, Mapping) else None,
+                "opponent_p_hard": opp_kw.get("p_hard") if isinstance(opp_kw, Mapping) else None,
+                "opponent_easy": opp_kw.get("easy") if isinstance(opp_kw, Mapping) else None,
+                "opponent_hard": opp_kw.get("hard") if isinstance(opp_kw, Mapping) else None,
+                "max_turns": st_rec.settings.get("max_turns"),
+                "promotion_win_rate": st_rec.settings.get("promotion_win_rate"),
+                "patience": st_rec.settings.get("patience"),
+                "max_timesteps": st_rec.settings.get("max_timesteps"),
+                "n_eval_episodes": st_rec.settings.get("n_eval_episodes"),
+                "enabled_units_override_str": ",".join(eu_ov) if isinstance(eu_ov, list) else None,
+                "outcome": outcome,
+                "reached": outcome != "not_started",
+                "cleared": outcome == "cleared",
+                "evals_run": evals_run,
+                "first_step": first_step,
+                "last_step": last_step,
+                "steps_in_stage": steps_in_stage,
+                "last_recorded_step": end_step,
+                "first_trace_step": first_trace_step,
+                "last_trace_step": last_trace_step,
+                "steps_to_promotion": st.get("steps_to_promotion"),
+                "cum_steps_end": end_step,
+                "retries": st.get("retries"),
+                "gate_mode": st_mode,
+                "peak_win_rate": st_peak_wr,
+                "final_win_rate": st_final_wr,
+                "final_avg_reward": last_row.get("avg_reward"),
+                "final_avg_turns": last_row.get("avg_turns"),
+                "stoch_win_rate": st.get("stoch_win_rate"),
+                "greedy_win_rate": st.get("greedy_win_rate"),
+                "seat1_win_rate": st.get("seat1_win_rate"),
+                "seat2_win_rate": st.get("seat2_win_rate"),
+                "stoch_ci_method": st.get("stoch_ci_method"),
+                "greedy_ci_method": st.get("greedy_ci_method"),
+                "shaping_share_abs": st.get("shaping_share_abs"),
+                "units_built_per_ep": st.get("units_built_per_ep"),
+                "warrior_share": st.get("warrior_share"),
+                "seize_available_rate": st.get("seize_available_rate"),
+                "passive_turn_rate": st.get("passive_turn_rate"),
+                "policy_norm_entropy": st.get("policy_norm_entropy"),
+                "policy_greedy_disagreement": st.get("policy_greedy_disagreement"),
+                "policy_value_mae": st.get("policy_value_mae"),
+                "policy_value_bias": st.get("policy_value_bias"),
+                "train_approx_kl_mean": st.get("train_approx_kl_mean"),
+                "train_approx_kl_max": st.get("train_approx_kl_max"),
+                "train_explained_variance_last": st.get("train_explained_variance_last"),
+                "train_ent_coef_last": st.get("train_ent_coef_last"),
+            }
+            run_stage_rows.append(stage_row)
+            per_stage_rows.append(stage_row)
+
+        active_stages = [s for s in run_stage_rows if s["outcome"] != "not_started"]
+        cleared_stages = [s for s in run_stage_rows if s["outcome"] == "cleared"]
+        stalled_stages = [s for s in run_stage_rows if s["outcome"] == "stalled"]
+        last_active = active_stages[-1] if active_stages else None
+        total_evals_logged = sum(int(s["evals_run"]) for s in run_stage_rows)
+        total_env_steps = max(
+            (int(s["last_recorded_step"]) for s in run_stage_rows if s["last_recorded_step"] is not None), default=0
+        )
+
+        error: str | None = None
+        if record.config is None:
+            error = "no_yaml_config_found"
+        elif not (run_dir / "bootstrap_results.csv").is_file() and not active_stages:
+            error = "no_bootstrap_csv"
+
+        if last_active is not None:
+            ci_method = (
+                last_active.get("stoch_ci_method") if gate_mode == "stochastic" else last_active.get("greedy_ci_method")
+            ) or (last_active.get("stoch_ci_method") or last_active.get("greedy_ci_method"))
+        else:
+            ci_method = None
+
+        tm = metrics.get("train_metrics_summary") or {}
+        termination_map = {
+            "completed": "completed",
+            "stalled": "stalled",
+            "interrupted": "aborted",
+        }
+        termination = termination_map.get(record.status, record.status)
+
+        summary_row: dict[str, Any] = {
+            "run_id": record.run_id,
+            "seed_group": record.group,
+            "run_path": str(run_dir),
+            "layout": record.layout,
+            "error": error,
+            "config_name": config_name,
+            "config_source": record.config_source,
+            "meta_source_stage": fp.get("meta_source_stage"),
+            "seed": record.seed,
+            "run_status": record.run_status.get("status"),
+            "run_status_stalled_stage": metrics.get("stalled_stage"),
+            "termination": termination,
+            "stage_count": len(run_stage_rows),
+            "stages_reached": len(active_stages),
+            "stages_cleared": len(cleared_stages),
+            "stages_stalled": len(stalled_stages),
+            "completed_curriculum": bool(run_stage_rows) and len(cleared_stages) == len(run_stage_rows),
+            "final_stage": last_active["stage_name"] if last_active else None,
+            "final_stage_outcome": last_active["outcome"] if last_active else None,
+            "final_stage_peak_wr": last_active["peak_win_rate"] if last_active else None,
+            "final_stage_final_wr": last_active["final_win_rate"] if last_active else None,
+            "total_evals_logged": total_evals_logged,
+            "total_env_steps": total_env_steps,
+            "wall_clock_h": metrics.get("wall_clock_h"),
+            "active_h": metrics.get("active_h"),
+            "resume_count": metrics.get("resume_count", 0),
+            "retries_used": metrics.get("retries_used", 0),
+            "gate_mode": gate_mode,
+            "gate_criterion": curr_cfg.get("promotion_criterion") or fp.get("meta_gate_criterion"),
+            "ci_method": ci_method,
+            # Phase B architectural / MDP settings
+            "policy": policy_name,
+            "turn_discounting": bool(ppo_cfg.get("turn_discounting", False)),
+            "per_turn_potential": bool(env_cfg.get("per_turn_potential", False)),
+            "include_action_descriptors": bool(env_cfg.get("include_action_descriptors", False)),
+            "screen_episodes": eval_cfg.get("screen_episodes", 0),
+            "action_space_type": env_cfg.get("action_space_type"),
+            "flat_action_version": env_cfg.get("flat_action_version"),
+            "reward_turn_penalty": reward_cfg.get("turn_penalty"),
+            "meta_turn_penalty": fp.get("meta_turn_penalty"),
+            # Unit roster provenance
+            **{k: v for k, v in units_info.items() if k != "enabled_units"},
+            # Phase C1 training & policy-health diagnostics
+            "train_rollouts": tm.get("n_rollouts"),
+            "train_approx_kl_mean": tm.get("approx_kl_mean"),
+            "train_approx_kl_max": tm.get("approx_kl_max"),
+            "train_clip_fraction_mean": tm.get("clip_fraction_mean"),
+            "train_explained_variance_last": tm.get("explained_variance_last"),
+            "train_value_loss_last": tm.get("value_loss_last"),
+            "final_policy_norm_entropy": last_active.get("policy_norm_entropy") if last_active else None,
+            "final_policy_greedy_disagreement": last_active.get("policy_greedy_disagreement") if last_active else None,
+            "final_policy_value_mae": last_active.get("policy_value_mae") if last_active else None,
+            "final_policy_value_bias": last_active.get("policy_value_bias") if last_active else None,
+            "final_passive_turn_rate": last_active.get("passive_turn_rate") if last_active else None,
+            "final_seize_available_rate": last_active.get("seize_available_rate") if last_active else None,
+            "final_warrior_share": last_active.get("warrior_share") if last_active else None,
+            "held_out_eval_count": len(metrics.get("held_out_evals") or []),
+            # Git / library / hardware fingerprint
+            "git_commit": fp.get("git_commit") or record.git.get("commit"),
+            "git_short": fp.get("git_short") or metrics.get("git"),
+            "git_dirty": fp.get("git_dirty") if "git_dirty" in fp else record.git.get("dirty"),
+            "lib_reinforcetactics": fp.get("lib_reinforcetactics"),
+            "lib_torch": fp.get("lib_torch"),
+            "lib_numpy": fp.get("lib_numpy"),
+            "lib_gymnasium": fp.get("lib_gymnasium"),
+            "lib_stable_baselines3": fp.get("lib_stable_baselines3"),
+            "lib_sb3_contrib": fp.get("lib_sb3_contrib"),
+            "hw_python": fp.get("hw_python"),
+            "hw_gpu_name": fp.get("hw_gpu_name"),
+            "hw_cpu_count": fp.get("hw_cpu_count"),
+            "notes": "; ".join(record.notes) if record.notes else None,
+        }
+        summary_rows.append(summary_row)
+
+        detail_records.append(
+            {
+                **summary_row,
+                "enabled_units": units_info["enabled_units"],
+                "held_out_evals": metrics.get("held_out_evals") or [],
+                "train_metrics_summary": metrics.get("train_metrics_summary"),
+                "stages": run_stage_rows,
+            }
+        )
+
+    return summary_rows, per_stage_rows, detail_records

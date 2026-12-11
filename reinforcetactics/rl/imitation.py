@@ -22,8 +22,9 @@ Pipeline
 3. ``make_warm_started_model`` is the convenience entry point that does both
    and returns a model ready to call ``model.learn(...)``.
 
-Only the action space ``"multi_discrete"`` is supported — that is the layout
-that MaskablePPO uses by default in this codebase.
+Supports both ``"multi_discrete"`` and ``"flat_discrete"`` action spaces,
+including :class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`
+and :class:`~reinforcetactics.rl.ppo_extensions.TurnDiscountedMaskablePPO`.
 """
 
 from __future__ import annotations
@@ -1919,3 +1920,274 @@ def evaluate_bc_against_bot_ladder(
             env.close()
         results[opp] = metrics
     return results
+
+
+# Present in a run directory while its BC warm-start is being built: a run
+# stopped then has no warm_start_path in its resolved_config.yaml yet.
+BC_PENDING_MARKER = "bc_warmstart.pending"
+
+
+def build_bc_warmstart_for_config(
+    cfg: Any,
+    output_dir: str | Any,
+    *,
+    scenarios_path: str | Any = "configs/imitation/bc_beginner_warmstart.yaml",
+    n_epochs: int = 60,
+    batch_size: int = 128,
+    learning_rate: float = 3e-4,
+    seed: int = 42,
+    end_turn_weight: float | None = 30.0,
+    write_pending_marker: bool = False,
+) -> tuple[Any, DemonstrationDataset, list[BCStats], Any]:
+    """Build a BC warm-start checkpoint matching ``cfg`` and set ``cfg.warm_start_path``.
+
+    Shared by :mod:`scripts.train.train_bootstrap` and ``notebooks/ppo_bootstrap.ipynb``.
+    Supports both ``multi_discrete`` and ``flat_discrete`` (including
+    ``SpatialPointerPolicy`` and ``TurnDiscountedMaskablePPO``), resolves
+    ``pad_to_size`` / ``flat_action_version`` / ``include_action_descriptors`` /
+    observation scales from ``cfg``, closes the temporary template env cleanly,
+    and saves ``bc_warmstart.zip`` atomically.
+
+    When ``write_pending_marker=True``, writes ``output_dir / BC_PENDING_MARKER``
+    before building (the caller unlinks it once ``resolved_config.yaml`` records
+    ``cfg.warm_start_path``).
+    """
+    from pathlib import Path
+
+    from reinforcetactics.rl.bootstrap import resolve_config, resolve_policy_kwargs
+    from reinforcetactics.rl.callbacks import save_model_atomically
+    from reinforcetactics.rl.masking import make_maskable_env
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if write_pending_marker:
+        (out_dir / BC_PENDING_MARKER).write_text(
+            "BC warm-start started; removed once resolved_config.yaml names the warm start\n",
+            encoding="utf-8",
+        )
+
+    resolved = resolve_config(cfg)
+    env_cfg = resolved.env
+    if not resolved.curriculum.stages:
+        raise ValueError("cfg.curriculum.stages is empty; cannot build BC template env")
+
+    scenarios = load_scenarios_from_yaml(str(scenarios_path))
+    print(f"BC: {len(scenarios)} scenarios from {scenarios_path}; training {n_epochs} epochs")
+
+    first_stage = resolved.curriculum.stages[0]
+    template_env = make_maskable_env(
+        map_file=first_stage.map_file,
+        opponent="medium",  # arbitrary; only used for obs/action shape resolution
+        action_space_type=env_cfg.action_space_type,
+        max_flat_actions=env_cfg.max_flat_actions,
+        flat_action_version=env_cfg.flat_action_version,
+        pad_to_size=env_cfg.pad_to_size,
+        enabled_units=env_cfg.enabled_units,
+        max_turns=first_stage.resolve_max_turns(env_cfg),
+        fog_of_war=env_cfg.fog_of_war,
+        engine_overrides=env_cfg.engine_overrides,
+        gold_scale=env_cfg.gold_scale,
+        turn_scale=env_cfg.turn_scale,
+        unit_count_scale=env_cfg.unit_count_scale,
+        include_action_descriptors=env_cfg.include_action_descriptors,
+    )
+
+    bc_policy_kwargs = resolve_policy_kwargs(resolved.ppo.policy_kwargs)
+    ppo_kwargs: dict[str, Any] = {
+        "verbose": 0,
+        "device": resolved.ppo.device,
+        **({"policy_kwargs": bc_policy_kwargs} if bc_policy_kwargs else {}),
+    }
+
+    try:
+        bc_model, bc_dataset, bc_stats = make_warm_started_model(
+            env=template_env,
+            n_epochs=n_epochs,
+            batch_size=batch_size,
+            learning_rate=learning_rate,
+            seed=seed,
+            ppo_kwargs=ppo_kwargs,
+            scenarios=scenarios,
+            end_turn_weight=end_turn_weight,
+            policy=resolved.ppo.policy,
+            turn_discounting=resolved.ppo.turn_discounting,
+        )
+    finally:
+        template_env.close()
+
+    checkpoint = out_dir / "bc_warmstart.zip"
+    save_model_atomically(bc_model, checkpoint)
+    if cfg.warm_start_path and str(cfg.warm_start_path) != str(checkpoint):
+        print(f"BC: NOTE -- overriding configured warm_start_path {cfg.warm_start_path!r} with fresh BC build")
+    cfg.warm_start_path = str(checkpoint)
+    if bc_stats:
+        final = bc_stats[-1]
+        print(
+            f"BC: done -- demos={len(bc_dataset):,}  "
+            f"final_loss={final.loss:.4f}  "
+            f"action_type_acc={final.accuracy_action_type:.3f}  "
+            f"full_action_acc={final.accuracy_full:.3f}; warm_start_path -> {checkpoint}"
+        )
+    return bc_model, bc_dataset, bc_stats, checkpoint
+
+
+def save_bc_diagnostics(
+    bc_dataset: DemonstrationDataset,
+    bc_stats: list[BCStats],
+    charts_dir: str | Any,
+    *,
+    bc_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist BC scenario stats and per-epoch training stats under ``charts_dir / 'bc'``."""
+    import json
+    from pathlib import Path
+
+    bc_charts_dir = Path(charts_dir) / "bc"
+    bc_charts_dir.mkdir(parents=True, exist_ok=True)
+    cfg_block = dict(bc_config or {})
+    written: dict[str, Any] = {"charts_dir": bc_charts_dir, "table": None}
+
+    if getattr(bc_dataset, "scenario_stats", None):
+        table = format_scenario_stats_table(bc_dataset.scenario_stats)
+        written["table"] = table
+        stats_txt = bc_charts_dir / "scenario_stats.txt"
+        stats_txt.write_text(table + "\n", encoding="utf-8")
+        written["scenario_stats_txt"] = stats_txt
+
+        records = [
+            {
+                "name": s.name,
+                "demonstrator": s.demonstrator,
+                "opponent": s.opponent,
+                "map_file": s.map_file,
+                "n_episodes": s.n_episodes,
+                "demo_wins": s.demo_wins,
+                "demo_losses": s.demo_losses,
+                "draws": s.draws,
+                "step_budget_exhausted": s.step_budget_exhausted,
+                "total_games": s.total_games,
+                "demo_win_rate": s.demo_win_rate,
+                "draw_rate": s.draw_rate,
+                "avg_turns": s.avg_turns,
+                "avg_demos_per_game": s.avg_demos_per_game,
+                "total_demos": s.total_demos,
+                "total_turns": s.total_turns,
+                "end_reasons": dict(s.end_reasons),
+            }
+            for s in bc_dataset.scenario_stats
+        ]
+        stats_json = bc_charts_dir / "scenario_stats.json"
+        stats_json.write_text(json.dumps({"bc_config": cfg_block, "scenarios": records}, indent=2), encoding="utf-8")
+        written["scenario_stats_json"] = stats_json
+
+    if bc_stats:
+        bc_stats_json = bc_charts_dir / "bc_training_stats.json"
+        bc_stats_json.write_text(
+            json.dumps(
+                {
+                    "bc_config": cfg_block,
+                    "epochs": [
+                        {
+                            "epoch": s.epoch,
+                            "loss": s.loss,
+                            "accuracy_action_type": s.accuracy_action_type,
+                            "accuracy_full": s.accuracy_full,
+                        }
+                        for s in bc_stats
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        written["bc_training_stats_json"] = bc_stats_json
+
+    return written
+
+
+def run_bc_sanity_eval(
+    bc_model: Any,
+    cfg: Any,
+    *,
+    n_episodes: int = 30,
+    opponents: tuple[str, ...] = ("simple", "medium", "advanced"),
+    charts_dir: str | Any | None = None,
+    bc_config: dict[str, Any] | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Run greedy + sampling BC sanity evaluation vs the bot ladder and optionally save JSONs."""
+    import json
+    from pathlib import Path
+
+    first_stage = cfg.curriculum.stages[0]
+    print(
+        f"BC sanity eval: map={first_stage.map_file}, max_turns={first_stage.resolve_max_turns(cfg.env)}, "
+        f"max_actions_per_turn={cfg.env.max_actions_per_turn}, n_episodes={n_episodes} per opponent"
+    )
+
+    def _distil(metrics: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        return {
+            opp: {
+                "win_rate": m["win_rate"],
+                "avg_reward": m["avg_reward"],
+                "avg_length": m["avg_length"],
+                "avg_turns": m["avg_turns"],
+                "wins": m["wins"],
+                "losses": m["losses"],
+                "draws": m["draws"],
+                "end_reasons": dict(m.get("end_reasons", {})),
+            }
+            for opp, m in metrics.items()
+        }
+
+    def _print_block(metrics: dict[str, dict[str, Any]]) -> None:
+        for opp, m in metrics.items():
+            end_reason_summary = ", ".join(f"{k}={v}" for k, v in m.get("end_reasons", {}).items() if v > 0) or "(none)"
+            print(
+                f"    BC vs {opp:10s}  WR={m['win_rate']:5.1%}  reward={m['avg_reward']:+8.1f}  "
+                f"len={m['avg_length']:5.0f}  turns={m['avg_turns']:5.1f}  "
+                f"W/L/D={m['wins']}/{m['losses']}/{m['draws']}  end={end_reason_summary}"
+            )
+
+    print("  --- greedy (deterministic=True) ---")
+    greedy_metrics = evaluate_bc_against_bot_ladder(
+        bc_model, cfg, n_episodes=n_episodes, opponents=opponents, deterministic=True
+    )
+    _print_block(greedy_metrics)
+
+    print("  --- sampling (deterministic=False) ---")
+    sampling_metrics = evaluate_bc_against_bot_ladder(
+        bc_model, cfg, n_episodes=n_episodes, opponents=opponents, deterministic=False
+    )
+    _print_block(sampling_metrics)
+
+    print("  --- delta (sampling - greedy) ---")
+    for opp in greedy_metrics:
+        g = greedy_metrics[opp]
+        s = sampling_metrics[opp]
+        print(
+            f"    BC vs {opp:10s}  dWR={s['win_rate'] - g['win_rate']:+5.1%}  "
+            f"dturns={s['avg_turns'] - g['avg_turns']:+5.1f}  "
+            f"(greedy WR={g['win_rate']:5.1%}, sampling WR={s['win_rate']:5.1%})"
+        )
+
+    if charts_dir is not None:
+        bc_charts_dir = Path(charts_dir) / "bc"
+        bc_charts_dir.mkdir(parents=True, exist_ok=True)
+        common = {
+            "bc_config": dict(bc_config or {}),
+            "map_file": first_stage.map_file,
+            "max_turns": first_stage.resolve_max_turns(cfg.env),
+            "max_steps": first_stage.resolve_max_steps(cfg.env),
+            "max_actions_per_turn": cfg.env.max_actions_per_turn,
+            "n_episodes_per_opponent": n_episodes,
+        }
+        (bc_charts_dir / "bc_sanity_eval.json").write_text(
+            json.dumps({**common, "deterministic": True, "results": _distil(greedy_metrics)}, indent=2),
+            encoding="utf-8",
+        )
+        (bc_charts_dir / "bc_sanity_eval_sampling.json").write_text(
+            json.dumps({**common, "deterministic": False, "results": _distil(sampling_metrics)}, indent=2),
+            encoding="utf-8",
+        )
+
+    return {"greedy": greedy_metrics, "sampling": sampling_metrics}

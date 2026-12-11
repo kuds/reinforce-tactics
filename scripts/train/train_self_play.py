@@ -97,12 +97,9 @@ def _enabled_units_list(value: Any) -> Any:
 
 def _checkpoint_has_action_descriptors(path: str | Path) -> bool:
     """Return True if an SB3 archive's observation space includes ``action_descriptors``."""
-    from gymnasium import spaces
-    from stable_baselines3.common.save_util import json_to_data
+    from reinforcetactics.rl.saved_policy import checkpoint_has_action_descriptors
 
-    meta = checkpoint_metadata(path)
-    obs_space = json_to_data(json.dumps({"observation_space": meta.get("observation_space")})).get("observation_space")
-    return isinstance(obs_space, spaces.Dict) and "action_descriptors" in obs_space.spaces
+    return checkpoint_has_action_descriptors(path)
 
 
 def _apply_ppo_resume_overrides(model: Any, args: argparse.Namespace, explicit_keys: set[str]) -> None:

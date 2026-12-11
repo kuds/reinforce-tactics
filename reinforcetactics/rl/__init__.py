@@ -12,12 +12,17 @@ This module provides:
 from reinforcetactics.rl.alphazero_net import AlphaZeroNet
 from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer, ReplayBuffer
 from reinforcetactics.rl.bootstrap import (
+    load_curriculum_train_records,
     make_stage_env,
     record_curriculum_replays,
+    resolve_policy_kwargs,
+    run_final_sanity_eval,
+    snapshot_stage_checkpoints,
 )
 from reinforcetactics.rl.evaluation import evaluate_model
 from reinforcetactics.rl.gym_env import StrategyGameEnv
 from reinforcetactics.rl.imitation import (
+    BC_PENDING_MARKER,
     BCStats,
     Demonstration,
     DemonstrationDataset,
@@ -25,6 +30,7 @@ from reinforcetactics.rl.imitation import (
     EpisodeOutcome,
     ScenarioStats,
     behavior_clone,
+    build_bc_warmstart_for_config,
     collect_demonstrations,
     collect_demonstrations_multi,
     evaluate_bc_against_bot_ladder,
@@ -32,6 +38,8 @@ from reinforcetactics.rl.imitation import (
     load_scenarios_from_yaml,
     make_warm_started_model,
     record_episode,
+    run_bc_sanity_eval,
+    save_bc_diagnostics,
 )
 from reinforcetactics.rl.masking import (
     ActionMaskedEnv,
@@ -40,6 +48,10 @@ from reinforcetactics.rl.masking import (
     validate_action_mask,
 )
 from reinforcetactics.rl.mcts import MCTS
+from reinforcetactics.rl.saved_policy import (
+    checkpoint_has_action_descriptors,
+    load_saved_policy,
+)
 from reinforcetactics.rl.self_play import (
     OpponentPool,
     SelfPlayCallback,
@@ -58,6 +70,9 @@ __all__ = [
     "validate_action_mask",
     # Evaluation
     "evaluate_model",
+    # Saved policy loading
+    "checkpoint_has_action_descriptors",
+    "load_saved_policy",
     # Self-play
     "SelfPlayEnv",
     "OpponentPool",
@@ -70,6 +85,7 @@ __all__ = [
     "AlphaZeroTrainer",
     "ReplayBuffer",
     # Imitation / BC warm-start
+    "BC_PENDING_MARKER",
     "BCStats",
     "Demonstration",
     "DemonstrationDataset",
@@ -77,6 +93,7 @@ __all__ = [
     "EpisodeOutcome",
     "ScenarioStats",
     "behavior_clone",
+    "build_bc_warmstart_for_config",
     "collect_demonstrations",
     "collect_demonstrations_multi",
     "evaluate_bc_against_bot_ladder",
@@ -84,7 +101,13 @@ __all__ = [
     "load_scenarios_from_yaml",
     "make_warm_started_model",
     "record_episode",
+    "run_bc_sanity_eval",
+    "save_bc_diagnostics",
     # Curriculum stage helpers
+    "load_curriculum_train_records",
     "make_stage_env",
     "record_curriculum_replays",
+    "resolve_policy_kwargs",
+    "run_final_sanity_eval",
+    "snapshot_stage_checkpoints",
 ]

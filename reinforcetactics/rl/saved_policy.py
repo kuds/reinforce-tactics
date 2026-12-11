@@ -42,8 +42,34 @@ def inspect_pt_checkpoint(path_or_ckpt: str | Path | dict[str, Any]) -> tuple[st
     return "unknown", ckpt
 
 
-def load_saved_policy(path: str | Path | BufferedIOBase, *, device: str = "cpu"):
-    """Select the SB3 inference class from archive metadata, independent of the filename."""
+def checkpoint_has_action_descriptors(path: str | Path) -> bool:
+    """Return True if an SB3 archive's observation space includes ``action_descriptors``."""
+    from stable_baselines3.common.save_util import json_to_data
+
+    from reinforcetactics.rl.gym_env import checkpoint_metadata
+
+    meta = checkpoint_metadata(path)
+    obs_space = json_to_data(json.dumps({"observation_space": meta.get("observation_space")})).get("observation_space")
+    return isinstance(obs_space, spaces.Dict) and "action_descriptors" in obs_space.spaces
+
+
+def load_saved_policy(
+    path: str | Path | BufferedIOBase,
+    *,
+    device: str = "cpu",
+    env: Any = None,
+    tensorboard_log: str | None = None,
+    turn_discounting: bool | None = None,
+):
+    """Select the SB3 class from archive metadata and load the checkpoint.
+
+    For inference/evaluation, leave ``env=None`` and ``turn_discounting=None``.
+    For training continuation or warm-starting (e.g. ``ppo_training.ipynb`` or
+    self-play handoff), pass ``env=vec_env`` and optionally ``tensorboard_log``
+    and ``turn_discounting``. When ``turn_discounting`` is ``None`` and the
+    saved archive recorded ``TurnDiscountedRolloutBuffer``, loads as
+    :class:`~reinforcetactics.rl.ppo_extensions.TurnDiscountedMaskablePPO`.
+    """
     from stable_baselines3 import A2C, DQN, PPO
     from stable_baselines3.common.base_class import BaseAlgorithm
     from stable_baselines3.common.policies import ActorCriticPolicy
@@ -73,9 +99,24 @@ def load_saved_policy(path: str | Path | BufferedIOBase, *, device: str = "cpu")
 
             if not issubclass(policy, MaskableActorCriticPolicy):
                 raise ValueError(f"Unsupported policy class {policy} in {path}")
-            cls = MaskablePPO
+            use_turn_disc = (
+                bool(turn_discounting)
+                if turn_discounting is not None
+                else "TurnDiscountedRolloutBuffer" in str(data.get("rollout_buffer_class", ""))
+            )
+            if use_turn_disc:
+                from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+
+                cls = TurnDiscountedMaskablePPO
+            else:
+                cls = MaskablePPO
         archive.seek(0)
-        return cls.load(archive, device=device)
+        load_kwargs: dict[str, Any] = {"device": device}
+        if env is not None:
+            load_kwargs["env"] = env
+        if tensorboard_log is not None:
+            load_kwargs["tensorboard_log"] = tensorboard_log
+        return cls.load(archive, **load_kwargs)
 
 
 def _final_stage_name(run_dir: Path, stage_names: list[str]) -> str:
