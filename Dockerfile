@@ -19,8 +19,11 @@ WORKDIR /app
 
 # Pre-install PyTorch built for CUDA 12.6 to match the base image (default PyPI
 # torch>=2.15 bundles CUDA 13.2 wheels, duplicating multi-GB CUDA libraries and
-# risking host driver mismatches on Vertex AI).
-RUN pip3 install --no-cache-dir "torch>=2.11.0" --index-url https://download.pytorch.org/whl/cu126
+# risking host driver mismatches on Vertex AI). Upgrade setuptools and filelock
+# from PyPI afterwards since PyTorch's index mirrors older versions.
+RUN pip3 install --no-cache-dir --upgrade pip "setuptools>=84.1.0" \
+    && pip3 install --no-cache-dir "torch>=2.11.0" --index-url https://download.pytorch.org/whl/cu126 \
+    && pip3 install --no-cache-dir --upgrade "filelock>=4.3.0"
 
 # Copy requirements
 COPY requirements.txt .
