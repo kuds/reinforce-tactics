@@ -3,7 +3,9 @@ Feudal Reinforcement Learning Architecture
 Manager-Worker hierarchy for strategy games
 """
 
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -14,8 +16,9 @@ from reinforcetactics.rl.gym_env import StructuredActionMasks
 from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE_TYPE_ORDER
 
 # Keys used from the observation dict for feature extraction.
-# Other keys (action_mask, visibility, etc.) are excluded.
-_OBS_KEYS = ("grid", "units", "global_features")
+# Visibility is included when present (fog_of_war=True); other keys
+# (action_mask, action_descriptors, etc.) are excluded.
+_OBS_KEYS = ("grid", "units", "global_features", "visibility")
 
 
 def _apply_action_masks(
@@ -24,11 +27,9 @@ def _apply_action_masks(
 ) -> list[torch.Tensor]:
     """Set logits at masked-out (False) positions to -inf so Categorical
     sampling can never pick them. Each mask is bool, shape (B, dim_i) or
-    (dim_i,); the latter is broadcast across the batch. A mask that is
-    entirely False (no legal action in that dim) is left untouched —
-    setting every logit to -inf would NaN the softmax. End-turn is always
-    legal in dim 0, so an all-False mask in any other dim is a bug
-    upstream rather than something to silently mask away here.
+    (dim_i,); the latter is broadcast across the batch. Any row whose mask is
+    entirely False (no legal action in that dim) is left unmasked per-row —
+    setting every logit in a row to -inf would NaN the softmax.
     """
     if len(action_masks) != len(action_logits):
         raise ValueError(f"Got {len(action_masks)} masks for {len(action_logits)} action heads")
@@ -40,11 +41,10 @@ def _apply_action_masks(
         mask_t = mask.to(dtype=torch.bool, device=logits.device)
         if mask_t.dim() == 1:
             mask_t = mask_t.unsqueeze(0).expand_as(logits)
-        # Skip masking if no legal action in this dim (avoids NaN softmax).
-        if not mask_t.any():
-            masked.append(logits)
-            continue
-        masked.append(logits.masked_fill(~mask_t, float("-inf")))
+        # Guard per-row so a single all-False row in a batch cannot NaN softmax.
+        has_any = mask_t.any(dim=-1, keepdim=True)
+        effective_mask = torch.where(has_any, mask_t, torch.ones_like(mask_t))
+        masked.append(logits.masked_fill(~effective_mask, float("-inf")))
     return masked
 
 
@@ -87,8 +87,14 @@ class StructuredMaskProvider:
         return self._to_tensor(self.masks.source[a].reshape(-1))  # (1, H*W)
 
     def unit_type_mask(self, atype: torch.Tensor, sx: torch.Tensor, sy: torch.Tensor) -> torch.Tensor:
-        # Only meaningful for create_unit (atype=0); for other atypes any
-        # unit_type is acceptable since the env ignores the slot.
+        # Only meaningful for create_unit (atype=0); for other atypes force a
+        # single canonical dummy slot so the categorical is degenerate (0 log-prob,
+        # 0 entropy) instead of injecting phantom ~ln(U) entropy on non-create steps.
+        a = int(atype.item())
+        if a != 0:
+            m = np.zeros(self.U, dtype=bool)
+            m[0] = True
+            return self._to_tensor(m)
         sx_i, sy_i = int(sx.item()), int(sy.item())
         m = self.masks.unit_type.get((sx_i, sy_i))
         if m is None:
@@ -438,7 +444,12 @@ class AutoregressiveActionHead(nn.Module):
     def _apply_mask(logits: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         if mask is None:
             return logits
-        return logits.masked_fill(~mask, -1e9)
+        mask_t = mask.to(dtype=torch.bool, device=logits.device)
+        if mask_t.dim() == 1:
+            mask_t = mask_t.unsqueeze(0).expand_as(logits)
+        has_any = mask_t.any(dim=-1, keepdim=True)
+        effective_mask = torch.where(has_any, mask_t, torch.ones_like(mask_t))
+        return logits.masked_fill(~effective_mask, -1e9)
 
     def _src_pos_emb(self, sx: torch.Tensor, sy: torch.Tensor) -> torch.Tensor:
         x_norm = sx.float() / max(self.W - 1, 1)
@@ -480,6 +491,8 @@ class AutoregressiveActionHead(nn.Module):
         Returns:
             action: (B, 6) long — [atype, unit_type, src_x, src_y, tgt_x, tgt_y]
             log_prob: (B,) float — joint log probability of the sampled action
+                (``unit_type`` log-prob is gated on ``atype == 0`` because only
+                ``create_unit`` consumes the unit_type slot).
         """
         masks = masks or {}
 
@@ -495,7 +508,8 @@ class AutoregressiveActionHead(nn.Module):
 
         ut_dist = self._ut_dist(features, atype, sx, sy, masks.get("unit_type"))
         ut = ut_dist.probs.argmax(dim=-1) if deterministic else ut_dist.sample()
-        lp_u = ut_dist.log_prob(ut)
+        is_create = (atype == 0).to(dtype=lp_a.dtype)
+        lp_u = ut_dist.log_prob(ut) * is_create
 
         tgt_dist = self._tgt_dist(features, atype, sx, sy, masks.get("target"))
         tgt_idx = tgt_dist.probs.argmax(dim=-1) if deterministic else tgt_dist.sample()
@@ -544,7 +558,8 @@ class AutoregressiveActionHead(nn.Module):
         ut_mask = provider.unit_type_mask(atype, sx, sy)
         ut_dist = self._ut_dist(features, atype, sx, sy, ut_mask)
         ut = ut_dist.probs.argmax(dim=-1) if deterministic else ut_dist.sample()
-        lp_u = ut_dist.log_prob(ut)
+        is_create = (atype == 0).to(dtype=lp_a.dtype)
+        lp_u = ut_dist.log_prob(ut) * is_create
 
         tgt_mask = provider.target_mask(atype, sx, sy)
         tgt_dist = self._tgt_dist(features, atype, sx, sy, tgt_mask)
@@ -577,7 +592,9 @@ class AutoregressiveActionHead(nn.Module):
 
         Returns:
             log_prob: (B,)
-            entropy: (B,)  — sum of per-stage entropies (chain-rule decomposition)
+            entropy: (B,)  — sum of active per-stage entropies (``unit_type``
+                log-prob and entropy are gated on ``atype == 0`` so non-create
+                actions do not add phantom entropy or noisy gradients).
         """
         masks = masks or {}
         atype = action[:, 0].long()
@@ -595,8 +612,10 @@ class AutoregressiveActionHead(nn.Module):
         src_idx = sy * self.W + sx
         tgt_idx = ty * self.W + tx
 
-        log_prob = atype_dist.log_prob(atype) + src_dist.log_prob(src_idx) + ut_dist.log_prob(ut) + tgt_dist.log_prob(tgt_idx)
-        entropy = atype_dist.entropy() + src_dist.entropy() + ut_dist.entropy() + tgt_dist.entropy()
+        lp_a = atype_dist.log_prob(atype)
+        is_create = (atype == 0).to(dtype=lp_a.dtype)
+        log_prob = lp_a + src_dist.log_prob(src_idx) + ut_dist.log_prob(ut) * is_create + tgt_dist.log_prob(tgt_idx)
+        entropy = atype_dist.entropy() + src_dist.entropy() + ut_dist.entropy() * is_create + tgt_dist.entropy()
         return log_prob, entropy
 
 
@@ -756,6 +775,7 @@ class FeudalRolloutBuffer:
         self.w_obs_grid = []
         self.w_obs_units = []
         self.w_obs_global = []
+        self.w_obs_vis: Any = []
         self.w_actions = []
         self.w_log_probs = []
         self.w_values = []
@@ -788,6 +808,7 @@ class FeudalRolloutBuffer:
         self.m_obs_grid = []
         self.m_obs_units = []
         self.m_obs_global = []
+        self.m_obs_vis: Any = []
         self.m_goals = []
         self.m_log_probs = []
         self.m_values = []
@@ -808,6 +829,8 @@ class FeudalRolloutBuffer:
         worker_reward_alpha,
         action_masks=None,
         masks: dict[str, np.ndarray] | None = None,
+        bootstrap_value: float = 0.0,
+        reached_goal: bool | None = None,
     ):
         """Add a single worker step to the buffer.
 
@@ -815,23 +838,29 @@ class FeudalRolloutBuffer:
         four conditional AR masks (``atype``, ``src``, ``unit_type``, ``target``)
         that were applied at sample time. Stored verbatim for replay during
         the PPO update.
+
+        ``bootstrap_value`` is added to the GAE reward target only (not
+        ``w_intrinsic`` / ``w_extrinsic``) to support TimeLimit truncation
+        bootstrapping (``gamma * V(s_{t+1})`` when ``truncated and not terminated``).
         """
         self.w_obs_grid.append(obs["grid"])
         self.w_obs_units.append(obs["units"])
         self.w_obs_global.append(obs["global_features"])
+        if "visibility" in obs:
+            self.w_obs_vis.append(obs["visibility"])
         self.w_actions.append(action)
         self.w_log_probs.append(log_prob)
         self.w_values.append(value)
         self.w_goals.append(goal)
-        self.w_rewards.append(intrinsic_reward + worker_reward_alpha * extrinsic_reward)
+        self.w_rewards.append(intrinsic_reward + worker_reward_alpha * extrinsic_reward + bootstrap_value)
         self.w_dones.append(done)
         # Diagnostics: keep raw components so the trainer can log mean
-        # intrinsic vs extrinsic separately. ``reached_goal`` captures the
-        # +5.0-bonus signal from compute_intrinsic_reward — easier to read
-        # as a percentage than as a reward magnitude.
+        # intrinsic vs extrinsic separately. ``reached_goal`` captures whether
+        # an own unit reached the goal cell (falling back to the unscaled +5.0
+        # threshold for legacy callers).
         self.w_intrinsic.append(float(intrinsic_reward))
         self.w_extrinsic.append(float(extrinsic_reward))
-        self.w_reached_goal.append(bool(intrinsic_reward >= 5.0))
+        self.w_reached_goal.append(bool(intrinsic_reward >= 5.0) if reached_goal is None else bool(reached_goal))
         if action_masks is not None:
             self.w_action_masks.append(tuple(np.asarray(m, dtype=bool) for m in action_masks))
         if self.store_masks:
@@ -847,6 +876,8 @@ class FeudalRolloutBuffer:
         self.m_obs_grid.append(obs["grid"])
         self.m_obs_units.append(obs["units"])
         self.m_obs_global.append(obs["global_features"])
+        if "visibility" in obs:
+            self.m_obs_vis.append(obs["visibility"])
         self.m_goals.append(goal)
         self.m_log_probs.append(log_prob)
         self.m_values.append(value)
@@ -879,6 +910,8 @@ class FeudalRolloutBuffer:
         self.w_obs_grid = np.stack(self.w_obs_grid)
         self.w_obs_units = np.stack(self.w_obs_units)
         self.w_obs_global = np.stack(self.w_obs_global)
+        has_vis = len(self.w_obs_vis) == len(self.w_rewards) and len(self.w_obs_vis) > 0
+        self.w_obs_vis = np.stack(self.w_obs_vis) if has_vis else None
         self.w_actions = np.array(self.w_actions, dtype=np.int64)
         self.w_log_probs = np.array(self.w_log_probs, dtype=np.float32)
         self.w_values = np.array(self.w_values, dtype=np.float32)
@@ -906,6 +939,8 @@ class FeudalRolloutBuffer:
             self.m_obs_grid = np.stack(self.m_obs_grid)
             self.m_obs_units = np.stack(self.m_obs_units)
             self.m_obs_global = np.stack(self.m_obs_global)
+            m_has_vis = len(self.m_obs_vis) == len(self.m_rewards) and len(self.m_obs_vis) > 0
+            self.m_obs_vis = np.stack(self.m_obs_vis) if m_has_vis else None
             self.m_goals = np.array(self.m_goals, dtype=np.float32)
             self.m_log_probs = np.array(self.m_log_probs, dtype=np.float32)
             self.m_values = np.array(self.m_values, dtype=np.float32)
@@ -913,10 +948,14 @@ class FeudalRolloutBuffer:
             self.m_dones = np.array(self.m_dones, dtype=np.float32)
             self.m_segment_lengths = np.array(self.m_segment_lengths, dtype=np.int64)
         else:
-            # Empty arrays so downstream code can check len() == 0
-            self.m_obs_grid = np.empty((0,), dtype=np.float32)
-            self.m_obs_units = np.empty((0,), dtype=np.float32)
-            self.m_obs_global = np.empty((0,), dtype=np.float32)
+            # Preserve trailing obs dimensions so concatenating empty and
+            # non-empty manager buffers never raises a rank mismatch.
+            self.m_obs_grid = np.empty((0,) + self.w_obs_grid.shape[1:], dtype=self.w_obs_grid.dtype)
+            self.m_obs_units = np.empty((0,) + self.w_obs_units.shape[1:], dtype=self.w_obs_units.dtype)
+            self.m_obs_global = np.empty((0,) + self.w_obs_global.shape[1:], dtype=self.w_obs_global.dtype)
+            self.m_obs_vis = (
+                np.empty((0,) + self.w_obs_vis.shape[1:], dtype=self.w_obs_vis.dtype) if self.w_obs_vis is not None else None
+            )
             self.m_goals = np.empty((0, 3), dtype=np.float32)
             self.m_log_probs = np.empty((0,), dtype=np.float32)
             self.m_values = np.empty((0,), dtype=np.float32)
@@ -957,8 +996,8 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
         raise ValueError("merge_finalized_buffers needs at least one buffer")
     merged = FeudalRolloutBuffer(store_masks=buffers[0].store_masks)
 
-    def _cat(field: str, axis: int = 0):
-        return np.concatenate([getattr(b, field) for b in buffers], axis=axis)
+    def _cat(field: str, src: list["FeudalRolloutBuffer"] = buffers, axis: int = 0):
+        return np.concatenate([getattr(b, field) for b in src], axis=axis)
 
     # Worker streams.
     for f in (
@@ -979,6 +1018,11 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
     ):
         setattr(merged, f, _cat(f))
 
+    if all(getattr(b, "w_obs_vis", None) is not None for b in buffers):
+        merged.w_obs_vis = _cat("w_obs_vis")
+    else:
+        merged.w_obs_vis = None
+
     # Per-dim worker masks (legacy 6-head): each env's buffer either has the
     # tuple-of-stacked-arrays form or an empty list. Skip merge if any env
     # didn't capture them — the update path's mask-aware branch only runs when
@@ -994,21 +1038,43 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
         for f in ("w_mask_atype", "w_mask_src", "w_mask_unit_type", "w_mask_target"):
             setattr(merged, f, _cat(f))
 
-    # Manager streams (zero-length per-env buffers stay zero-length in merge).
-    for f in (
-        "m_obs_grid",
-        "m_obs_units",
-        "m_obs_global",
-        "m_goals",
-        "m_log_probs",
-        "m_values",
-        "m_rewards",
-        "m_dones",
-        "m_segment_lengths",
-        "m_advantages",
-        "m_returns",
-    ):
-        setattr(merged, f, _cat(f))
+    # Manager streams: filter to non-empty buffers so a mix of 0-segment and
+    # non-empty buffers never fails concatenation even for legacy 1-D empties.
+    mgr_bufs = [b for b in buffers if len(b.m_rewards) > 0]
+    if mgr_bufs:
+        for f in (
+            "m_obs_grid",
+            "m_obs_units",
+            "m_obs_global",
+            "m_goals",
+            "m_log_probs",
+            "m_values",
+            "m_rewards",
+            "m_dones",
+            "m_segment_lengths",
+            "m_advantages",
+            "m_returns",
+        ):
+            setattr(merged, f, _cat(f, src=mgr_bufs))
+        if all(getattr(b, "m_obs_vis", None) is not None for b in mgr_bufs):
+            merged.m_obs_vis = _cat("m_obs_vis", src=mgr_bufs)
+        else:
+            merged.m_obs_vis = None
+    else:
+        merged.m_obs_grid = np.empty((0,) + merged.w_obs_grid.shape[1:], dtype=merged.w_obs_grid.dtype)
+        merged.m_obs_units = np.empty((0,) + merged.w_obs_units.shape[1:], dtype=merged.w_obs_units.dtype)
+        merged.m_obs_global = np.empty((0,) + merged.w_obs_global.shape[1:], dtype=merged.w_obs_global.dtype)
+        merged.m_obs_vis = (
+            np.empty((0,) + merged.w_obs_vis.shape[1:], dtype=merged.w_obs_vis.dtype) if merged.w_obs_vis is not None else None
+        )
+        merged.m_goals = np.empty((0, 3), dtype=np.float32)
+        merged.m_log_probs = np.empty((0,), dtype=np.float32)
+        merged.m_values = np.empty((0,), dtype=np.float32)
+        merged.m_rewards = np.empty((0,), dtype=np.float32)
+        merged.m_dones = np.empty((0,), dtype=np.float32)
+        merged.m_segment_lengths = np.empty((0,), dtype=np.int64)
+        merged.m_advantages = np.empty((0,), dtype=np.float32)
+        merged.m_returns = np.empty((0,), dtype=np.float32)
 
     # Surface end_reasons / reward_breakdown across envs so the trainer can
     # log them the same way as the single-env path.
@@ -1218,18 +1284,22 @@ class FeudalRLAgent:
     def _obs_to_tensor(self, obs: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
         """Convert a single observation dict to batched tensor dict on device.
 
-        Only includes keys needed by the feature extractor (grid, units,
-        global_features), filtering out action_mask, visibility, etc.
+        Includes keys needed by the feature extractor (grid, units,
+        global_features, and visibility when present), filtering out
+        action_mask, action_descriptors, etc.
         """
         return {k: torch.as_tensor(v).unsqueeze(0).float().to(self.device) for k, v in obs.items() if k in _OBS_KEYS}
 
-    def _batch_obs_to_tensor(self, grid, units, global_feat):
+    def _batch_obs_to_tensor(self, grid, units, global_feat, visibility=None):
         """Convert pre-stacked numpy arrays to tensor dict on device."""
-        return {
+        batch = {
             "grid": torch.as_tensor(grid).float().to(self.device),
             "units": torch.as_tensor(units).float().to(self.device),
             "global_features": torch.as_tensor(global_feat).float().to(self.device),
         }
+        if visibility is not None:
+            batch["visibility"] = torch.as_tensor(visibility).float().to(self.device)
+        return batch
 
     def collect_rollout(
         self,
@@ -1239,6 +1309,7 @@ class FeudalRLAgent:
         gae_lambda: float,
         worker_reward_alpha: float = 0.5,
         reward_scale: float = 1.0,
+        intrinsic_reward_scale: float = 1.0,
     ) -> FeudalRolloutBuffer:
         """
         Collect n_steps of experience using the feudal hierarchy.
@@ -1303,10 +1374,12 @@ class FeudalRLAgent:
                 state,
                 buf,
                 features,
+                gamma=gamma,
                 use_ar_masks=use_ar_masks,
                 env_supports_masks=env_supports_masks,
                 worker_reward_alpha=worker_reward_alpha,
                 reward_scale=reward_scale,
+                intrinsic_reward_scale=intrinsic_reward_scale,
             )
 
         # Close any pending manager segment
@@ -1341,10 +1414,12 @@ class FeudalRLAgent:
         buf: FeudalRolloutBuffer,
         features: torch.Tensor,
         *,
+        gamma: float = 0.99,
         use_ar_masks: bool,
         env_supports_masks: bool,
         worker_reward_alpha: float,
         reward_scale: float,
+        intrinsic_reward_scale: float = 1.0,
     ) -> None:
         """Advance one env by one step — the shared core of both collectors.
 
@@ -1363,8 +1438,11 @@ class FeudalRLAgent:
                 # Close previous manager segment if one was opened in this buffer
                 if state.manager_open and state.manager_steps > 0:
                     buf.end_manager_segment(state.manager_reward, done=False, segment_length=state.manager_steps)
-                    state.manager_reward = 0.0
-                    state.manager_steps = 0
+                # Always reset segment accumulators when opening a new manager
+                # segment so prefix steps before the first manager decision in
+                # this rollout can never bleed into the newly opened segment.
+                state.manager_reward = 0.0
+                state.manager_steps = 0
 
                 # Sample new goal (single forward pass returns goal, log_prob, value)
                 goal, m_log_prob, m_value = self.manager.sample_goal(features)
@@ -1410,10 +1488,30 @@ class FeudalRLAgent:
         for k, v in info.get("reward_breakdown", {}).items():
             state.reward_breakdown[k] = state.reward_breakdown.get(k, 0.0) + float(v)
 
-        # Compute intrinsic reward
+        # Compute intrinsic reward (with previous obs for combat/capture progress)
         assert state.goal is not None
         goal_np = state.goal.cpu().numpy()[0]
-        int_reward = compute_intrinsic_reward(next_obs, goal_np)
+        raw_int_reward = compute_intrinsic_reward(next_obs, goal_np, prev_state=state.obs)
+        int_reward = raw_int_reward * intrinsic_reward_scale
+        gx, gy = int(goal_np[0]), int(goal_np[1])
+        next_units = next_obs["units"]
+        reached_goal = bool(
+            0 <= gy < next_units.shape[0] and 0 <= gx < next_units.shape[1] and next_units[gy, gx, NUM_UNIT_TYPES + 0] > 0.5
+        )
+
+        # TimeLimit truncation (truncated=True, terminated=False): bootstrap
+        # V(next_obs) into the step/segment reward while still setting done=True
+        # so the episode boundary cuts GAE recursion without zeroing future value.
+        w_bootstrap = 0.0
+        m_bootstrap = 0.0
+        if truncated and not terminated:
+            with torch.no_grad():
+                next_obs_t = self._obs_to_tensor(next_obs)
+                next_feat = self.feature_extractor(next_obs_t)
+                _, next_w_val = self.worker(next_feat, state.goal)
+                _, _, _, next_m_val = self.manager(next_feat)
+                w_bootstrap = gamma * next_w_val.item()
+                m_bootstrap = next_m_val.item()
 
         # Store worker transition
         buf.add_worker_step(
@@ -1428,15 +1526,22 @@ class FeudalRLAgent:
             worker_reward_alpha,
             action_masks=step_masks_np,
             masks=ar_step_masks_np,
+            bootstrap_value=w_bootstrap,
+            reached_goal=reached_goal,
         )
 
-        state.manager_reward += ext_reward
-        state.manager_steps += 1
+        # Semi-MDP discounted intra-segment reward matching gamma^{k_t} in _compute_gae.
+        if state.manager_open:
+            state.manager_reward += (gamma**state.manager_steps) * ext_reward
+            state.manager_steps += 1
         state.goal_counter += 1
 
         if done:
             if state.manager_open and state.manager_steps > 0:
-                buf.end_manager_segment(state.manager_reward, done=True, segment_length=state.manager_steps)
+                seg_reward = state.manager_reward
+                if truncated and not terminated:
+                    seg_reward += (gamma**state.manager_steps) * m_bootstrap
+                buf.end_manager_segment(seg_reward, done=True, segment_length=state.manager_steps)
             state.manager_reward = 0.0
             state.manager_steps = 0
             state.manager_open = False
@@ -1452,13 +1557,14 @@ class FeudalRLAgent:
     def _bootstrap_env_values(self, features: torch.Tensor, state: _EnvRolloutState) -> tuple[float, float]:
         """Worker/manager value bootstrap for GAE at rollout end.
 
-        Caller must hold ``torch.no_grad()``. Samples a goal into ``state``
-        when the episode just ended (goal is None) — matching the historic
-        behavior where that sampled goal also persists into the next rollout.
+        Caller must hold ``torch.no_grad()``. Does not mutate ``state.goal``
+        when the episode just ended (``state.goal is None``) so the next
+        rollout opens a fresh manager segment on step 0 of the new episode.
         """
-        if state.goal is None:
-            state.goal, _, _ = self.manager.sample_goal(features)
-        _, last_w_value = self.worker(features, state.goal)
+        bootstrap_goal = state.goal
+        if bootstrap_goal is None:
+            bootstrap_goal, _, _ = self.manager.sample_goal(features)
+        _, last_w_value = self.worker(features, bootstrap_goal)
         _, _, _, last_m_value = self.manager(features)
         return last_w_value.item(), last_m_value.item()
 
@@ -1470,19 +1576,20 @@ class FeudalRLAgent:
         gae_lambda: float,
         worker_reward_alpha: float = 0.5,
         reward_scale: float = 1.0,
+        intrinsic_reward_scale: float = 1.0,
     ) -> FeudalRolloutBuffer:
         """Vectorized variant of :meth:`collect_rollout` over N envs.
 
-        Each env carries its own goal / segment state but they share the
-        agent's networks. ``n_steps`` is per-env (so the merged buffer holds
-        ``n_envs * n_steps`` worker transitions). Returns a single buffer
-        formed by concatenating per-env buffers after each has had
-        ``finalize`` + ``compute_advantages`` applied — GAE has to be
+        Each env carries its own goal / segment state across rollouts while
+        sharing the agent's networks. ``n_steps`` is per-env (so the merged
+        buffer holds ``n_envs * n_steps`` worker transitions). Returns a
+        single buffer formed by concatenating per-env buffers after each has
+        had ``finalize`` + ``compute_advantages`` applied — GAE has to be
         computed per-env because dones are per-env episode boundaries.
 
         Single-env semantics are preserved when ``len(envs) == 1``; the
         scalar ``current_goal`` / ``goal_step_counter`` / ``_last_obs``
-        attributes are not touched (the per-env path uses local lists),
+        attributes are not touched (the per-env path uses per-env lists),
         so a vec rollout doesn't disturb subsequent ``select_action`` calls.
         """
         n_envs = len(envs)
@@ -1505,18 +1612,28 @@ class FeudalRLAgent:
 
         env_supports_masks = all(hasattr(e, "action_masks") for e in envs) and not use_ar_masks
 
-        # Per-env state.
+        # Per-env persistent state across rollouts.
         if not hasattr(self, "_last_obs_vec") or len(getattr(self, "_last_obs_vec", []) or []) != n_envs:
             # Auto-init on first vec call (or when n_envs changed).
             self._last_obs_vec = [e.reset()[0] for e in envs]
-        states = [_EnvRolloutState(obs=o) for o in self._last_obs_vec]
+            self._vec_goals: list[torch.Tensor | None] = [None] * n_envs
+            self._vec_goal_counters: list[int] = [0] * n_envs
+        elif len(getattr(self, "_vec_goals", [])) != n_envs or len(getattr(self, "_vec_goal_counters", [])) != n_envs:
+            self._vec_goals = [None] * n_envs
+            self._vec_goal_counters = [0] * n_envs
+        states = [
+            _EnvRolloutState(obs=o, goal=g, goal_counter=c)
+            for o, g, c in zip(self._last_obs_vec, self._vec_goals, self._vec_goal_counters)
+        ]
         bufs = [FeudalRolloutBuffer(store_masks=use_ar_masks) for _ in range(n_envs)]
 
         def _batched_features() -> torch.Tensor:
+            vis = np.stack([s.obs["visibility"] for s in states]) if "visibility" in states[0].obs else None
             batched_obs = self._batch_obs_to_tensor(
                 np.stack([s.obs["grid"] for s in states]),
                 np.stack([s.obs["units"] for s in states]),
                 np.stack([s.obs["global_features"] for s in states]),
+                visibility=vis,
             )
             return self.feature_extractor(batched_obs)  # (n_envs, feat_dim)
 
@@ -1535,10 +1652,12 @@ class FeudalRLAgent:
                     states[env_idx],
                     bufs[env_idx],
                     features[env_idx : env_idx + 1],
+                    gamma=gamma,
                     use_ar_masks=use_ar_masks,
                     env_supports_masks=env_supports_masks,
                     worker_reward_alpha=worker_reward_alpha,
                     reward_scale=reward_scale,
+                    intrinsic_reward_scale=intrinsic_reward_scale,
                 )
 
         # Close any pending manager segments.
@@ -1554,6 +1673,8 @@ class FeudalRLAgent:
                 last_values.append(self._bootstrap_env_values(features[env_idx : env_idx + 1], states[env_idx]))
 
         self._last_obs_vec = [s.obs for s in states]
+        self._vec_goals = [s.goal for s in states]
+        self._vec_goal_counters = [s.goal_counter for s in states]
 
         # Per-env finalize + GAE; then concatenate into the merged buffer.
         for buf, state, (last_w, last_m) in zip(bufs, states, last_values):
@@ -1583,15 +1704,17 @@ class FeudalRLAgent:
         """
         Run PPO update for both manager and worker.
 
-        Uses separate optimizers to avoid feature extractor drift from
-        interleaved worker/manager gradient steps.
+        Manager features are extracted once from the pre-update encoder and
+        manager PPO epochs run before the worker updates the shared encoder,
+        keeping both policies' initial PPO ratios exact (``ratio == 1`` at
+        step 0) with zero encoder drift.
 
         Returns dict of loss metrics.
         """
         import torch.nn.functional as F  # pylint: disable=import-outside-toplevel
 
         worker_params = list(self.feature_extractor.parameters()) + list(self.worker.parameters())
-        # Manager grads stop at the detach() in the manager loop, so the
+        # Manager grads stop at the detached pre-update features, so the
         # encoder is intentionally absent from the clip set.
         manager_params = list(self.manager.parameters())
 
@@ -1641,12 +1764,69 @@ class FeudalRLAgent:
         m_grad_norm_sum = 0.0
         m_batch_count = 0
 
+        # --- Manager update (runs BEFORE worker mutates feature_extractor) ---
+        # Precompute detached manager features once with the exact rollout-time
+        # encoder weights so manager PPO ratios start at 1.0 (zero encoder drift)
+        # and the CNN isn't re-run redundantly across manager epochs.
+        if n_manager > 0:
+            m_vis_arr = getattr(buf, "m_obs_vis", None)
+            m_feat_chunks: list[torch.Tensor] = []
+            with torch.no_grad():
+                for start in range(0, n_manager, max(m_batch_size, 256)):
+                    end = min(start + max(m_batch_size, 256), n_manager)
+                    chunk_obs = self._batch_obs_to_tensor(
+                        buf.m_obs_grid[start:end],
+                        buf.m_obs_units[start:end],
+                        buf.m_obs_global[start:end],
+                        visibility=m_vis_arr[start:end] if m_vis_arr is not None else None,
+                    )
+                    m_feat_chunks.append(self.feature_extractor(chunk_obs).detach())
+            m_all_features = torch.cat(m_feat_chunks, dim=0)
+
+            for _epoch in range(n_epochs):
+                m_indices = np.random.permutation(n_manager)
+                for start in range(0, n_manager, m_batch_size):
+                    idx = m_indices[start : start + m_batch_size]
+                    features = m_all_features[idx]
+                    b_goals = m_goals_t[idx]
+                    b_old_lp = m_old_lp[idx]
+                    b_adv = m_adv[idx]
+                    b_ret = m_ret[idx]
+
+                    new_lp, entropy, values = self.manager.evaluate_goal(features, b_goals)
+
+                    ratio = torch.exp(new_lp - b_old_lp)
+                    surr1 = ratio * b_adv
+                    surr2 = torch.clamp(ratio, 1 - clip_range, 1 + clip_range) * b_adv
+                    policy_loss = -torch.min(surr1, surr2).mean()
+                    value_loss = F.mse_loss(values.squeeze(-1), b_ret)
+                    mean_entropy = entropy.mean()
+
+                    loss = policy_loss + vf_coef * value_loss - ent_coef * mean_entropy
+
+                    self.manager_optimizer.zero_grad()
+                    loss.backward()
+                    m_grad_norm = torch.nn.utils.clip_grad_norm_(manager_params, max_grad_norm)
+                    self.manager_optimizer.step()
+
+                    m_policy_loss_sum += policy_loss.item()
+                    m_value_loss_sum += value_loss.item()
+                    m_entropy_sum += mean_entropy.item()
+                    m_grad_norm_sum += float(m_grad_norm)
+                    m_batch_count += 1
+
+        # --- Worker update (owns feature_extractor + worker) ---
+        w_vis_arr = getattr(buf, "w_obs_vis", None)
         for _epoch in range(n_epochs):
-            # --- Worker update ---
             w_indices = np.random.permutation(n_worker)
             for start in range(0, n_worker, w_batch_size):
                 idx = w_indices[start : start + w_batch_size]
-                b_obs = self._batch_obs_to_tensor(buf.w_obs_grid[idx], buf.w_obs_units[idx], buf.w_obs_global[idx])
+                b_obs = self._batch_obs_to_tensor(
+                    buf.w_obs_grid[idx],
+                    buf.w_obs_units[idx],
+                    buf.w_obs_global[idx],
+                    visibility=w_vis_arr[idx] if w_vis_arr is not None else None,
+                )
                 b_actions = w_actions_t[idx]
                 b_old_lp = w_old_lp[idx]
                 b_adv = w_adv[idx]
@@ -1665,6 +1845,10 @@ class FeudalRLAgent:
                         "target": torch.as_tensor(buf.w_mask_target[idx]).to(self.device),
                     }
                     new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, masks=b_ar_masks)
+                elif self.autoregressive_worker:
+                    # Unmasked AR fallback (env lacked structured_action_masks):
+                    # AutoregressiveWorkerNetwork takes ``masks=``, not ``action_masks=``.
+                    new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, masks=None)
                 else:
                     b_masks = [m[idx] for m in w_masks_t] if w_masks_t is not None else None
                     new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, action_masks=b_masks)
@@ -1693,43 +1877,6 @@ class FeudalRLAgent:
                 w_grad_norm_sum += float(w_grad_norm)
                 w_batch_count += 1
 
-            # --- Manager update ---
-            if n_manager > 0:
-                m_indices = np.random.permutation(n_manager)
-                for start in range(0, n_manager, m_batch_size):
-                    idx = m_indices[start : start + m_batch_size]
-                    b_obs = self._batch_obs_to_tensor(buf.m_obs_grid[idx], buf.m_obs_units[idx], buf.m_obs_global[idx])
-                    b_goals = m_goals_t[idx]
-                    b_old_lp = m_old_lp[idx]
-                    b_adv = m_adv[idx]
-                    b_ret = m_ret[idx]
-
-                    # Detach features so the manager update does not touch
-                    # the shared encoder. The encoder is owned by the worker
-                    # optimizer; see ``setup_training`` for the rationale.
-                    features = self.feature_extractor(b_obs).detach()
-                    new_lp, entropy, values = self.manager.evaluate_goal(features, b_goals)
-
-                    ratio = torch.exp(new_lp - b_old_lp)
-                    surr1 = ratio * b_adv
-                    surr2 = torch.clamp(ratio, 1 - clip_range, 1 + clip_range) * b_adv
-                    policy_loss = -torch.min(surr1, surr2).mean()
-                    value_loss = F.mse_loss(values.squeeze(-1), b_ret)
-                    mean_entropy = entropy.mean()
-
-                    loss = policy_loss + vf_coef * value_loss - ent_coef * mean_entropy
-
-                    self.manager_optimizer.zero_grad()
-                    loss.backward()
-                    m_grad_norm = torch.nn.utils.clip_grad_norm_(manager_params, max_grad_norm)
-                    self.manager_optimizer.step()
-
-                    m_policy_loss_sum += policy_loss.item()
-                    m_value_loss_sum += value_loss.item()
-                    m_entropy_sum += mean_entropy.item()
-                    m_grad_norm_sum += float(m_grad_norm)
-                    m_batch_count += 1
-
         metrics = {
             "worker_policy_loss": w_policy_loss_sum / max(w_batch_count, 1),
             "worker_value_loss": w_value_loss_sum / max(w_batch_count, 1),
@@ -1744,18 +1891,19 @@ class FeudalRLAgent:
         return metrics
 
     def save_checkpoint(self, path, training_state: dict | None = None):
-        """Save weights, optimizer state, the agent's runtime config, and an
+        """Atomically save weights, optimizer state, runtime config, and an
         optional ``training_state`` blob (timesteps / best metric / etc) so
-        long-running training can resume cleanly after a crash.
+        long-running training can resume cleanly after a crash or preemption.
 
         ``hyperparams`` carries the constructor settings + ``manager_horizon``
         so a loader can reconstruct the agent in the same shape (grid size,
-        worker head, manager horizon) without the caller having to remember
-        what the checkpoint was trained with.
+        worker head, manager horizon, fog_of_war) without the caller having to
+        remember what the checkpoint was trained with.
         """
-        from pathlib import Path as _Path  # pylint: disable=import-outside-toplevel
+        from reinforcetactics.cloud.storage import PARTIAL_SUFFIX  # pylint: disable=import-outside-toplevel
 
-        _Path(path).parent.mkdir(parents=True, exist_ok=True)
+        final = Path(path)
+        final.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "feature_extractor": self.feature_extractor.state_dict(),
             "manager": self.manager.state_dict(),
@@ -1769,11 +1917,18 @@ class FeudalRLAgent:
                 "agent_player": self.agent_player,
                 "autoregressive_worker": self.autoregressive_worker,
                 "manager_horizon": self.manager_horizon,
+                "fog_of_war": bool(getattr(self.feature_extractor, "has_visibility", False)),
             },
         }
         if training_state is not None:
             payload["training_state"] = training_state
-        torch.save(payload, path)
+        partial = final.with_name(final.name + PARTIAL_SUFFIX)
+        try:
+            torch.save(payload, partial)
+            os.replace(partial, final)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
 
     def load_checkpoint(self, path, *, restore_agent_player: bool = True) -> dict | None:
         """Load weights, optimizer state, and the agent's saved hyperparams.
@@ -1884,19 +2039,23 @@ class FeudalRLAgent:
 def compute_intrinsic_reward(
     next_state: dict[str, np.ndarray],
     goal: np.ndarray,
+    prev_state: dict[str, np.ndarray] | None = None,
 ) -> float:
     """
     Compute intrinsic reward for worker based on goal achievement.
 
     The reward is goal-type-aware:
-      0=attack:  reward proximity to enemy units near goal
+      0=attack:  reward engaging and damaging/eliminating enemy units near goal
       1=defend:  reward own unit presence at goal (friendly structure area)
-      2=capture: reward proximity to goal (neutral/enemy structures)
+      2=capture: reward reaching or capturing a neutral/enemy structure at goal
       3=expand:  reward spreading units toward goal location
 
     Args:
         next_state: Resulting state observation (agent-relative).
         goal: (3,) array [goal_x, goal_y, goal_type]
+        prev_state: Optional preceding state observation (agent-relative) used
+            to measure combat damage/kills near attack goals and ownership
+            flips on capture goals.
 
     Returns:
         Intrinsic reward
@@ -1911,13 +2070,10 @@ def compute_intrinsic_reward(
     # paralyze, haste, defence_buff, attack_buff]. Likewise grid:
     # NUM_TILE_TYPES one-hot, then [self_owner, opp_owner, structure_hp].
     # ``agent_player`` is not needed: we read the "self" / "opp"
-    # channels directly off the agent-relative observation. This
-    # function only consumes the owner channels; if you grow it to
-    # read HP / status, source the channel index from
-    # ``reinforcetactics.rl.observation`` rather than ``units[..., -1]``
-    # so a future channel addition doesn't silently shift the index.
+    # channels directly off the agent-relative observation.
     self_owner_unit_ch = NUM_UNIT_TYPES + 0
     opp_owner_unit_ch = NUM_UNIT_TYPES + 1
+    hp_unit_ch = NUM_UNIT_TYPES + 3
     self_owner_tile_ch = NUM_TILE_TYPES + 0
 
     player_units = units[:, :, self_owner_unit_ch] > 0.5
@@ -1931,7 +2087,7 @@ def compute_intrinsic_reward(
     # Base distance reward: proximity of closest own unit to goal
     distances = np.abs(player_positions[:, 0] - goal_y) + np.abs(player_positions[:, 1] - goal_x)
     min_distance = distances.min()
-    distance_reward = -min_distance * 0.1
+    distance_reward = float(-min_distance * 0.1)
 
     # Bonus if unit reached goal
     unit_at_goal = (goal_y, goal_x) in map(tuple, player_positions)
@@ -1942,13 +2098,46 @@ def compute_intrinsic_reward(
 
     # Goal-type-specific bonus
     if goal_type == 0:
-        # Attack: bonus for proximity to enemy units near the goal
+        # Attack: reward engaging enemies near the goal (capped single bonus so
+        # surviving enemy count never incentivizes keeping enemies alive) plus
+        # real combat damage / kills near the goal when prev_state is supplied.
         if opponent_units.any():
             opp_positions = np.argwhere(opponent_units)
             opp_to_goal = np.abs(opp_positions[:, 0] - goal_y) + np.abs(opp_positions[:, 1] - goal_x)
-            # Reward if enemy units are near the goal (meaning we picked a good attack target)
-            nearby_enemies = (opp_to_goal <= 3).sum()
-            distance_reward += nearby_enemies * 1.0
+            near_opp = opp_positions[opp_to_goal <= 3]
+            if len(near_opp) > 0:
+                # Pairwise Manhattan distance between own units and nearby enemies.
+                dists_to_opp = np.abs(player_positions[:, None, 0] - near_opp[None, :, 0]) + np.abs(
+                    player_positions[:, None, 1] - near_opp[None, :, 1]
+                )
+                if dists_to_opp.min() <= 2:
+                    distance_reward += 1.0
+        if prev_state is not None and "units" in prev_state:
+            prev_units = prev_state["units"]
+            if prev_units.shape == units.shape:
+                h, w = units.shape[:2]
+                yy, xx = np.ogrid[:h, :w]
+                near_goal_mask = (np.abs(yy - goal_y) + np.abs(xx - goal_x)) <= 3
+                prev_opp = prev_units[:, :, opp_owner_unit_ch] > 0.5
+                prev_near = prev_opp & near_goal_mask
+                next_near = opponent_units & near_goal_mask
+                # Bound local reductions by global reductions so an enemy walking
+                # out of radius 3 never produces a false kill/damage bonus.
+                local_kills = int(prev_near.sum()) - int(next_near.sum())
+                global_kills = int(prev_opp.sum()) - int(opponent_units.sum())
+                kills = max(0, min(local_kills, global_kills))
+                if kills > 0:
+                    distance_reward += kills * 3.0
+                if units.shape[-1] > hp_unit_ch:
+                    local_hp_drop = float(prev_units[:, :, hp_unit_ch][prev_near].sum()) - float(
+                        units[:, :, hp_unit_ch][next_near].sum()
+                    )
+                    global_hp_drop = float(prev_units[:, :, hp_unit_ch][prev_opp].sum()) - float(
+                        units[:, :, hp_unit_ch][opponent_units].sum()
+                    )
+                    hp_drop = max(0.0, min(local_hp_drop, global_hp_drop))
+                    if hp_drop > 0.0:
+                        distance_reward += hp_drop * 2.0
     elif goal_type == 1:
         # Defend: bonus for having a unit at the goal location (hold position)
         if unit_at_goal:
@@ -1957,16 +2146,26 @@ def compute_intrinsic_reward(
         if in_bounds and grid[goal_y, goal_x, self_owner_tile_ch] > 0.5:
             distance_reward += 2.0
     elif goal_type == 2:
-        # Capture: bonus for reaching a structure tile at the goal.
+        # Capture: bonus for reaching or capturing a non-owned structure tile.
+        # Standing on an already self-owned structure (e.g. own HQ) pays 0.
         if unit_at_goal and in_bounds:
             # Capturable structures = building / HQ / tower in TILE_TYPE_ORDER.
             capturable_idxs = [TILE_TYPE_ORDER.index(t) for t in ("b", "h", "t")]
             tile_one_hot = grid[goal_y, goal_x, :NUM_TILE_TYPES]
             if tile_one_hot[capturable_idxs].max() > 0.5:
-                distance_reward += 4.0
+                is_self_owned = grid[goal_y, goal_x, self_owner_tile_ch] > 0.5
+                if not is_self_owned:
+                    distance_reward += 4.0
+                elif (
+                    prev_state is not None
+                    and "grid" in prev_state
+                    and prev_state["grid"].shape == grid.shape
+                    and prev_state["grid"][goal_y, goal_x, self_owner_tile_ch] <= 0.5
+                ):
+                    distance_reward += 6.0
     elif goal_type == 3:
         # Expand: reward spread — count units in a radius around the goal
         in_radius = distances <= 4
-        distance_reward += in_radius.sum() * 0.5
+        distance_reward += float(in_radius.sum()) * 0.5
 
-    return distance_reward
+    return float(distance_reward)

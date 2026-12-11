@@ -84,7 +84,7 @@ def test_bot_is_the_historic_alias_of_simple():
     assert resolve_scripted("bot") is SimpleBot
 
 
-@pytest.mark.parametrize("member", [kind for kind in BotType if kind not in (BotType.LLM, BotType.MODEL)])
+@pytest.mark.parametrize("member", [kind for kind in BotType if kind not in (BotType.LLM, BotType.MODEL, BotType.ALPHAZERO)])
 def test_tournament_bot_types_resolve(game, member):
     assert canonical_name(member) == member.value
     assert resolve_scripted(member) is EXPECTED[member.value]
@@ -92,7 +92,10 @@ def test_tournament_bot_types_resolve(game, member):
     assert type(instance) is EXPECTED[member.value]
 
 
-@pytest.mark.parametrize("unknown", ["nope", "", "llm", "model", "ModelBot", "OpenAIBot", BotType.LLM, BotType.MODEL])
+@pytest.mark.parametrize(
+    "unknown",
+    ["nope", "", "llm", "model", "alphazero", "ModelBot", "OpenAIBot", BotType.LLM, BotType.MODEL, BotType.ALPHAZERO],
+)
 def test_unknown_names_raise_a_key_error_listing_the_known_bots(unknown):
     """LLM and model bots are classified here but never built here."""
     with pytest.raises(KeyError) as excinfo:
@@ -159,6 +162,8 @@ def test_saved_computer_opponents_reopen_with_their_original_strategy(game, suff
         (BotType.MODEL, "rl"),
         ("AlphaZeroBot", "rl"),
         ("alphazerobot", "rl"),
+        ("alphazero", "rl"),
+        (BotType.ALPHAZERO, "rl"),
         # Scripted bots, by any spelling, and anything unrecognised.
         ("SimpleBot", "bot"),
         ("simple", "bot"),

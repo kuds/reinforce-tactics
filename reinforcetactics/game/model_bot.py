@@ -298,6 +298,17 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             if path is None:
                 raise ValueError("Either path or ckpt must be provided to load a feudal checkpoint")
             ckpt = torch.load(str(path), map_location="cpu", weights_only=True)
+        from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
+
+        kind, ckpt = inspect_pt_checkpoint(ckpt)
+        if kind == "alphazero":
+            raise ValueError(
+                f"Checkpoint {path or '<preloaded>'} is an AlphaZero checkpoint; use AlphaZeroBot instead of ModelBot."
+            )
+        if kind != "feudal":
+            raise ValueError(
+                f"Unrecognized .pt checkpoint format in {path or '<preloaded>'}; expected a Feudal RL checkpoint."
+            )
         hp = ckpt.get("hyperparams") or {}
 
         # The feature extractor's linear projection bakes in grid_width *
@@ -314,20 +325,29 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
                 f"Pick a checkpoint whose grid matches the map."
             )
 
+        ckpt_fow = bool(hp.get("fog_of_war", False))
+        live_fow = bool(getattr(self.game_state, "fog_of_war", False))
+        if ckpt_fow != live_fow:
+            raise ValueError(
+                f"Feudal checkpoint fog-of-war mismatch: checkpoint has fog_of_war={ckpt_fow} "
+                f"but the live game has fog_of_war={live_fow}."
+            )
+
         # Build the observation space directly. The CNN trunk is shape-driven
         # by the spatial dims; the linear projection by their product times
         # the channel counts; both must match the saved state_dict exactly.
-        obs_space = spaces.Dict(
-            {
-                "grid": spaces.Box(low=0.0, high=1.0, shape=(gh, gw, GRID_CHANNELS), dtype=np.float32),
-                "units": spaces.Box(low=0.0, high=1.0, shape=(gh, gw, UNIT_CHANNELS), dtype=np.float32),
-                # ``global_features`` are tanh-squashed in ``build_observation``
-                # (see ``reinforcetactics.rl.observation``), so all five
-                # entries land in [0, 1). Matches the env-side bounds in
-                # ``StrategyGameEnv``.
-                "global_features": spaces.Box(low=0.0, high=1.0, shape=(GLOBAL_FEATURES_DIM,), dtype=np.float32),
-            }
-        )
+        obs_dict: dict[str, Any] = {
+            "grid": spaces.Box(low=0.0, high=1.0, shape=(gh, gw, GRID_CHANNELS), dtype=np.float32),
+            "units": spaces.Box(low=0.0, high=1.0, shape=(gh, gw, UNIT_CHANNELS), dtype=np.float32),
+            # ``global_features`` are tanh-squashed in ``build_observation``
+            # (see ``reinforcetactics.rl.observation``), so all five
+            # entries land in [0, 1). Matches the env-side bounds in
+            # ``StrategyGameEnv``.
+            "global_features": spaces.Box(low=0.0, high=1.0, shape=(GLOBAL_FEATURES_DIM,), dtype=np.float32),
+        }
+        if ckpt_fow:
+            obs_dict["visibility"] = spaces.Box(low=0, high=2, shape=(gh, gw), dtype=np.uint8)
+        obs_space = spaces.Dict(obs_dict)
         autoregressive = bool(hp.get("autoregressive_worker", ckpt.get("autoregressive_worker", False)))
         self.feudal_agent = FeudalRLAgent(
             observation_space=obs_space,

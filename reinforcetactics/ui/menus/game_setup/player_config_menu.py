@@ -126,21 +126,22 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         self.modelbot_available = self._check_modelbot_available()
 
     def _check_modelbot_available(self) -> bool:
-        """Check if ModelBot dependencies are available."""
-        try:
-            # pylint: disable=unused-import,import-outside-toplevel
-            import stable_baselines3  # noqa: F401
-
-            return True
-        except ImportError:
-            return False
+        """Check if ModelBot / PyTorch checkpoint dependencies are available."""
+        for module_name in ("stable_baselines3", "torch"):
+            try:
+                __import__(module_name)
+                return True
+            except ImportError:
+                continue
+        return False
 
     def _validate_model(self, model_path: str) -> dict[str, Any]:
         """
-        Validate that a model file is compatible.
+        Validate that a model file (SB3 ``.zip``, Feudal ``.pt``, or AlphaZero ``.pt``)
+        is compatible with the selected map and fog-of-war settings.
 
         Args:
-            model_path: Path to the model .zip file
+            model_path: Path to the model .zip or .pt file
 
         Returns:
             Dict with 'valid' (bool) and 'error' (str or None)
@@ -150,12 +151,10 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             if not model_file.exists():
                 return {"valid": False, "error": "File not found"}
 
-            if not model_file.suffix == ".zip":
-                return {"valid": False, "error": "Must be a .zip file"}
+            if model_file.suffix not in (".zip", ".pt"):
+                return {"valid": False, "error": "Must be a .zip or .pt file"}
 
-            # Try to load the model with ModelBot
             from reinforcetactics.core.game_state import GameState
-            from reinforcetactics.game.model_bot import ModelBot
             from reinforcetactics.utils.file_io import FileIO
 
             # Validation uses the selected board shape and visibility channels.
@@ -164,6 +163,35 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             if terrain is None:
                 return {"valid": False, "error": "Could not read the selected map"}
             game = GameState(terrain, num_players=self.num_players, fog_of_war=self.fog_of_war)
+
+            if model_file.suffix == ".pt":
+                from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
+
+                kind, ckpt = inspect_pt_checkpoint(model_file)
+                if kind == "alphazero":
+                    from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+
+                    az_bot = AlphaZeroBot(
+                        game,
+                        player=2,
+                        model_path=str(model_path),
+                        num_simulations=1,
+                        preloaded_ckpt=ckpt,
+                    )
+                    if az_bot.network is None:
+                        return {"valid": False, "error": "Failed to load AlphaZero model"}
+                    return {"valid": True, "error": None}
+                if kind == "feudal":
+                    from reinforcetactics.game.model_bot import ModelBot
+
+                    feudal_bot = ModelBot(game, player=2, model_path=str(model_path), preloaded_feudal_ckpt=ckpt)
+                    if not feudal_bot.is_feudal:
+                        return {"valid": False, "error": "Failed to load Feudal model"}
+                    return {"valid": True, "error": None}
+                return {"valid": False, "error": "Unrecognized .pt checkpoint format"}
+
+            from reinforcetactics.game.model_bot import ModelBot
+
             bot = ModelBot(game, player=2, model_path=str(model_path))
 
             if bot.model is None:
@@ -194,7 +222,14 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
             # Open file dialog
             file_path = filedialog.askopenfilename(
-                title="Select Model File", filetypes=[("Model files", "*.zip"), ("All files", "*.*")], initialdir="."
+                title="Select Model File",
+                filetypes=[
+                    ("Model files", "*.zip *.pt"),
+                    ("SB3 models", "*.zip"),
+                    ("PyTorch checkpoints", "*.pt"),
+                    ("All files", "*.*"),
+                ],
+                initialdir=".",
             )
 
             # Clean up

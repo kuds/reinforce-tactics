@@ -109,8 +109,9 @@ from reinforcetactics.utils.file_io import FileIO  # noqa: E402
 # The plain tiers every default ladder includes, weakest-intended first.
 BASE_TIERS: tuple[str, ...] = ("noop", "balanced_random", "random", "simple", "medium", "advanced", "master")
 # Bots whose games run long (random play rarely ends a game before
-# max_turns); scheduled first so the pool's tail is short.
-_SLOW_BOTS = frozenset({"random", "balanced_random", "mixed", "noop"})
+# max_turns; MCTS search adds per-move compute); scheduled first so the
+# pool's tail is short.
+_SLOW_BOTS = frozenset({"random", "balanced_random", "mixed", "noop", "alphazero"})
 DEFAULT_SEEDS = 25
 DEFAULT_CHUNK = 5
 Z_95 = 1.959963984540054
@@ -142,6 +143,15 @@ _MODEL_SPEC_DEFAULTS: dict[str, Any] = {
 }
 _MODEL_SPEC_ALLOWED_KEYS = frozenset({"path", "label", *_MODEL_SPEC_DEFAULTS})
 
+_ALPHAZERO_SPEC_DEFAULTS: dict[str, Any] = {
+    "num_simulations": 50,
+    "temperature": 0.0,
+    "c_puct": 1.5,
+    "eval_batch_size": 8,
+    "reuse_tree": True,
+}
+_ALPHAZERO_SPEC_ALLOWED_KEYS = frozenset({"path", "label", *_ALPHAZERO_SPEC_DEFAULTS})
+
 
 def _resolve_model_path(path_text: str) -> Path:
     path = Path(path_text)
@@ -155,12 +165,20 @@ def _resolve_model_path(path_text: str) -> Path:
 
 @lru_cache(maxsize=16)
 def _load_model_artifact(resolved_path: str) -> tuple[str, Any]:
-    """Load an SB3 (.zip) or Feudal (.pt) checkpoint once per worker process."""
+    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process."""
     path = Path(resolved_path)
     if path.suffix == ".pt":
-        import torch
+        from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
 
-        return ("feudal", torch.load(str(path), map_location="cpu", weights_only=True))
+        kind, ckpt = inspect_pt_checkpoint(path)
+        if kind == "alphazero":
+            from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+
+            net, _ = AlphaZeroBot.load_network_from_checkpoint(ckpt, device="cpu")
+            return ("alphazero", net)
+        if kind == "feudal":
+            return ("feudal", ckpt)
+        raise ValueError(f"Unrecognized .pt checkpoint format: {path}")
     from reinforcetactics.rl.saved_policy import load_saved_policy
 
     return ("sb3", load_saved_policy(path, device="cpu"))
@@ -181,6 +199,39 @@ class OpponentSpec:
     @classmethod
     def create(cls, name: str, kwargs: Mapping[str, Any] | None = None) -> OpponentSpec:
         raw_name = name.strip().lower()
+        if raw_name in ("alphazero", "alphazerobot"):
+            kw = dict(kwargs or {})
+            unknown = set(kw) - _ALPHAZERO_SPEC_ALLOWED_KEYS
+            if unknown:
+                raise ValueError(f"unknown alphazero opponent kwargs: {sorted(unknown)}")
+            path = kw.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("alphazero opponent requires a non-empty 'path'")
+            kw["path"] = path.strip()
+            if "num_simulations" in kw:
+                ns = kw["num_simulations"]
+                if isinstance(ns, bool) or not isinstance(ns, int) or ns < 1:
+                    raise ValueError(f"alphazero 'num_simulations' must be a positive int, got {ns!r}")
+            if "eval_batch_size" in kw:
+                eb = kw["eval_batch_size"]
+                if isinstance(eb, bool) or not isinstance(eb, int) or eb < 1:
+                    raise ValueError(f"alphazero 'eval_batch_size' must be a positive int, got {eb!r}")
+            if "temperature" in kw:
+                temp = kw["temperature"]
+                if isinstance(temp, bool) or not isinstance(temp, (int, float)) or temp < 0:
+                    raise ValueError(f"alphazero 'temperature' must be a non-negative number, got {temp!r}")
+                kw["temperature"] = float(temp)
+            if "c_puct" in kw:
+                cp = kw["c_puct"]
+                if isinstance(cp, bool) or not isinstance(cp, (int, float)) or cp <= 0:
+                    raise ValueError(f"alphazero 'c_puct' must be a positive number, got {cp!r}")
+                kw["c_puct"] = float(cp)
+            if "reuse_tree" in kw and not isinstance(kw["reuse_tree"], bool):
+                raise ValueError(f"alphazero 'reuse_tree' must be a bool, got {kw['reuse_tree']!r}")
+            if "label" in kw and (not isinstance(kw["label"], str) or not kw["label"].strip()):
+                raise ValueError(f"alphazero 'label' must be a non-empty string, got {kw['label']!r}")
+            kw = {k: v for k, v in kw.items() if not (k in _ALPHAZERO_SPEC_DEFAULTS and _ALPHAZERO_SPEC_DEFAULTS[k] == v)}
+            return cls("alphazero", json.dumps(kw, sort_keys=True))
         if raw_name in ("model", "modelbot"):
             kw = dict(kwargs or {})
             unknown = set(kw) - _MODEL_SPEC_ALLOWED_KEYS
@@ -210,7 +261,8 @@ class OpponentSpec:
     @classmethod
     def parse(cls, text: str) -> OpponentSpec:
         """``name``, ``name:key=value,key=value`` (values as YAML), ``name:{json}``,
-        or ``model:/path/to/ckpt.zip[,deterministic=false,label=ppo]``.
+        ``model:/path/to/ckpt.zip[,deterministic=false,label=ppo]``, or
+        ``alphazero:/path/to/ckpt.pt[,num_simulations=50,temperature=0.0,label=az]``.
 
         ``random_<n>`` (the label :attr:`label` gives RandomBot) also reads
         as ``random:max_actions=<n>``.
@@ -219,7 +271,7 @@ class OpponentSpec:
         prefix, _, max_actions = name.partition("_")
         if prefix == "random" and max_actions.isdigit() and not sep:
             return cls.create("random", {"max_actions": int(max_actions)})
-        is_model = name.strip().lower() in ("model", "modelbot")
+        is_ckpt_spec = name.strip().lower() in ("model", "modelbot", "alphazero", "alphazerobot")
         if not sep or not rest.strip():
             return cls.create(name)
         rest = rest.strip()
@@ -228,7 +280,7 @@ class OpponentSpec:
         else:
             kwargs = {}
             parts = rest.split(",")
-            if is_model and "=" not in parts[0]:
+            if is_ckpt_spec and "=" not in parts[0]:
                 kwargs["path"] = parts[0].strip()
                 parts = parts[1:]
             for item in parts:
@@ -237,7 +289,7 @@ class OpponentSpec:
                     raise ValueError(f"bad opponent kwarg {item!r} in {text!r}; expected key=value")
                 k = key.strip()
                 v = value.strip()
-                kwargs[k] = v if (is_model and k in ("path", "label")) else yaml.safe_load(v)
+                kwargs[k] = v if (is_ckpt_spec and k in ("path", "label")) else yaml.safe_load(v)
         if not isinstance(kwargs, dict):
             raise ValueError(f"opponent kwargs in {text!r} must be a mapping")
         return cls.create(name, kwargs)
@@ -264,12 +316,44 @@ class OpponentSpec:
         return bool(inner & _SLOW_BOTS)
 
     def build(self, game: GameState, player: int, rng: random.Random) -> Any:
-        if self.name == "model":
-            from reinforcetactics.game.model_bot import ModelBot
+        if self.name == "alphazero":
+            from reinforcetactics.game.alphazero_bot import AlphaZeroBot
 
             kw = self.kwargs
             resolved = str(_resolve_model_path(kw["path"]).resolve())
             kind, artifact = _load_model_artifact(resolved)
+            if kind != "alphazero":
+                raise ValueError(f"Expected an AlphaZero .pt checkpoint for {self.label!r}, got {kind!r}")
+            return AlphaZeroBot(
+                game,
+                player=player,
+                model_path=resolved,
+                num_simulations=kw.get("num_simulations", _ALPHAZERO_SPEC_DEFAULTS["num_simulations"]),
+                c_puct=kw.get("c_puct", _ALPHAZERO_SPEC_DEFAULTS["c_puct"]),
+                temperature=kw.get("temperature", _ALPHAZERO_SPEC_DEFAULTS["temperature"]),
+                eval_batch_size=kw.get("eval_batch_size", _ALPHAZERO_SPEC_DEFAULTS["eval_batch_size"]),
+                reuse_tree=kw.get("reuse_tree", _ALPHAZERO_SPEC_DEFAULTS["reuse_tree"]),
+                seed=rng.getrandbits(64),
+                preloaded_network=artifact,
+            )
+        if self.name == "model":
+            kw = self.kwargs
+            resolved = str(_resolve_model_path(kw["path"]).resolve())
+            kind, artifact = _load_model_artifact(resolved)
+            if kind == "alphazero":
+                from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+
+                return AlphaZeroBot(
+                    game,
+                    player=player,
+                    model_path=resolved,
+                    num_simulations=_ALPHAZERO_SPEC_DEFAULTS["num_simulations"],
+                    temperature=0.0 if kw.get("deterministic", True) else 1.0,
+                    seed=rng.getrandbits(64),
+                    preloaded_network=artifact,
+                )
+            from reinforcetactics.game.model_bot import ModelBot
+
             bot_kwargs: dict[str, Any] = {
                 "model_path": resolved,
                 "deterministic": kw.get("deterministic", True),
@@ -285,6 +369,17 @@ class OpponentSpec:
 
 def _label(name: str, kwargs: Mapping[str, Any]) -> str:
     kwargs = dict(kwargs)
+    if name == "alphazero":
+        custom = kwargs.pop("label", None)
+        path_str = str(kwargs.pop("path", ""))
+        if custom:
+            base = str(custom)
+        else:
+            stem = Path(path_str).stem or path_str
+            base = f"az:{stem}"
+        if kwargs:
+            base += "(" + ",".join(f"{k}={kwargs[k]}" for k in sorted(kwargs)) + ")"
+        return base
     if name == "model":
         custom = kwargs.pop("label", None)
         path_str = str(kwargs.pop("path", ""))
