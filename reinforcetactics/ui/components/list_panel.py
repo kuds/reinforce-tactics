@@ -100,9 +100,19 @@ class ScrollList:
             for display_i in range(end - start)
         ]
 
-    def draw_row(self, screen: pygame.Surface, rect: pygame.Rect, *, selected: bool = False, hovered: bool = False) -> None:
+    def draw_row(
+        self,
+        screen: pygame.Surface,
+        rect: pygame.Rect,
+        *,
+        selected: bool = False,
+        hovered: bool = False,
+        enabled: bool = True,
+    ) -> None:
         """Draw a row's background and its selection/hover border."""
-        if selected:
+        if not enabled:
+            bg_color = theme.OPTION_BG_DISABLED
+        elif selected:
             bg_color = theme.OPTION_BG_SELECTED
         elif hovered:
             bg_color = theme.OPTION_BG_HOVER
@@ -110,7 +120,7 @@ class ScrollList:
             bg_color = theme.OPTION_BG
 
         pygame.draw.rect(screen, bg_color, rect, border_radius=theme.BORDER_RADIUS_SMALL)
-        if selected or hovered:
+        if enabled and (selected or hovered):
             border_color = theme.SELECTED if selected else theme.HOVER
             pygame.draw.rect(
                 screen,

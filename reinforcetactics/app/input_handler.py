@@ -8,7 +8,11 @@ import logging
 
 import pygame
 
-from reinforcetactics.app.action_executor import apply_targeted_action, handle_action_menu_result
+from reinforcetactics.app.action_executor import (
+    apply_targeted_action,
+    finish_unit_action,
+    resolve_action_menu_result,
+)
 from reinforcetactics.game.llm_bot import LLMBotError
 from reinforcetactics.ui import widgets
 from reinforcetactics.ui.menus import ConfirmationDialog, UnitActionMenu, UnitPurchaseMenu
@@ -120,9 +124,7 @@ class InputHandler:
         # of the clicked tile (see GameState.move_unit).
         if unit.ambushed:
             self.show_notice(f"Ambushed! Your {unit.type} stopped at ({unit.x}, {unit.y})")
-        self.active_menu = UnitActionMenu(self.renderer.screen, self.game, unit, board_origin=self.renderer.board_rect.topleft)
-        self.target_selection_unit = unit
-        self.menu_opened_time = current_time
+        self._open_action_menu(unit, current_time)
 
     def handle_keyboard_event(self, event):
         """
@@ -155,30 +157,12 @@ class InputHandler:
             else:
                 return "pause"
 
-        # Handle keyboard shortcuts for UnitActionMenu
-        elif self.active_menu and isinstance(self.active_menu, UnitActionMenu):
+        # Handle keyboard navigation & shortcuts for active overlay popup menu
+        elif self.active_menu and isinstance(self.active_menu, (UnitActionMenu, UnitPurchaseMenu)):
             menu_result = self.active_menu.handle_keydown(event)
             if menu_result:
-                active_menu_ref = [self.active_menu]
-                target_selection_unit_ref = [self.target_selection_unit]
-                selected_unit_ref = [self.selected_unit]
-
-                result = handle_action_menu_result(
-                    self.game, menu_result, active_menu_ref, target_selection_unit_ref, selected_unit_ref
-                )
-
-                self.active_menu = active_menu_ref[0]
-                self.target_selection_unit = target_selection_unit_ref[0]
-                self.selected_unit = selected_unit_ref[0]
-
-                if result:
-                    self.target_selection_mode, self.target_selection_action = result
-
-        # Handle keyboard shortcuts for UnitPurchaseMenu
-        elif self.active_menu and isinstance(self.active_menu, UnitPurchaseMenu):
-            menu_result = self.active_menu.handle_keydown(event)
-            if menu_result:
-                return self._handle_menu_result(menu_result, pygame.time.get_ticks())
+                self._handle_menu_result(menu_result, pygame.time.get_ticks())
+            return None
 
         elif event.key == pygame.K_s and not self.active_menu:
             # Save game
@@ -263,6 +247,11 @@ class InputHandler:
         """
         if self.active_menu and hasattr(self.active_menu, "handle_mouse_motion"):
             self.active_menu.handle_mouse_motion(mouse_pos)
+
+    def handle_mousewheel(self, delta_y):
+        """Forward vertical mouse-wheel scrolling to an open overlay popup menu."""
+        if self.active_menu and hasattr(self.active_menu, "handle_mousewheel"):
+            self.active_menu.handle_mousewheel(delta_y)
 
     def handle_right_click_press(self, mouse_pos):
         """
@@ -351,14 +340,30 @@ class InputHandler:
         self.game.end_turn()
         self._process_bot_turns(render_before=True)
 
+    def _board_rect(self) -> pygame.Rect | None:
+        """Return renderer.board_rect when it is a real pygame.Rect (safe for Mock renderers)."""
+        rect = getattr(self.renderer, "board_rect", None)
+        return rect if isinstance(rect, pygame.Rect) else None
+
+    def _open_action_menu(self, unit, current_time):
+        """Open a UnitActionMenu anchored beside ``unit`` without overlapping the HUD."""
+        board_rect = self._board_rect()
+        board_origin = board_rect.topleft if board_rect is not None else (0, 0)
+        self.active_menu = UnitActionMenu(
+            self.renderer.screen,
+            self.game,
+            unit,
+            board_origin=board_origin,
+            board_rect=board_rect,
+        )
+        self.target_selection_unit = unit
+        self.menu_opened_time = current_time
+
     def _return_to_action_menu(self, current_time):
         """Leave target selection with the acting unit's menu open."""
         self.target_selection_mode = False
         self.target_selection_action = None
-        self.active_menu = UnitActionMenu(
-            self.renderer.screen, self.game, self.target_selection_unit, board_origin=self.renderer.board_rect.topleft
-        )
-        self.menu_opened_time = current_time
+        self._open_action_menu(self.target_selection_unit, current_time)
 
     def _handle_target_selection_click(self, mouse_pos, current_time):
         """Handle clicks during target selection mode."""
@@ -375,22 +380,14 @@ class InputHandler:
                 return "continue"
 
             # End unit's turn and reset selection. A hasted unit was already
-            # refreshed by the engine; end_unit_turn then keeps its extra
-            # action and returns True (see GameState.end_unit_turn).
-            can_still_act = self.game.end_unit_turn(self.target_selection_unit)
+            # refreshed by the engine; finish_unit_action keeps its extra action
+            # and refreshes its FOW pre-move attack snapshot.
+            unit = self.target_selection_unit
+            can_still_act = finish_unit_action(self.game, unit)
             self.target_selection_mode = False
             self.target_selection_action = None
-
-            if can_still_act:
-                # Unit has haste and can act again - keep it selected
-                print(f"{self.target_selection_unit.type} used haste action (can act again)")
-                self.selected_unit = self.target_selection_unit
-                # FOW: Capture visible enemies for the new action
-                self.game.capture_visible_enemies_for_unit(self.selected_unit)
-                self.target_selection_unit = None
-            else:
-                self.target_selection_unit = None
-                self.selected_unit = None
+            self.target_selection_unit = None
+            self.selected_unit = unit if can_still_act else None
         else:
             # Clicked outside valid targets, cancel and return to menu
             self._return_to_action_menu(current_time)
@@ -406,23 +403,23 @@ class InputHandler:
             unit = menu_result["unit"]
             print(f"Created {unit.type} at ({unit.x}, {unit.y})")
             self.active_menu = None
-        elif menu_result["type"] in ["cancel", "action_selected"]:
+        elif menu_result["type"] in ("cancel", "action_selected"):
             # Handle UnitActionMenu results
             if isinstance(self.active_menu, UnitActionMenu):
-                active_menu_ref = [self.active_menu]
-                target_selection_unit_ref = [self.target_selection_unit]
-                selected_unit_ref = [self.selected_unit]
-
-                result = handle_action_menu_result(
-                    self.game, menu_result, active_menu_ref, target_selection_unit_ref, selected_unit_ref
+                outcome = resolve_action_menu_result(
+                    self.game,
+                    menu_result,
+                    self.target_selection_unit,
+                    selected_unit=self.selected_unit,
                 )
-
-                self.active_menu = active_menu_ref[0]
-                self.target_selection_unit = target_selection_unit_ref[0]
-                self.selected_unit = selected_unit_ref[0]
-
-                if result:
-                    self.target_selection_mode, self.target_selection_action = result
+                if outcome is not None:
+                    if outcome.close_menu:
+                        self.active_menu = None
+                    self.target_selection_unit = outcome.target_selection_unit
+                    self.selected_unit = outcome.selected_unit
+                    if menu_result["type"] == "action_selected":
+                        self.target_selection_mode = outcome.target_selection_mode
+                        self.target_selection_action = outcome.target_selection_action
 
         return "continue"
 
@@ -442,11 +439,7 @@ class InputHandler:
             if self.selected_unit == clicked_unit:
                 # Open unit action menu if unit can perform actions
                 if not clicked_unit.is_paralyzed() and (clicked_unit.can_move or clicked_unit.can_attack):
-                    self.active_menu = UnitActionMenu(
-                        self.renderer.screen, self.game, clicked_unit, board_origin=self.renderer.board_rect.topleft
-                    )
-                    self.target_selection_unit = clicked_unit
-                    self.menu_opened_time = current_time
+                    self._open_action_menu(clicked_unit, current_time)
                     print(f"Opened unit action menu for {clicked_unit.type}")
                 else:
                     print(f"{clicked_unit.type} cannot perform actions")
@@ -460,8 +453,15 @@ class InputHandler:
 
         # Priority 2: Building clicked for unit purchase
         if not clicked_unit and clicked_tile.player == self.game.current_player and clicked_tile.type == "b":
+            board_rect = self._board_rect()
+            board_origin = board_rect.topleft if board_rect is not None else (0, 0)
             self.active_menu = UnitPurchaseMenu(
-                self.renderer.screen, self.game, (grid_x, grid_y), board_origin=self.renderer.board_rect.topleft
+                self.renderer.screen,
+                self.game,
+                (grid_x, grid_y),
+                board_origin=board_origin,
+                board_rect=board_rect,
+                icon_getter=getattr(self.renderer, "get_unit_icon", None),
             )
             self.menu_opened_time = current_time
             print(f"Opened unit purchase menu at ({grid_x}, {grid_y})")

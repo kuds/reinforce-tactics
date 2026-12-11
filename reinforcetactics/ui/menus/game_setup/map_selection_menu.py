@@ -9,6 +9,7 @@ from reinforcetactics.ui.components.list_panel import ScrollList
 from reinforcetactics.ui.components.map_preview import MapPreviewGenerator
 from reinforcetactics.ui.menus.game_setup.modes import GAME_MODE_PLAYER_COUNTS
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu
+from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
 
@@ -118,10 +119,13 @@ class MapSelectionMenu(ListDetailMenu):
                 pygame.draw.rect(self.screen, theme.FRAME_BORDER, thumb_rect, width=1)
 
         # Offset the label past the thumbnail column so every row's text
-        # starts on the same vertical line.
+        # starts on the same vertical line, ellipsizing so long names cannot
+        # spill past the left panel border into the detail panel.
         text_font = get_font(theme.FONT_SIZE_SUBHEADING)
         text_x = item_rect.x + THUMBNAIL_SIZE + 15
-        text_surface = text_font.render(text, True, text_color)
+        max_label_width = max(20, item_rect.right - text_x - 10)
+        label = ellipsize(text, text_font, max_label_width)
+        text_surface = text_font.render(label, True, text_color)
         text_rect = text_surface.get_rect(midleft=(text_x, item_rect.centery))
         self.screen.blit(text_surface, text_rect)
 
@@ -138,24 +142,29 @@ class MapSelectionMenu(ListDetailMenu):
             ScrollList.draw_empty_hint(self.screen, panel_rect, "No preview available", placeholder_font)
             return
 
-        # Draw preview image
-        preview_x = panel_rect.x + (panel_rect.width - PREVIEW_SIZE) // 2
+        # Draw preview image (clamped to panel width/height on compact screens)
+        preview_size = min(PREVIEW_SIZE, panel_rect.width - 40, max(120, panel_rect.height - 170))
+        if preview.get_size() != (preview_size, preview_size):
+            preview = pygame.transform.scale(preview, (preview_size, preview_size))
+        preview_x = panel_rect.x + (panel_rect.width - preview_size) // 2
         preview_y = panel_rect.y + 20
         self.screen.blit(preview, (preview_x, preview_y))
 
         # Draw border around preview
-        preview_rect = pygame.Rect(preview_x, preview_y, PREVIEW_SIZE, PREVIEW_SIZE)
+        preview_rect = pygame.Rect(preview_x, preview_y, preview_size, preview_size)
         pygame.draw.rect(self.screen, theme.FRAME_BORDER, preview_rect, width=theme.BORDER_WIDTH_HOVER)
 
         # Draw metadata below preview
-        info_y = preview_y + PREVIEW_SIZE + 20
+        info_y = preview_y + preview_size + 20
         info_x = panel_rect.x + 20
+        max_detail_width = max(40, panel_rect.width - 40)
 
         info_font = get_font(theme.FONT_SIZE_SUBHEADING)
         label_font = get_font(theme.FONT_SIZE_BODY)
 
         # Map name
-        name_surface = info_font.render(metadata["name"], True, self.title_color)
+        name_text = ellipsize(str(metadata["name"]), info_font, max_detail_width)
+        name_surface = info_font.render(name_text, True, self.title_color)
         self.screen.blit(name_surface, (info_x, info_y))
         info_y += 35
 

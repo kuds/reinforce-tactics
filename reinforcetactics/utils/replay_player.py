@@ -9,8 +9,8 @@ from pathlib import Path
 import pygame
 
 from reinforcetactics.rules import MIN_MAP_SIZE
-from reinforcetactics.ui import theme
-from reinforcetactics.ui.assets import PLAYER_COLORS, TILE_SIZE
+from reinforcetactics.ui import theme, widgets
+from reinforcetactics.ui.assets import PLAYER_COLORS
 from reinforcetactics.ui.icons import (
     get_arrow_left_icon,
     get_arrow_right_icon,
@@ -21,6 +21,7 @@ from reinforcetactics.ui.icons import (
     get_skip_forward_icon,
     get_x_icon,
 )
+from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.replay_actions import (
@@ -92,11 +93,19 @@ class ReplayPlayer:
 
         self.game_state = GameState(padded_map, **replay_game_state_kwargs(self.game_info))
 
-        # Create renderer (replay mode hides End Turn and Resign buttons;
-        # FOW replays default to omniscient view and can cycle perspectives).
+        # Create renderer with 100px reserved below the board for the 40px info
+        # bar + 60px control bar so bottom map rows are never obscured, and a
+        # minimum width so the progress bar stays visible even on FOW replays.
         from reinforcetactics.ui.renderer import FOW_OMNISCIENT, Renderer
 
-        self.renderer = Renderer(self.game_state, replay_mode=True, viewing_player=FOW_OMNISCIENT)
+        min_toolbar_width = 860 if self.game_state.fog_of_war else 780
+        self.renderer = Renderer(
+            self.game_state,
+            replay_mode=True,
+            viewing_player=FOW_OMNISCIENT,
+            bottom_margin=100,
+            min_width=min_toolbar_width,
+        )
 
         # UI elements
         self.setup_ui()
@@ -116,10 +125,9 @@ class ReplayPlayer:
 
     def setup_ui(self):
         """Setup UI elements for replay controls."""
-        screen_width = self.game_state.grid.width * TILE_SIZE
-        screen_height = self.game_state.grid.height * TILE_SIZE
+        screen_width, screen_height = self.renderer.screen.get_size()
 
-        # Control panel at bottom
+        # Control panel sits in the reserved bottom margin below board_rect
         self.control_y = screen_height - 60
 
         # Layout buttons with proper spacing
@@ -289,12 +297,15 @@ class ReplayPlayer:
             self.paused = True
 
     def _replay_to_action(self, target_index):
-        """Replay from beginning to target action index."""
-        self._reset_game_state()
-
-        # Replay to target
+        """Seek to ``target_index``, stepping forward incrementally when possible."""
         target_index = max(0, min(target_index, len(self.actions)))
-        for i in range(target_index):
+        if target_index < self.current_action_index:
+            self._reset_game_state()
+            start_index = 0
+        else:
+            start_index = self.current_action_index
+
+        for i in range(start_index, target_index):
             self.execute_action(self.actions[i])
         self.current_action_index = target_index
 
@@ -735,17 +746,13 @@ class ReplayPlayer:
         combined_left = f"{turn_text}  |  {action_text}"
         left_surface = small_font.render(combined_left, True, theme.TEXT_SECONDARY)
         screen.blit(left_surface, (10, panel_y + (panel_height - left_surface.get_height()) // 2))
+        left_edge = 10 + left_surface.get_width() + 14
 
-        # Current action description in center
-        if self.current_action_description:
-            desc_surface = font.render(self.current_action_description, True, theme.SELECTED)
-            desc_rect = desc_surface.get_rect(center=(screen_width // 2, panel_y + panel_height // 2))
-            screen.blit(desc_surface, desc_rect)
-
-        # Player info on right
+        # Player info on right (drawn first so center description knows its available span)
         player_configs = self.game_info.get("player_configs", [])
         winner = self.game_info.get("winner", None)
         num_players = self.game_info.get("num_players", 2)
+        right_x = screen_width - 10
 
         if player_configs:
             # Build player name segments with their colors
@@ -760,17 +767,30 @@ class ReplayPlayer:
                 segments.append((f"{p_name} (P{p_num})", p_color))
 
             # Draw segments right-aligned with " vs " separator
-            right_x = screen_width - 10
             text_y = panel_y + (panel_height - small_font.get_height()) // 2
             for i in range(len(segments) - 1, -1, -1):
                 text, color = segments[i]
                 text_surface = small_font.render(text, True, color)
+                if right_x - text_surface.get_width() < left_edge:
+                    break
                 right_x -= text_surface.get_width()
                 screen.blit(text_surface, (right_x, text_y))
                 if i > 0:
                     vs_surface = small_font.render(" vs ", True, theme.TEXT_SECONDARY)
+                    if right_x - vs_surface.get_width() < left_edge:
+                        break
                     right_x -= vs_surface.get_width()
                     screen.blit(vs_surface, (right_x, text_y))
+
+        # Current action description centered cleanly between left and right segments
+        if self.current_action_description:
+            avail_w = right_x - 14 - left_edge
+            if avail_w > 30:
+                desc_text = ellipsize(self.current_action_description, font, avail_w)
+                desc_surface = font.render(desc_text, True, theme.SELECTED)
+                center_x = (left_edge + right_x - 14) // 2
+                desc_rect = desc_surface.get_rect(center=(center_x, panel_y + panel_height // 2))
+                screen.blit(desc_surface, desc_rect)
 
     def _draw_notification(self, screen, screen_width):
         """Draw on-screen notification if active."""
@@ -805,27 +825,27 @@ class ReplayPlayer:
             else:
                 self.notification_text = ""
 
+    @staticmethod
+    def _toolbar_button_style(color):
+        hover_color = (min(color[0] + 40, 255), min(color[1] + 40, 255), min(color[2] + 40, 255))
+        return widgets.ButtonStyle(
+            bg=color,
+            bg_hover=hover_color,
+            text_color=theme.TEXT,
+            text_hover_color=theme.TEXT,
+            border_color=theme.REPLAY_BTN_BORDER,
+            border_hover_color=theme.REPLAY_BTN_BORDER_HOVER,
+            border_radius=theme.BORDER_RADIUS_SMALL,
+            border_width=2,
+            border_hover_width=2,
+        )
+
     def _draw_button(self, rect, text, mouse_pos, color, font):
-        """Draw a button with text and rounded corners."""
-        is_hover = rect.collidepoint(mouse_pos)
-        button_color = tuple(min(c + 40, 255) for c in color) if is_hover else color
-        border_color = theme.REPLAY_BTN_BORDER_HOVER if is_hover else theme.REPLAY_BTN_BORDER
-
-        pygame.draw.rect(self.renderer.screen, button_color, rect, border_radius=theme.BORDER_RADIUS_SMALL)
-        pygame.draw.rect(self.renderer.screen, border_color, rect, width=2, border_radius=theme.BORDER_RADIUS_SMALL)
-
-        text_surface = font.render(text, True, theme.TEXT)
-        text_rect = text_surface.get_rect(center=rect.center)
-        self.renderer.screen.blit(text_surface, text_rect)
+        """Draw a toolbar button with text via ``widgets.Button``."""
+        button = widgets.Button(rect, text, font, style=self._toolbar_button_style(color), text_padding=4)
+        button.draw(self.renderer.screen, hovered=rect.collidepoint(mouse_pos))
 
     def _draw_icon_button(self, rect, icon, mouse_pos, color):
-        """Draw a button with an icon surface and rounded corners."""
-        is_hover = rect.collidepoint(mouse_pos)
-        button_color = tuple(min(c + 40, 255) for c in color) if is_hover else color
-        border_color = theme.REPLAY_BTN_BORDER_HOVER if is_hover else theme.REPLAY_BTN_BORDER
-
-        pygame.draw.rect(self.renderer.screen, button_color, rect, border_radius=theme.BORDER_RADIUS_SMALL)
-        pygame.draw.rect(self.renderer.screen, border_color, rect, width=2, border_radius=theme.BORDER_RADIUS_SMALL)
-
-        icon_rect = icon.get_rect(center=rect.center)
-        self.renderer.screen.blit(icon, icon_rect)
+        """Draw a toolbar button with an icon surface via ``widgets.Button``."""
+        button = widgets.Button(rect, "", style=self._toolbar_button_style(color), icon=icon)
+        button.draw(self.renderer.screen, hovered=rect.collidepoint(mouse_pos))

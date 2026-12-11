@@ -73,23 +73,27 @@ class Button:
         self,
         rect: pygame.Rect,
         text: str,
-        font: pygame.font.Font,
+        font: pygame.font.Font | None = None,
         *,
         style: ButtonStyle = MENU_OPTION,
         enabled: bool = True,
         text_align: str = "center",
         text_padding: int = 10,
+        icon: pygame.Surface | None = None,
+        icon_spacing: int = 6,
         payload: Any = None,
     ) -> None:
         """
         Args:
             rect: Button rectangle.
-            text: Label text.
-            font: Font used to render the label.
+            text: Label text (may be empty for icon-only buttons).
+            font: Font used to render the label (optional when text is empty).
             style: Visual style.
             enabled: Whether the button is interactive.
             text_align: "center" or "left" label alignment.
             text_padding: Horizontal padding used for left alignment.
+            icon: Optional icon surface drawn to the left of the label (or centered alone).
+            icon_spacing: Gap in pixels between the icon and label.
             payload: Optional caller data attached to this button.
         """
         self.rect = pygame.Rect(rect)
@@ -99,6 +103,8 @@ class Button:
         self.enabled = enabled
         self.text_align = text_align
         self.text_padding = text_padding
+        self.icon = icon
+        self.icon_spacing = icon_spacing
         self.payload = payload
 
     @classmethod
@@ -111,12 +117,19 @@ class Button:
         *,
         padding_x: int = 20,
         padding_y: int = 10,
+        icon: pygame.Surface | None = None,
+        icon_spacing: int = 6,
         **kwargs: Any,
     ) -> Self:
-        """Create a button sized to fit its label plus padding at (x, y)."""
-        width, height = font.size(text)
-        rect = pygame.Rect(x, y, width + 2 * padding_x, height + 2 * padding_y)
-        return cls(rect, text, font, **kwargs)
+        """Create a button sized to fit its optional icon and label plus padding at (x, y)."""
+        text_width, text_height = font.size(text) if text else (0, 0)
+        icon_width = icon.get_width() if icon is not None else 0
+        icon_height = icon.get_height() if icon is not None else 0
+        gap = icon_spacing if (icon is not None and text) else 0
+        width = icon_width + gap + text_width + 2 * padding_x
+        height = max(text_height, icon_height) + 2 * padding_y
+        rect = pygame.Rect(x, y, width, height)
+        return cls(rect, text, font, icon=icon, icon_spacing=icon_spacing, **kwargs)
 
     def collidepoint(self, pos: tuple[int, int]) -> bool:
         """Whether ``pos`` is inside the button (regardless of enabled state)."""
@@ -165,16 +178,37 @@ class Button:
                 border_radius=style.border_radius,
             )
 
+        icon = self.icon
+        if icon is not None and not self.text:
+            screen.blit(icon, icon.get_rect(center=self.rect.center))
+            return
+
+        if not self.text or self.font is None:
+            return
+
+        icon_span = (icon.get_width() + self.icon_spacing) if icon is not None else 0
         # Ellipsize labels that don't fit (e.g. long translated strings in
         # fixed-width buttons) instead of letting them spill past the rect.
-        max_label_width = self.rect.width - 2 * self.text_padding
+        max_label_width = self.rect.width - 2 * self.text_padding - icon_span
         label = ellipsize(self.text, self.font, max_label_width) if max_label_width > 0 else self.text
         text_surface = self.font.render(label, True, text_color)
-        if self.text_align == "left":
+
+        if icon is not None:
+            if self.text_align == "left":
+                start_x = self.rect.left + self.text_padding
+            else:
+                total_width = icon_span + text_surface.get_width()
+                start_x = self.rect.centerx - total_width // 2
+            icon_rect = icon.get_rect(left=start_x, centery=self.rect.centery)
+            text_rect = text_surface.get_rect(left=icon_rect.right + self.icon_spacing, centery=self.rect.centery)
+            screen.blit(icon, icon_rect)
+            screen.blit(text_surface, text_rect)
+        elif self.text_align == "left":
             text_rect = text_surface.get_rect(left=self.rect.left + self.text_padding, centery=self.rect.centery)
+            screen.blit(text_surface, text_rect)
         else:
             text_rect = text_surface.get_rect(center=self.rect.center)
-        screen.blit(text_surface, text_rect)
+            screen.blit(text_surface, text_rect)
 
 
 class CloseButton:

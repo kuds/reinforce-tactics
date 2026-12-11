@@ -113,8 +113,10 @@ class ListDetailMenu(Menu):
 
         pygame.display.flip()
 
-    def _row_text_color(self, is_selected: bool, is_hovered: bool):
+    def _row_text_color(self, is_selected: bool, is_hovered: bool, enabled: bool = True):
         """The row label color for the given highlight state."""
+        if not enabled:
+            return self.text_disabled_color
         if is_selected:
             return self.selected_color
         if is_hovered:
@@ -136,11 +138,12 @@ class ListDetailMenu(Menu):
             i = start_idx + display_idx
             text, _ = self.options[i]
 
-            is_selected = i == self.selected_index
-            is_hovered = i == self.hover_index
-            scroll_list.draw_row(self.screen, item_rect, selected=is_selected, hovered=is_hovered)
+            enabled = self._is_enabled(i)
+            is_selected = enabled and i == self.selected_index
+            is_hovered = enabled and i == self.hover_index
+            scroll_list.draw_row(self.screen, item_rect, selected=is_selected, hovered=is_hovered, enabled=enabled)
 
-            self._draw_row_content(i, item_rect, text, self._row_text_color(is_selected, is_hovered))
+            self._draw_row_content(i, item_rect, text, self._row_text_color(is_selected, is_hovered, enabled=enabled))
 
         scroll_list.draw_scroll_indicators(self.screen, self.scroll_offset, total)
 

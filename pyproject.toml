@@ -118,7 +118,7 @@ check_untyped_defs = false
 ignore_missing_imports = true
 
 # Gradually enable stricter checking per-module as types are improved
-# Reduced from 25 files → 9 files (67 remaining errors).
+# Reduced from 25 files → 8 files.
 # TODO: Fix remaining type errors and remove this override entirely.
 # Remaining issues: dict[str, object] unpacking, Optional narrowing,
 # and pandas DataFrame typing in these modules.
@@ -131,8 +131,6 @@ module = [
     "reinforcetactics.rl.masking",
     "reinforcetactics.rl.mcts",
     "reinforcetactics.tournament.bots",
-    "reinforcetactics.ui.menus.game_setup.player_config_menu",
-    "reinforcetactics.ui.menus.settings.api_keys_menu",
     "reinforcetactics.rl.self_play",
 ]
 ignore_errors = true
@@ -148,9 +146,7 @@ markers = [
 [tool.coverage.run]
 source = ["reinforcetactics"]
 omit = [
-    "reinforcetactics/ui/*",
     "reinforcetactics/cli/*",
-    "reinforcetactics/app/*",
     "reinforcetactics/utils/dependency_checker.py",
 ]
 

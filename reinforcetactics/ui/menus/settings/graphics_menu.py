@@ -2,10 +2,9 @@
 
 import pygame
 
-from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus.base import Menu
+from reinforcetactics.ui.menus.text_prompt import TextPromptView
 from reinforcetactics.ui.widgets import TextInput
-from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
 from reinforcetactics.utils.settings import get_settings
 
@@ -22,8 +21,9 @@ class GraphicsMenu(Menu):
         """
         super().__init__(screen, get_language().get("graphics.title", "Graphics Settings"))
         self.settings = get_settings()
-        self.editing_path: str | None = None  # Which path is being edited ('unit', 'tile', or 'animation')
+        self.editing_path: str | None = None  # Which path is being edited ('base', 'unit', 'tile', or 'animation')
         self.path_input = TextInput()
+        self.path_prompt = TextPromptView(self.path_input, max_input_width=600)
         self._setup_options()
 
     def _setup_options(self) -> None:
@@ -163,15 +163,14 @@ class GraphicsMenu(Menu):
         return super().handle_input(event)
 
     def _handle_text_input(self, event: pygame.event.Event) -> str | None:
-        """Handle text input for path editing."""
-        if event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_RETURN:
-                self._save_path()
-                return "saved"
-            if event.key == pygame.K_ESCAPE:
-                self._cancel_edit()
-                return "cancelled"
-            self.path_input.handle_key(event)
+        """Handle keyboard and mouse input for path editing."""
+        action = self.path_prompt.handle_event(event)
+        if action == "confirm":
+            self._save_path()
+            return "saved"
+        if action == "cancel":
+            self._cancel_edit()
+            return "cancelled"
         return None
 
     def draw(self) -> None:
@@ -182,15 +181,8 @@ class GraphicsMenu(Menu):
             super().draw()
 
     def _draw_path_editor(self) -> None:
-        """Draw the path editing interface."""
-        self.screen.fill(self.bg_color)
-
-        screen_width = self.screen.get_width()
-        screen_height = self.screen.get_height()
-
+        """Draw the responsive path editing interface."""
         lang = get_language()
-
-        # Draw title
         if self.editing_path == "base":
             title = "Edit Sprites Base Path"
         elif self.editing_path == "unit":
@@ -200,39 +192,24 @@ class GraphicsMenu(Menu):
         else:
             title = lang.get("graphics.edit_tile_path", "Edit Tile Sprites Path")
 
-        title_surface = self.title_font.render(title, True, self.title_color)
-        title_rect = title_surface.get_rect(centerx=screen_width // 2, y=50)
-        self.screen.blit(title_surface, title_rect)
-
-        # Draw instructions
-        instructions_font = get_font(theme.FONT_SIZE_BODY)
-        instructions = [
+        instructions = (
             lang.get("graphics.path_hint", "Enter the path to your sprites folder"),
             lang.get("graphics.path_example", "Example: images/sprites/units"),
             lang.get("graphics.path_empty_hint", "Leave empty to use the bundled sprites"),
             "",
             lang.get("graphics.press_enter", "Press ENTER to save, ESC to cancel"),
             lang.get("graphics.paste_hint", "Ctrl+V to paste from clipboard"),
-        ]
-
-        y_offset = 120
-        for instruction in instructions:
-            inst_surface = instructions_font.render(instruction, True, theme.TEXT_INSTRUCTION)
-            inst_rect = inst_surface.get_rect(centerx=screen_width // 2, y=y_offset)
-            self.screen.blit(inst_surface, inst_rect)
-            y_offset += 30
-
-        # Draw input box
-        input_box_width = min(600, screen_width - 100)
-        input_box_height = 50
-        input_box = pygame.Rect(
-            (screen_width - input_box_width) // 2,
-            screen_height // 2 - input_box_height // 2,
-            input_box_width,
-            input_box_height,
         )
-        self.path_input.draw(self.screen, input_box, get_font(theme.FONT_SIZE_SUBHEADING))
-
+        self.path_prompt.draw(
+            self.screen,
+            title=title,
+            title_font=self.title_font,
+            instructions=instructions,
+            confirm_label=lang.get("common.save", "Save"),
+            cancel_label=lang.get("common.cancel", "Cancel"),
+            bg_color=self.bg_color,
+            title_color=self.title_color,
+        )
         pygame.display.flip()
 
     def _on_result(self, result: str) -> tuple[bool, str | None]:

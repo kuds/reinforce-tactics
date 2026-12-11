@@ -619,37 +619,6 @@ class FileIO:
             return None
 
     @staticmethod
-    def export_replay_video(output_filepath=None):
-        """
-        Export a replay to a video file (requires opencv-python).
-
-        Note: This is a placeholder function for future implementation.
-
-        Args:
-            output_filepath: Path to save the video (auto-generated if None)
-
-        Returns:
-            Path to the saved video file
-        """
-        try:
-            import cv2  # noqa: F401  # pylint: disable=unused-import,import-outside-toplevel
-        except ImportError:
-            print("❌ opencv-python not installed. Install with: pip install opencv-python")
-            return None
-
-        if output_filepath is None:
-            videos_dir = Path("videos")
-            videos_dir.mkdir(exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_filepath = videos_dir / f"replay_{timestamp}.mp4"
-
-        # This would require more implementation to actually render frames
-        # For now, just a placeholder
-        print("⚠️  Video export not yet fully implemented")
-        print(f"   Would export to: {output_filepath}")
-        return str(output_filepath)
-
-    @staticmethod
     def ensure_directories():
         """
         Ensure all necessary directories exist.

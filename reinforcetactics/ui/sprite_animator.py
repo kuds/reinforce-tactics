@@ -52,6 +52,28 @@ def scale_unit_sprite(image, size, nearest=False):
         return pygame.transform.scale(image, target)
 
 
+def recolor_surface(surface, base_colors, team_colors):
+    """Replace base palette colours with team colours on a copied surface.
+
+    Uses ``pygame.PixelArray.replace`` for exact-match pixel-art palette
+    swapping without mutating ``surface``.
+
+    Args:
+        surface: Source ``pygame.Surface`` (not mutated).
+        base_colors: Sequence of ``(R, G, B)`` colours to replace.
+        team_colors: Sequence of replacement ``(R, G, B)`` colours.
+
+    Returns:
+        New ``pygame.Surface`` with swapped colours.
+    """
+    recoloured = surface.copy()
+    pxa = pygame.PixelArray(recoloured)
+    for src, dst in zip(base_colors, team_colors):
+        pxa.replace(src, dst, 0.01)
+    del pxa  # unlock surface
+    return recoloured
+
+
 class SpriteAnimator:
     """
     Manages sprite sheet animations for units.
@@ -232,26 +254,8 @@ class SpriteAnimator:
 
     @staticmethod
     def _recolor_frame(frame, base_colors, team_colors):
-        """
-        Replace base palette colours with team colours in a single frame.
-
-        Uses ``pygame.PixelArray.replace`` for efficient exact-match
-        colour swapping (pixel art friendly).
-
-        Args:
-            frame: Source pygame.Surface (will not be mutated)
-            base_colors: List of (R, G, B) colours to find
-            team_colors: List of (R, G, B) replacement colours
-
-        Returns:
-            New pygame.Surface with swapped colours
-        """
-        recoloured = frame.copy()
-        pxa = pygame.PixelArray(recoloured)
-        for src, dst in zip(base_colors, team_colors):
-            pxa.replace(src, dst, 0.01)
-        del pxa  # unlock surface
-        return recoloured
+        """Replace base palette colours with team colours in a single frame."""
+        return recolor_surface(frame, base_colors, team_colors)
 
     # ------------------------------------------------------------------
     # Frame retrieval

@@ -6,10 +6,25 @@ from typing import Any
 
 import pygame
 
-from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus.base import Menu
+from reinforcetactics.ui.menus.text_prompt import TextPromptView
 from reinforcetactics.ui.widgets import TextInput
 from reinforcetactics.utils.language import get_language
+
+
+def sanitize_save_name(raw_name: str) -> str | None:
+    """Validate and normalize a save filename stem.
+
+    Rejects empty strings, path separators (``/``, ``\\``), parent-directory
+    traversal (``..``), and null bytes so user input cannot write outside
+    ``saves/``. Strips a trailing ``.json`` extension if entered.
+    """
+    name = raw_name.strip()
+    if name.lower().endswith(".json"):
+        name = name[:-5].strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return None
+    return name
 
 
 class SaveGameMenu(Menu):
@@ -26,32 +41,39 @@ class SaveGameMenu(Menu):
         super().__init__(screen, get_language().get("save_game.title", "Save Game"))
         self.game = game
         self.name_input = TextInput(text=f"save_{datetime.now().strftime('%Y%m%d_%H%M%S')}", max_length=50)
+        self.prompt = TextPromptView(self.name_input, max_input_width=500)
 
     @property
     def input_text(self) -> str:
         """Current save-name text (kept for backward compatibility)."""
         return self.name_input.text
 
-    def handle_input(self, event: pygame.event.Event) -> str | None:
-        """Handle keyboard input for filename entry."""
-        if event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_RETURN:
-                if self.input_text:
-                    return self._save_game()
-            elif event.key == pygame.K_ESCAPE:
-                self.running = False
-            else:
-                self.name_input.handle_key(event)
+    def _prepare_run(self) -> None:
+        """Render once so Save/Cancel button rects exist before event handling."""
+        self.draw()
 
+    def handle_input(self, event: pygame.event.Event) -> str | None:
+        """Handle keyboard and mouse input for filename entry."""
+        action = self.prompt.handle_event(event)
+        if action == "confirm":
+            return self._save_game()
+        if action == "cancel":
+            self.running = False
         return None
 
     def _save_game(self) -> str | None:
-        """Save the game with current filename."""
-        # Ensure saves directory exists
+        """Save the game with current filename (after sanitizing)."""
+        safe_name = sanitize_save_name(self.input_text)
+        if safe_name is None:
+            self.prompt.error_message = get_language().get("save_game.invalid_name", "Invalid save name")
+            return None
+
         saves_dir = Path("saves")
         saves_dir.mkdir(exist_ok=True)
-
-        filepath = self.game.save_to_file(f"saves/{self.input_text}.json")
+        filepath = self.game.save_to_file(str(saves_dir / f"{safe_name}.json"))
+        if not filepath:
+            self.prompt.error_message = get_language().get("error", "Error")
+            return None
         return filepath
 
     def run(self) -> str | None:
@@ -64,33 +86,18 @@ class SaveGameMenu(Menu):
         return super().run()
 
     def draw(self) -> None:
-        self.screen.fill(self.bg_color)
-
-        screen_width = self.screen.get_width()
-        screen_height = self.screen.get_height()
-
-        # Draw title
-        title_surface = self.title_font.render(self.title, True, self.title_color)
-        title_rect = title_surface.get_rect(centerx=screen_width // 2, y=50)
-        self.screen.blit(title_surface, title_rect)
-
-        # Draw input prompt
-        prompt = get_language().get("save_game.enter_name", "Enter save name:")
-        prompt_surface = self.option_font.render(prompt, True, self.text_color)
-        prompt_rect = prompt_surface.get_rect(centerx=screen_width // 2, y=screen_height // 3)
-        self.screen.blit(prompt_surface, prompt_rect)
-
-        # Draw input box
-        input_width = 500
-        input_height = 44
-        input_rect = pygame.Rect((screen_width - input_width) // 2, screen_height // 3 + 50, input_width, input_height)
-        self.name_input.draw(self.screen, input_rect, self.indicator_font)
-
-        # Draw instructions
         lang = get_language()
-        instructions = lang.get("save_game.instructions", "Press ENTER to save, ESC to cancel")
-        inst_surface = self.option_font.render(instructions, True, theme.TEXT_PLACEHOLDER)
-        inst_rect = inst_surface.get_rect(centerx=screen_width // 2, y=screen_height // 2 + 50)
-        self.screen.blit(inst_surface, inst_rect)
-
+        self.prompt.draw(
+            self.screen,
+            title=self.title,
+            title_font=self.title_font,
+            instructions=(
+                lang.get("save_game.enter_name", "Enter save name:"),
+                lang.get("save_game.instructions", "Press ENTER to save, ESC to cancel"),
+            ),
+            confirm_label=lang.get("common.save", "Save"),
+            cancel_label=lang.get("common.cancel", "Cancel"),
+            bg_color=self.bg_color,
+            title_color=self.title_color,
+        )
         pygame.display.flip()

@@ -1,20 +1,37 @@
 """In-game overlay menu for purchasing units on buildings."""
 
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pygame
 
+from reinforcetactics.core.visibility import calculate_vision_radius
 from reinforcetactics.rules import UNIT_DATA
 from reinforcetactics.ui import theme, widgets
-from reinforcetactics.ui.assets import TILE_SIZE
-from reinforcetactics.utils.fonts import get_display_font, get_font
+from reinforcetactics.ui.menus.in_game.overlay_popup import OverlayPopupMenu
+from reinforcetactics.ui.widgets.text import ellipsize
+
+logger = logging.getLogger(__name__)
 
 
-class UnitPurchaseMenu:
+class UnitPurchaseMenu(OverlayPopupMenu):
     """In-game overlay menu for purchasing units on buildings."""
 
+    CLOSE_RESULT = {"type": "close"}
+    ICON_SIZE = 22
+    ICON_SPACING = 6
+
     def __init__(
-        self, screen: pygame.Surface, game_state: Any, building_pos: tuple[int, int], board_origin: tuple[int, int] = (0, 0)
+        self,
+        screen: pygame.Surface,
+        game_state: Any,
+        building_pos: tuple[int, int],
+        board_origin: tuple[int, int] = (0, 0),
+        board_rect: pygame.Rect | None = None,
+        icon_getter: Callable[[str, int, int], pygame.Surface | None] | None = None,
     ) -> None:
         """
         Initialize unit purchase menu.
@@ -23,155 +40,148 @@ class UnitPurchaseMenu:
             screen: Pygame surface to draw on
             game_state: Game state object
             building_pos: (x, y) tuple of building position in grid coordinates
+            board_origin: Top-left pixel offset of the logical board
+            board_rect: Optional board rectangle used to avoid covering the HUD panel
+            icon_getter: Optional ``(unit_type, player, size) -> Surface | None`` lookup
         """
-        self.board_origin = board_origin
-        self.screen = screen
-        self.game_state = game_state
         self.building_pos = building_pos
-        self.running = True
-
-        # Colors (from shared theme)
-        self.bg_color = theme.PANEL_BG
-        self.text_color = theme.TEXT
-        self.border_color = theme.BORDER
-
-        # Fonts
-        self.title_font = get_display_font(24)
-        self.option_font = get_font(24)
+        self._icon_getter = icon_getter
 
         # Unit types to display (filtered by enabled units)
         # Basic: Warrior, Mage, Cleric, Archer
         # Advanced: Knight, Rogue, Sorcerer, Barbarian
         all_unit_types = ["W", "M", "C", "A", "K", "R", "S", "B"]
         self.unit_types = [ut for ut in all_unit_types if ut in game_state.enabled_units]
+        self._unit_icons: dict[str, pygame.Surface] = {}
 
-        # Interactive elements
-        self.interactive_elements: list[dict[str, Any]] = []
-        self.hover_element: dict[str, Any] | None = None
-        self.selected_index = 0  # Keyboard navigation index
+        super().__init__(
+            screen,
+            game_state,
+            building_pos,
+            board_origin=board_origin,
+            board_rect=board_rect,
+            title="Purchase Unit",
+        )
 
-        # Cached overlay surface to avoid per-frame allocation
-        self._overlay = pygame.Surface((screen.get_width(), screen.get_height()), pygame.SRCALPHA)
-        self._overlay.fill((0, 0, 0, 100))
-
-        # Calculate menu position and size
+        self._load_unit_icons()
         self._calculate_menu_rect()
 
-    def _calculate_menu_rect(self) -> None:
-        """Calculate the menu rectangle position and size."""
-        # Menu dimensions - adjust height for number of units
-        menu_width = 240
-        menu_height = 50 + len(self.unit_types) * 35 + 20  # header + units + padding
+    def _load_unit_icons(self) -> None:
+        """Cache team-colored idle sprite icons for each available unit type."""
+        if self._icon_getter is None:
+            return
+        current_player = self.game_state.current_player
+        for unit_type in self.unit_types:
+            try:
+                icon = self._icon_getter(unit_type, current_player, self.ICON_SIZE)
+            except Exception:
+                icon = None
+            if isinstance(icon, pygame.Surface):
+                self._unit_icons[unit_type] = icon
 
-        # Convert building position to screen coordinates
-        building_screen_x = self.board_origin[0] + self.building_pos[0] * TILE_SIZE
-        building_screen_y = self.board_origin[1] + self.building_pos[1] * TILE_SIZE
+    def _item_count(self) -> int:
+        return len(self.unit_types)
 
-        # Position menu to the right of the building
-        menu_x = building_screen_x + TILE_SIZE + 10
-        menu_y = building_screen_y
+    def _item_labels_for_width(self) -> Sequence[str]:
+        return [f"{UNIT_DATA[ut]['name']} - {UNIT_DATA[ut]['cost']}g" for ut in self.unit_types]
 
-        # Ensure menu stays within screen bounds
-        screen_width = self.screen.get_width()
-        screen_height = self.screen.get_height()
+    def _row_icon_width(self) -> int:
+        return (self.ICON_SIZE + self.ICON_SPACING) if self._unit_icons else 0
 
-        if menu_x + menu_width > screen_width:
-            # Position to the left instead
-            menu_x = building_screen_x - menu_width - 10
+    def _can_afford(self, unit_type: str) -> bool:
+        current_player = self.game_state.current_player
+        player_gold = self.game_state.player_gold[current_player]
+        return bool(player_gold >= UNIT_DATA[unit_type]["cost"])
 
-        if menu_y + menu_height > screen_height:
-            # Position higher
-            menu_y = screen_height - menu_height - 10
+    def _build_row_element(self, index: int, button_rect: pygame.Rect) -> dict[str, Any]:
+        unit_type = self.unit_types[index]
+        return {
+            "type": "unit_button",
+            "rect": button_rect,
+            "unit_type": unit_type,
+            "disabled": not self._can_afford(unit_type),
+        }
 
-        # Ensure minimum position
-        menu_x = max(10, menu_x)
-        menu_y = max(10, menu_y)
+    def _draw_row(self, screen: pygame.Surface, index: int, button_rect: pygame.Rect, is_hovered: bool) -> None:
+        unit_type = self.unit_types[index]
+        unit_data = UNIT_DATA[unit_type]
+        can_afford = self._can_afford(unit_type)
+        icon = self._unit_icons.get(unit_type)
+        button = widgets.Button(
+            button_rect,
+            f"{unit_data['name']} - {unit_data['cost']}g",
+            self.option_font,
+            style=widgets.MENU_OPTION_SMALL,
+            enabled=can_afford,
+            text_align="left",
+            icon=icon,
+            icon_spacing=self.ICON_SPACING,
+        )
+        button.draw(screen, hovered=is_hovered, selected=index == self.selected_index)
 
-        self.menu_rect = pygame.Rect(menu_x, menu_y, menu_width, menu_height)
-
-    def handle_click(self, mouse_pos: tuple[int, int]) -> dict[str, Any] | None:
-        """
-        Handle mouse clicks.
-
-        Args:
-            mouse_pos: (x, y) tuple of mouse position
-
-        Returns:
-            Dict with action result, or None
-        """
-        # Check if click is outside menu (close menu)
-        if not self.menu_rect.collidepoint(mouse_pos):
-            return {"type": "close"}
-
-        # Check interactive elements
-        for element in self.interactive_elements:
-            if element["rect"].collidepoint(mouse_pos):
-                if element["type"] == "close_button":
-                    return {"type": "close"}
-                elif element["type"] == "unit_button" and not element["disabled"]:
-                    unit_type = element["unit_type"]
-                    # Try to create the unit
-                    unit = self.game_state.create_unit(unit_type, self.building_pos[0], self.building_pos[1])
-                    if unit:
-                        return {"type": "unit_created", "unit": unit}
-                    # Failed to create - position occupied or insufficient gold
-                    # This shouldn't happen if UI logic is correct
-                    import logging
-
-                    logger = logging.getLogger(__name__)
-                    logger.warning("Failed to create unit %s at %s", unit_type, self.building_pos)
-                    return None
-
+    def _focused_unit_type(self) -> str | None:
+        if self.hover_element and self.hover_element.get("type") == "unit_button":
+            return str(self.hover_element["unit_type"])
+        if 0 <= self.selected_index < len(self.unit_types):
+            return self.unit_types[self.selected_index]
         return None
 
-    def handle_mouse_motion(self, mouse_pos: tuple[int, int]) -> None:
-        """
-        Handle mouse motion for hover effects.
+    def _format_unit_stats(self, unit_type: str) -> str:
+        data = UNIT_DATA[unit_type]
+        atk = data["attack"]
+        atk_text = f"{atk['adjacent']}/{atk['range']}" if isinstance(atk, dict) else str(atk)
+        parts = [
+            f"HP:{data['health']}",
+            f"ATK:{atk_text}",
+            f"DEF:{data['defence']}",
+            f"MOV:{data['movement']}",
+        ]
+        if getattr(self.game_state, "fog_of_war", False):
+            parts.append(f"VIS:{calculate_vision_radius(unit_type)}")
+        return "  ".join(parts)
 
-        Args:
-            mouse_pos: (x, y) tuple of mouse position
-        """
-        self.hover_element = None
-        for element in self.interactive_elements:
-            if element["rect"].collidepoint(mouse_pos):
-                self.hover_element = element
-                break
+    def _draw_footer(self, screen: pygame.Surface) -> None:
+        """Show a compact stat summary for the hovered/selected unit in the bottom strip."""
+        # Don't collide with the scroll-down arrow when scrolled above the bottom.
+        _start, end = self._visible_range()
+        if end < len(self.unit_types):
+            return
+        unit_type = self._focused_unit_type()
+        if not unit_type:
+            return
+        summary = self._format_unit_stats(unit_type)
+        max_w = self.menu_rect.width - 2 * self.HORIZONTAL_MARGIN
+        label = ellipsize(summary, self.footer_font, max_w)
+        surface = self.footer_font.render(label, True, theme.TEXT_MUTED)
+        rect = surface.get_rect(centerx=self.menu_rect.centerx, bottom=self.menu_rect.bottom - 4)
+        screen.blit(surface, rect)
 
-    def handle_keydown(self, event: pygame.event.Event) -> dict[str, Any] | None:
-        """
-        Handle keyboard input for unit selection.
+    def _activate_index(self, index: int) -> dict[str, Any] | None:
+        return self._try_purchase(index)
 
-        Supports arrow keys + Enter, number keys 1-8, and Escape to close.
+    def _on_element_clicked(self, element: dict[str, Any]) -> dict[str, Any] | None:
+        if element.get("type") == "unit_button" and not element.get("disabled"):
+            unit_type = element["unit_type"]
+            unit = self.game_state.create_unit(unit_type, self.building_pos[0], self.building_pos[1])
+            if unit:
+                return {"type": "unit_created", "unit": unit}
+            logger.warning("Failed to create unit %s at %s", unit_type, self.building_pos)
+        return None
 
-        Args:
-            event: pygame.KEYDOWN event
-
-        Returns:
-            Dict with action result, or None
-        """
-        if event.key == pygame.K_ESCAPE:
-            return {"type": "close"}
-
-        # Arrow key navigation
-        if event.key == pygame.K_UP:
-            self.selected_index = max(0, self.selected_index - 1)
-            return None
-        elif event.key == pygame.K_DOWN:
-            self.selected_index = min(len(self.unit_types) - 1, self.selected_index + 1)
-            return None
-
-        # Enter to confirm selection
-        if event.key == pygame.K_RETURN:
-            if 0 <= self.selected_index < len(self.unit_types):
-                return self._try_purchase(self.selected_index)
-            return None
-
-        # Number keys 1-8 for direct unit selection
-        number_keys = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8]
+    def _handle_shortcut_key(self, event: pygame.event.Event) -> dict[str, Any] | None:
+        number_keys = (
+            pygame.K_1,
+            pygame.K_2,
+            pygame.K_3,
+            pygame.K_4,
+            pygame.K_5,
+            pygame.K_6,
+            pygame.K_7,
+            pygame.K_8,
+        )
         for i, key in enumerate(number_keys):
             if event.key == key and i < len(self.unit_types):
                 return self._try_purchase(i)
-
         return None
 
     def _try_purchase(self, index: int) -> dict[str, Any] | None:
@@ -185,74 +195,10 @@ class UnitPurchaseMenu:
             Dict with action result, or None if purchase failed
         """
         unit_type = self.unit_types[index]
-        unit_data = UNIT_DATA[unit_type]
-        current_player = self.game_state.current_player
-        player_gold = self.game_state.player_gold[current_player]
-
-        if player_gold < unit_data["cost"]:
-            return None  # Can't afford
+        if not self._can_afford(unit_type):
+            return None
 
         unit = self.game_state.create_unit(unit_type, self.building_pos[0], self.building_pos[1])
         if unit:
             return {"type": "unit_created", "unit": unit}
         return None
-
-    def draw(self, screen: pygame.Surface) -> None:
-        """
-        Draw the unit purchase menu.
-
-        Args:
-            screen: Pygame surface to draw on
-        """
-        self.interactive_elements = []
-
-        # Draw semi-transparent background overlay for entire screen (to show menu is modal)
-        screen.blit(self._overlay, (0, 0))
-
-        # Draw menu background
-        pygame.draw.rect(screen, self.bg_color, self.menu_rect, border_radius=10)
-        pygame.draw.rect(screen, self.border_color, self.menu_rect, width=2, border_radius=10)
-
-        # Draw title
-        title = "Purchase Unit"
-        title_surface = self.title_font.render(title, True, self.text_color)
-        title_rect = title_surface.get_rect(centerx=self.menu_rect.centerx, y=self.menu_rect.y + 10)
-        screen.blit(title_surface, title_rect)
-
-        # Draw close button (X) in upper right
-        close_button = widgets.CloseButton(self.menu_rect.right - widgets.CloseButton.SIZE - 10, self.menu_rect.y + 10)
-        is_close_hover = bool(self.hover_element and self.hover_element.get("type") == "close_button")
-        close_button.draw(screen, hovered=is_close_hover)
-        self.interactive_elements.append({"type": "close_button", "rect": close_button.rect})
-
-        # Draw unit options
-        start_y = self.menu_rect.y + 50
-        spacing = 35
-        current_player = self.game_state.current_player
-        player_gold = self.game_state.player_gold[current_player]
-
-        for i, unit_type in enumerate(self.unit_types):
-            unit_data = UNIT_DATA[unit_type]
-            unit_name = unit_data["name"]
-            unit_cost = unit_data["cost"]
-
-            # Check if player can afford
-            can_afford = player_gold >= unit_cost
-
-            button_rect = pygame.Rect(self.menu_rect.x + 15, start_y + i * spacing, 190, 28)
-            button = widgets.Button(
-                button_rect,
-                f"{unit_name} - {unit_cost}g",
-                self.option_font,
-                style=widgets.MENU_OPTION_SMALL,
-                enabled=can_afford,
-                text_align="left",
-            )
-
-            is_hovered = bool(self.hover_element and self.hover_element.get("rect") == button_rect)
-            button.draw(screen, hovered=is_hovered, selected=i == self.selected_index)
-
-            # Register as interactive element
-            self.interactive_elements.append(
-                {"type": "unit_button", "rect": button_rect, "unit_type": unit_type, "disabled": not can_afford}
-            )

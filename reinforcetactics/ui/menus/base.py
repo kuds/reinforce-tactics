@@ -110,6 +110,82 @@ class ScreenBootstrapMixin:
         if not self.owns_screen:
             pygame.event.post(pygame.event.Event(pygame.QUIT))
 
+    def _prepare_run(self) -> None:
+        """Prepare hit-test rects or initial frame before draining events."""
+
+    def _after_result_continue(self) -> None:
+        """Hook invoked after :meth:`_on_result` absorbs a result and stays in the loop."""
+
+    def _on_quit_event(self) -> tuple[bool, Any]:
+        """React to a window-close (QUIT) event.
+
+        Returns:
+            ``(stop, value)`` — whether to leave the loop, and what
+            :meth:`run` should return if so.
+        """
+        self.running = False
+        # Propagate the close request to the parent menu instead of only
+        # dismissing this screen.
+        self._repost_quit_if_borrowed()
+        return True, None
+
+    def _on_result(self, result: Any) -> tuple[bool, Any]:
+        """Decide what a non-None input result means for the loop.
+
+        The default is "this is the answer, stop". Screens that toggle a
+        setting or open a sub-menu override this to act on their sentinel
+        values and return ``(False, None)`` to stay put.
+
+        Returns:
+            ``(stop, value)`` — whether to leave the loop, and what
+            :meth:`run` should return if so.
+        """
+        return True, result
+
+    def _on_loop_exit(self, result: Any) -> Any:
+        """Compute the return value when the loop exits via ``self.running = False``."""
+        return result
+
+    def handle_input(self, event: pygame.event.Event) -> Any | None:
+        """Handle a single pygame event (implemented by subclasses)."""
+        raise NotImplementedError
+
+    def draw(self) -> None:
+        """Render the current frame and flip the display (implemented by subclasses)."""
+        raise NotImplementedError
+
+    def run(self) -> Any:
+        """Run the screen event loop until closed or a final result is returned."""
+        result = None
+        clock = pygame.time.Clock()
+
+        self._prepare_run()
+        drain_events()
+
+        while self.running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    stop, value = self._on_quit_event()
+                    if stop:
+                        return value
+                    continue
+
+                result = self.handle_input(event)
+                if result is not None:
+                    stop, value = self._on_result(result)
+                    if stop:
+                        return value
+                    self._after_result_continue()
+                    result = None
+
+                if not self.running:
+                    return self._on_loop_exit(result)
+
+            self.draw()
+            clock.tick(theme.MENU_FRAMERATE)
+
+        return self._on_loop_exit(result)
+
 
 class Menu(ScreenBootstrapMixin):
     """Base class for game menus. Manages its own screen if not provided."""
@@ -203,6 +279,8 @@ class Menu(ScreenBootstrapMixin):
             text = "(Empty)"
         self.options.append((text, callback))
         self.option_enabled.append(enabled)
+        if enabled and 0 <= self.selected_index < len(self.option_enabled) and not self.option_enabled[self.selected_index]:
+            self.selected_index = len(self.options) - 1
 
     def clear_options(self) -> None:
         """Remove all options (for menus that rebuild their option list).
@@ -219,7 +297,19 @@ class Menu(ScreenBootstrapMixin):
         a subclass appends to ``self.options`` without going through
         ``add_option`` (keeps backward compatibility with legacy call sites).
         """
-        return index < len(self.option_enabled) and self.option_enabled[index]
+        if index < 0 or index >= len(self.options):
+            return False
+        return index >= len(self.option_enabled) or self.option_enabled[index]
+
+    def _sync_hover_to_pos(self, mouse_pos: tuple[int, int]) -> None:
+        """Update ``self.hover_index`` to the enabled option under ``mouse_pos``."""
+        self.hover_index = -1
+        for i, rect in enumerate(self.option_rects):
+            if rect.collidepoint(mouse_pos):
+                actual_index = i + self.scroll_offset
+                if self._is_enabled(actual_index):
+                    self.hover_index = actual_index
+                break
 
     def handle_input(self, event: pygame.event.Event) -> Any | None:
         """
@@ -235,9 +325,11 @@ class Menu(ScreenBootstrapMixin):
             if event.key == pygame.K_UP:
                 self._move_selection(-1)
                 self._ensure_selected_visible()
+                self.hover_index = -1
             elif event.key == pygame.K_DOWN:
                 self._move_selection(1)
                 self._ensure_selected_visible()
+                self.hover_index = -1
             elif event.key == pygame.K_RETURN:
                 if self.options and self._is_enabled(self.selected_index):
                     text, callback = self.options[self.selected_index]
@@ -248,6 +340,13 @@ class Menu(ScreenBootstrapMixin):
                     return result
             elif event.key == pygame.K_ESCAPE:
                 self.running = False
+        elif event.type == pygame.MOUSEWHEEL:
+            max_scroll = max(0, len(self.options) - self.max_visible_options)
+            new_offset = max(0, min(max_scroll, self.scroll_offset - event.y))
+            if new_offset != self.scroll_offset:
+                self.scroll_offset = new_offset
+                self._populate_option_rects()
+                self._sync_hover_to_pos(pygame.mouse.get_pos())
         elif event.type == pygame.MOUSEBUTTONDOWN:
             if event.button == 1:  # Left mouse button
                 mouse_pos = event.pos
@@ -264,19 +363,8 @@ class Menu(ScreenBootstrapMixin):
                             if result is None and self._is_back_option(text):
                                 self.running = False
                             return result
-            elif event.button == 4:  # Mouse wheel up
-                self.scroll_offset = max(0, self.scroll_offset - 1)
-            elif event.button == 5:  # Mouse wheel down
-                max_scroll = max(0, len(self.options) - self.max_visible_options)
-                self.scroll_offset = min(max_scroll, self.scroll_offset + 1)
         elif event.type == pygame.MOUSEMOTION:
-            # Update hover state
-            mouse_pos = event.pos
-            self.hover_index = -1
-            for i, rect in enumerate(self.option_rects):
-                if rect.collidepoint(mouse_pos):
-                    self.hover_index = i + self.scroll_offset
-                    break
+            self._sync_hover_to_pos(event.pos)
 
         return None
 
@@ -598,70 +686,10 @@ class Menu(ScreenBootstrapMixin):
         self._draw_content()
         pygame.display.flip()
 
-    def _on_quit_event(self) -> tuple[bool, Any]:
-        """React to a window-close (QUIT) event.
-
-        Returns:
-            ``(stop, value)`` — whether to leave the loop, and what
-            :meth:`run` should return if so.
-        """
-        self.running = False
-        # Propagate the close request to the parent menu instead of only
-        # dismissing this screen.
-        self._repost_quit_if_borrowed()
-        return True, None
-
-    def _on_result(self, result: Any) -> tuple[bool, Any]:
-        """Decide what a callback's return value means for the menu loop.
-
-        The default is "this is the answer, stop". Screens that toggle a
-        setting or open a sub-menu override this to act on their sentinel
-        values and return ``(False, None)`` to stay put — that is the whole
-        reason they used to need a copy of :meth:`run`.
-
-        Returns:
-            ``(stop, value)`` — whether to leave the loop, and what
-            :meth:`run` should return if so.
-        """
-        return True, result
-
-    def run(self) -> Any | None:
-        """
-        Run the menu loop.
-
-        Returns:
-            Result from selected option, or None
-        """
-        result = None
-        clock = pygame.time.Clock()
-
-        # Populate option_rects before event loop for click detection
-        # Don't call draw() here to avoid double-display issue
+    def _prepare_run(self) -> None:
+        """Populate option_rects before event loop for click detection."""
         self._populate_option_rects()
 
-        # Clear any residual events AFTER option_rects are populated (preserving QUIT)
-        drain_events()
-
-        while self.running:
-            for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    stop, value = self._on_quit_event()
-                    if stop:
-                        return value
-                    continue
-
-                result = self.handle_input(event)
-                if result is not None:
-                    stop, value = self._on_result(result)
-                    if stop:
-                        return value
-                    # Sub-menus and toggles rebuild the option list, so the
-                    # click targets have to be recomputed before the next
-                    # event is dispatched against them.
-                    self._populate_option_rects()
-                    result = None
-
-            self.draw()
-            clock.tick(theme.MENU_FRAMERATE)
-
-        return result
+    def _after_result_continue(self) -> None:
+        """Recompute click targets after a sub-menu or toggle rebuilds options."""
+        self._populate_option_rects()
