@@ -14,7 +14,7 @@ from reinforcetactics.ui import theme
 from reinforcetactics.ui.icons import get_arrow_down_icon, get_arrow_up_icon
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.clipboard import init_clipboard
-from reinforcetactics.utils.fonts import get_display_font, get_font
+from reinforcetactics.utils.fonts import contains_cjk, get_cjk_font, get_display_font, get_font
 from reinforcetactics.utils.language import TRANSLATIONS, get_language
 
 # Below this window height the screen switches to a compact layout (no
@@ -36,7 +36,7 @@ def drain_events() -> None:
     sub-menu re-posts on its way out, so clicking the window's close button
     from a nested screen left the window open.
     """
-    had_quit = bool(pygame.event.get(pygame.QUIT))
+    had_quit = bool(pygame.event.peek(pygame.QUIT))
     pygame.event.clear()
     if had_quit:
         pygame.event.post(pygame.event.Event(pygame.QUIT))
@@ -44,19 +44,20 @@ def drain_events() -> None:
 
 def _get_back_translations() -> set:
     """
-    Get all translations of the "Back" button text.
+    Get all translations of the "Back" and "Cancel" button text.
 
     Returns:
-        Set of lowercase, stripped back button translations
+        Set of lowercase, stripped back/cancel button translations
     """
     global _BACK_TRANSLATIONS_CACHE
     if _BACK_TRANSLATIONS_CACHE is None:
         back_translations = set()
         for lang_dict in TRANSLATIONS.values():
-            back_text = lang_dict.get("common.back")
-            if back_text:
-                # Strip whitespace to match the checking logic
-                back_translations.add(back_text.lower().strip())
+            for key in ("common.back", "common.cancel"):
+                back_text = lang_dict.get(key)
+                if back_text:
+                    # Strip whitespace to match the checking logic
+                    back_translations.add(back_text.lower().strip())
         _BACK_TRANSLATIONS_CACHE = back_translations
     return _BACK_TRANSLATIONS_CACHE
 
@@ -174,6 +175,18 @@ class Menu(ScreenBootstrapMixin):
         # One-line control hint drawn at the bottom of the screen. Set to
         # None in a subclass to suppress it.
         self.footer_hint: str | None = self.lang.get("common.menu_hint", "Arrows: Move   Enter: Select   Esc: Back")
+
+    def refresh_locale(self) -> None:
+        """Reload cached fonts, language reference, and default footer hint after a language change."""
+        self.lang = get_language()
+        self.title_font = get_display_font(theme.FONT_SIZE_TITLE)
+        self.option_font = get_font(theme.FONT_SIZE_OPTION)
+        self.indicator_font = get_font(theme.FONT_SIZE_INDICATOR)
+        row_height = self.option_font.get_height()
+        self.option_spacing = max(theme.MENU_OPTION_SPACING, row_height + 2 * theme.OPTION_PADDING_Y + 4)
+        self._width_cache = None
+        if self.footer_hint is not None:
+            self.footer_hint = self.lang.get("common.menu_hint", "Arrows: Move   Enter: Select   Esc: Back")
 
     def add_option(self, text: str, callback: Callable[[], Any], enabled: bool = True) -> None:
         """Add a menu option.
@@ -354,6 +367,12 @@ class Menu(ScreenBootstrapMixin):
         capacity = max(1, (usable_bottom - start_y) // spacing)
         return start_y, min(capacity, theme.MAX_VISIBLE_OPTIONS)
 
+    def _font_for_option(self, text: str) -> pygame.font.Font:
+        """Return a font that can render ``text`` (using the CJK system font for CJK labels)."""
+        if contains_cjk(text):
+            return get_cjk_font(theme.FONT_SIZE_OPTION)
+        return self.option_font
+
     def _natural_option_width(self) -> int:
         """Width the option rows want, before any clamping to the window.
 
@@ -368,7 +387,9 @@ class Menu(ScreenBootstrapMixin):
 
         max_text_width = 0
         for text in labels:
-            surface = self.option_font.render(f"> {text if text else '(Empty)'}", True, self.text_color)
+            label = text if text else "(Empty)"
+            font = self._font_for_option(label)
+            surface = font.render(f"> {label}", True, self.text_color)
             max_text_width = max(max_text_width, surface.get_width())
         width = max_text_width + 2 * theme.OPTION_PADDING_X
         self._width_cache = (labels, width)
@@ -421,7 +442,7 @@ class Menu(ScreenBootstrapMixin):
             text, _ = self.options[option_i]
             text = text if text else "(Empty)"
             if label_budget:
-                text = ellipsize(text, self.option_font, label_budget)
+                text = ellipsize(text, self._font_for_option(text), label_budget)
             row_y = start_y + display_i * spacing
             bg_rect = pygame.Rect(
                 (screen_width - uniform_width) // 2,
@@ -476,7 +497,7 @@ class Menu(ScreenBootstrapMixin):
                 bg_color = self.option_bg_color
 
             display_text = f"> {text}" if is_selected and is_enabled else f"  {text}"
-            text_surface = self.option_font.render(display_text, True, text_color)
+            text_surface = self._font_for_option(text).render(display_text, True, text_color)
             text_rect = text_surface.get_rect(centerx=screen_width // 2, centery=bg_rect.centery)
 
             pygame.draw.rect(self.screen, bg_color, bg_rect, border_radius=theme.BORDER_RADIUS)
@@ -618,8 +639,8 @@ class Menu(ScreenBootstrapMixin):
         # Don't call draw() here to avoid double-display issue
         self._populate_option_rects()
 
-        # Clear any residual events AFTER option_rects are populated
-        pygame.event.clear()
+        # Clear any residual events AFTER option_rects are populated (preserving QUIT)
+        drain_events()
 
         while self.running:
             for event in pygame.event.get():

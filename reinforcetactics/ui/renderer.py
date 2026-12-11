@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import pygame
 
-from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE
+from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
 from reinforcetactics.rules import MIN_MAP_SIZE, TILE_TYPES, UNIT_DATA
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import (
@@ -31,6 +31,10 @@ from reinforcetactics.utils.clipboard import init_clipboard
 from reinforcetactics.utils.fonts import get_display_font, get_font
 from reinforcetactics.utils.language import get_language
 from reinforcetactics.utils.settings import get_settings
+
+# Sentinel value for Renderer.viewing_player meaning "show full board with no Fog of War"
+# (distinct from None, which means "follow game_state.current_player").
+FOW_OMNISCIENT = 0
 
 
 def _pulse(period_ms):
@@ -90,6 +94,8 @@ def _resolve_bundled_sprites_path():
 class Renderer:
     """Handles all Pygame rendering."""
 
+    FOW_OMNISCIENT = FOW_OMNISCIENT
+
     def __init__(self, game_state, replay_mode=False, viewing_player=None, headless=False, pixel_art=None, frame_board=False):
         """
         Initialize the renderer.
@@ -99,6 +105,7 @@ class Renderer:
             replay_mode: If True, skip rendering gameplay controls (End Turn, Resign)
             viewing_player: Player whose perspective to render (for fog of war).
                            If None, shows current player's view (or omniscient if no FOW).
+                           Use ``FOW_OMNISCIENT`` (0) for omniscient spectator/replay view.
             headless: If True, render to an offscreen surface without opening a window.
                      Useful for recording videos in notebooks or CI environments.
             frame_board: Centre a small game board in the GUI play area so dialogs have room.
@@ -147,16 +154,21 @@ class Renderer:
             # parts of the buffer uninitialised and show through as
             # garbage in captured frames. Fall back to a plain Surface if
             # the display can't be initialised, or if one already exists
-            # (so we don't clobber a live game window).
-            os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+            # (so we don't clobber a live game window or mutate SDL_VIDEODRIVER).
             existing = pygame.display.get_surface()
             if existing is None:
+                prev_driver = os.environ.get("SDL_VIDEODRIVER")
                 try:
                     if not pygame.display.get_init():
+                        if prev_driver is None:
+                            os.environ["SDL_VIDEODRIVER"] = "dummy"
                         pygame.display.init()
                     self.screen = pygame.display.set_mode((screen_width, screen_height))
                 except pygame.error:
                     self.screen = pygame.Surface((screen_width, screen_height))
+                finally:
+                    if prev_driver is None:
+                        os.environ.pop("SDL_VIDEODRIVER", None)
             else:
                 self.screen = pygame.Surface((screen_width, screen_height))
             self.screen.fill((0, 0, 0))
@@ -532,15 +544,37 @@ class Renderer:
                 self._draw_tile(tile, fow_player)
 
     def _get_fow_player(self):
-        """Get the player whose fog of war perspective to render."""
+        """Get the player whose fog of war perspective to render.
+
+        Returns ``None`` when Fog of War is disabled or omniscient view
+        (``viewing_player == FOW_OMNISCIENT``) is active.
+        """
         if not self.game_state.fog_of_war:
             return None  # No FOW, show everything
+
+        if self.viewing_player == FOW_OMNISCIENT:
+            return None  # Omniscient spectator/replay view
 
         if self.viewing_player is not None:
             return self.viewing_player
 
         # Default to current player
         return self.game_state.current_player
+
+    def _is_ally_or_self(self, unit_player, fow_player):
+        """Whether ``unit_player`` is ``fow_player`` or on the same team."""
+        if unit_player == fow_player:
+            return True
+        are_allies = getattr(self.game_state, "are_allies", None)
+        return bool(are_allies and are_allies(unit_player, fow_player))
+
+    def get_fow_perspective_label(self):
+        """Short human-readable label for the active Fog of War perspective."""
+        if not self.game_state.fog_of_war:
+            return ""
+        if self.viewing_player == FOW_OMNISCIENT:
+            return "All"
+        return f"P{self._get_fow_player()}"
 
     def _get_visibility_state(self, x, y, player):
         """Get the visibility state of a tile for a player."""
@@ -696,8 +730,12 @@ class Renderer:
         standing = []
         walking = []
         for unit in self.game_state.units:
-            # With fog of war, only draw visible units (own units + units in visible tiles)
-            if fow_player is not None and unit.player != fow_player and not self._unit_in_sight(unit, fow_player):
+            # With fog of war, only draw visible units (own + allied units + units in visible tiles)
+            if (
+                fow_player is not None
+                and not self._is_ally_or_self(unit.player, fow_player)
+                and not self._unit_in_sight(unit, fow_player)
+            ):
                 continue
             if animation_key(unit) in self._walk_steps:
                 walking.append(unit)
@@ -707,10 +745,40 @@ class Renderer:
         standing.sort(key=lambda u: (u.y, u.x))
         walking.sort(key=lambda u: self._unit_origin(u)[::-1])
         shown = standing + walking
+
+        if fow_player is not None:
+            live_positions = {(u.x, u.y) for u in shown}
+            self._draw_last_seen_ghosts(fow_player, live_positions)
+
         for unit in shown:
             self._draw_unit(unit)
         for unit in shown:
             self._draw_unit_status(unit)
+
+    def _draw_last_seen_ghosts(self, fow_player, live_positions):
+        """Draw faded ghost indicators for remembered enemy units on shrouded tiles."""
+        vis_map = self.game_state.visibility_maps.get(fow_player)
+        if vis_map is None or not vis_map.last_seen_units:
+            return
+
+        ghost_font = get_font(18)
+        for (gx, gy), snap in vis_map.last_seen_units.items():
+            if (gx, gy) in live_positions or self._is_ally_or_self(snap.owner, fow_player):
+                continue
+            if vis_map.get_visibility_state(gx, gy) != SHROUDED:
+                continue
+
+            rect = self.tile_rect(gx, gy)
+            ghost = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
+            player_color = PLAYER_COLORS.get(snap.owner, (200, 200, 200))
+            inner = pygame.Rect(4, 4, TILE_SIZE - 8, TILE_SIZE - 8)
+            pygame.draw.rect(ghost, (*player_color[:3], 65), inner, border_radius=4)
+            pygame.draw.rect(ghost, (*player_color[:3], 150), inner, 1, border_radius=4)
+
+            label = ghost_font.render(f"{snap.unit_type}?", True, (220, 220, 220))
+            label.set_alpha(180)
+            ghost.blit(label, label.get_rect(center=(TILE_SIZE // 2, TILE_SIZE // 2)))
+            self.screen.blit(ghost, rect.topleft)
 
     def _unit_in_sight(self, unit, player):
         """Whether ``player`` sees ``unit``: its tile is VISIBLE to them.
@@ -986,11 +1054,16 @@ class Renderer:
             self.screen.blit(self._cached_text(key, text, self._hud_font, color), (x, y + caption.get_height()))
 
         if self.game_state.fog_of_war:
-            fow_rect = self._fow_label.get_rect(topleft=(self._hud_fow_pos[0] + 4, self._hud_fow_pos[1] + 2))
+            if self.viewing_player is not None:
+                badge_text = f"FOW: {self.get_fow_perspective_label()}"
+                fow_label = self._cached_text("hud_fow_view", badge_text, self._hud_badge_font, theme.HUD_FOW_TEXT)
+            else:
+                fow_label = self._fow_label
+            fow_rect = fow_label.get_rect(topleft=(self._hud_fow_pos[0] + 4, self._hud_fow_pos[1] + 2))
             fow_bg = fow_rect.inflate(8, 4)
             pygame.draw.rect(self.screen, theme.HUD_FOW_BG, fow_bg, border_radius=theme.BORDER_RADIUS_SMALL)
             pygame.draw.rect(self.screen, theme.HUD_FOW_BORDER, fow_bg, width=1, border_radius=theme.BORDER_RADIUS_SMALL)
-            self.screen.blit(self._fow_label, fow_rect)
+            self.screen.blit(fow_label, fow_rect)
 
         mouse_pos = pygame.mouse.get_pos()
         for button, label, color, hover_color, border_color in (
@@ -1113,59 +1186,97 @@ class Renderer:
         if not (0 <= grid_x < self.game_state.grid.width and 0 <= grid_y < self.game_state.grid.height):
             return
 
-        # Find unit at position
-        unit = self.game_state.get_unit_at_position(grid_x, grid_y)
-        if not unit:
-            return
-        # The engine has already placed a walking unit at its destination.
-        # Hovering there must not announce its arrival ahead of the sprite.
-        if animation_key(unit) in self._walk_steps:
-            return
-
-        # Under fog of war, don't reveal stats of enemy units the viewing
-        # player can't currently see (mirrors the visibility rule used when
-        # drawing units).
         fow_player = self._get_fow_player()
-        if fow_player is not None and unit.player != fow_player:
-            if self._get_visibility_state(unit.x, unit.y, fow_player) != VISIBLE:
+        unit = self.game_state.get_unit_at_position(grid_x, grid_y)
+
+        # Determine whether a live unit at this tile is visible to the viewer.
+        show_live_unit = False
+        if unit is not None and animation_key(unit) not in self._walk_steps:
+            if (
+                fow_player is None
+                or self._is_ally_or_self(unit.player, fow_player)
+                or self._get_visibility_state(unit.x, unit.y, fow_player) == VISIBLE
+            ):
+                show_live_unit = True
+
+        if show_live_unit:
+            # Get unit data
+            unit_data = UNIT_DATA.get(unit.type, {})
+            unit_name = unit_data.get("name", unit.type)
+
+            # Build tooltip lines
+            # Handle attack display - can be int or dict (for ranged units like Mage/Sorcerer)
+            attack_data = unit.attack_data
+            if isinstance(attack_data, dict):
+                attack_str = f"{attack_data.get('adjacent', 0)}/{attack_data.get('range', 0)}"
+            else:
+                attack_str = str(attack_data)
+
+            mov_line = f"MOV: {unit.movement_range}"
+            if self.game_state.fog_of_war:
+                tile = self.game_state.grid.get_tile(unit.x, unit.y)
+                vis_range = calculate_vision_radius(unit.type, tile_type=tile.type if tile else None)
+                mov_line += f"  VIS: {vis_range}"
+
+            lines = [
+                f"{unit_name} (P{unit.player})",
+                f"HP: {unit.health}/{unit.max_health}",
+                f"ATK: {attack_str}  DEF: {unit.defence}",
+                mov_line,
+            ]
+
+            # Add status indicators
+            status_parts = []
+            if unit.can_move:
+                status_parts.append("Can Move")
+            if unit.can_attack:
+                status_parts.append("Can Act")
+            if unit.is_paralyzed():
+                status_parts.append(f"Paralyzed ({unit.paralyzed_turns})")
+            if getattr(unit, "is_hasted", False):
+                status_parts.append("Hasted")
+            if getattr(unit, "attack_buff_turns", 0) > 0:
+                status_parts.append(f"ATK+ ({unit.attack_buff_turns})")
+            if getattr(unit, "defence_buff_turns", 0) > 0:
+                status_parts.append(f"DEF+ ({unit.defence_buff_turns})")
+
+            if status_parts:
+                lines.append(" | ".join(status_parts))
+
+            # Add active ability cooldowns
+            cd_parts = []
+            if getattr(unit, "paralyze_cooldown", 0) > 0:
+                cd_parts.append(f"Paralyze {unit.paralyze_cooldown}t")
+            if getattr(unit, "haste_cooldown", 0) > 0:
+                cd_parts.append(f"Haste {unit.haste_cooldown}t")
+            if getattr(unit, "attack_buff_cooldown", 0) > 0:
+                cd_parts.append(f"ATK+ {unit.attack_buff_cooldown}t")
+            if getattr(unit, "defence_buff_cooldown", 0) > 0:
+                cd_parts.append(f"DEF+ {unit.defence_buff_cooldown}t")
+            if cd_parts:
+                lines.append("CD: " + ", ".join(cd_parts))
+
+            tooltip_owner = unit.player
+        elif fow_player is not None and self._get_visibility_state(grid_x, grid_y, fow_player) == SHROUDED:
+            vis_map = self.game_state.visibility_maps.get(fow_player)
+            snap = vis_map.last_seen_units.get((grid_x, grid_y)) if vis_map is not None else None
+            if snap is None or self._is_ally_or_self(snap.owner, fow_player):
                 return
-
-        # Get unit data
-        unit_data = UNIT_DATA.get(unit.type, {})
-        unit_name = unit_data.get("name", unit.type)
-
-        # Build tooltip lines
-        # Handle attack display - can be int or dict (for ranged units like Mage/Sorcerer)
-        attack_data = unit.attack_data
-        if isinstance(attack_data, dict):
-            attack_str = f"{attack_data.get('adjacent', 0)}/{attack_data.get('range', 0)}"
+            unit_name = UNIT_DATA.get(snap.unit_type, {}).get("name", snap.unit_type)
+            lines = [
+                f"{unit_name} (P{snap.owner}) [Last Seen]",
+                f"HP: {snap.health}/{snap.max_health}",
+                f"Seen on Turn {snap.turn_seen + 1}",
+            ]
+            tooltip_owner = snap.owner
         else:
-            attack_str = str(attack_data)
-
-        lines = [
-            f"{unit_name} (P{unit.player})",
-            f"HP: {unit.health}/{unit.max_health}",
-            f"ATK: {attack_str}  DEF: {unit.defence}",
-            f"MOV: {unit.movement_range}",
-        ]
-
-        # Add status indicators
-        status_parts = []
-        if unit.can_move:
-            status_parts.append("Can Move")
-        if unit.can_attack:
-            status_parts.append("Can Act")
-        if unit.is_paralyzed():
-            status_parts.append(f"Paralyzed ({unit.paralyzed_turns})")
-
-        if status_parts:
-            lines.append(" | ".join(status_parts))
+            return
 
         # Render the lines through a cache: re-render only when the hovered
         # unit (or its stats) changes, not on every mouse-motion frame.
-        player_color = PLAYER_COLORS.get(unit.player, theme.TEXT)
+        player_color = PLAYER_COLORS.get(tooltip_owner, theme.TEXT)
         font = get_font(20)
-        cache_key = (tuple(lines), unit.player)
+        cache_key = (tuple(lines), tooltip_owner)
         if self._tooltip_cache is not None and self._tooltip_cache[0] == cache_key:
             line_surfaces = self._tooltip_cache[1]
         else:
@@ -1272,7 +1383,7 @@ class Renderer:
         self.update_unit_animation_from_movement(unit, path[0], path[1])
 
         fow_player = self._get_fow_player()
-        if fow_player is None or unit.player == fow_player:
+        if fow_player is None or self._is_ally_or_self(unit.player, fow_player):
             return True
         return any(
             self._get_visibility_state(*a, fow_player) == VISIBLE and self._get_visibility_state(*b, fow_player) == VISIBLE
@@ -1324,21 +1435,32 @@ class Renderer:
         Set which player's perspective to render for fog of war.
 
         Args:
-            player: Player number (1 or 2), or None for current player's view
+            player: Player number (1..num_players), ``FOW_OMNISCIENT`` (0) for
+                omniscient view, or None to follow ``game_state.current_player``.
         """
         self.viewing_player = player
 
     def toggle_fow_perspective(self):
-        """Toggle between player perspectives and omniscient view (for replays)."""
+        """Cycle between player perspectives and omniscient view (for replays/spectating)."""
         if not self.game_state.fog_of_war:
-            return
+            return None
 
-        if self.viewing_player is None:
+        if self.viewing_player in (None, FOW_OMNISCIENT):
             self.viewing_player = 1
         elif self.viewing_player < self.game_state.num_players:
             self.viewing_player += 1
         else:
-            self.viewing_player = None  # Omniscient view
+            self.viewing_player = FOW_OMNISCIENT  # Omniscient view
+        return self.viewing_player
+
+    def refresh_ui(self):
+        """Reload sprites, localized HUD labels, and cached text after settings change."""
+        self.settings = get_settings()
+        self.reload_sprites()
+        self._setup_ui_elements()
+        self._text_cache.clear()
+        self._tooltip_cache = None
+        self._letter_cache.clear()
 
     def close(self):
         """Close the renderer."""

@@ -41,7 +41,9 @@ class MainMenu(Menu):
         self.add_option(lang.get("main_menu.quit", "Quit"), self._quit)
 
     def _refresh_options(self) -> None:
-        """Rebuild options with current language strings."""
+        """Rebuild options, fonts, and hints with current language strings."""
+        self.refresh_locale()
+        self.footer_hint = get_language().get("main_menu.menu_hint", "Arrows: Move   Enter: Select   Esc: Quit")
         self.clear_options()
         self.title = self._get_title()
         self._setup_options()
@@ -50,20 +52,24 @@ class MainMenu(Menu):
         """Handle new game - show game mode selection, map selection, and player configuration.
 
         Supports back-navigation: cancelling a step returns to the previous step
-        instead of exiting all the way to the main menu.
+        instead of exiting all the way to the main menu. A queued QUIT exits
+        immediately so closing the window on a nested step closes the app.
         """
         step = 1
         selected_mode = None
         selected_map = None
 
         while step > 0:
+            if pygame.event.peek(pygame.QUIT):
+                return None
+
             if step == 1:
                 # Select game mode
                 mode_menu = GameModeMenu(self.screen)
                 selected_mode = mode_menu.run()
                 drain_events()
-                if not selected_mode:
-                    return None  # Back to main menu
+                if not selected_mode or pygame.event.peek(pygame.QUIT):
+                    return None  # Back to main menu or window closed
                 step = 2
 
             elif step == 2:
@@ -71,6 +77,8 @@ class MainMenu(Menu):
                 map_menu = MapSelectionMenu(self.screen, game_mode=selected_mode)
                 selected_map = map_menu.run()
                 drain_events()
+                if pygame.event.peek(pygame.QUIT):
+                    return None
                 if not selected_map:
                     step = 1  # Back to mode selection
                 else:
@@ -82,6 +90,8 @@ class MainMenu(Menu):
                 player_config_menu = PlayerConfigMenu(self.screen, game_mode=selected_mode, selected_map=selected_map)
                 player_config_result = player_config_menu.run()
                 drain_events()
+                if pygame.event.peek(pygame.QUIT):
+                    return None
                 if player_config_result:
                     return {
                         "type": "new_game",

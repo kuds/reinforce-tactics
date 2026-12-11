@@ -4,7 +4,7 @@ import pygame
 
 from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.icons import get_checkmark_icon, get_x_icon
-from reinforcetactics.ui.menus.base import ScreenBootstrapMixin
+from reinforcetactics.ui.menus.base import ScreenBootstrapMixin, drain_events
 from reinforcetactics.ui.widgets import TextInput
 from reinforcetactics.utils.fonts import get_display_font, get_font
 from reinforcetactics.utils.language import get_language
@@ -393,7 +393,7 @@ class APIKeysMenu(ScreenBootstrapMixin):
 
         # Initial draw
         self.draw()
-        pygame.event.clear()
+        drain_events()
 
         while self.running:
             for event in pygame.event.get():

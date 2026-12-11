@@ -497,6 +497,7 @@ class GameState:
                     if tile.is_capturable() and tile.player == player:
                         tile.player = None
             self._invalidate_cache()
+            self.fog.update()
             return
         if not remaining_teams:
             self._set_game_over(winner=None, end_reason=reason)

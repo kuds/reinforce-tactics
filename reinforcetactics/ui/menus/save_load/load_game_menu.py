@@ -101,9 +101,9 @@ class LoadGameMenu(ListDetailMenu):
         date_str = timestamp_str.split(" ")[0] if timestamp_str else "Unknown"
 
         # Get player info
+        num_players = as_player_count(data.get("num_players"))
         player_configs = as_list(data.get("player_configs"))
-        player1_name = safe_player_display_name(player_configs, 0)
-        player2_name = safe_player_display_name(player_configs, 1)
+        player_names = {f"player{i + 1}": safe_player_display_name(player_configs, i) for i in range(max(2, num_players))}
 
         # Get turn info
         turn_number = as_int(data.get("turn_number"), 0)
@@ -150,23 +150,36 @@ class LoadGameMenu(ListDetailMenu):
         # Get tile data for preview
         tiles = [tile for tile in as_list(data.get("tiles")) if isinstance(tile, dict)]
 
-        # Determine map dimensions from tiles
-        map_width = 0
-        map_height = 0
-        for tile in tiles:
-            map_width = max(map_width, as_int(tile.get("x"), 0) + 1)
-            map_height = max(map_height, as_int(tile.get("y"), 0) + 1)
+        # Prefer full map_data grid when present so dimensions match fog_of_war_state
+        raw_map_data = data.get("map_data")
+        map_data: list[list[str]] = []
+        if isinstance(raw_map_data, list) and raw_map_data and all(isinstance(row, list) for row in raw_map_data):
+            map_data = [[str(cell) for cell in row] for row in raw_map_data]
+
+        # Determine map dimensions from map_data if available, else from tiles
+        if map_data:
+            map_height = len(map_data)
+            map_width = max((len(row) for row in map_data), default=0)
+        else:
+            map_width = 0
+            map_height = 0
+            for tile in tiles:
+                map_width = max(map_width, as_int(tile.get("x"), 0) + 1)
+                map_height = max(map_height, as_int(tile.get("y"), 0) + 1)
+
+        fog_of_war = bool(data.get("fog_of_war", False))
+        fog_of_war_state = as_dict(data.get("fog_of_war_state")) if fog_of_war else {}
 
         return {
             "date": date_str,
             "timestamp": timestamp_str,
-            "player1": player1_name,
-            "player2": player2_name,
+            **player_names,
             "turn_number": turn_number,
             "current_player": current_player,
             "player_gold": player_gold,
             "map_name": map_name,
             "map_file": map_file if isinstance(map_file, str) else "",
+            "map_data": map_data,
             "tiles": tiles,
             "units": units,
             "unit_counts": unit_counts,
@@ -176,7 +189,9 @@ class LoadGameMenu(ListDetailMenu):
             "map_height": map_height,
             "game_over": bool(data.get("game_over", False)),
             "winner": as_optional_int(data.get("winner")),
-            "num_players": as_player_count(data.get("num_players")),
+            "num_players": num_players,
+            "fog_of_war": fog_of_war,
+            "fog_of_war_state": fog_of_war_state,
         }
 
     @staticmethod
@@ -202,7 +217,14 @@ class LoadGameMenu(ListDetailMenu):
             "game_over": False,
             "winner": None,
             "num_players": 2,
+            "fog_of_war": False,
+            "fog_of_war_state": {},
         }
+
+    @staticmethod
+    def _is_fow_masked(metadata: dict[str, Any]) -> bool:
+        """Whether this save's preview and opponent stats must be hidden under Fog of War."""
+        return bool(metadata.get("fog_of_war", False) and not metadata.get("game_over", False))
 
     def _get_display_name(self, filepath: str) -> str:
         """Get user-friendly display name for a save."""
@@ -220,6 +242,8 @@ class LoadGameMenu(ListDetailMenu):
 
         game_over = metadata.get("game_over", False)
         base = f"{date} - {p1} vs {p2}"
+        if metadata.get("fog_of_war", False):
+            base += " [FOW]"
         if game_over:
             base += " [END]"
         return base
@@ -244,6 +268,33 @@ class LoadGameMenu(ListDetailMenu):
         """The saves backing the detail panel (Back has no detail)."""
         return self.save_files
 
+    @staticmethod
+    def _parse_viewer_visibility(
+        metadata: dict[str, Any], viewer: int, map_width: int, map_height: int
+    ) -> tuple[list[str] | None, dict[tuple[int, int], int | None]]:
+        """Extract visibility rows and remembered structure owners for ``viewer`` safely."""
+        fow_state = as_dict(metadata.get("fog_of_war_state"))
+        viewer_state = as_dict(fow_state.get(str(viewer)))
+        raw_rows = viewer_state.get("state")
+        rows: list[str] | None = None
+        if (
+            isinstance(raw_rows, list)
+            and len(raw_rows) == map_height
+            and all(isinstance(r, str) and len(r) == map_width for r in raw_rows)
+        ):
+            rows = raw_rows
+
+        remembered_owners: dict[tuple[int, int], int | None] = {}
+        for entry in as_list(viewer_state.get("last_seen_structures")):
+            if not isinstance(entry, dict):
+                continue
+            sx = as_optional_int(entry.get("x"))
+            sy = as_optional_int(entry.get("y"))
+            if sx is not None and sy is not None:
+                remembered_owners[(sx, sy)] = as_optional_int(entry.get("owner"))
+
+        return rows, remembered_owners
+
     def _generate_save_map_preview(self, filepath: str, width: int, height: int) -> pygame.Surface | None:
         """Generate a map preview from save's tile data."""
         cache_key = f"{filepath}_{width}_{height}"
@@ -252,11 +303,12 @@ class LoadGameMenu(ListDetailMenu):
 
         metadata = self.save_metadata.get(filepath, {})
         tiles = metadata.get("tiles", [])
+        map_data = metadata.get("map_data", [])
         units = metadata.get("units", [])
         map_width = metadata.get("map_width", 0)
         map_height = metadata.get("map_height", 0)
 
-        if not tiles or map_width == 0 or map_height == 0:
+        if (not tiles and not map_data) or map_width == 0 or map_height == 0:
             return None
 
         try:
@@ -268,29 +320,63 @@ class LoadGameMenu(ListDetailMenu):
             tile_width = width / map_width
             tile_height = height / map_height
 
+            fow_masked = self._is_fow_masked(metadata)
+            viewer = metadata.get("current_player", 1)
+            vis_rows: list[str] | None = None
+            remembered_owners: dict[tuple[int, int], int | None] = {}
+            if fow_masked:
+                vis_rows, remembered_owners = self._parse_viewer_visibility(metadata, viewer, map_width, map_height)
+
             # Build a 2D grid from tiles list
             tile_grid: dict[tuple[int, int], dict[str, Any]] = {}
             for tile in tiles:
-                x, y = tile.get("x", 0), tile.get("y", 0)
+                x, y = as_int(tile.get("x"), 0), as_int(tile.get("y"), 0)
                 tile_grid[(x, y)] = tile
 
             # Render each tile
             for y in range(map_height):
                 for x in range(map_width):
-                    tile_data = tile_grid.get((x, y), {})
-                    tile_type = tile_data.get("type", "p")
-                    tile_player = tile_data.get("player")
+                    rect = pygame.Rect(int(x * tile_width), int(y * tile_height), int(tile_width) + 1, int(tile_height) + 1)
+
+                    vis_char = vis_rows[y][x] if (fow_masked and vis_rows is not None) else ("0" if fow_masked else "2")
+                    if fow_masked and vis_char == "0":
+                        pygame.draw.rect(preview, theme.FOG_UNEXPLORED, rect)
+                        continue
+
+                    tile_data = tile_grid.get((x, y))
+                    if tile_data is not None:
+                        tile_type = tile_data.get("type", "p")
+                        tile_player = tile_data.get("player")
+                    elif map_data and y < len(map_data) and x < len(map_data[y]):
+                        raw_code = map_data[y][x]
+                        tile_type = raw_code.split("_")[0] if "_" in raw_code else raw_code
+                        tile_player = None
+                    else:
+                        tile_type = "p"
+                        tile_player = None
+
+                    if fow_masked and vis_char == "1" and tile_type in ("h", "b", "t"):
+                        tile_player = remembered_owners.get((x, y))
+
                     # Build combined tile code for get_tile_color (e.g. "h_1")
                     tile_code = f"{tile_type}_{tile_player}" if tile_player else tile_type
                     color = get_tile_color(tile_code)
+                    if fow_masked and vis_char == "1":
+                        color = (color[0] // 2, color[1] // 2, color[2] // 2)
 
-                    rect = pygame.Rect(int(x * tile_width), int(y * tile_height), int(tile_width) + 1, int(tile_height) + 1)
                     pygame.draw.rect(preview, color, rect)
 
             # Render units on top
             for unit in units:
-                ux, uy = unit.get("x", 0), unit.get("y", 0)
-                player = unit.get("player", 1)
+                ux, uy = as_int(unit.get("x"), 0), as_int(unit.get("y"), 0)
+                player = as_int(unit.get("player"), 1)
+
+                if fow_masked and player != viewer:
+                    is_visible = (
+                        vis_rows is not None and 0 <= uy < map_height and 0 <= ux < map_width and vis_rows[uy][ux] == "2"
+                    )
+                    if not is_visible:
+                        continue
 
                 # Draw a small colored circle for units
                 center_x = int((ux + 0.5) * tile_width)
@@ -391,12 +477,21 @@ class LoadGameMenu(ListDetailMenu):
         self.screen.blit(current_label, (info_x + turn_label.get_width() + turn_value.get_width(), info_y))
         info_y += line_spacing
 
-        # Number of players
+        # Number of players (+ Fog of War badge when enabled)
         num_players = metadata.get("num_players", 2)
         players_label = info_font.render("Players: ", True, label_color)
         players_value = info_font.render(str(num_players), True, value_color)
         self.screen.blit(players_label, (info_x, info_y))
         self.screen.blit(players_value, (info_x + players_label.get_width(), info_y))
+        if metadata.get("fog_of_war", False):
+            fow_text = lang.get("player_config.fog_of_war", "Fog of War")
+            fow_surf = info_font.render(fow_text, True, theme.HUD_FOW_TEXT)
+            fow_x = info_x + players_label.get_width() + players_value.get_width() + 14
+            fow_rect = fow_surf.get_rect(topleft=(fow_x, info_y))
+            fow_bg = fow_rect.inflate(8, 2)
+            pygame.draw.rect(self.screen, theme.HUD_FOW_BG, fow_bg, border_radius=theme.BORDER_RADIUS_SMALL)
+            pygame.draw.rect(self.screen, theme.HUD_FOW_BORDER, fow_bg, width=1, border_radius=theme.BORDER_RADIUS_SMALL)
+            self.screen.blit(fow_surf, fow_rect)
         info_y += line_spacing
 
         # Draw separator
@@ -404,13 +499,15 @@ class LoadGameMenu(ListDetailMenu):
         pygame.draw.line(self.screen, theme.PANEL_BORDER, (info_x, info_y), (panel_rect.right - 20, info_y), 1)
         info_y += 10
 
-        # Player info with units and gold
+        # Player info with units and gold (hide opponent stats on in-progress FOW saves)
         player_gold = metadata.get("player_gold", {})
         unit_counts = metadata.get("unit_counts", {})
         unit_types_per_player = metadata.get("unit_types_per_player", {})
+        fow_masked = self._is_fow_masked(metadata)
 
         for player_num in range(1, num_players + 1):
             player_color = PLAYER_COLORS.get(player_num, theme.TEXT_NEUTRAL)
+            hide_stats = fow_masked and player_num != current_player
 
             # Player header
             player_name = metadata.get(f"player{player_num}", f"Player {player_num}")
@@ -421,19 +518,19 @@ class LoadGameMenu(ListDetailMenu):
             info_y += line_spacing
 
             # Gold
-            gold = player_gold.get(player_num, 0)
+            gold_str = "?" if hide_stats else f"{player_gold.get(player_num, 0)}"
             gold_label = info_font.render("  Gold: ", True, label_color)
-            gold_value = info_font.render(f"{gold}", True, theme.HUD_GOLD_TEXT)
+            gold_value = info_font.render(gold_str, True, theme.HUD_GOLD_TEXT)
             self.screen.blit(gold_label, (info_x, info_y))
             self.screen.blit(gold_value, (info_x + gold_label.get_width(), info_y))
             info_y += line_spacing
 
             # Unit count with breakdown
-            total_units = unit_counts.get(player_num, 0)
-            unit_types = unit_types_per_player.get(player_num, {})
+            units_str = "?" if hide_stats else f"{unit_counts.get(player_num, 0)}"
+            unit_types = {} if hide_stats else unit_types_per_player.get(player_num, {})
 
             units_label = info_font.render("  Units: ", True, label_color)
-            units_value = info_font.render(f"{total_units}", True, value_color)
+            units_value = info_font.render(units_str, True, value_color)
             self.screen.blit(units_label, (info_x, info_y))
             self.screen.blit(units_value, (info_x + units_label.get_width(), info_y))
 

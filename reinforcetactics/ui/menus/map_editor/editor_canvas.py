@@ -108,6 +108,14 @@ class EditorCanvas:
         """Handle mouse button release."""
         self.is_painting = False
 
+    def _clamp_offsets(self) -> None:
+        """Clamp pan offsets to the scrollable bounds of the current map and zoom."""
+        map_height, map_width = self.map_data.shape
+        max_offset_x = max(0, map_width * self.tile_size - self.width)
+        max_offset_y = max(0, map_height * self.tile_size - self.height)
+        self.offset_x = max(0, min(max_offset_x, self.offset_x))
+        self.offset_y = max(0, min(max_offset_y, self.offset_y))
+
     def handle_scroll(self, dx: int, dy: int) -> None:
         """
         Handle scrolling/panning.
@@ -116,12 +124,9 @@ class EditorCanvas:
             dx: Change in X offset
             dy: Change in Y offset
         """
-        map_height, map_width = self.map_data.shape
-        max_offset_x = max(0, map_width * self.tile_size - self.width)
-        max_offset_y = max(0, map_height * self.tile_size - self.height)
-
-        self.offset_x = max(0, min(max_offset_x, self.offset_x + dx))
-        self.offset_y = max(0, min(max_offset_y, self.offset_y + dy))
+        self.offset_x += dx
+        self.offset_y += dy
+        self._clamp_offsets()
 
     def toggle_grid(self) -> None:
         """Toggle grid visibility."""
@@ -132,12 +137,14 @@ class EditorCanvas:
         if self.tile_size < 64:
             self.tile_size += 4
             self._update_visible_area()
+            self._clamp_offsets()
 
     def zoom_out(self) -> None:
         """Zoom out (decrease tile size)."""
         if self.tile_size > 16:
             self.tile_size -= 4
             self._update_visible_area()
+            self._clamp_offsets()
 
     def _is_over_canvas(self, mouse_pos: tuple[int, int]) -> bool:
         """
@@ -162,20 +169,27 @@ class EditorCanvas:
         bg_rect = pygame.Rect(self.x, self.y, self.width, self.height)
         pygame.draw.rect(screen, self.bg_color, bg_rect)
 
-        # Draw map tiles
-        self._draw_tiles(screen)
+        # Clip tile, grid, hover, and coordinate rendering to the canvas viewport
+        # so zoomed/panned tiles never paint over the palette or header.
+        prev_clip = screen.get_clip()
+        screen.set_clip(bg_rect)
+        try:
+            # Draw map tiles
+            self._draw_tiles(screen)
 
-        # Draw grid if enabled
-        if self.grid_enabled:
-            self._draw_grid(screen)
+            # Draw grid if enabled
+            if self.grid_enabled:
+                self._draw_grid(screen)
 
-        # Draw hover highlight
-        if self.hover_tile:
-            self._draw_hover_highlight(screen)
+            # Draw hover highlight
+            if self.hover_tile:
+                self._draw_hover_highlight(screen)
 
-        # Draw coordinates
-        if self.hover_tile:
-            self._draw_coordinates(screen)
+            # Draw coordinates
+            if self.hover_tile:
+                self._draw_coordinates(screen)
+        finally:
+            screen.set_clip(prev_clip)
 
         # Draw border
         pygame.draw.rect(screen, theme.FRAME_BORDER, bg_rect, width=theme.BORDER_WIDTH_HOVER)

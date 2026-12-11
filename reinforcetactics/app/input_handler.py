@@ -25,6 +25,22 @@ logger = logging.getLogger(__name__)
 # How long an on-screen notice stays up.
 NOTICE_DURATION_MS = 6000
 
+# Minimum interval between End Turn button clicks to prevent accidental double-skips.
+_END_TURN_CLICK_DEBOUNCE_MS = 250
+
+
+def _drain_stale_bot_turn_events() -> None:
+    """Drop queued clicks and keys accumulated during a bot turn, keeping QUIT/ESC/S."""
+    if not pygame.get_init():
+        return
+    try:
+        pending = pygame.event.get([pygame.QUIT, pygame.KEYDOWN, pygame.KEYUP, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP])
+    except TypeError:
+        return
+    for ev in pending:
+        if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, pygame.K_s)):
+            pygame.event.post(ev)
+
 
 class InputHandler:
     """
@@ -46,7 +62,7 @@ class InputHandler:
             action menu opens (see update)
     """
 
-    def __init__(self, game, renderer, bots, num_players):
+    def __init__(self, game, renderer, bots, num_players, before_bot_turn=None):
         """
         Initialize the InputHandler.
 
@@ -55,16 +71,20 @@ class InputHandler:
             renderer: The Renderer instance
             bots: Dictionary mapping player numbers to bot instances
             num_players: Total number of players in the game
+            before_bot_turn: Optional callable invoked before a bot takes its turn
+                (e.g. ``GameSession._render_frame``) so the UI refreshes immediately.
         """
         self.game = game
         self.renderer = renderer
         self.bots = bots
         self.num_players = num_players
+        self.before_bot_turn = before_bot_turn
 
         # Input state
         self.selected_unit = None
         self.active_menu = None
         self.menu_opened_time = 0
+        self._last_end_turn_click_time = -_END_TURN_CLICK_DEBOUNCE_MS
         self.target_selection_mode = False
         self.target_selection_action = None
         self.target_selection_unit = None
@@ -204,6 +224,9 @@ class InputHandler:
 
         # Priority 2: Check if clicking on UI buttons
         if self.renderer.end_turn_button.collidepoint(mouse_pos):
+            if current_time - self._last_end_turn_click_time < _END_TURN_CLICK_DEBOUNCE_MS:
+                return "continue"
+            self._last_end_turn_click_time = current_time
             print(f"\nPlayer {self.game.current_player} ended turn")
             self._end_turn()
             return "continue"
@@ -302,6 +325,10 @@ class InputHandler:
             attackable_enemies = GameMechanics.get_attackable_enemies(
                 clicked_unit, visible_units, self.game.grid, self.game.teams
             )
+            if clicked_unit.player == self.game.current_player:
+                attackable_enemies = [
+                    enemy for enemy in attackable_enemies if self.game.is_enemy_attackable_by_unit(clicked_unit, enemy)
+                ]
 
             # Convert to positions list
             self.preview_positions = [(enemy.x, enemy.y) for enemy in attackable_enemies]
@@ -322,7 +349,7 @@ class InputHandler:
         self.target_selection_unit = None
         self.handle_right_click_release()
         self.game.end_turn()
-        self._process_bot_turns()
+        self._process_bot_turns(render_before=True)
 
     def _return_to_action_menu(self, current_time):
         """Leave target selection with the acting unit's menu open."""
@@ -456,7 +483,7 @@ class InputHandler:
         self.selected_unit = None
         return "continue"
 
-    def _process_bot_turns(self, max_turns=None):
+    def _process_bot_turns(self, max_turns=None, render_before=False):
         """Process consecutive bot turns (at most ``max_turns`` of them if given).
 
         A bot that raises must not end the game: the exception used to
@@ -471,6 +498,8 @@ class InputHandler:
         while self.game.current_player in self.bots and not self.game.game_over and bot_turn_count < max_bot_turns:
             player = self.game.current_player
             current_bot = self.bots[player]
+            if render_before and self.before_bot_turn is not None:
+                self.before_bot_turn()
             print(f"Bot (Player {player}) is thinking...")
             try:
                 current_bot.take_turn()
@@ -489,6 +518,9 @@ class InputHandler:
             # Note: Bots call end_turn() internally, so we don't call it here
             bot_turn_count += 1
             print(f"Bot finished. Player {self.game.current_player}'s turn\n")
+
+        if bot_turn_count > 0:
+            _drain_stale_bot_turn_events()
 
     def _end_crashed_bot_turn(self, player):
         """End ``player``'s turn after its bot raised part-way through it.

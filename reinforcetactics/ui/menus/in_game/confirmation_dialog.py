@@ -31,7 +31,7 @@ class ConfirmationDialog(Dialog):
                 (confirm_text, True, widgets.CONFIRM),
             ],
             hint="Press Y to confirm, N or ESC to cancel",
-            keymap={pygame.K_RETURN: True, pygame.K_y: True, pygame.K_n: False},
+            keymap={pygame.K_y: True, pygame.K_n: False},
             cancel_value=False,
             quit_value=False,
         )

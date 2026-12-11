@@ -8,7 +8,7 @@ import pygame
 
 from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY, DIFFICULTY_BOTS
 from reinforcetactics.ui import theme, widgets
-from reinforcetactics.ui.menus.base import ScreenBootstrapMixin
+from reinforcetactics.ui.menus.base import ScreenBootstrapMixin, drain_events
 from reinforcetactics.ui.menus.game_setup.modes import players_for_mode
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.fonts import get_display_font, get_font
@@ -103,14 +103,16 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         # Get language instance
         self.lang = get_language()
 
-        # Check which LLM providers have API keys configured
+        # Check which LLM providers have API keys configured (settings.json or env vars)
+        import os
+
         from reinforcetactics.utils.settings import get_settings
 
         settings = get_settings()
         self.available_llm_bots = {
-            "OpenAIBot": bool(settings.get_api_key("openai")),
-            "ClaudeBot": bool(settings.get_api_key("anthropic")),
-            "GeminiBot": bool(settings.get_api_key("google")),
+            "OpenAIBot": bool(settings.get_api_key("openai") or os.getenv("OPENAI_API_KEY")),
+            "ClaudeBot": bool(settings.get_api_key("anthropic") or os.getenv("ANTHROPIC_API_KEY")),
+            "GeminiBot": bool(settings.get_api_key("google") or os.getenv("GOOGLE_API_KEY")),
         }
 
         # Check if stable-baselines3 is available for ModelBot
@@ -659,8 +661,8 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         # Draw once before event loop to populate interactive_elements
         self.draw()
 
-        # Clear any residual events AFTER draw populates interactive_elements
-        pygame.event.clear()
+        # Clear any residual events AFTER draw populates interactive_elements (preserving QUIT)
+        drain_events()
 
         while self.running:
             for event in pygame.event.get():
