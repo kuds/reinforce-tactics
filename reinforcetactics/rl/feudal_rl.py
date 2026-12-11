@@ -1775,8 +1775,14 @@ class FeudalRLAgent:
             payload["training_state"] = training_state
         torch.save(payload, path)
 
-    def load_checkpoint(self, path) -> dict | None:
+    def load_checkpoint(self, path, *, restore_agent_player: bool = True) -> dict | None:
         """Load weights, optimizer state, and the agent's saved hyperparams.
+
+        ``path`` may be a filesystem path or an already-loaded checkpoint dict
+        (avoids a second ``torch.load`` when a caller probed ``hyperparams``
+        first). When ``restore_agent_player`` is False, keeps the agent's
+        constructed ``agent_player`` (e.g. ``ModelBot`` playing as seat 2 with
+        a checkpoint trained in seat 1).
 
         Returns the saved ``training_state`` dict if one was stored at save
         time (so the training script can pick up timesteps/best-metric where
@@ -1788,7 +1794,7 @@ class FeudalRLAgent:
         Restores ``manager_horizon`` (and verifies grid dimensions match) so
         callers don't have to re-set runtime config after loading.
         """
-        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
+        checkpoint = path if isinstance(path, dict) else torch.load(path, map_location=self.device, weights_only=True)
         ckpt_ar = checkpoint.get("autoregressive_worker")
         if ckpt_ar is not None and ckpt_ar != self.autoregressive_worker:
             raise ValueError(
@@ -1818,7 +1824,7 @@ class FeudalRLAgent:
         # Restore runtime config that lives outside the network state_dicts.
         if "manager_horizon" in hp:
             self.manager_horizon = int(hp["manager_horizon"])
-        if "agent_player" in hp:
+        if restore_agent_player and "agent_player" in hp:
             self.agent_player = int(hp["agent_player"])
         return checkpoint.get("training_state")
 

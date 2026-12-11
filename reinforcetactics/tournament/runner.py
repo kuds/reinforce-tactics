@@ -447,6 +447,10 @@ class TournamentRunner:
             if has_llm and self.config.llm_api_delay > 0:
                 time.sleep(self.config.llm_api_delay)
 
+            end_reason = game_state.end_reason
+            if end_reason is None and game_state.game_over and winner == 0:
+                end_reason = "max_turns_draw"
+
             return GameResult(
                 game_id=scheduled_game.game_id,
                 bot1_name=bot1_desc.name,
@@ -456,6 +460,7 @@ class TournamentRunner:
                 turns=game_state.turn_number,
                 map_name=map_config.name,
                 replay_path=replay_path,
+                end_reason=end_reason,
             )
 
         except Exception as e:

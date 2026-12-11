@@ -54,29 +54,66 @@ def _check_seeds(cfg: TrainingConfig, seed: int, n_episodes: int, *, resample: b
 
 
 def score_checkpoint(model: Any, env: Any, *, n_episodes: int, seed: int, deterministic: bool) -> dict[str, Any]:
-    """Play paired seeds in both seats, retaining outcomes and uncertainty."""
+    """Play paired seeds in both seats, retaining outcomes, tactical diagnostics, and uncertainty."""
     check_for_correct_spaces(env, model.observation_space, model.action_space)
-    result = evaluate_model(model, env, n_episodes=n_episodes, seed=seed, deterministic=deterministic, seats=(1, 2))
+    result = evaluate_model(
+        model,
+        env,
+        n_episodes=n_episodes,
+        seed=seed,
+        deterministic=deterministic,
+        seats=(1, 2),
+        track_breakdown=True,
+        track_policy_health=True,
+    )
     by_seat = result["by_seat"]
     for counts in by_seat.values():
         counts["win_rate_ci95"] = wilson_interval(counts["wins"], counts["episodes"])
     # The same episode seed drives both seats. Combining the two seat
     # intervals with a Bonferroni adjustment avoids assuming independent seats.
     bounds = [wilson_interval(c["wins"], c["episodes"], 0.975) for c in by_seat.values()]
-    pooled = {k: result[k] for k in ("wins", "losses", "draws", "episodes", "win_rate", "avg_reward")}
+    pooled: dict[str, Any] = {
+        k: result[k]
+        for k in (
+            "wins",
+            "losses",
+            "draws",
+            "episodes",
+            "win_rate",
+            "avg_reward",
+            "avg_length",
+            "std_length",
+            "avg_turns",
+            "std_turns",
+        )
+        if k in result
+    }
     pooled["win_rate_ci95"] = [sum(b[i] for b in bounds) / len(bounds) for i in (0, 1)]
-    return {
+    out: dict[str, Any] = {
         "pooled": pooled,
         "by_seat": by_seat,
+        "by_seat_details": result.get("by_seat_details", {}),
         "end_reasons": result["end_reasons"],
         "outcome_reasons": result["outcome_reasons"],
+        "units_built": result.get("units_built", {}),
+        "combat_stats": result.get("combat_stats", {}),
+        "ability_stats": result.get("ability_stats", {}),
         "captures_by_type": result["captures_by_type"],
+        "action_counts": result.get("action_counts", {}),
+        "reward_components": result.get("reward_components", {}),
+        "seize_available_rate": result.get("seize_available_rate", 0.0),
         "flat_truncated_rate": result["flat_truncated_rate"],
+        "passive_turn_rate": result.get("passive_turn_rate", 0.0),
+        "ep_mean_own_units": result.get("ep_mean_own_units", 0.0),
+        "ep_mean_gold_banked": result.get("ep_mean_gold_banked", 0.0),
         "episode_outcomes": [
             {"seat": seat, "seed": seed + (i % n_episodes), "outcome": outcome}
             for i, (seat, outcome) in enumerate(zip(result["seats"], result["outcomes"], strict=True))
         ],
     }
+    if "policy_health" in result:
+        out["policy_health"] = result["policy_health"]
+    return out
 
 
 def _retention_stages(cfg: TrainingConfig, through_stage: str, transfer_map: Path | None) -> list[CurriculumStage]:

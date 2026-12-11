@@ -1146,6 +1146,7 @@ def _make_callback_class():
             # (agent_wins, total_games) at the previous pool check: the pool
             # gate judges the games played since then, not the whole run.
             self._pool_window_start = (0, 0)
+            self._log_window_start = (0, 0)
             self._primed = False
 
         # -- target plumbing ------------------------------------------------
@@ -1302,12 +1303,18 @@ def _make_callback_class():
                 return
             total_wins, total_games = self._collect_stats()
             avg_win_rate = total_wins / total_games if total_games else 0.5
+            prev_wins, prev_games = self._log_window_start
+            self._log_window_start = (total_wins, total_games)
+            window_games = total_games - prev_games
+            window_wr = (total_wins - prev_wins) / window_games if window_games > 0 else avg_win_rate
 
             if self.verbose >= 1:
                 logger.info(
-                    "Step %d: Win rate: %.2f%%, Total games: %d, Wins: %d",
+                    "Step %d: Win rate: %.2f%% (window %.2f%% over %d), Total games: %d, Wins: %d",
                     self.num_timesteps,
                     avg_win_rate * 100,
+                    window_wr * 100,
+                    window_games,
                     total_games,
                     total_wins,
                 )
@@ -1316,10 +1323,18 @@ def _make_callback_class():
             sb3_logger = getattr(self, "logger", None)
             if sb3_logger is not None:
                 sb3_logger.record("self_play/win_rate", avg_win_rate)
+                sb3_logger.record("self_play/window_win_rate", window_wr)
+                sb3_logger.record("self_play/window_games", window_games)
                 sb3_logger.record("self_play/total_games", total_games)
+                sb3_logger.record("self_play/pool_additions", self.pool_additions)
                 pool = self._resolve_pool()
                 if pool is not None:
                     sb3_logger.record("self_play/pool_size", pool.size)
+                    opp_wrs = list(pool.win_rates_by_timestep().values())
+                    if opp_wrs:
+                        sb3_logger.record("self_play/pool_mean_opponent_wr", float(sum(opp_wrs) / len(opp_wrs)))
+                        sb3_logger.record("self_play/pool_min_opponent_wr", float(min(opp_wrs)))
+                        sb3_logger.record("self_play/pool_max_opponent_wr", float(max(opp_wrs)))
 
         def _add_to_pool(self) -> None:
             """Add current model to opponent pool if its recent win rate is good enough."""

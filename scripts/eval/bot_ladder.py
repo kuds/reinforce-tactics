@@ -136,9 +136,39 @@ def _constructor_defaults(name: str) -> dict[str, Any]:
     }
 
 
+_MODEL_SPEC_DEFAULTS: dict[str, Any] = {
+    "deterministic": True,
+    "max_invalid_actions_per_turn": 3,
+}
+_MODEL_SPEC_ALLOWED_KEYS = frozenset({"path", "label", *_MODEL_SPEC_DEFAULTS})
+
+
+def _resolve_model_path(path_text: str) -> Path:
+    path = Path(path_text)
+    if path.is_file():
+        return path
+    candidate = REPO_ROOT / path_text
+    if candidate.is_file():
+        return candidate
+    raise FileNotFoundError(f"model checkpoint not found: {path_text}")
+
+
+@lru_cache(maxsize=16)
+def _load_model_artifact(resolved_path: str) -> tuple[str, Any]:
+    """Load an SB3 (.zip) or Feudal (.pt) checkpoint once per worker process."""
+    path = Path(resolved_path)
+    if path.suffix == ".pt":
+        import torch
+
+        return ("feudal", torch.load(str(path), map_location="cpu", weights_only=True))
+    from reinforcetactics.rl.saved_policy import load_saved_policy
+
+    return ("sb3", load_saved_policy(path, device="cpu"))
+
+
 @dataclass(frozen=True)
 class OpponentSpec:
-    """A scripted bot and its constructor kwargs, in canonical form.
+    """A scripted or trained-model bot and its constructor kwargs, in canonical form.
 
     ``kwargs`` is stored as sorted JSON so the spec is hashable and
     picklable; kwargs equal to the constructor's defaults are dropped, so
@@ -150,6 +180,26 @@ class OpponentSpec:
 
     @classmethod
     def create(cls, name: str, kwargs: Mapping[str, Any] | None = None) -> OpponentSpec:
+        raw_name = name.strip().lower()
+        if raw_name in ("model", "modelbot"):
+            kw = dict(kwargs or {})
+            unknown = set(kw) - _MODEL_SPEC_ALLOWED_KEYS
+            if unknown:
+                raise ValueError(f"unknown model opponent kwargs: {sorted(unknown)}")
+            path = kw.get("path")
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("model opponent requires a non-empty 'path'")
+            kw["path"] = path.strip()
+            if "deterministic" in kw and not isinstance(kw["deterministic"], bool):
+                raise ValueError(f"model 'deterministic' must be a bool, got {kw['deterministic']!r}")
+            if "max_invalid_actions_per_turn" in kw:
+                mi = kw["max_invalid_actions_per_turn"]
+                if isinstance(mi, bool) or not isinstance(mi, int) or mi < 1:
+                    raise ValueError(f"model 'max_invalid_actions_per_turn' must be a positive int, got {mi!r}")
+            if "label" in kw and (not isinstance(kw["label"], str) or not kw["label"].strip()):
+                raise ValueError(f"model 'label' must be a non-empty string, got {kw['label']!r}")
+            kw = {k: v for k, v in kw.items() if not (k in _MODEL_SPEC_DEFAULTS and _MODEL_SPEC_DEFAULTS[k] == v)}
+            return cls("model", json.dumps(kw, sort_keys=True))
         canon = canonical_name(name)
         kw = dict(kwargs or {})
         validate_scripted_kwargs(canon, kw)
@@ -159,7 +209,8 @@ class OpponentSpec:
 
     @classmethod
     def parse(cls, text: str) -> OpponentSpec:
-        """``name``, ``name:key=value,key=value`` (values as YAML) or ``name:{json}``.
+        """``name``, ``name:key=value,key=value`` (values as YAML), ``name:{json}``,
+        or ``model:/path/to/ckpt.zip[,deterministic=false,label=ppo]``.
 
         ``random_<n>`` (the label :attr:`label` gives RandomBot) also reads
         as ``random:max_actions=<n>``.
@@ -168,6 +219,7 @@ class OpponentSpec:
         prefix, _, max_actions = name.partition("_")
         if prefix == "random" and max_actions.isdigit() and not sep:
             return cls.create("random", {"max_actions": int(max_actions)})
+        is_model = name.strip().lower() in ("model", "modelbot")
         if not sep or not rest.strip():
             return cls.create(name)
         rest = rest.strip()
@@ -175,11 +227,17 @@ class OpponentSpec:
             kwargs = json.loads(rest)
         else:
             kwargs = {}
-            for item in rest.split(","):
+            parts = rest.split(",")
+            if is_model and "=" not in parts[0]:
+                kwargs["path"] = parts[0].strip()
+                parts = parts[1:]
+            for item in parts:
                 key, eq, value = item.partition("=")
                 if not eq or not key.strip():
                     raise ValueError(f"bad opponent kwarg {item!r} in {text!r}; expected key=value")
-                kwargs[key.strip()] = yaml.safe_load(value.strip())
+                k = key.strip()
+                v = value.strip()
+                kwargs[k] = v if (is_model and k in ("path", "label")) else yaml.safe_load(v)
         if not isinstance(kwargs, dict):
             raise ValueError(f"opponent kwargs in {text!r} must be a mapping")
         return cls.create(name, kwargs)
@@ -194,7 +252,7 @@ class OpponentSpec:
 
     @property
     def label(self) -> str:
-        """Short display name: ``random_10``, ``mix(simple/medium,0.5)``, ``medium``."""
+        """Short display name: ``random_10``, ``mix(simple/medium,0.5)``, ``medium``, ``model:best``."""
         return _label(self.name, self.kwargs)
 
     @property
@@ -206,11 +264,39 @@ class OpponentSpec:
         return bool(inner & _SLOW_BOTS)
 
     def build(self, game: GameState, player: int, rng: random.Random) -> Any:
+        if self.name == "model":
+            from reinforcetactics.game.model_bot import ModelBot
+
+            kw = self.kwargs
+            resolved = str(_resolve_model_path(kw["path"]).resolve())
+            kind, artifact = _load_model_artifact(resolved)
+            bot_kwargs: dict[str, Any] = {
+                "model_path": resolved,
+                "deterministic": kw.get("deterministic", True),
+                "max_invalid_actions_per_turn": kw.get("max_invalid_actions_per_turn", 3),
+            }
+            if kind == "feudal":
+                bot_kwargs["preloaded_feudal_ckpt"] = artifact
+            else:
+                bot_kwargs["preloaded_model"] = artifact
+            return ModelBot(game, player=player, **bot_kwargs)
         return build_scripted(self.name, game, player=player, rng=rng, **self.kwargs)
 
 
 def _label(name: str, kwargs: Mapping[str, Any]) -> str:
     kwargs = dict(kwargs)
+    if name == "model":
+        custom = kwargs.pop("label", None)
+        path_str = str(kwargs.pop("path", ""))
+        det = kwargs.pop("deterministic", True)
+        if custom:
+            base = str(custom)
+        else:
+            stem = Path(path_str).stem or path_str
+            base = f"model:{stem}" + ("" if det else "(stoch)")
+        if kwargs:
+            base += "(" + ",".join(f"{k}={kwargs[k]}" for k in sorted(kwargs)) + ")"
+        return base
     if name == "random":
         max_actions = kwargs.pop("max_actions", _constructor_defaults("random").get("max_actions"))
         base = f"random_{max_actions}"
@@ -509,6 +595,9 @@ class BoardResult:
         return out
 
 
+Z_975 = 2.241402727604947
+
+
 def wilson(successes: float, n: int, z: float = Z_95) -> tuple[float, float]:
     """Wilson score interval for ``successes / n`` (fractional successes allowed: a draw is half)."""
     if n <= 0:
@@ -518,6 +607,31 @@ def wilson(successes: float, n: int, z: float = Z_95) -> tuple[float, float]:
     centre = (p + z * z / (2 * n)) / denom
     half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
     return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def wilson_paired_seats(seat1: WDL, seat2: WDL, *, z_seat: float = Z_975) -> tuple[float, float]:
+    """Bonferroni-adjusted 95% Wilson interval for seat-paired head-to-head games.
+
+    Because each seed is played once in seat 1 and once in seat 2, the two
+    games on the same seed are correlated (both through the map/combat RNG and
+    any per-seed bot RNG). Computing a 97.5% two-sided Wilson interval per seat
+    and combining weighted by seat game count avoids treating paired games as
+    independent Bernoulli trials (matching ``checkpoint_eval`` and
+    ``run_summary``). Falls back to plain :func:`wilson` when only one seat was
+    played.
+    """
+    n_total = seat1.n + seat2.n
+    if n_total <= 0:
+        return (0.0, 1.0)
+    if seat1.n == 0:
+        return wilson(seat2.score, seat2.n)
+    if seat2.n == 0:
+        return wilson(seat1.score, seat1.n)
+    lo1, hi1 = wilson(seat1.score, seat1.n, z=z_seat)
+    lo2, hi2 = wilson(seat2.score, seat2.n, z=z_seat)
+    w1 = seat1.n / n_total
+    w2 = seat2.n / n_total
+    return (w1 * lo1 + w2 * lo2, w1 * hi1 + w2 * hi2)
 
 
 def bradley_terry(
@@ -534,9 +648,12 @@ def bradley_terry(
     virtual games against a fixed strength-1 opponent and scores half of
     them, which keeps every strength finite and positive when a player won
     or lost everything. Returns ``(elo, elo_se)``: ``400 * log10(strength)``
-    centred on the mean, and an approximate standard error from the
-    diagonal of the Fisher information.
+    centred on the mean, and standard errors from the full centered inverse
+    Fisher information matrix ``P @ H^{-1} @ P`` (accounting for off-diagonal
+    correlations across opponents).
     """
+    if n_players <= 0:
+        return [], []
     n_ij = [[0.0] * n_players for _ in range(n_players)]
     wins = [prior] * n_players
     for (i, j), (score, n) in games.items():
@@ -552,22 +669,34 @@ def bradley_terry(
         for i in range(n_players):
             denom = 2 * prior / (strength[i] + 1.0)
             denom += sum(n_ij[i][j] / (strength[i] + strength[j]) for j in range(n_players) if n_ij[i][j])
-            new.append(wins[i] / denom)
+            new.append(wins[i] / denom if denom > 0 else strength[i])
         delta = max(abs(math.log(x) - math.log(y)) for x, y in zip(new, strength, strict=True)) if new else 0.0
         strength = new
         if delta < tol:
             break
     scale = 400 / math.log(10)
     elo = [scale * math.log(s) for s in strength]
-    mean = sum(elo) / len(elo) if elo else 0.0
-    se = []
+    mean = sum(elo) / len(elo)
+    centered_elo = [e - mean for e in elo]
+    if n_players == 1:
+        return centered_elo, [0.0]
+
+    import numpy as np
+
+    h_mat = np.zeros((n_players, n_players), dtype=np.float64)
     for i in range(n_players):
-        info = 2 * prior * strength[i] / (strength[i] + 1.0) ** 2
-        info += sum(
-            n_ij[i][j] * strength[i] * strength[j] / (strength[i] + strength[j]) ** 2 for j in range(n_players) if n_ij[i][j]
-        )
-        se.append(scale / math.sqrt(info) if info > 0 else float("inf"))
-    return [e - mean for e in elo], se
+        diag = 2.0 * prior * strength[i] / (strength[i] + 1.0) ** 2
+        for j in range(n_players):
+            if i != j and n_ij[i][j]:
+                w = n_ij[i][j] * strength[i] * strength[j] / (strength[i] + strength[j]) ** 2
+                diag += w
+                h_mat[i, j] = -w
+        h_mat[i, i] = diag
+
+    proj = np.eye(n_players, dtype=np.float64) - (1.0 / n_players)
+    cov = proj @ np.linalg.pinv(h_mat) @ proj
+    se = [scale * math.sqrt(max(0.0, float(cov[i, i]))) if h_mat[i, i] > 0.0 else float("inf") for i in range(n_players)]
+    return centered_elo, se
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -834,10 +963,16 @@ def check_curriculum(stages: Sequence[StageRef], result: LadderResult) -> list[S
         else:
             diff = check.rating - check.previous_rating
             check.verdict = "tied" if abs(diff) < TIE_ELO else ("weaker" if diff < 0 else "harder")
-            h2h = br.head_to_head(stage.opponent, previous.opponent)
-            if h2h is not None and h2h.n:
-                check.head_to_head = h2h
-                check.ci = wilson(h2h.score, h2h.n)
+            pairing, flipped = br.pairing(stage.opponent, previous.opponent)
+            if pairing is not None:
+                h2h = pairing.total.flipped() if flipped else pairing.total
+                if h2h.n:
+                    check.head_to_head = h2h
+                    if flipped:
+                        s1, s2 = pairing.seat(2).flipped(), pairing.seat(1).flipped()
+                    else:
+                        s1, s2 = pairing.seat(1), pairing.seat(2)
+                    check.ci = wilson_paired_seats(s1, s2)
         checks.append(check)
     return checks
 
@@ -1314,6 +1449,9 @@ def resolve_inputs(args: argparse.Namespace) -> tuple[list[Board], list[Opponent
         opponents = [s.opponent for s in stages] + [OpponentSpec.create(name) for name in BASE_TIERS]
     opponents += [OpponentSpec.parse(text) for text in args.add_opponents]
     opponents = dedupe(opponents)
+    for spec in opponents:
+        if spec.name == "model":
+            _resolve_model_path(spec.kwargs["path"])
     return boards, opponents, stages
 
 

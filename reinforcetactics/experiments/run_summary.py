@@ -109,6 +109,14 @@ DEFINITIONS: dict[str, str] = {
     "else the eval rows' wall_time span with each gap longer than 3x the run's median gap counted as 3x the "
     "median (a pause between sessions is not training). wall_clock_h is the plain first-to-last span.",
     "seed_sensitive": "A stage at least one seed cleared and at least one seed stalled on.",
+    "units_built_per_ep": "Total units recruited per episode in the final row's gate-mode eval (warrior_share is W / total).",
+    "combat_per_ep": "Per-episode kills, units_lost, damage_dealt, damage_taken, and counter_kills from the final row's combat_stats.",
+    "seize_available_rate": "Share of agent decision steps where a seize action was legal (final row).",
+    "passive_turn_rate": "Share of agent turns ended immediately with no valid non-end action despite >1 legal action (final row).",
+    "policy_health": "Single-pass policy confidence and value calibration diagnostics from the final row (mean_norm_entropy, greedy_disagreement_rate, value_mae, value_bias).",
+    "train_metrics": "Per-stage PPO optimization diagnostics aggregated from train_metrics.csv (approx_kl, clip_fraction, explained_variance, value_loss, entropy_loss, ent_coef).",
+    "held_out_evals": "Frozen checkpoint evaluations (checkpoint_eval*.json) matched against at-gate win rates by stage.",
+    "ci_method": "Confidence interval method for stochastic / greedy win rates ('paired_seat_bonferroni_wilson' when pair_seat_seeds is enabled across >=2 seats, else two-sided 'wilson').",
 }
 
 # Per-stage numbers pooled across seeds (per_stage.csv / the across-seed table).
@@ -134,6 +142,25 @@ AGG_METRICS: tuple[str, ...] = (
     "captures_per_ep_total",
     "opponent_captures_per_ep_neutral",
     "opponent_captures_per_ep_owned",
+    "units_built_per_ep",
+    "warrior_share",
+    "kills_per_ep",
+    "units_lost_per_ep",
+    "damage_dealt_per_ep",
+    "damage_taken_per_ep",
+    "counter_kills_per_ep",
+    "seize_available_rate",
+    "passive_turn_rate",
+    "ep_mean_own_units",
+    "ep_mean_gold_banked",
+    "policy_norm_entropy",
+    "policy_greedy_disagreement",
+    "policy_value_mae",
+    "policy_value_bias",
+    "train_approx_kl_mean",
+    "train_approx_kl_max",
+    "train_explained_variance_last",
+    "train_ent_coef_last",
     "reward_per_ep_action",
     "reward_per_ep_shaping_delta",
     "reward_per_ep_invalid_penalty",
@@ -190,6 +217,8 @@ class RunRecord:
     manifest: dict[str, Any] = field(default_factory=dict)
     stages: list[StageRecord] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    train_metrics: list[dict[str, Any]] = field(default_factory=list)
+    held_out_evals: list[dict[str, Any]] = field(default_factory=list)
     # Set by build_summary when two runs would share a label (the same seed).
     label_override: str | None = None
 
@@ -270,6 +299,44 @@ def _read_csv_rows(path: Path) -> list[dict[str, Any]]:
                     row[key] = value
             rows.append(row)
     return rows
+
+
+def _read_train_metrics_csv(path: Path) -> list[dict[str, Any]]:
+    """Read ``train_metrics.csv`` if present, returning parsed rollout records."""
+    if not path.is_file():
+        return []
+    try:
+        return _read_csv_rows(path)
+    except (OSError, csv.Error):
+        return []
+
+
+def _read_held_out_evals(run_dir: Path) -> list[dict[str, Any]]:
+    """Discover held-out ``checkpoint_eval`` JSON reports under ``run_dir`` and ``run_dir/evals``."""
+    candidates: list[Path] = sorted(run_dir.glob("checkpoint_eval*.json"))
+    evals_dir = run_dir / "evals"
+    if evals_dir.is_dir():
+        candidates.extend(sorted(evals_dir.glob("*.json")))
+    reports: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("stages"), list)
+            and ("checkpoint_sha256" in data or "episodes_per_seat" in data)
+        ):
+            report = dict(data)
+            report["_source_file"] = str(path.relative_to(run_dir))
+            reports.append(report)
+    return reports
 
 
 def _stage_settings(stage: Mapping[str, Any], config: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -453,6 +520,8 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
     if layout == "legacy" and any("deterministic" in r for s in stages for r in s.rows):
         layout = "new"
     parsed = parse_run_dir_name(run_dir.name)
+    train_metrics = _read_train_metrics_csv(run_dir / "train_metrics.csv")
+    held_out_evals = _read_held_out_evals(run_dir)
     return RunRecord(
         run_id=run_dir.name,
         path=str(run_dir),
@@ -467,6 +536,8 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
         manifest=manifest,
         stages=stages,
         notes=notes,
+        train_metrics=train_metrics,
+        held_out_evals=held_out_evals,
     )
 
 
@@ -587,24 +658,28 @@ def _sorted_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return sorted(rows, key=lambda r: (int(r.get("attempt") or 0), int(r.get("timesteps") or 0)))
 
 
-def row_counts(row: Mapping[str, Any] | None, *, stochastic: bool) -> dict[str, Any] | None:
-    """W/D/L of ``row`` in the requested mode (the row's own, else its other_mode's), or None.
-
-    A row without ``deterministic`` is a legacy (greedy) row.
-    """
+def _row_mode_source(row: Mapping[str, Any] | None, *, stochastic: bool) -> Mapping[str, Any] | None:
+    """Return the mapping (``row`` itself or ``row['other_mode']``) matching ``stochastic``."""
     if not row:
         return None
     want_det = not stochastic
     gate_det = row.get("deterministic", True)
     if gate_det is None:
         gate_det = True
-    source: Mapping[str, Any] | None = None
     if bool(gate_det) == want_det:
-        source = row
-    else:
-        other = row.get("other_mode")
-        if isinstance(other, Mapping) and bool(other.get("deterministic")) == want_det:
-            source = other
+        return row
+    other = row.get("other_mode")
+    if isinstance(other, Mapping) and bool(other.get("deterministic")) == want_det:
+        return other
+    return None
+
+
+def row_counts(row: Mapping[str, Any] | None, *, stochastic: bool) -> dict[str, Any] | None:
+    """W/D/L of ``row`` in the requested mode (the row's own, else its other_mode's), or None.
+
+    A row without ``deterministic`` is a legacy (greedy) row.
+    """
+    source = _row_mode_source(row, stochastic=stochastic)
     if source is None:
         return None
     wins, losses, draws, episodes = (source.get(k) for k in ("wins", "losses", "draws", "episodes"))
@@ -626,6 +701,130 @@ def row_counts(row: Mapping[str, Any] | None, *, stochastic: bool) -> dict[str, 
     else:
         out["draw_rate"] = source.get("draw_rate")
         out["loss_rate"] = source.get("loss_rate")
+    return out
+
+
+def _paired_seat_wilson_interval(by_seat: Mapping[str, Any] | None, confidence: float = 0.95) -> tuple[float, float] | None:
+    """Bonferroni-adjusted paired-seat Wilson interval for multi-seat paired-seed evals.
+
+    Matches ``checkpoint_eval.score_checkpoint``: each seat gets a two-sided
+    Wilson interval at ``1 - (1 - confidence) / k`` (0.975 per seat for 2 seats
+    at 0.95 overall), combined weighted by seat episode count so correlated
+    paired seats do not understate uncertainty.
+    """
+    if not isinstance(by_seat, Mapping):
+        return None
+    active: list[tuple[int, int]] = []
+    for counts in by_seat.values():
+        if not isinstance(counts, Mapping):
+            continue
+        wins = counts.get("wins")
+        episodes = counts.get("episodes")
+        if wins is not None and isinstance(episodes, (int, float)) and not isinstance(episodes, bool) and int(episodes) > 0:
+            active.append((int(wins), int(episodes)))
+    if len(active) < 2:
+        return None
+    k = len(active)
+    seat_conf = 1.0 - (1.0 - confidence) / k
+    total_eps = sum(ep for _, ep in active)
+    lo = 0.0
+    hi = 0.0
+    for wins, ep in active:
+        s_lo, s_hi = wilson_interval(wins, ep, seat_conf)
+        weight = ep / total_eps
+        lo += weight * s_lo
+        hi += weight * s_hi
+    return lo, hi
+
+
+def _summarize_train_metrics(rows: Sequence[Mapping[str, Any]], *, stage_name: str | None = None) -> dict[str, Any] | None:
+    """Aggregate PPO rollout rows from ``train_metrics.csv`` (optionally filtered to one stage)."""
+    selected = [r for r in rows if stage_name is None or str(r.get("stage", "")) == stage_name]
+    if not selected:
+        return None
+    ordered = sorted(selected, key=lambda r: (int(r.get("attempt") or 0), int(r.get("timesteps") or 0)))
+    ts_vals = [int(r["timesteps"]) for r in ordered if isinstance(r.get("timesteps"), (int, float))]
+    summary: dict[str, Any] = {
+        "n_rollouts": len(ordered),
+        "first_timesteps": ts_vals[0] if ts_vals else None,
+        "last_timesteps": ts_vals[-1] if ts_vals else None,
+    }
+    metric_specs = (
+        ("train/approx_kl", "approx_kl", ("mean", "max", "last")),
+        ("train/clip_fraction", "clip_fraction", ("mean", "max", "last")),
+        ("train/explained_variance", "explained_variance", ("mean", "last")),
+        ("train/value_loss", "value_loss", ("mean", "max", "last")),
+        ("train/policy_gradient_loss", "policy_gradient_loss", ("mean", "last")),
+        ("train/entropy_loss", "entropy_loss", ("mean", "last")),
+        ("train/ent_coef", "ent_coef", ("mean", "last")),
+        ("train/learning_rate", "learning_rate", ("last",)),
+    )
+    for col, short, stats in metric_specs:
+        vals = finite(r.get(col) for r in ordered)
+        if not vals:
+            for stat in stats:
+                summary[f"{short}_{stat}"] = None
+            continue
+        if "mean" in stats:
+            summary[f"{short}_mean"] = sum(vals) / len(vals)
+        if "max" in stats:
+            summary[f"{short}_max"] = max(vals)
+        if "last" in stats:
+            summary[f"{short}_last"] = vals[-1]
+    return summary
+
+
+def _summarize_held_out_evals(
+    reports: Sequence[Mapping[str, Any]], stage_summaries: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Summarize held-out ``checkpoint_eval`` reports alongside each stage's at-gate win rate."""
+    by_stage = {str(s["stage"]): s for s in stage_summaries}
+    out: list[dict[str, Any]] = []
+    for report in reports:
+        stage_rows: list[dict[str, Any]] = []
+        for entry in report.get("stages") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(entry.get("stage", ""))
+            raw_scores = entry.get("scores")
+            scores: Mapping[str, Any] = raw_scores if isinstance(raw_scores, Mapping) else {}
+            stoch_entry = scores.get("stochastic")
+            greedy_entry = scores.get("greedy")
+            stoch_pooled = stoch_entry.get("pooled") if isinstance(stoch_entry, Mapping) else None
+            greedy_pooled = greedy_entry.get("pooled") if isinstance(greedy_entry, Mapping) else None
+            stoch_wr = stoch_pooled.get("win_rate") if isinstance(stoch_pooled, Mapping) else None
+            greedy_wr = greedy_pooled.get("win_rate") if isinstance(greedy_pooled, Mapping) else None
+            gate = by_stage.get(name) or {}
+            gate_stoch = gate.get("stoch_win_rate")
+            gate_greedy = gate.get("greedy_win_rate")
+            stage_rows.append(
+                {
+                    "stage": name,
+                    "stoch_win_rate": stoch_wr,
+                    "stoch_ci95": stoch_pooled.get("win_rate_ci95") if isinstance(stoch_pooled, Mapping) else None,
+                    "greedy_win_rate": greedy_wr,
+                    "greedy_ci95": greedy_pooled.get("win_rate_ci95") if isinstance(greedy_pooled, Mapping) else None,
+                    "at_gate_stoch_wr": gate_stoch,
+                    "at_gate_greedy_wr": gate_greedy,
+                    "delta_vs_gate_stoch": (float(stoch_wr) - float(gate_stoch))
+                    if stoch_wr is not None and gate_stoch is not None
+                    else None,
+                    "delta_vs_gate_greedy": (float(greedy_wr) - float(gate_greedy))
+                    if greedy_wr is not None and gate_greedy is not None
+                    else None,
+                }
+            )
+        out.append(
+            {
+                "source_file": report.get("_source_file"),
+                "checkpoint": report.get("checkpoint"),
+                "checkpoint_timesteps": report.get("checkpoint_timesteps"),
+                "through_stage": report.get("through_stage"),
+                "episodes_per_seat": report.get("episodes_per_seat"),
+                "seed": report.get("seed"),
+                "stages": stage_rows,
+            }
+        )
     return out
 
 
@@ -830,15 +1029,29 @@ def stage_metrics(
         m["gate_mode"] = None  # a stage record without its eval rows (a failed best-effort write)
     else:
         m["gate_mode"] = "greedy" if final.get("deterministic", True) in (True, None) else "stochastic"
+    pair_seat_seeds_cfg = (
+        final.get("pair_seat_seeds")
+        if (final is not None and final.get("pair_seat_seeds") is not None)
+        else stage.extra.get("pair_seat_seeds", ((run.config or {}).get("eval") or {}).get("pair_seat_seeds"))
+    )
+    use_paired_ci = bool(pair_seat_seeds_cfg) if pair_seat_seeds_cfg is not None else (run.layout == "new")
     for mode, stochastic in (("stoch", True), ("greedy", False)):
         c = row_counts(final, stochastic=stochastic)
+        src = _row_mode_source(final, stochastic=stochastic)
         for key in ("wins", "draws", "losses", "episodes", "win_rate", "draw_rate", "loss_rate"):
             m[f"{mode}_{key}"] = c.get(key) if c else None
         if c and c.get("episodes"):
-            lo, hi = wilson_interval(int(c["wins"]), int(c["episodes"]), confidence)
+            paired = _paired_seat_wilson_interval(src.get("by_seat") if src else None, confidence) if use_paired_ci else None
+            if paired is not None:
+                lo, hi = paired
+                m[f"{mode}_ci_method"] = "paired_seat_bonferroni_wilson"
+            else:
+                lo, hi = wilson_interval(int(c["wins"]), int(c["episodes"]), confidence)
+                m[f"{mode}_ci_method"] = "wilson"
             m[f"{mode}_wr_lo"], m[f"{mode}_wr_hi"] = lo, hi
         else:
             m[f"{mode}_wr_lo"] = m[f"{mode}_wr_hi"] = None
+            m[f"{mode}_ci_method"] = None
     patience = int(settings.get("patience") or stage.extra.get("patience") or 1)
     last_attempt = max((int(r.get("attempt") or 0) for r in rows), default=0)
     window = [r for r in rows if int(r.get("attempt") or 0) == last_attempt][-patience:]
@@ -954,6 +1167,69 @@ def stage_metrics(
             float(reasons.get(key) or 0) / episodes if isinstance(reasons, Mapping) and episodes else None
         )
     m["flat_truncated_rate"] = final.get("flat_truncated_rate") if final else None
+
+    # Tactical composition, combat, passivity, confirmation, policy health, and PPO optimization.
+    units_built = final.get("units_built") if final else None
+    if isinstance(units_built, Mapping) and episodes:
+        total_built = sum(float(v or 0) for v in units_built.values())
+        m["units_built_per_ep"] = total_built / episodes
+        m["warrior_share"] = (float(units_built.get("W") or 0) / total_built) if total_built > 0 else None
+        m["units_built_by_type_per_ep"] = {str(k): float(v or 0) / episodes for k, v in sorted(units_built.items())}
+    else:
+        m["units_built_per_ep"] = None
+        m["warrior_share"] = None
+        m["units_built_by_type_per_ep"] = None
+
+    combat = final.get("combat_stats") if final else None
+    for ckey in ("kills", "units_lost", "damage_dealt", "damage_taken", "counter_kills"):
+        if isinstance(combat, Mapping) and ckey in combat and episodes:
+            m[f"{ckey}_per_ep"] = float(combat.get(ckey) or 0) / episodes
+        else:
+            m[f"{ckey}_per_ep"] = None
+
+    for rate_key in (
+        "seize_available_rate",
+        "passive_turn_rate",
+        "ep_mean_own_units",
+        "ep_mean_gold_banked",
+        "mean_first_capture_turn",
+        "mean_first_combat_turn",
+    ):
+        val = final.get(rate_key) if final else None
+        m[rate_key] = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+    conf = final.get("confirmation") if final else None
+    if isinstance(conf, Mapping):
+        m["confirmation"] = {
+            "passed": conf.get("passed"),
+            "statistic": conf.get("statistic"),
+            "episodes": conf.get("episodes"),
+            "win_rate": conf.get("win_rate"),
+        }
+    else:
+        m["confirmation"] = None
+
+    ph = final.get("policy_health") if final else None
+    if isinstance(ph, Mapping):
+        m["policy_health"] = dict(ph)
+        m["policy_norm_entropy"] = ph.get("mean_norm_entropy")
+        m["policy_greedy_disagreement"] = ph.get("greedy_disagreement_rate")
+        m["policy_value_mae"] = ph.get("value_mae")
+        m["policy_value_bias"] = ph.get("value_bias")
+    else:
+        m["policy_health"] = None
+        m["policy_norm_entropy"] = None
+        m["policy_greedy_disagreement"] = None
+        m["policy_value_mae"] = None
+        m["policy_value_bias"] = None
+
+    tm_stage = _summarize_train_metrics(run.train_metrics, stage_name=stage.name) if run.train_metrics else None
+    m["train_metrics"] = tm_stage
+    m["train_approx_kl_mean"] = tm_stage.get("approx_kl_mean") if tm_stage else None
+    m["train_approx_kl_max"] = tm_stage.get("approx_kl_max") if tm_stage else None
+    m["train_explained_variance_last"] = tm_stage.get("explained_variance_last") if tm_stage else None
+    m["train_ent_coef_last"] = tm_stage.get("ent_coef_last") if tm_stage else None
+
     peak = extra.get("peak_win_rate")
     if peak is None:
         gates = finite(r.get("gate_win_rate", r.get("win_rate")) for r in stage.rows)
@@ -1079,6 +1355,8 @@ def run_metrics(
                 throughput.setdefault(str(m["map_file"]), {}).setdefault(key, []).append(float(m[key]))
     status = run.run_status
     manifest = run.manifest
+    train_summary = _summarize_train_metrics(run.train_metrics) if run.train_metrics else None
+    held_out = _summarize_held_out_evals(run.held_out_evals, stages) if run.held_out_evals else []
     return {
         "run_id": run.run_id,
         "label": run.label,
@@ -1105,6 +1383,8 @@ def run_metrics(
         "created_at": next((s.meta.get("created_at") for s in run.stages if s.meta.get("created_at")), None),
         "steps_per_hour_by_map": {k: median(v) for k, v in sorted(rates.items())},
         "throughput_by_map": {m: {k: median(v) for k, v in sorted(d.items())} for m, d in sorted(throughput.items())},
+        "train_metrics_summary": train_summary,
+        "held_out_evals": held_out,
         "notes": list(run.notes),
         "stages": stages,
     }
@@ -1903,6 +2183,71 @@ def render_report(summary: Mapping[str, Any]) -> str:
                     for k, v in throughput.items()
                 )
             )
+        diag_rows = []
+        for s in r["stages"]:
+            if not s.get("reached"):
+                continue
+            tm = s.get("train_metrics")
+            ph = s.get("policy_health")
+            if tm or ph:
+                diag_rows.append(
+                    [
+                        s["stage"],
+                        _num_fmt(s.get("units_built_per_ep"), 1),
+                        _num_fmt(s.get("kills_per_ep"), 1),
+                        _pct(s.get("passive_turn_rate")),
+                        _num_fmt(ph.get("mean_norm_entropy") if isinstance(ph, Mapping) else None, 2),
+                        _pct(ph.get("greedy_disagreement_rate") if isinstance(ph, Mapping) else None),
+                        _num_fmt(ph.get("value_mae") if isinstance(ph, Mapping) else None, 1),
+                        _num_fmt(tm.get("approx_kl_mean") if isinstance(tm, Mapping) else None, 4),
+                        _num_fmt(tm.get("explained_variance_last") if isinstance(tm, Mapping) else None, 2),
+                        _num_fmt(tm.get("ent_coef_last") if isinstance(tm, Mapping) else None, 4),
+                    ]
+                )
+        if diag_rows:
+            out.append("")
+            out.append("Tactical, policy health, and PPO optimization diagnostics:")
+            out.append("")
+            out += _table(
+                [
+                    "stage",
+                    "units/ep",
+                    "kills/ep",
+                    "passive turns",
+                    "norm H",
+                    "greedy diff",
+                    "val MAE",
+                    "KL mean",
+                    "EV last",
+                    "ent_coef",
+                ],
+                diag_rows,
+            )
+        held_out = r.get("held_out_evals") or []
+        if held_out:
+            out.append("")
+            out.append("Held-out checkpoint evaluations (vs at-gate WR):")
+            out.append("")
+            ho_rows = []
+            for report in held_out:
+                src = report.get("source_file") or Path(str(report.get("checkpoint") or "")).name or "—"
+                for hs in report.get("stages") or []:
+                    ho_rows.append(
+                        [
+                            src,
+                            hs.get("stage") or "—",
+                            _pct(hs.get("stoch_win_rate")),
+                            "—"
+                            if hs.get("delta_vs_gate_stoch") is None
+                            else f"{100 * float(hs['delta_vs_gate_stoch']):+.0f} pp",
+                            _pct(hs.get("greedy_win_rate")),
+                            "—"
+                            if hs.get("delta_vs_gate_greedy") is None
+                            else f"{100 * float(hs['delta_vs_gate_greedy']):+.0f} pp",
+                        ]
+                    )
+            if ho_rows:
+                out += _table(["report", "stage", "held-out stoch", "Δ vs gate", "held-out greedy", "Δ vs gate"], ho_rows)
         for note in r.get("notes") or []:
             out.append(f"- note: {note}")
     out.append("")
@@ -2233,6 +2578,7 @@ _STAGE_COLUMNS = (
     "stoch_win_rate",
     "stoch_wr_lo",
     "stoch_wr_hi",
+    "stoch_ci_method",
     "stoch_draw_rate",
     "greedy_wins",
     "greedy_draws",
@@ -2241,6 +2587,7 @@ _STAGE_COLUMNS = (
     "greedy_win_rate",
     "greedy_wr_lo",
     "greedy_wr_hi",
+    "greedy_ci_method",
     "greedy_draw_rate",
     "window_stoch_win_rate",
     "window_greedy_win_rate",
@@ -2252,6 +2599,25 @@ _STAGE_COLUMNS = (
     "captures_per_ep_hq",
     "opponent_captures_per_ep_neutral",
     "opponent_captures_per_ep_owned",
+    "units_built_per_ep",
+    "warrior_share",
+    "kills_per_ep",
+    "units_lost_per_ep",
+    "damage_dealt_per_ep",
+    "damage_taken_per_ep",
+    "counter_kills_per_ep",
+    "seize_available_rate",
+    "passive_turn_rate",
+    "ep_mean_own_units",
+    "ep_mean_gold_banked",
+    "policy_norm_entropy",
+    "policy_greedy_disagreement",
+    "policy_value_mae",
+    "policy_value_bias",
+    "train_approx_kl_mean",
+    "train_approx_kl_max",
+    "train_explained_variance_last",
+    "train_ent_coef_last",
     "reward_per_ep_action",
     "reward_per_ep_shaping_delta",
     "reward_per_ep_invalid_penalty",
