@@ -1,4 +1,4 @@
-FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+FROM nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
 
 # Install Python (Ubuntu 24.04 ships Python 3.12) and headless libs for opencv-python
 RUN apt-get update && apt-get install -y --no-install-recommends \
