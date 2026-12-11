@@ -37,7 +37,7 @@ class LanguageMenu(Menu):
     def _set_language(self, lang_code: str) -> str:
         """Set the game language."""
         reset_language(lang_code)
-        self.lang = get_language()  # Refresh our reference
+        self.refresh_locale()
 
         # Clear existing options
         self.clear_options()

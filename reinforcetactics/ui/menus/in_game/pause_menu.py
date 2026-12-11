@@ -37,9 +37,13 @@ class PauseMenu(Menu):
         self.add_option(lang.get("pause.main_menu", "Main Menu"), lambda: "main_menu")
         self.add_option(lang.get("pause.quit", "Quit"), lambda: "quit")
 
-    def _on_quit_event(self) -> tuple[bool, str]:
-        """Window close button -> treat as a quit request."""
-        return True, self._handle_quit_option()
+    def _on_quit_event(self) -> tuple[bool, str | None]:
+        """Window close button -> ask Save & Quit / Quit / Cancel; stay paused on Cancel."""
+        quit_result = self._handle_quit_option()
+        if quit_result in ("save_quit", "quit"):
+            return True, quit_result
+        self.running = True
+        return False, None
 
     def _on_result(self, result: str) -> tuple[bool, str | None]:
         """Resolve a pause-menu option, opening sub-menus/dialogs inline."""
@@ -96,12 +100,16 @@ class PauseMenu(Menu):
             print(f"Game saved to {save_result}")
 
     def _handle_settings_option(self) -> None:
-        """Open the SettingsMenu as a sub-menu."""
+        """Open the SettingsMenu as a sub-menu and refresh localized labels and fonts."""
         from reinforcetactics.ui.menus.settings.settings_menu import SettingsMenu
 
         settings_menu = SettingsMenu(self.screen)
         settings_menu.run()
         drain_events()
+        self.refresh_locale()
+        self.title = get_language().get("pause.title", "Paused")
+        self.clear_options()
+        self._setup_options()
 
     def _handle_main_menu_option(self) -> bool:
         """

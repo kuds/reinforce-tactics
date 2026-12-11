@@ -15,6 +15,7 @@ from reinforcetactics.app.input_handler import InputHandler
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY
 from reinforcetactics.ui import theme
+from reinforcetactics.ui.assets import PLAYER_COLORS
 from reinforcetactics.ui.menus import (
     GameOverMenu,
     LoadGameMenu,
@@ -27,7 +28,7 @@ from reinforcetactics.ui.menus.game_setup.modes import GAME_MODE_PLAYER_COUNTS, 
 from reinforcetactics.ui.renderer import Renderer
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.file_io import FileIO
-from reinforcetactics.utils.fonts import get_font
+from reinforcetactics.utils.fonts import get_display_font, get_font
 from reinforcetactics.utils.replay_player import ReplayPlayer
 from reinforcetactics.utils.settings import get_settings
 
@@ -60,7 +61,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
         self.game = game
         self.renderer = renderer
         self.bots = bots
-        self.input_handler = InputHandler(game, renderer, bots, num_players)
+        self.input_handler = InputHandler(game, renderer, bots, num_players, before_bot_turn=lambda: self._render_frame())
         self.clock = pygame.time.Clock()
         self.running = True
         # (turn_number, current_player) at which a bot neither ended its turn
@@ -76,6 +77,14 @@ class GameSession:  # pylint: disable=too-few-public-methods
         # The human seat whose fog of war the board shows while a bot moves
         # (see _update_view); None when every seat is a bot.
         self._last_human_seat = min((p for p in range(1, num_players + 1) if p not in bots), default=None)
+        # Spectator Fog of War perspective override when no human seats remain
+        # (None = follow active bot's view; F cycles P1..PN and omniscient).
+        self._spectate_fow_view = None
+        # Hotseat Fog of War privacy handoff: when multiple human seats share a
+        # screen under FOW, hide the board between distinct human turns.
+        self._human_seats = [p for p in range(1, num_players + 1) if p not in bots]
+        self._last_revealed_human = game.current_player if game.current_player not in bots else None
+        self._handoff_player = None
 
     def run(self):
         """
@@ -115,8 +124,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
                 if self.game.game_over:
                     break
 
-            # Get mouse position once per frame
-            mouse_pos = pygame.mouse.get_pos()
+            self._check_hotseat_handoff()
 
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
@@ -125,9 +133,20 @@ class GameSession:  # pylint: disable=too-few-public-methods
                     if pause_result:
                         return pause_result
 
+                elif self._handoff_player is not None:
+                    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                        pause_result = self._handle_pause()
+                        if pause_result:
+                            return pause_result
+                    elif (
+                        event.type == pygame.KEYDOWN and event.key in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER)
+                    ) or (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1):
+                        self._last_revealed_human = self._handoff_player
+                        self._handoff_player = None
+
                 elif self.game.current_player in self.bots:
                     # A bot's seat is to move: the board is not the human's
-                    # to play. Only pausing and saving answer.
+                    # to play. Pausing, saving, and (in all-bot FOW) cycling vision answer.
                     if event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_s):
                         result = self.input_handler.handle_keyboard_event(event)
                         if result == "pause":
@@ -136,6 +155,14 @@ class GameSession:  # pylint: disable=too-few-public-methods
                                 return pause_result
                         elif result == "save":
                             self._handle_save_game()
+                    elif (
+                        event.type == pygame.KEYDOWN
+                        and event.key == pygame.K_f
+                        and self.game.fog_of_war
+                        and self._last_human_seat is None
+                    ):
+                        self._spectate_fow_view = self.renderer.toggle_fow_perspective()
+                        self.input_handler.show_notice(f"Vision: {self.renderer.get_fow_perspective_label()}")
 
                 elif event.type == pygame.KEYDOWN:
                     result = self.input_handler.handle_keyboard_event(event)
@@ -147,19 +174,21 @@ class GameSession:  # pylint: disable=too-few-public-methods
                         self._handle_save_game()
 
                 elif event.type == pygame.MOUSEBUTTONDOWN:
+                    click_pos = getattr(event, "pos", pygame.mouse.get_pos())
                     if event.button == 1:  # Left click
-                        result = self.input_handler.handle_mouse_click(mouse_pos)
+                        result = self.input_handler.handle_mouse_click(click_pos)
                         if result == "continue":
                             continue
                     elif event.button == 3:  # Right click
-                        self.input_handler.handle_right_click_press(mouse_pos)
+                        self.input_handler.handle_right_click_press(click_pos)
 
                 elif event.type == pygame.MOUSEBUTTONUP:
                     if event.button == 3:  # Right click release
                         self.input_handler.handle_right_click_release()
 
                 elif event.type == pygame.MOUSEMOTION:
-                    self.input_handler.handle_mouse_motion(mouse_pos)
+                    motion_pos = getattr(event, "pos", pygame.mouse.get_pos())
+                    self.input_handler.handle_mouse_motion(motion_pos)
 
             self.input_handler.update(pygame.time.get_ticks())
 
@@ -240,6 +269,52 @@ class GameSession:  # pylint: disable=too-few-public-methods
             for event in held:
                 pygame.event.post(event)
 
+    def _check_hotseat_handoff(self):
+        """Activate a privacy handoff overlay when FOW control switches between two human seats."""
+        if not self.game.fog_of_war or len(self._human_seats) < 2 or self.game.game_over:
+            return
+        current = self.game.current_player
+        if current not in self.bots and current != self._last_revealed_human:
+            self._handoff_player = current
+
+    def _draw_handoff_overlay(self):
+        """Cover the screen completely until the incoming hotseat player takes control."""
+        screen = self.renderer.screen
+        width, height = screen.get_size()
+        screen.fill(theme.BG)
+
+        player = self._handoff_player
+        player_color = PLAYER_COLORS.get(player, theme.SELECTED)
+
+        title_font = get_display_font(theme.FONT_SIZE_TITLE)
+        body_font = get_font(theme.FONT_SIZE_SUBHEADING)
+        hint_font = get_font(theme.FONT_SIZE_BODY)
+
+        max_w = max(200, width - 60)
+        title_text = ellipsize(f"Player {player}'s Turn", title_font, max_w)
+        sub_text = ellipsize("Fog of War — Pass control to the next player", body_font, max_w)
+        hint_text = ellipsize("Press SPACE, ENTER, or Click to Reveal", hint_font, max_w)
+
+        title_surf = title_font.render(title_text, True, player_color)
+        sub_surf = body_font.render(sub_text, True, theme.TEXT_SECONDARY)
+        hint_surf = hint_font.render(hint_text, True, theme.TEXT_MUTED)
+
+        panel_w = min(width - 24, max(title_surf.get_width(), sub_surf.get_width(), hint_surf.get_width()) + 64)
+        panel_h = title_surf.get_height() + sub_surf.get_height() + hint_surf.get_height() + 84
+        panel_rect = pygame.Rect((width - panel_w) // 2, (height - panel_h) // 2, panel_w, panel_h)
+
+        pygame.draw.rect(screen, theme.PANEL_BG, panel_rect, border_radius=theme.BORDER_RADIUS_DIALOG)
+        pygame.draw.rect(screen, player_color, panel_rect, width=2, border_radius=theme.BORDER_RADIUS_DIALOG)
+
+        y = panel_rect.y + 24
+        screen.blit(title_surf, title_surf.get_rect(centerx=panel_rect.centerx, y=y))
+        y += title_surf.get_height() + 14
+        screen.blit(sub_surf, sub_surf.get_rect(centerx=panel_rect.centerx, y=y))
+        y += sub_surf.get_height() + 20
+        screen.blit(hint_surf, hint_surf.get_rect(centerx=panel_rect.centerx, y=y))
+
+        pygame.display.flip()
+
     def _update_view(self):
         """Show the board from the human side of the fog of war while a bot moves.
 
@@ -247,7 +322,8 @@ class GameSession:  # pylint: disable=too-few-public-methods
         turn (now played out on screen) show everything the bot sees. While a
         bot's seat is to move, the board keeps the view of the last human
         seat to move, or another surviving human if that seat was eliminated.
-        Once only bots remain, each bot shows its own view.
+        Once only bots remain, each bot shows its own view unless the spectator
+        cycled the perspective with ``F``.
         """
         if self.game.current_player in self.bots:
             if self._last_human_seat is not None and self.game.is_eliminated(self._last_human_seat):
@@ -255,7 +331,9 @@ class GameSession:  # pylint: disable=too-few-public-methods
                     (p for p in range(1, self.game.num_players + 1) if p not in self.bots and not self.game.is_eliminated(p)),
                     None,
                 )
-            self.renderer.viewing_player = self._last_human_seat
+            self.renderer.viewing_player = (
+                self._last_human_seat if self._last_human_seat is not None else self._spectate_fow_view
+            )
         else:
             self._last_human_seat = self.game.current_player
             self.renderer.viewing_player = None
@@ -267,9 +345,11 @@ class GameSession:  # pylint: disable=too-few-public-methods
         Returns:
             'main_menu' or 'quit' if the game session should end, None to resume.
         """
+        from reinforcetactics.ui.menus.base import drain_events
+
         pause_menu = PauseMenu(self.renderer.screen, self.game)
         result = pause_menu.run()
-        pygame.event.clear()
+        drain_events()
 
         if result == "save_quit":
             if not self._handle_save_game():
@@ -280,6 +360,9 @@ class GameSession:  # pylint: disable=too-few-public-methods
             self._exit_reason = result
             return result
 
+        # Graphics or language settings may have been changed inside Pause -> Settings.
+        if hasattr(self.renderer, "refresh_ui"):
+            self.renderer.refresh_ui()
         return None
 
     def _handle_save_game(self) -> str | None:
@@ -295,6 +378,11 @@ class GameSession:  # pylint: disable=too-few-public-methods
 
     def _render_frame(self):
         """Render a single frame."""
+        self._check_hotseat_handoff()
+        if self._handoff_player is not None:
+            self._draw_handoff_overlay()
+            return
+
         self._update_view()
         self.renderer.render()
 
@@ -360,10 +448,15 @@ class GameSession:  # pylint: disable=too-few-public-methods
             print(f"📼 Replay saved to {replay_path}")
 
         # Show game over screen
-        game_over_menu = GameOverMenu(self.game.winner, self.game, self.renderer.screen)
+        game_over_menu = GameOverMenu(
+            self.game.winner,
+            self.game,
+            self.renderer.screen,
+            auto_saved_replay_path=replay_path,
+        )
         result = game_over_menu.run()
 
-        return result if result else "quit"
+        return result if result else "main_menu"
 
 
 def _winner_text(game):

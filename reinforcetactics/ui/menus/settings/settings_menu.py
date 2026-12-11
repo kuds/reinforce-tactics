@@ -46,7 +46,8 @@ class SettingsMenu(Menu):
         self.add_option(lang.get("common.back", "Back"), lambda: None)
 
     def _refresh_options(self) -> None:
-        """Rebuild options with current language strings."""
+        """Rebuild options, fonts, and hints with current language strings."""
+        self.refresh_locale()
         self.clear_options()
         self.title = get_language().get("settings.title", "Settings")
         self._setup_options()

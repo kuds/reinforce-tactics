@@ -55,11 +55,14 @@ class MapSelectionMenu(ListDetailMenu):
 
     def _load_maps(self, for_editor: bool) -> None:
         """List layouts on which every New Game seat can recruit its first unit."""
-        self.available_maps = ["random"]
-        modes = (self.game_mode,) if self.game_mode else ("1v1", "2v2")
+        self.available_maps = [] if for_editor else ["random"]
+        modes = (self.game_mode,) if self.game_mode else tuple(GAME_MODE_PLAYER_COUNTS)
         for mode in modes:
             seats = set(range(1, GAME_MODE_PLAYER_COUNTS.get(mode, 2) + 1))
-            for path in sorted((Path(self.maps_dir) / mode).glob("*.csv")):
+            mode_dir = Path(self.maps_dir) / mode
+            if not mode_dir.is_dir():
+                continue
+            for path in sorted(mode_dir.glob("*.csv")):
                 map_file = str(path)
                 if not for_editor:
                     # New Game starts with an empty board. Saved scenarios can
@@ -78,6 +81,10 @@ class MapSelectionMenu(ListDetailMenu):
             else:
                 _, metadata = self.preview_generator.generate_preview(map_file, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
                 display_name = metadata.get("name", Path(map_file).name)
+                if self.game_mode is None:
+                    mode_tag = Path(map_file).parent.name
+                    if mode_tag in GAME_MODE_PLAYER_COUNTS:
+                        display_name = f"[{mode_tag}] {display_name}"
 
             def make_callback(m: str = map_file) -> str:
                 return m

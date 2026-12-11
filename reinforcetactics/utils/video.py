@@ -24,14 +24,18 @@ logger = logging.getLogger(__name__)
 
 
 def _ensure_headless_pygame():
-    """Ensure pygame is initialised with a dummy video driver for headless use."""
-    if not os.environ.get("SDL_VIDEODRIVER"):
-        os.environ["SDL_VIDEODRIVER"] = "dummy"
-
+    """Ensure pygame is initialised, using the dummy driver only when needed."""
     import pygame
 
     if not pygame.get_init():
-        pygame.init()
+        prev_driver = os.environ.get("SDL_VIDEODRIVER")
+        try:
+            if prev_driver is None:
+                os.environ["SDL_VIDEODRIVER"] = "dummy"
+            pygame.init()
+        finally:
+            if prev_driver is None:
+                os.environ.pop("SDL_VIDEODRIVER", None)
     return pygame
 
 
@@ -44,6 +48,7 @@ def record_game_to_video(
     use_pixel_art: bool | None = False,
     show_hud: bool = True,
     progress_callback: Any = None,
+    viewing_player: int | None = None,
 ) -> str:
     """
     Record a sequence of game state snapshots to an MP4 video.
@@ -62,16 +67,20 @@ def record_game_to_video(
         show_hud: Stamp a compact turn/player badge onto each frame.
         progress_callback: Optional ``callback(done, total)`` invoked after
                each encoded snapshot.
+        viewing_player: Fog of War perspective for rendering (1..N, or
+               ``FOW_OMNISCIENT`` / ``None`` for omniscient view).
 
     Returns:
         Path to the saved video file
     """
     _ensure_headless_pygame()
     from reinforcetactics.core.game_state import GameState
-    from reinforcetactics.ui.renderer import Renderer
+    from reinforcetactics.ui.renderer import FOW_OMNISCIENT, Renderer
 
     if not game_states:
         raise ValueError("No game states to record")
+
+    effective_view = FOW_OMNISCIENT if viewing_player is None else viewing_player
 
     map_df = None
     if map_file:
@@ -93,7 +102,13 @@ def record_game_to_video(
             snapshot_map = GameState.saved_map_data(state_dict)
             gs = GameState.from_dict(state_dict, snapshot_map if snapshot_map is not None else map_df)
             if renderer is None:
-                renderer = Renderer(gs, replay_mode=True, headless=True, pixel_art=use_pixel_art)
+                renderer = Renderer(
+                    gs,
+                    replay_mode=True,
+                    viewing_player=effective_view,
+                    headless=True,
+                    pixel_art=use_pixel_art,
+                )
             else:
                 renderer.game_state = gs
             renderer.render()
@@ -337,6 +352,7 @@ def record_replay_to_video(
     use_pixel_art: bool | None = False,
     show_hud: bool = True,
     progress_callback: Any = None,
+    viewing_player: int | None = None,
 ) -> str:
     """
     Record a saved replay file to MP4 video using headless rendering.
@@ -360,13 +376,15 @@ def record_replay_to_video(
         progress_callback: Optional ``callback(done, total)`` invoked
                     after each encoded action so long exports can report
                     progress (e.g. the in-game replay viewer).
+        viewing_player: Fog of War perspective for rendering (1..N, or
+                    ``FOW_OMNISCIENT`` / ``None`` for omniscient view).
 
     Returns:
         Path to the saved video file
     """
     _ensure_headless_pygame()
     from reinforcetactics.core.game_state import GameState
-    from reinforcetactics.ui.renderer import Renderer
+    from reinforcetactics.ui.renderer import FOW_OMNISCIENT, Renderer
     from reinforcetactics.utils.file_io import FileIO
 
     actions = replay_data.get("actions", [])
@@ -382,9 +400,17 @@ def record_replay_to_video(
     # ocean margin around a small board.
     bordered, offset_x, offset_y = FileIO.pad_for_display(map_df, min_size=0, border_size=2)
 
+    effective_view = FOW_OMNISCIENT if viewing_player is None else viewing_player
+
     # Create game state and headless renderer
     game_state = GameState(bordered, **replay_game_state_kwargs(game_info))
-    renderer = Renderer(game_state, replay_mode=True, headless=True, pixel_art=use_pixel_art)
+    renderer = Renderer(
+        game_state,
+        replay_mode=True,
+        viewing_player=effective_view,
+        headless=True,
+        pixel_art=use_pixel_art,
+    )
 
     # Helper to translate coordinates
     def _translate(x, y):

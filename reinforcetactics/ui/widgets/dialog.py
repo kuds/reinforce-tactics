@@ -152,6 +152,8 @@ class Dialog:
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 return self._finish(self.cancel_value)
+            if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and 0 <= self.selected_index < len(self.buttons):
+                return self._finish(self.buttons[self.selected_index].payload)
             if event.key in self.keymap:
                 return self._finish(self.keymap[event.key])
             if event.key in (pygame.K_LEFT, pygame.K_UP) and self.buttons:
@@ -161,9 +163,6 @@ class Dialog:
                     self.selected_index = (self.selected_index - 1) % len(self.buttons)
             elif event.key in (pygame.K_RIGHT, pygame.K_DOWN, pygame.K_TAB) and self.buttons:
                 self.selected_index = (self.selected_index + 1) % len(self.buttons)
-            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                if 0 <= self.selected_index < len(self.buttons):
-                    return self._finish(self.buttons[self.selected_index].payload)
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             for button in self.buttons:

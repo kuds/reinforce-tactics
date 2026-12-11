@@ -154,6 +154,7 @@ def play_mode(_args):
 
     # Main game loop - keep showing menu until user quits
     consecutive_errors = 0
+    pending_new_game = False
     while True:
         # Initialize/reinitialize Pygame (needed after game sessions quit pygame)
         pygame.init()
@@ -165,7 +166,21 @@ def play_mode(_args):
         # PlayerConfigMenu crash. KeyboardInterrupt and SystemExit are not
         # Exceptions, so Ctrl+C still quits.
         try:
-            menu_result = MainMenu().run()
+            menu_result = None
+            if pending_new_game:
+                pending_new_game = False
+                main_menu = MainMenu()
+                if hasattr(main_menu, "_new_game"):
+                    menu_result = main_menu._new_game()
+                    if menu_result is None:
+                        if pygame.event.peek(pygame.QUIT):
+                            menu_result = {"type": "exit"}
+                        else:
+                            menu_result = main_menu.run()
+                else:
+                    menu_result = main_menu.run()
+            else:
+                menu_result = MainMenu().run()
 
             if not menu_result or menu_result["type"] == "exit":
                 print("Exiting...")
@@ -201,11 +216,13 @@ def play_mode(_args):
 
         # Handle game result
         # - 'quit': Exit completely
-        # - anything else ('main_menu', 'new_game', None for a cancelled
-        #   selection): continue the loop and show the menu again
+        # - 'new_game': Jump directly into the new-game setup flow
+        # - anything else ('main_menu', None): return to the main menu
         if game_result == "quit":
             print("Exiting...")
             return
+        if game_result == "new_game":
+            pending_new_game = True
 
 
 def stats_mode(_args):

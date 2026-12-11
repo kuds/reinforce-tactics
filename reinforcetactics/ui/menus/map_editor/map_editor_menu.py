@@ -90,22 +90,17 @@ class MapEditorMenu(Menu):
         Returns:
             Result dict or None
         """
-        # Show map selection for 1v1 maps
-        map_menu_1v1 = MapSelectionMenu(self.screen, game_mode="1v1", for_editor=True)
-        selected_map = map_menu_1v1.run()
+        # Show all map folders (1v1, 1v1v1, 2v2, ...) in a single picker.
+        map_menu = MapSelectionMenu(self.screen, game_mode=None, for_editor=True)
+        selected_map = map_menu.run()
         drain_events()
 
-        if not selected_map:
-            # Try 2v2 maps if user cancelled 1v1
-            map_menu_2v2 = MapSelectionMenu(self.screen, game_mode="2v2", for_editor=True)
-            selected_map = map_menu_2v2.run()
-            drain_events()
-
         if not selected_map or selected_map == "random":
-            return None  # User cancelled or selected random
+            return None  # User cancelled
 
-        # Load the map
-        map_data = FileIO.load_map(selected_map, for_ui=True, border_size=2)
+        # Load the raw map without injecting a UI ocean border so saving
+        # preserves the map's real dimensions.
+        map_data = FileIO.load_map(selected_map, for_ui=False)
         if map_data is None:
             print(f"Failed to load map: {selected_map}")
             return None

@@ -92,10 +92,11 @@ class ReplayPlayer:
 
         self.game_state = GameState(padded_map, **replay_game_state_kwargs(self.game_info))
 
-        # Create renderer (replay mode hides End Turn and Resign buttons)
-        from reinforcetactics.ui.renderer import Renderer
+        # Create renderer (replay mode hides End Turn and Resign buttons;
+        # FOW replays default to omniscient view and can cycle perspectives).
+        from reinforcetactics.ui.renderer import FOW_OMNISCIENT, Renderer
 
-        self.renderer = Renderer(self.game_state, replay_mode=True)
+        self.renderer = Renderer(self.game_state, replay_mode=True, viewing_player=FOW_OMNISCIENT)
 
         # UI elements
         self.setup_ui()
@@ -152,14 +153,21 @@ class ReplayPlayer:
         # Save video button
         x_pos += 50
         self.save_video_button = pygame.Rect(x_pos, btn_y, 80, btn_height)
+        x_pos += 90
+
+        # Fog of War perspective toggle (only shown for FOW replays)
+        self.fow_button = None
+        if self.game_state.fog_of_war:
+            self.fow_button = pygame.Rect(x_pos, btn_y, 70, btn_height)
+            x_pos += 80
 
         # Exit button at the right
         self.exit_button = pygame.Rect(screen_width - 70, btn_y, 60, btn_height)
 
-        # Progress bar - positioned after the buttons
-        progress_start = x_pos + 90
+        # Progress bar - positioned after the buttons without overlapping Exit
+        progress_start = x_pos
         progress_end = screen_width - 80
-        progress_width = max(progress_end - progress_start, 100)
+        progress_width = max(progress_end - progress_start, 0)
         self.progress_bar_rect = pygame.Rect(progress_start, self.control_y + 20, progress_width, 20)
 
         # Hover tooltips for the icon-only controls (label + shortcut)
@@ -175,6 +183,8 @@ class ReplayPlayer:
             (self.save_video_button, "Export MP4 (V)"),
             (self.exit_button, "Exit (Esc)"),
         ]
+        if self.fow_button is not None:
+            self._control_tooltips.append((self.fow_button, "Cycle Fog of War view (F)"))
 
     def execute_action(self, action):
         """
@@ -253,10 +263,18 @@ class ReplayPlayer:
         self.notification_text = text
         self.notification_time = time.time()
 
+    def toggle_fow_view(self):
+        """Cycle Fog of War perspective between omniscient and individual players."""
+        if not self.game_state.fog_of_war:
+            return
+        self.renderer.toggle_fow_perspective()
+        self.show_notification(f"Vision: {self.renderer.get_fow_perspective_label()}")
+
     def step_forward(self):
         """Step forward one action."""
         if self.current_action_index < len(self.actions):
             action = self.actions[self.current_action_index]
+            self.current_action_description = self._get_action_description(action)
             self.execute_action(action)
             self.current_action_index += 1
             self.paused = True
@@ -441,6 +459,7 @@ class ReplayPlayer:
                 # sprite style the viewer is currently looking at.
                 use_pixel_art=None,
                 progress_callback=_on_progress,
+                viewing_player=self.renderer.viewing_player,
             )
             self.show_notification(f"Video saved: {path}")
             return path
@@ -506,6 +525,8 @@ class ReplayPlayer:
                         self.restart()
                     elif event.key == pygame.K_v:
                         self.export_video()
+                    elif event.key == pygame.K_f:
+                        self.toggle_fow_view()
                     elif event.key in [pygame.K_PLUS, pygame.K_EQUALS]:
                         self.change_speed(1)
                     elif event.key == pygame.K_MINUS:
@@ -522,30 +543,33 @@ class ReplayPlayer:
 
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     if event.button == 1:
-                        if self.play_pause_button.collidepoint(mouse_pos):
+                        click_pos = event.pos
+                        if self.play_pause_button.collidepoint(click_pos):
                             self.toggle_pause()
-                        elif self.restart_button.collidepoint(mouse_pos):
+                        elif self.restart_button.collidepoint(click_pos):
                             self.restart()
-                        elif self.step_back_button.collidepoint(mouse_pos):
+                        elif self.step_back_button.collidepoint(click_pos):
                             self.step_backward()
-                        elif self.step_forward_button.collidepoint(mouse_pos):
+                        elif self.step_forward_button.collidepoint(click_pos):
                             self.step_forward()
-                        elif self.prev_turn_button.collidepoint(mouse_pos):
+                        elif self.prev_turn_button.collidepoint(click_pos):
                             self.skip_to_prev_turn()
-                        elif self.next_turn_button.collidepoint(mouse_pos):
+                        elif self.next_turn_button.collidepoint(click_pos):
                             self.skip_to_next_turn()
-                        elif self.speed_up_button.collidepoint(mouse_pos):
+                        elif self.speed_up_button.collidepoint(click_pos):
                             self.change_speed(1)
-                        elif self.speed_down_button.collidepoint(mouse_pos):
+                        elif self.speed_down_button.collidepoint(click_pos):
                             self.change_speed(-1)
-                        elif self.save_video_button.collidepoint(mouse_pos):
+                        elif self.save_video_button.collidepoint(click_pos):
                             self.export_video()
-                        elif self.exit_button.collidepoint(mouse_pos):
+                        elif self.fow_button is not None and self.fow_button.collidepoint(click_pos):
+                            self.toggle_fow_view()
+                        elif self.exit_button.collidepoint(click_pos):
                             running = False
-                        elif self.progress_bar_rect.collidepoint(mouse_pos):
+                        elif self.progress_bar_rect.collidepoint(click_pos):
                             # Seek, then keep scrubbing while the button is held
                             self.scrubbing = True
-                            self._seek_to_mouse(mouse_pos)
+                            self._seek_to_mouse(click_pos)
 
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                     self.scrubbing = False
@@ -627,6 +651,12 @@ class ReplayPlayer:
         export_text = "..." if self.exporting else "Export"
         export_color = theme.REPLAY_BTN_EXPORT_ACTIVE if self.exporting else theme.REPLAY_BTN_EXPORT
         self._draw_button(self.save_video_button, export_text, mouse_pos, export_color, small_font)
+
+        # Fog of War perspective toggle button (FOW replays only)
+        if self.fow_button is not None:
+            fow_text = self.renderer.get_fow_perspective_label()
+            fow_font = get_font(16)
+            self._draw_button(self.fow_button, f"FOW:{fow_text}", mouse_pos, theme.HUD_FOW_BG, fow_font)
 
         # Progress bar (only if there's space)
         if self.progress_bar_rect.width > 50:

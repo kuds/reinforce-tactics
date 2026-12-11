@@ -64,9 +64,14 @@ def replay_game_state_kwargs(game_info: dict[str, Any]) -> dict[str, Any]:
     engine_overrides = dict(game_info.get("engine_overrides") or {})
     if num_players > 2 and "eliminated_players" not in game_info:
         engine_overrides["legacy_end_rules"] = True
+    enabled_units = game_info.get("enabled_units")
+    if not isinstance(enabled_units, list) or not enabled_units:
+        enabled_units = None
     return {
         "num_players": num_players,
         "max_turns": game_info.get("max_turns"),
+        "enabled_units": enabled_units,
+        "fog_of_war": bool(game_info.get("fog_of_war", False)),
         "engine_overrides": engine_overrides or None,
         "teams": teams,
         "map_teams": "teams" in game_info,
@@ -224,6 +229,8 @@ def _apply_attack_outcome(
     if attacker is not None and not attacker_killed:
         game_state._consume_action(attacker)
     game_state._invalidate_cache()
+    if target_killed or attacker_killed:
+        game_state.fog.update()
 
 
 def _apply_seize_outcome(game_state, action: dict[str, Any], position, unit) -> None:
@@ -249,6 +256,8 @@ def _apply_seize_outcome(game_state, action: dict[str, Any], position, unit) -> 
     if unit is not None:
         game_state._consume_action(unit)
     game_state._invalidate_cache()
+    if tile.player != previous_owner or action.get("captured"):
+        game_state.fog.update()
 
 
 def _apply_heal_outcome(game_state, action: dict[str, Any], healer, target) -> None:
@@ -274,6 +283,10 @@ def _apply_move_outcome(game_state, action: dict[str, Any], unit, to_x: int, to_
     """
     if unit is None:
         return
+    if game_state.fog_of_war and unit.pre_move_visibility is None:
+        vis_map = game_state.fog.maps.get(unit.player)
+        if vis_map is not None:
+            unit.pre_move_visibility = vis_map.copy()
     from_x = action.get("from_x")
     from_y = action.get("from_y")
     if from_x is not None and from_y is not None:
@@ -292,6 +305,7 @@ def _apply_move_outcome(game_state, action: dict[str, Any], unit, to_x: int, to_
     unit.can_move = False
     unit.haste_refreshed = False
     game_state._invalidate_cache()
+    game_state.fog.update()
 
 
 # ---------------------------------------------------------------------------

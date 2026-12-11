@@ -28,31 +28,34 @@ DISPLAY_FONT_FILE = "Jersey15-Regular.ttf"
 # Languages whose glyphs the bundled fonts cannot render.
 CJK_LANGUAGES = ("korean", "chinese")
 
-# Priority list of system fonts supporting comprehensive Unicode.
-# Includes Latin, CJK, and symbols. Used for CJK languages and as a
-# fallback when the bundled fonts are unavailable.
+# Priority list of system fonts supporting CJK and comprehensive Unicode.
+# True CJK-capable fonts MUST precede Latin-only fonts (DejaVu Sans,
+# Helvetica, FreeSans), otherwise Linux/macOS machines with DejaVu installed
+# select a font that renders Korean/Chinese as tofu boxes.
 CJK_FONT_CANDIDATES = [
-    # Comprehensive Unicode fonts with BOTH Latin accents AND CJK support
-    "Arial Unicode MS",  # Wide Unicode support - excellent coverage for both
+    # Cross-platform / Linux CJK fonts
+    "Noto Sans CJK",
+    "Noto Sans CJK KR",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK TC",
     # macOS fonts with both Latin and CJK support
     "Apple SD Gothic Neo",  # macOS - has both Latin extended and CJK support
     "PingFang SC",  # macOS Chinese font - also has Latin support
     "PingFang TC",  # macOS Traditional Chinese - also has Latin support
     "Hiragino Sans",  # macOS Japanese - also has Latin support
-    # Comprehensive cross-platform fonts
-    "DejaVu Sans",  # Good Unicode coverage - Latin + many symbols
-    "Noto Sans CJK",
-    "Noto Sans CJK SC",
-    "Noto Sans CJK JP",
-    "Noto Sans CJK KR",
+    "AppleGothic",  # macOS Korean font (older)
     # Windows fonts with CJK support
     "Malgun Gothic",  # Windows Korean font
     "Microsoft YaHei",  # Windows Chinese font
-    # macOS fonts (Latin-focused, CJK-limited)
-    "Helvetica Neue",  # macOS default - excellent Latin, NO CJK
-    "Helvetica",  # macOS fallback - excellent Latin, NO CJK
-    "AppleGothic",  # macOS Korean font (older)
-    "FreeSans",  # Linux
+    # Comprehensive Unicode font with both Latin accents and CJK support
+    "Arial Unicode MS",
+    # Non-CJK Latin fallbacks (used only if no CJK font is available, or
+    # when bundled fonts are missing in a Latin locale)
+    "DejaVu Sans",
+    "Helvetica Neue",
+    "Helvetica",
+    "FreeSans",
     # Specialized symbol fonts (lower priority to avoid issues with Latin characters)
     "Symbola",  # Cross-platform - excellent Unicode coverage
     "Noto Sans Symbols",  # Cross-platform - Google's symbol font
@@ -259,3 +262,27 @@ def get_display_font(size: int) -> pygame.font.Font:
     if font is not None:
         return font
     return get_font(size)
+
+
+def contains_cjk(text: str) -> bool:
+    """Return True if ``text`` contains Hangul, Kana, or CJK ideographs."""
+    for ch in text:
+        code = ord(ch)
+        if (
+            0x1100 <= code <= 0x11FF  # Hangul Jamo
+            or 0x3000 <= code <= 0x9FFF  # CJK symbols, Kana, CJK Unified Ideographs
+            or 0xAC00 <= code <= 0xD7AF  # Hangul Syllables
+            or 0xF900 <= code <= 0xFAFF  # CJK Compatibility Ideographs
+        ):
+            return True
+    return False
+
+
+def get_cjk_font(size: int) -> pygame.font.Font:
+    """Return the system CJK-capable font regardless of active UI language.
+
+    Used by screens like ``LanguageMenu`` that display Korean/Chinese names
+    while a Latin locale is active.
+    """
+    _ensure_font_init()
+    return _get_system_font(size)
