@@ -145,84 +145,88 @@ def play_mode(_args):
         # Import game components to validate they exist
         import pygame
 
-        from reinforcetactics.app.game_loop import load_saved_game, start_new_game, watch_replay
+        from reinforcetactics.app.game_loop import (
+            load_saved_game,
+            managed_display_session,
+            start_new_game,
+            watch_replay,
+        )
         from reinforcetactics.ui.menus import MainMenu
     except ImportError as e:
         print(f"❌ Error importing game components: {e}")
         print("\nMake sure all required modules are in reinforcetactics/")
         return
 
-    # Main game loop - keep showing menu until user quits
+    # Main game loop - keep one Pygame session alive across menus and matches
     consecutive_errors = 0
     pending_new_game = False
-    while True:
-        # Initialize/reinitialize Pygame (needed after game sessions quit pygame)
-        pygame.init()
+    with managed_display_session():
+        while True:
+            if not pygame.get_init():
+                pygame.init()
 
-        # Any exception from a menu or a session lands here instead of
-        # closing the app. Sessions already autosave their replay and a
-        # crash save before returning (app.game_loop._run_session); this
-        # catches everything else, e.g. a menu bug like the old 1v1v1
-        # PlayerConfigMenu crash. KeyboardInterrupt and SystemExit are not
-        # Exceptions, so Ctrl+C still quits.
-        try:
-            menu_result = None
-            if pending_new_game:
-                pending_new_game = False
-                main_menu = MainMenu()
-                if hasattr(main_menu, "_new_game"):
-                    menu_result = main_menu._new_game()
-                    if menu_result is None:
-                        if pygame.event.peek(pygame.QUIT):
-                            menu_result = {"type": "exit"}
-                        else:
-                            menu_result = main_menu.run()
+            # Any exception from a menu or a session lands here instead of
+            # closing the app. Sessions already autosave their replay and a
+            # crash save before returning (app.game_loop._run_session); this
+            # catches everything else, e.g. a menu bug like the old 1v1v1
+            # PlayerConfigMenu crash. KeyboardInterrupt and SystemExit are not
+            # Exceptions, so Ctrl+C still quits.
+            try:
+                menu_result = None
+                if pending_new_game:
+                    pending_new_game = False
+                    main_menu = MainMenu()
+                    if hasattr(main_menu, "_new_game"):
+                        menu_result = main_menu._new_game()
+                        if menu_result is None:
+                            if pygame.event.peek(pygame.QUIT):
+                                menu_result = {"type": "exit"}
+                            else:
+                                menu_result = main_menu.run()
+                    else:
+                        menu_result = main_menu.run()
                 else:
-                    menu_result = main_menu.run()
-            else:
-                menu_result = MainMenu().run()
+                    menu_result = MainMenu().run()
 
-            if not menu_result or menu_result["type"] == "exit":
+                if not menu_result or menu_result["type"] == "exit":
+                    print("Exiting...")
+                    return
+
+                # Handle menu selection
+                game_result = None
+                if menu_result["type"] == "new_game":
+                    game_result = start_new_game(
+                        mode=menu_result.get("mode", "human_vs_computer"),
+                        selected_map=menu_result.get("map"),
+                        player_configs=menu_result.get("players"),
+                        fog_of_war=menu_result.get("fog_of_war", False),
+                        num_players=menu_result.get("num_players"),
+                    )
+                elif menu_result["type"] == "load_game":
+                    # The main menu already let the player pick (and parsed) the
+                    # save; don't make them pick it again.
+                    game_result = load_saved_game(menu_result.get("save_data"))
+                elif menu_result["type"] == "watch_replay":
+                    game_result = watch_replay(menu_result.get("replay_path"))
+            except Exception:
+                consecutive_errors += 1
+                if consecutive_errors >= MAX_CONSECUTIVE_PLAY_ERRORS:
+                    print("❌ The game keeps failing; exiting.")
+                    raise
+                print("❌ Unexpected error; returning to the main menu:")
+                traceback.print_exc()
+                continue
+            consecutive_errors = 0
+
+            # Handle game result
+            # - 'quit': Exit completely
+            # - 'new_game': Jump directly into the new-game setup flow
+            # - anything else ('main_menu', None): return to the main menu
+            if game_result == "quit":
                 print("Exiting...")
-                pygame.quit()
                 return
-
-            # Handle menu selection
-            game_result = None
-            if menu_result["type"] == "new_game":
-                game_result = start_new_game(
-                    mode=menu_result.get("mode", "human_vs_computer"),
-                    selected_map=menu_result.get("map"),
-                    player_configs=menu_result.get("players"),
-                    fog_of_war=menu_result.get("fog_of_war", False),
-                    num_players=menu_result.get("num_players"),
-                )
-            elif menu_result["type"] == "load_game":
-                # The main menu already let the player pick (and parsed) the
-                # save; don't make them pick it again.
-                game_result = load_saved_game(menu_result.get("save_data"))
-            elif menu_result["type"] == "watch_replay":
-                game_result = watch_replay(menu_result.get("replay_path"))
-        except Exception:
-            pygame.quit()
-            consecutive_errors += 1
-            if consecutive_errors >= MAX_CONSECUTIVE_PLAY_ERRORS:
-                print("❌ The game keeps failing; exiting.")
-                raise
-            print("❌ Unexpected error; returning to the main menu:")
-            traceback.print_exc()
-            continue
-        consecutive_errors = 0
-
-        # Handle game result
-        # - 'quit': Exit completely
-        # - 'new_game': Jump directly into the new-game setup flow
-        # - anything else ('main_menu', None): return to the main menu
-        if game_result == "quit":
-            print("Exiting...")
-            return
-        if game_result == "new_game":
-            pending_new_game = True
+            if game_result == "new_game":
+                pending_new_game = True
 
 
 def stats_mode(_args):

@@ -6,6 +6,7 @@ This module manages the main game loop, game session, and game modes.
 # pylint: disable=cyclic-import
 
 import logging
+from contextlib import contextmanager
 from datetime import datetime
 
 import pygame
@@ -33,6 +34,38 @@ from reinforcetactics.utils.replay_player import ReplayPlayer
 from reinforcetactics.utils.settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+# Refcount for callers (like play_mode) that own a single Pygame display
+# lifecycle across MainMenu -> GameSession -> MainMenu transitions instead
+# of calling pygame.quit() after every match or replay.
+_managed_display_depth = 0
+
+
+@contextmanager
+def managed_display_session():
+    """Keep a single Pygame session alive across nested menus and games.
+
+    While active, ``start_new_game``, ``load_saved_game``, and ``watch_replay``
+    skip their per-session ``pygame.quit()`` teardown so returning to the main
+    menu reuses the existing OS window instead of destroying and recreating it.
+    Standalone callers outside this context still release Pygame on exit.
+    """
+    global _managed_display_depth
+    _managed_display_depth += 1
+    if not pygame.get_init():
+        pygame.init()
+    try:
+        yield
+    finally:
+        _managed_display_depth = max(0, _managed_display_depth - 1)
+        if _managed_display_depth == 0 and pygame.get_init():
+            pygame.quit()
+
+
+def _quit_display_if_unmanaged() -> None:
+    """Release Pygame unless an outer managed_display_session owns it."""
+    if _managed_display_depth == 0 and pygame.get_init():
+        pygame.quit()
 
 
 class GameSession:  # pylint: disable=too-few-public-methods
@@ -189,6 +222,9 @@ class GameSession:  # pylint: disable=too-few-public-methods
                 elif event.type == pygame.MOUSEMOTION:
                     motion_pos = getattr(event, "pos", pygame.mouse.get_pos())
                     self.input_handler.handle_mouse_motion(motion_pos)
+
+                elif event.type == pygame.MOUSEWHEEL:
+                    self.input_handler.handle_mousewheel(event.y)
 
             self.input_handler.update(pygame.time.get_ticks())
 
@@ -535,6 +571,14 @@ def _run_session(session):
         return "main_menu"
 
 
+def _launch_session(game, renderer, bots, bot_notices, num_players=None):
+    """Create a GameSession, attach any bot fallback notices, and run it."""
+    session = GameSession(game, renderer, bots, num_players if num_players is not None else game.num_players)
+    if bot_notices:
+        session.input_handler.show_notice("; ".join(bot_notices))
+    return _run_session(session)
+
+
 def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=None, fog_of_war=False, num_players=None):
     """
     Start a new game with the specified mode, map, and player configurations.
@@ -629,13 +673,7 @@ def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=N
             bots[2] = SimpleBot(game, player=2)
             print("Bot created for Player 2")
 
-        # Create and run game session
-        session = GameSession(game, renderer, bots, num_players)
-        if bot_notices:
-            session.input_handler.show_notice("; ".join(bot_notices))
-
-        # Return result to let caller handle navigation
-        return _run_session(session)
+        return _launch_session(game, renderer, bots, bot_notices, num_players=num_players)
 
     except Exception as e:
         # Setup failed before any turn was played, so there is nothing to
@@ -645,9 +683,9 @@ def start_new_game(mode="human_vs_computer", selected_map=None, player_configs=N
         return "main_menu"
 
     finally:
-        # Restore the display: the renderer sized the window to the map, and
-        # play_mode re-initialises pygame for the main menu.
-        pygame.quit()
+        # Standalone callers release Pygame on exit; play_mode keeps one
+        # display session alive across matches via managed_display_session().
+        _quit_display_if_unmanaged()
 
 
 def _map_data_for_save(save_data):
@@ -765,13 +803,7 @@ def load_saved_game(save_data=None):
         print("  - Press ESC to open pause menu")
         print()
 
-        # Create and run game session
-        session = GameSession(game, renderer, bots, game.num_players)
-        if bot_notices:
-            session.input_handler.show_notice("; ".join(bot_notices))
-
-        # Return result to let caller handle navigation
-        return _run_session(session)
+        return _launch_session(game, renderer, bots, bot_notices)
 
     except Exception as e:
         logger.exception("Could not load the saved game")
@@ -779,8 +811,8 @@ def load_saved_game(save_data=None):
         return "main_menu"
 
     finally:
-        # Restore the display for the main menu (see start_new_game).
-        pygame.quit()
+        # Restore the display for standalone callers (see start_new_game).
+        _quit_display_if_unmanaged()
 
 
 def watch_replay(replay_path=None):
@@ -831,5 +863,5 @@ def watch_replay(replay_path=None):
         return "main_menu"
 
     finally:
-        # Restore the display for the main menu (see start_new_game).
-        pygame.quit()
+        # Restore the display for standalone callers (see start_new_game).
+        _quit_display_if_unmanaged()

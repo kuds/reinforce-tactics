@@ -10,7 +10,7 @@ import pygame
 
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import PLAYER_COLORS
-from reinforcetactics.ui.components.map_preview import get_tile_color
+from reinforcetactics.ui.components.map_preview import render_tile_grid
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu, draw_preview_or_placeholder
 from reinforcetactics.ui.menus.save_load.utils import (
     as_dict,
@@ -196,7 +196,7 @@ class ReplaySelectionMenu(ListDetailMenu):
         """Setup menu options for available replay files."""
         if not self.replay_files:
             lang = get_language()
-            self.add_option(lang.get("replay.no_replays", "No replays found"), lambda: None)
+            self.add_option(lang.get("replay.no_replays", "No replays found"), lambda: None, enabled=False)
         else:
             for replay_file in self.replay_files:
                 display_name = self._get_display_name(replay_file)
@@ -225,32 +225,11 @@ class ReplaySelectionMenu(ListDetailMenu):
             return None
 
         try:
-            # Create preview surface
-            preview = pygame.Surface((width, height))
-            preview.fill(theme.BG)
-
-            map_height = len(initial_map)
-            map_width = len(initial_map[0]) if map_height > 0 else 0
-
-            if map_width == 0 or map_height == 0:
+            preview = render_tile_grid(initial_map, width, height)
+            if preview is None:
                 return None
-
-            # Calculate tile size
-            tile_width = width / map_width
-            tile_height = height / map_height
-
-            # Render each tile
-            for y in range(map_height):
-                for x in range(map_width):
-                    tile = str(initial_map[y][x])
-                    color = get_tile_color(tile)
-
-                    rect = pygame.Rect(int(x * tile_width), int(y * tile_height), int(tile_width) + 1, int(tile_height) + 1)
-                    pygame.draw.rect(preview, color, rect)
-
             self._preview_cache[cache_key] = preview
             return preview
-
         except Exception:
             return None
 
@@ -329,9 +308,11 @@ class ReplaySelectionMenu(ListDetailMenu):
         info_x = panel_rect.x + 20
         line_spacing = 28
 
+        max_w = max(60, panel_rect.width - 40)
+
         # Title: Map Name
         title_font = get_font(theme.FONT_SIZE_SUBHEADING)
-        map_name = metadata.get("map_name", "Unknown Map")
+        map_name = ellipsize(str(metadata.get("map_name", "Unknown Map")), title_font, max_w)
         title_surface = title_font.render(map_name, True, self.title_color)
         self.screen.blit(title_surface, (info_x, info_y))
         info_y += 35
@@ -352,7 +333,9 @@ class ReplaySelectionMenu(ListDetailMenu):
             result_color = theme.TEXT_PLACEHOLDER
 
         result_label = info_font.render("Result: ", True, label_color)
-        result_value = info_font.render(result, True, result_color)
+        result_value = info_font.render(
+            ellipsize(str(result), info_font, max(20, max_w - result_label.get_width())), True, result_color
+        )
         self.screen.blit(result_label, (info_x, info_y))
         self.screen.blit(result_value, (info_x + result_label.get_width(), info_y))
         info_y += line_spacing
@@ -387,7 +370,8 @@ class ReplaySelectionMenu(ListDetailMenu):
                 p_name = f"Player {p_idx + 1}"
             p_num = p_idx + 1
             p_label = info_font.render(f"P{p_num}: ", True, PLAYER_COLORS.get(p_num, theme.TEXT_NEUTRAL))
-            p_value = info_font.render(p_name, True, value_color)
+            p_val_text = ellipsize(str(p_name), info_font, max(20, max_w - p_label.get_width()))
+            p_value = info_font.render(p_val_text, True, value_color)
             self.screen.blit(p_label, (info_x, info_y))
             self.screen.blit(p_value, (info_x + p_label.get_width(), info_y))
             info_y += line_spacing
@@ -395,7 +379,8 @@ class ReplaySelectionMenu(ListDetailMenu):
         # Date
         date = metadata.get("date", "Unknown")
         date_label = info_font.render("Date: ", True, label_color)
-        date_value = info_font.render(date, True, value_color)
+        date_val_text = ellipsize(str(date), info_font, max(20, max_w - date_label.get_width()))
+        date_value = info_font.render(date_val_text, True, value_color)
         self.screen.blit(date_label, (info_x, info_y))
         self.screen.blit(date_value, (info_x + date_label.get_width(), info_y))
 

@@ -4,6 +4,9 @@ Action Executor for Reinforce Tactics.
 This module handles unit action execution from the unit action menu.
 """
 
+from dataclasses import dataclass
+from typing import Any
+
 from reinforcetactics.core.actions import ACTOR_KEYS
 
 # Targeted actions (get_legal_actions kinds): past-tense verb for the console
@@ -18,6 +21,17 @@ TARGETED_ACTIONS = {
     "defence_buff": "granted defence buff to",
     "attack_buff": "granted attack buff to",
 }
+
+
+@dataclass
+class ActionExecutionResult:
+    """Outcome of resolving a unit action or UnitActionMenu interaction."""
+
+    target_selection_mode: bool = False
+    target_selection_action: dict[str, Any] | None = None
+    selected_unit: Any = None
+    target_selection_unit: Any = None
+    close_menu: bool = True
 
 
 def apply_targeted_action(game, kind, unit, target):
@@ -35,114 +49,110 @@ def apply_targeted_action(game, kind, unit, target):
     return False
 
 
-def handle_action_menu_result(game, menu_result, active_menu_ref, target_selection_unit_ref, selected_unit_ref):
-    """
-    Handle result from UnitActionMenu interaction.
-
-    Args:
-        game: The GameState instance
-        menu_result: Result dictionary from menu interaction
-        active_menu_ref: Reference list for active_menu [active_menu]
-        target_selection_unit_ref: Reference list for target_selection_unit [target_selection_unit]
-        selected_unit_ref: Reference list for selected_unit [selected_unit]
+def finish_unit_action(game, unit) -> bool:
+    """Finalize ``unit``'s current action and handle Haste continuation consistently.
 
     Returns:
-        Tuple of (target_selection_mode, target_selection_action) or None
+        ``True`` if Haste granted ``unit`` another action (its Fog-of-War
+        pre-move attack snapshot is refreshed for the new action); ``False``
+        if the unit's turn is finished.
     """
-    if menu_result["type"] == "cancel":
-        # Cancel move if unit has moved
-        if target_selection_unit_ref[0] and target_selection_unit_ref[0].has_moved:
-            if game.cancel_move(target_selection_unit_ref[0]):
-                print(f"Cancelled move for {target_selection_unit_ref[0].type}")
-        target_selection_unit_ref[0] = None
-        active_menu_ref[0] = None
-        return None
-
-    if menu_result["type"] == "action_selected":
-        # Process the selected action
-        action = menu_result["action"]
-        active_menu_ref[0] = None
-
-        # Execute action using helper function
-        result = execute_unit_action(game, action, target_selection_unit_ref[0], selected_unit_ref)
-        target_selection_mode, target_selection_action, target_selection_unit_ref[0] = result
-        return (target_selection_mode, target_selection_action)
-
-    return None
+    can_still_act = bool(game.end_unit_turn(unit))
+    if can_still_act:
+        print(f"{unit.type} used haste action (can act again)")
+        game.capture_visible_enemies_for_unit(unit)
+        return True
+    return False
 
 
-def execute_unit_action(game, action, unit, selected_unit_ref):
-    """
-    Execute a unit action from the menu.
+def run_unit_action(game, action, unit, *, selected_unit: Any = None) -> ActionExecutionResult:
+    """Execute a unit action and return a typed :class:`ActionExecutionResult`."""
+    action_type = action["type"]
 
-    Args:
-        game: The GameState instance
-        action: The action dictionary from the menu
-        unit: The unit performing the action
-        selected_unit_ref: Reference list to clear selection [selected_unit]
-
-    Returns:
-        Tuple of (target_selection_mode, target_selection_action, unit or None)
-    """
-    if action["type"] == "wait":
-        can_still_act = game.end_unit_turn(unit)
-        if can_still_act:
-            print(f"{unit.type} used haste action (can act again)")
-            # Keep unit selected for another action
-            selected_unit_ref[0] = unit
-            return (False, None, unit)
+    if action_type == "wait":
+        if finish_unit_action(game, unit):
+            return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
         print(f"{unit.type} ended turn")
-        selected_unit_ref[0] = None
-        return (False, None, None)
+        return ActionExecutionResult()
 
-    if action["type"] == "cancel_move":
+    if action_type == "cancel_move":
         if game.cancel_move(unit):
             print(f"Cancelled move for {unit.type}")
-        selected_unit_ref[0] = None
-        return (False, None, None)
+        return ActionExecutionResult()
 
-    if action["type"] == "capture":
+    if action_type == "capture":
         seized = game.apply_action("seize", {"unit": unit})
         if not seized.accepted:
             # Refused by the engine (see GameState.seize): nothing happened,
             # so the unit keeps its action.
             print(f"{unit.type} can't capture here right now (not a legal action)")
-            selected_unit_ref[0] = unit
-            return (False, None, unit)
+            return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
         if seized.result["captured"]:
             print(f"{unit.type} captured structure!")
-        # The engine already spent the action, or refreshed a hasted unit;
-        # end_unit_turn closes the former and keeps the latter's extra action.
-        can_still_act = game.end_unit_turn(unit)
-        if can_still_act:
-            print(f"{unit.type} used haste action (can act again)")
-            # Keep unit selected for another action
-            selected_unit_ref[0] = unit
-            return (False, None, unit)
-        selected_unit_ref[0] = None
-        return (False, None, None)
+        if finish_unit_action(game, unit):
+            return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
+        return ActionExecutionResult()
 
-    if action["type"] in ["attack", "paralyze", "heal", "cure", "haste", "defence_buff", "attack_buff"]:
-        # Enter target selection mode
+    if action_type in TARGETED_ACTIONS:
         targets = action["targets"]
         if len(targets) == 1:
-            # Only one target, execute immediately
             target = targets[0]
-            if not apply_targeted_action(game, action["type"], unit, target):
-                selected_unit_ref[0] = unit
-                return (False, None, unit)
-            # As for capture: True only if haste refreshed the unit.
-            can_still_act = game.end_unit_turn(unit)
-            if can_still_act:
-                print(f"{unit.type} used haste action (can act again)")
-                # Keep unit selected for another action
-                selected_unit_ref[0] = unit
-                return (False, None, unit)
-            selected_unit_ref[0] = None
-            return (False, None, None)
+            if not apply_targeted_action(game, action_type, unit, target):
+                return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
+            if finish_unit_action(game, unit):
+                return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
+            return ActionExecutionResult()
 
-        # Multiple targets, enter target selection mode
-        print(f"Select target for {action['type']}")
-        return (True, action, unit)
+        # Multiple targets: enter target selection mode
+        print(f"Select target for {action_type}")
+        return ActionExecutionResult(
+            target_selection_mode=True,
+            target_selection_action=action,
+            selected_unit=selected_unit,
+            target_selection_unit=unit,
+        )
 
-    return (False, None, unit)
+    return ActionExecutionResult(selected_unit=selected_unit, target_selection_unit=unit)
+
+
+def resolve_action_menu_result(
+    game, menu_result: dict[str, Any], unit: Any, *, selected_unit: Any = None
+) -> ActionExecutionResult | None:
+    """Resolve a result dict from ``UnitActionMenu`` without pointer-list out-params."""
+    result_type = menu_result.get("type")
+    if result_type == "cancel":
+        if unit and unit.has_moved:
+            if game.cancel_move(unit):
+                print(f"Cancelled move for {unit.type}")
+        return ActionExecutionResult(selected_unit=selected_unit, target_selection_unit=None, close_menu=True)
+
+    if result_type == "action_selected":
+        return run_unit_action(game, menu_result["action"], unit, selected_unit=selected_unit)
+
+    return None
+
+
+def handle_action_menu_result(game, menu_result, active_menu_ref, target_selection_unit_ref, selected_unit_ref):
+    """Backward-compatible wrapper around :func:`resolve_action_menu_result`."""
+    outcome = resolve_action_menu_result(
+        game,
+        menu_result,
+        target_selection_unit_ref[0],
+        selected_unit=selected_unit_ref[0],
+    )
+    if outcome is None:
+        return None
+    if outcome.close_menu:
+        active_menu_ref[0] = None
+    target_selection_unit_ref[0] = outcome.target_selection_unit
+    selected_unit_ref[0] = outcome.selected_unit
+    if menu_result.get("type") == "action_selected":
+        return (outcome.target_selection_mode, outcome.target_selection_action)
+    return None
+
+
+def execute_unit_action(game, action, unit, selected_unit_ref):
+    """Backward-compatible wrapper around :func:`run_unit_action`."""
+    outcome = run_unit_action(game, action, unit, selected_unit=selected_unit_ref[0])
+    selected_unit_ref[0] = outcome.selected_unit
+    return (outcome.target_selection_mode, outcome.target_selection_action, outcome.target_selection_unit)

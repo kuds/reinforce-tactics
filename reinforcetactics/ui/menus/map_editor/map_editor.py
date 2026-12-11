@@ -108,31 +108,20 @@ class MapEditor(ScreenBootstrapMixin):
             return True
         return False
 
-    def run(self) -> dict[str, Any] | None:
-        """
-        Run the map editor loop.
+    def _on_quit_event(self) -> tuple[bool, Any]:
+        """Prompt to save unsaved changes before closing the map editor."""
+        if self._confirm_exit():
+            self.running = False
+            self._repost_quit_if_borrowed()
+            return True, {"type": "exit"}
+        return False, None
 
-        Returns:
-            Result dict or None
-        """
-        clock = pygame.time.Clock()
+    def _on_loop_exit(self, result: Any) -> dict[str, Any] | None:
+        return None
 
-        # Clear any residual events (preserving QUIT)
-        drain_events()
-
-        while self.running:
-            for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    if self._confirm_exit():
-                        self._repost_quit_if_borrowed()
-                        return {"type": "exit"}
-                    continue
-
-                self._handle_event(event)
-
-            self.draw()
-            clock.tick(theme.MENU_FRAMERATE)
-
+    def handle_input(self, event: pygame.event.Event) -> None:
+        """Dispatch a single pygame event through the editor handler."""
+        self._handle_event(event)
         return None
 
     def _handle_event(self, event: pygame.event.Event) -> None:

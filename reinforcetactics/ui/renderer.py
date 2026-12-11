@@ -13,7 +13,7 @@ import pygame
 
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
 from reinforcetactics.rules import MIN_MAP_SIZE, TILE_TYPES, UNIT_DATA
-from reinforcetactics.ui import theme
+from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.assets import (
     BASE_SPRITE_COLORS,
     NEUTRAL_STRUCTURE_PALETTE,
@@ -25,7 +25,7 @@ from reinforcetactics.ui.assets import (
     UNIT_ASSETS,
     tile_color,
 )
-from reinforcetactics.ui.sprite_animator import SpriteAnimator, animation_key, scale_unit_sprite
+from reinforcetactics.ui.sprite_animator import SpriteAnimator, animation_key, recolor_surface, scale_unit_sprite
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.clipboard import init_clipboard
 from reinforcetactics.utils.fonts import get_display_font, get_font
@@ -96,7 +96,17 @@ class Renderer:
 
     FOW_OMNISCIENT = FOW_OMNISCIENT
 
-    def __init__(self, game_state, replay_mode=False, viewing_player=None, headless=False, pixel_art=None, frame_board=False):
+    def __init__(
+        self,
+        game_state,
+        replay_mode=False,
+        viewing_player=None,
+        headless=False,
+        pixel_art=None,
+        frame_board=False,
+        bottom_margin=0,
+        min_width=0,
+    ):
         """
         Initialize the renderer.
 
@@ -109,6 +119,10 @@ class Renderer:
             headless: If True, render to an offscreen surface without opening a window.
                      Useful for recording videos in notebooks or CI environments.
             frame_board: Centre a small game board in the GUI play area so dialogs have room.
+            bottom_margin: Extra vertical pixels reserved below the play area (e.g. for
+                           ReplayPlayer's info and control bars so they never cover tiles).
+            min_width: Minimum play-area width in pixels; wider play areas horizontally
+                       centre the board.
             pixel_art: Authoritative override for pixel-art rendering.
                      ``None`` (default) uses ``settings.json``: sprites from
                      the configured paths, or the bundled ``assets/sprites/``
@@ -124,6 +138,7 @@ class Renderer:
         self.headless = headless
         self._pixel_art = pixel_art
         self._sprites_override = _resolve_bundled_sprites_path() if pixel_art is True else None
+        self._bottom_margin = max(0, int(bottom_margin))
 
         # Initialize Pygame if not already initialized
         if not pygame.get_init():
@@ -140,6 +155,10 @@ class Renderer:
                 ((self.play_area.width - self.board_rect.width) // (2 * TILE_SIZE)) * TILE_SIZE,
                 ((self.play_area.height - self.board_rect.height) // (2 * TILE_SIZE)) * TILE_SIZE,
             )
+        if min_width > self.play_area.width:
+            extra_x = (int(min_width) - self.play_area.width) // 2
+            self.play_area.width = int(min_width)
+            self.board_rect.x += extra_x
         self.has_hud_panel = not (headless or replay_mode)
 
         # UI elements (lays out the HUD panel, which sets the window size)
@@ -363,23 +382,8 @@ class Renderer:
 
     @staticmethod
     def _recolor_tile(surface, base_colors, team_colors):
-        """
-        Replace base palette colours with team colours in a tile surface.
-
-        Args:
-            surface: Source pygame.Surface (not mutated)
-            base_colors: List of (R, G, B) colours to find
-            team_colors: List of (R, G, B) replacement colours
-
-        Returns:
-            New pygame.Surface with swapped colours
-        """
-        recoloured = surface.copy()
-        pxa = pygame.PixelArray(recoloured)
-        for src, dst in zip(base_colors, team_colors):
-            pxa.replace(src, dst, 0.01)
-        del pxa
-        return recoloured
+        """Replace base palette colours with team colours in a tile surface."""
+        return recolor_surface(surface, base_colors, team_colors)
 
     def _load_unit_images(self):
         """Load unit images from configured sprites path."""
@@ -467,8 +471,10 @@ class Renderer:
         def label(font, text, color):
             return font.render(ellipsize(text, font, text_width), True, color)
 
-        self._end_turn_label = label(self._hud_button_font, lang.get("end_turn", "End Turn"), theme.TEXT)
-        self._resign_label = label(self._hud_button_font, lang.get("resign", "Resign"), theme.TEXT)
+        self._end_turn_text = lang.get("end_turn", "End Turn")
+        self._resign_text = lang.get("resign", "Resign")
+        self._end_turn_label = label(self._hud_button_font, self._end_turn_text, theme.TEXT)
+        self._resign_label = label(self._hud_button_font, self._resign_text, theme.TEXT)
         self._fow_label = label(self._hud_badge_font, lang.get("player_config.fog_of_war", "Fog of War"), theme.HUD_FOW_TEXT)
         self._hud_gold_caption = label(self._hud_caption_font, self._hud_gold_label, theme.HUD_LABEL_TEXT)
         self._hud_turn_caption = label(self._hud_caption_font, self._hud_turn_label, theme.HUD_LABEL_TEXT)
@@ -477,6 +483,8 @@ class Renderer:
             self.hud_rect = pygame.Rect(self.play_area.right, 0, 0, self.play_area.height)
             self.end_turn_button = pygame.Rect(0, 0, 0, 0)
             self.resign_button = pygame.Rect(0, 0, 0, 0)
+            self._end_turn_widget = None
+            self._resign_widget = None
             return
 
         x = self.play_area.right + pad
@@ -495,10 +503,50 @@ class Renderer:
         self.resign_button = pygame.Rect(x, height - pad - button_height, content_width, button_height)
         self.end_turn_button = pygame.Rect(x, self.resign_button.y - gap - button_height, content_width, button_height)
 
+        end_turn_style = widgets.ButtonStyle(
+            bg=theme.BTN_END_TURN,
+            bg_hover=theme.BTN_END_TURN_HOVER,
+            border_color=theme.TEXT,
+            border_hover_color=theme.TEXT,
+            border_width=2,
+            border_hover_width=2,
+        )
+        resign_style = widgets.ButtonStyle(
+            bg=theme.BTN_RESIGN,
+            bg_hover=theme.BTN_RESIGN_HOVER,
+            border_color=theme.BTN_RESIGN_BORDER,
+            border_hover_color=theme.BTN_RESIGN_BORDER,
+            border_width=2,
+            border_hover_width=2,
+        )
+        self._end_turn_widget = widgets.Button(
+            self.end_turn_button, self._end_turn_text, self._hud_button_font, style=end_turn_style, text_padding=8
+        )
+        self._resign_widget = widgets.Button(
+            self.resign_button, self._resign_text, self._hud_button_font, style=resign_style, text_padding=8
+        )
+
     @property
     def window_size(self):
-        """(width, height) of the window: the board, plus the HUD panel in play."""
-        return self.hud_rect.right, max(self.play_area.height, self.hud_rect.height)
+        """(width, height) of the window: the board, plus the HUD panel and optional bottom margin."""
+        return self.hud_rect.right, max(self.play_area.height, self.hud_rect.height) + self._bottom_margin
+
+    def get_unit_icon(self, unit_type: str, player: int, size: int = 22) -> pygame.Surface | None:
+        """Return a scaled team-colored idle sprite icon for ``unit_type``, or None in letter mode."""
+        frame = None
+        animator = getattr(self, "sprite_animator", None)
+        if animator is not None and animator.has_animation(unit_type):
+            unit_frames = animator.team_sheets.get((unit_type, player)) or animator.sprite_sheets.get(unit_type)
+            if unit_frames:
+                idle_frames = unit_frames.get("idle") or next(iter(unit_frames.values()), None)
+                if idle_frames:
+                    frame = idle_frames[0]
+        if frame is None:
+            unit_images = getattr(self, "unit_images", None) or {}
+            frame = unit_images.get(unit_type)
+        if frame is None:
+            return None
+        return scale_unit_sprite(frame, size, nearest=True)
 
     def tile_rect(self, x, y):
         """Pixel rectangle of a logical map tile in this window."""
@@ -1066,14 +1114,9 @@ class Renderer:
             self.screen.blit(fow_label, fow_rect)
 
         mouse_pos = pygame.mouse.get_pos()
-        for button, label, color, hover_color, border_color in (
-            (self.end_turn_button, self._end_turn_label, theme.BTN_END_TURN, theme.BTN_END_TURN_HOVER, theme.TEXT),
-            (self.resign_button, self._resign_label, theme.BTN_RESIGN, theme.BTN_RESIGN_HOVER, theme.BTN_RESIGN_BORDER),
-        ):
-            fill = hover_color if button.collidepoint(mouse_pos) else color
-            pygame.draw.rect(self.screen, fill, button, border_radius=theme.BORDER_RADIUS)
-            pygame.draw.rect(self.screen, border_color, button, 2, border_radius=theme.BORDER_RADIUS)
-            self.screen.blit(label, label.get_rect(center=button.center))
+        for btn_widget in (self._end_turn_widget, self._resign_widget):
+            if btn_widget is not None:
+                btn_widget.draw(self.screen, hovered=btn_widget.collidepoint(mouse_pos))
 
     def _draw_replay_hud(self):
         """Draw the gold and turn labels over the board's top-left corner.

@@ -39,7 +39,7 @@ class SettingsMenu(Menu):
         self.add_option(lang.get("settings.language", "Language"), self._change_language)
         self.add_option(lang.get("settings.graphics", "Graphics"), self._configure_graphics)
         self.add_option(lang.get("settings.units", "Unit Settings"), self._configure_units)
-        self.add_option(f"{lang.get('settings.sound', 'Sound')} (not implemented)", self._toggle_sound)
+        self.add_option(f"{lang.get('settings.sound', 'Sound')} (not implemented)", self._toggle_sound, enabled=False)
         fullscreen_status = "ON" if self._fullscreen else "OFF"
         self.add_option(f"{lang.get('settings.fullscreen', 'Fullscreen')}: {fullscreen_status}", self._toggle_fullscreen)
         self.add_option(lang.get("settings.api_keys", "LLM API Keys"), self._configure_api_keys)

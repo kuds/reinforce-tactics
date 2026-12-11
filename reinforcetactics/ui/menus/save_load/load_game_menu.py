@@ -9,7 +9,7 @@ import pygame
 
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import PLAYER_COLORS
-from reinforcetactics.ui.components.map_preview import get_tile_color
+from reinforcetactics.ui.components.map_preview import render_tile_grid
 from reinforcetactics.ui.menus.in_game.confirmation_dialog import ConfirmationDialog
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu, draw_preview_or_placeholder
 from reinforcetactics.ui.menus.save_load.utils import (
@@ -252,7 +252,7 @@ class LoadGameMenu(ListDetailMenu):
         """Setup menu options for available save files."""
         if not self.save_files:
             lang = get_language()
-            self.add_option(lang.get("load_game.no_saves", "No saved games found"), lambda: None)
+            self.add_option(lang.get("load_game.no_saves", "No saved games found"), lambda: None, enabled=False)
         else:
             for save_file in self.save_files:
                 display_name = self._get_display_name(save_file)
@@ -312,14 +312,6 @@ class LoadGameMenu(ListDetailMenu):
             return None
 
         try:
-            # Create preview surface
-            preview = pygame.Surface((width, height))
-            preview.fill(theme.BG)
-
-            # Calculate tile size
-            tile_width = width / map_width
-            tile_height = height / map_height
-
             fow_masked = self._is_fow_masked(metadata)
             viewer = metadata.get("current_player", 1)
             vis_rows: list[str] | None = None
@@ -327,66 +319,47 @@ class LoadGameMenu(ListDetailMenu):
             if fow_masked:
                 vis_rows, remembered_owners = self._parse_viewer_visibility(metadata, viewer, map_width, map_height)
 
-            # Build a 2D grid from tiles list
             tile_grid: dict[tuple[int, int], dict[str, Any]] = {}
             for tile in tiles:
                 x, y = as_int(tile.get("x"), 0), as_int(tile.get("y"), 0)
                 tile_grid[(x, y)] = tile
 
-            # Render each tile
+            grid_codes: list[list[str]] = []
             for y in range(map_height):
+                row_codes: list[str] = []
                 for x in range(map_width):
-                    rect = pygame.Rect(int(x * tile_width), int(y * tile_height), int(tile_width) + 1, int(tile_height) + 1)
-
-                    vis_char = vis_rows[y][x] if (fow_masked and vis_rows is not None) else ("0" if fow_masked else "2")
-                    if fow_masked and vis_char == "0":
-                        pygame.draw.rect(preview, theme.FOG_UNEXPLORED, rect)
-                        continue
-
                     tile_data = tile_grid.get((x, y))
                     if tile_data is not None:
                         tile_type = tile_data.get("type", "p")
                         tile_player = tile_data.get("player")
                     elif map_data and y < len(map_data) and x < len(map_data[y]):
-                        raw_code = map_data[y][x]
-                        tile_type = raw_code.split("_")[0] if "_" in raw_code else raw_code
+                        raw_code = str(map_data[y][x])
+                        tile_type = raw_code.split("_", 1)[0] if "_" in raw_code else raw_code
                         tile_player = None
                     else:
                         tile_type = "p"
                         tile_player = None
+                    row_codes.append(f"{tile_type}_{tile_player}" if tile_player else str(tile_type))
+                grid_codes.append(row_codes)
 
-                    if fow_masked and vis_char == "1" and tile_type in ("h", "b", "t"):
-                        tile_player = remembered_owners.get((x, y))
+            normalized_units = [
+                {"x": as_int(u.get("x"), 0), "y": as_int(u.get("y"), 0), "player": as_int(u.get("player"), 1)}
+                for u in units
+                if isinstance(u, dict)
+            ]
 
-                    # Build combined tile code for get_tile_color (e.g. "h_1")
-                    tile_code = f"{tile_type}_{tile_player}" if tile_player else tile_type
-                    color = get_tile_color(tile_code)
-                    if fow_masked and vis_char == "1":
-                        color = (color[0] // 2, color[1] // 2, color[2] // 2)
-
-                    pygame.draw.rect(preview, color, rect)
-
-            # Render units on top
-            for unit in units:
-                ux, uy = as_int(unit.get("x"), 0), as_int(unit.get("y"), 0)
-                player = as_int(unit.get("player"), 1)
-
-                if fow_masked and player != viewer:
-                    is_visible = (
-                        vis_rows is not None and 0 <= uy < map_height and 0 <= ux < map_width and vis_rows[uy][ux] == "2"
-                    )
-                    if not is_visible:
-                        continue
-
-                # Draw a small colored circle for units
-                center_x = int((ux + 0.5) * tile_width)
-                center_y = int((uy + 0.5) * tile_height)
-                radius = max(2, int(min(tile_width, tile_height) * 0.35))
-
-                unit_color = PLAYER_COLORS.get(player, (255, 255, 255))
-                pygame.draw.circle(preview, unit_color, (center_x, center_y), radius)
-                # Add a small dark outline
-                pygame.draw.circle(preview, theme.PREVIEW_UNIT_OUTLINE, (center_x, center_y), radius, 1)
+            preview = render_tile_grid(
+                grid_codes,
+                width,
+                height,
+                units=normalized_units,
+                fow_masked=fow_masked,
+                visibility=vis_rows,
+                remembered_owners=remembered_owners,
+                viewer=viewer,
+            )
+            if preview is None:
+                return None
 
             self._preview_cache[cache_key] = preview
             return preview
@@ -405,33 +378,40 @@ class LoadGameMenu(ListDetailMenu):
         self.screen.blit(text_surface, text_rect)
 
     def _draw_detail_content(self, panel_rect, active_index: int) -> None:
-        """Draw the preview and details panel."""
+        """Draw the preview and details panel (compact layout for 3-4 player saves)."""
         filepath = self.save_files[active_index]
         metadata = self.save_metadata.get(filepath, {})
+        num_players = metadata.get("num_players", 2)
+        compact = num_players > 2 or panel_rect.height < 520
 
-        # Generate and draw map preview
-        preview_size = min(220, panel_rect.width - 40, panel_rect.height // 3)
+        # Generate and draw map preview (scaled down for 3-4 player saves so
+        # every player's stats and the Saved date stay inside panel_rect).
+        max_preview = 145 if compact else 220
+        height_cap = panel_rect.height // 4 if compact else panel_rect.height // 3
+        preview_size = max(72, min(max_preview, panel_rect.width - 40, height_cap))
         preview = self._generate_save_map_preview(filepath, preview_size, preview_size)
 
         preview_x = panel_rect.x + (panel_rect.width - preview_size) // 2
-        preview_y = panel_rect.y + 15
+        preview_y = panel_rect.y + (10 if compact else 15)
 
         draw_preview_or_placeholder(self.screen, preview, preview_x, preview_y, preview_size)
 
         # Draw metadata below preview
-        info_y = preview_y + preview_size + 20
+        info_y = preview_y + preview_size + (12 if compact else 20)
         info_x = panel_rect.x + 20
-        line_spacing = 26
+        max_w = max(60, panel_rect.width - 40)
+        line_spacing = 20 if compact else 26
 
         # Title: Map Name
-        title_font = get_font(theme.FONT_SIZE_BODY)
-        map_name = metadata.get("map_name", "Unknown Map")
+        title_font = get_font(theme.FONT_SIZE_LABEL if compact else theme.FONT_SIZE_BODY)
+        map_name = ellipsize(str(metadata.get("map_name", "Unknown Map")), title_font, max_w)
         title_surface = title_font.render(map_name, True, self.title_color)
         self.screen.blit(title_surface, (info_x, info_y))
-        info_y += 32
+        info_y += title_font.get_height() + (4 if compact else 8)
 
         # Info lines
-        info_font = get_font(theme.FONT_SIZE_LABEL)
+        info_font = get_font(theme.FONT_SIZE_CAPTION if compact else theme.FONT_SIZE_LABEL)
+        small_font = get_font(theme.FONT_SIZE_CAPTION)
         label_color = theme.TEXT_INSTRUCTION
         value_color = theme.TEXT
 
@@ -456,7 +436,7 @@ class LoadGameMenu(ListDetailMenu):
                 self.screen.blit(winner_label, (info_x, info_y))
                 self.screen.blit(winner_value, (info_x + winner_label.get_width(), info_y))
             else:
-                draw_text = info_font.render("Draw", True, theme.RESULT_DRAW)
+                draw_text = info_font.render(lang.get("game_over.draw", "Draw"), True, theme.RESULT_DRAW)
                 self.screen.blit(draw_text, (info_x, info_y))
             info_y += line_spacing
         else:
@@ -466,11 +446,11 @@ class LoadGameMenu(ListDetailMenu):
             self.screen.blit(status_value, (info_x + status_label.get_width(), info_y))
             info_y += line_spacing
 
-        # Turn info
+        # Turn info (display 1-based to match HUD, GameOverMenu, and ReplayPlayer)
         turn_number = metadata.get("turn_number", 0)
         current_player = metadata.get("current_player", 1)
         turn_label = info_font.render("Turn: ", True, label_color)
-        turn_value = info_font.render(f"{turn_number}", True, value_color)
+        turn_value = info_font.render(f"{turn_number + 1}", True, value_color)
         current_label = info_font.render(f"  (P{current_player}'s turn)", True, PLAYER_COLORS.get(current_player, value_color))
         self.screen.blit(turn_label, (info_x, info_y))
         self.screen.blit(turn_value, (info_x + turn_label.get_width(), info_y))
@@ -478,7 +458,6 @@ class LoadGameMenu(ListDetailMenu):
         info_y += line_spacing
 
         # Number of players (+ Fog of War badge when enabled)
-        num_players = metadata.get("num_players", 2)
         players_label = info_font.render("Players: ", True, label_color)
         players_value = info_font.render(str(num_players), True, value_color)
         self.screen.blit(players_label, (info_x, info_y))
@@ -495,9 +474,10 @@ class LoadGameMenu(ListDetailMenu):
         info_y += line_spacing
 
         # Draw separator
-        info_y += 5
+        sep_pad = 3 if compact else 5
+        info_y += sep_pad
         pygame.draw.line(self.screen, theme.PANEL_BORDER, (info_x, info_y), (panel_rect.right - 20, info_y), 1)
-        info_y += 10
+        info_y += 6 if compact else 10
 
         # Player info with units and gold (hide opponent stats on in-progress FOW saves)
         player_gold = metadata.get("player_gold", {})
@@ -510,54 +490,73 @@ class LoadGameMenu(ListDetailMenu):
             hide_stats = fow_masked and player_num != current_player
 
             # Player header
-            player_name = metadata.get(f"player{player_num}", f"Player {player_num}")
+            player_name = str(metadata.get(f"player{player_num}", f"Player {player_num}"))
             p_label = info_font.render(f"P{player_num}: ", True, player_color)
-            p_name = info_font.render(player_name, True, value_color)
+            name_max = max(20, max_w - p_label.get_width())
+            p_name = info_font.render(ellipsize(player_name, info_font, name_max), True, value_color)
             self.screen.blit(p_label, (info_x, info_y))
             self.screen.blit(p_name, (info_x + p_label.get_width(), info_y))
             info_y += line_spacing
 
-            # Gold
             gold_str = "?" if hide_stats else f"{player_gold.get(player_num, 0)}"
-            gold_label = info_font.render("  Gold: ", True, label_color)
-            gold_value = info_font.render(gold_str, True, theme.HUD_GOLD_TEXT)
-            self.screen.blit(gold_label, (info_x, info_y))
-            self.screen.blit(gold_value, (info_x + gold_label.get_width(), info_y))
-            info_y += line_spacing
-
-            # Unit count with breakdown
             units_str = "?" if hide_stats else f"{unit_counts.get(player_num, 0)}"
             unit_types = {} if hide_stats else unit_types_per_player.get(player_num, {})
+            breakdown_text = " ".join(f"{count}{utype}" for utype, count in sorted(unit_types.items()))
 
-            units_label = info_font.render("  Units: ", True, label_color)
-            units_value = info_font.render(units_str, True, value_color)
-            self.screen.blit(units_label, (info_x, info_y))
-            self.screen.blit(units_value, (info_x + units_label.get_width(), info_y))
+            if compact:
+                # Combined single stat row for 3-4 player saves so all players + date fit
+                gold_label = info_font.render("  Gold: ", True, label_color)
+                gold_value = info_font.render(gold_str, True, theme.HUD_GOLD_TEXT)
+                units_label = info_font.render("  Units: ", True, label_color)
+                units_value = info_font.render(units_str, True, value_color)
+                cursor_x = info_x
+                for surf in (gold_label, gold_value, units_label, units_value):
+                    self.screen.blit(surf, (cursor_x, info_y))
+                    cursor_x += surf.get_width()
+                if breakdown_text:
+                    rem_w = panel_rect.right - 20 - (cursor_x + 6)
+                    if rem_w > 24:
+                        b_label = ellipsize(f"({breakdown_text})", small_font, rem_w)
+                        b_surf = small_font.render(b_label, True, theme.TEXT_SUBTLE)
+                        self.screen.blit(b_surf, (cursor_x + 6, info_y))
+                info_y += line_spacing + 2
+            else:
+                # Gold
+                gold_label = info_font.render("  Gold: ", True, label_color)
+                gold_value = info_font.render(gold_str, True, theme.HUD_GOLD_TEXT)
+                self.screen.blit(gold_label, (info_x, info_y))
+                self.screen.blit(gold_value, (info_x + gold_label.get_width(), info_y))
+                info_y += line_spacing
 
-            # Unit type breakdown on same line
-            if unit_types:
-                bx = info_x + units_label.get_width() + units_value.get_width() + 10
-                small_font = get_font(theme.FONT_SIZE_CAPTION)
-                breakdown_parts = []
-                for utype, count in sorted(unit_types.items()):
-                    breakdown_parts.append(f"{count}{utype}")
-                breakdown_text = " ".join(breakdown_parts)
-                breakdown_surf = small_font.render(f"({breakdown_text})", True, theme.TEXT_SUBTLE)
-                self.screen.blit(breakdown_surf, (bx, info_y + 2))
+                # Unit count with breakdown
+                units_label = info_font.render("  Units: ", True, label_color)
+                units_value = info_font.render(units_str, True, value_color)
+                self.screen.blit(units_label, (info_x, info_y))
+                self.screen.blit(units_value, (info_x + units_label.get_width(), info_y))
 
-            info_y += line_spacing
+                if breakdown_text:
+                    bx = info_x + units_label.get_width() + units_value.get_width() + 10
+                    rem_w = panel_rect.right - 20 - bx
+                    if rem_w > 24:
+                        b_label = ellipsize(f"({breakdown_text})", small_font, rem_w)
+                        breakdown_surf = small_font.render(b_label, True, theme.TEXT_SUBTLE)
+                        self.screen.blit(breakdown_surf, (bx, info_y + 2))
+
+                info_y += line_spacing
 
         # Draw separator before date
-        info_y += 5
+        info_y += sep_pad
         pygame.draw.line(self.screen, theme.PANEL_BORDER, (info_x, info_y), (panel_rect.right - 20, info_y), 1)
-        info_y += 10
+        info_y += 6 if compact else 10
 
         # Date
-        date = metadata.get("date", "Unknown")
+        date = str(metadata.get("date", "Unknown"))
         date_label = info_font.render("Saved: ", True, label_color)
-        date_value = info_font.render(date, True, value_color)
+        date_max = max(20, max_w - date_label.get_width())
+        date_value = info_font.render(ellipsize(date, info_font, date_max), True, value_color)
         self.screen.blit(date_label, (info_x, info_y))
         self.screen.blit(date_value, (info_x + date_label.get_width(), info_y))
+        self._last_detail_bottom = info_y + date_value.get_height()
 
     def run(self) -> dict[str, Any] | None:
         """
