@@ -3,67 +3,57 @@ import styles from './styles.module.css';
 
 const COOKIE_CONSENT_KEY = 'cookie-consent';
 
+function updateAnalyticsConsent(granted: boolean): void {
+  if (typeof window === 'undefined' || !window.gtag) return;
+  window.gtag('consent', 'update', {
+    analytics_storage: granted ? 'granted' : 'denied',
+    ad_storage: 'denied',
+    ad_user_data: 'denied',
+    ad_personalization: 'denied',
+  });
+}
+
 export default function CookieConsent(): React.JSX.Element | null {
   const [showBanner, setShowBanner] = useState(false);
 
   useEffect(() => {
-    // Only run in browser environment
     if (typeof window === 'undefined') return;
 
     try {
-      // Check if user has already made a choice
       const consent = localStorage.getItem(COOKIE_CONSENT_KEY);
       if (!consent) {
         setShowBanner(true);
-      } else if (consent === 'accepted') {
-        // If consent was previously given, enable analytics
-        enableAnalytics();
+      } else {
+        updateAnalyticsConsent(consent === 'accepted');
       }
-    } catch (error) {
-      // If localStorage is not available, show banner as fallback
+    } catch {
+      // If localStorage is unavailable, keep default-denied state and show banner
       setShowBanner(true);
     }
   }, []);
-
-  const enableAnalytics = () => {
-    // Enable Google Analytics by setting the consent
-    // Only run in browser environment
-    if (typeof window !== 'undefined' && window.gtag) {
-      window.gtag('consent', 'update', {
-        'analytics_storage': 'granted'
-      });
-    }
-  };
 
   const handleAccept = () => {
     try {
       if (typeof window !== 'undefined') {
         localStorage.setItem(COOKIE_CONSENT_KEY, 'accepted');
       }
-      enableAnalytics();
-      setShowBanner(false);
-    } catch (error) {
-      // If localStorage fails, just hide the banner
-      setShowBanner(false);
+    } catch {
+      // Ignore storage failures and still apply session consent
     }
+    updateAnalyticsConsent(true);
+    setShowBanner(false);
   };
 
   const handleDecline = () => {
     try {
       if (typeof window !== 'undefined') {
         localStorage.setItem(COOKIE_CONSENT_KEY, 'declined');
-        // Analytics remains disabled (default state)
-        if (window.gtag) {
-          window.gtag('consent', 'update', {
-            'analytics_storage': 'denied'
-          });
-        }
       }
-      setShowBanner(false);
-    } catch (error) {
-      // If localStorage fails, just hide the banner
-      setShowBanner(false);
+    } catch {
+      // Ignore storage failures and still apply session denial
     }
+    updateAnalyticsConsent(false);
+    setShowBanner(false);
   };
 
   if (!showBanner) {
@@ -71,10 +61,14 @@ export default function CookieConsent(): React.JSX.Element | null {
   }
 
   return (
-    <div className={styles.cookieConsent}>
+    <div
+      className={styles.cookieConsent}
+      role="dialog"
+      aria-label="Cookie notice"
+    >
       <div className={styles.cookieConsentContent}>
         <div className={styles.cookieConsentText}>
-          <strong>🍪 Cookie Notice</strong>
+          <strong>Cookie Notice</strong>
           <p>
             We use cookies and analytics to improve your experience on our site.
             This includes Google Analytics to understand how visitors interact with our documentation.
@@ -91,6 +85,7 @@ export default function CookieConsent(): React.JSX.Element | null {
         </div>
         <div className={styles.cookieConsentButtons}>
           <button
+            type="button"
             onClick={handleDecline}
             className={styles.cookieConsentButtonDecline}
             aria-label="Decline cookies"
@@ -98,6 +93,7 @@ export default function CookieConsent(): React.JSX.Element | null {
             Decline
           </button>
           <button
+            type="button"
             onClick={handleAccept}
             className={styles.cookieConsentButtonAccept}
             aria-label="Accept cookies"
@@ -113,6 +109,6 @@ export default function CookieConsent(): React.JSX.Element | null {
 // Extend Window interface for TypeScript
 declare global {
   interface Window {
-    gtag?: (...args: any[]) => void;
+    gtag?: (...args: unknown[]) => void;
   }
 }

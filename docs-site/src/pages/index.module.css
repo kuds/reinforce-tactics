@@ -588,6 +588,14 @@
   transform: translateY(0);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .scrollReveal {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+}
+
 /* ===== Step Connectors (desktop only) ===== */
 @media screen and (min-width: 997px) {
   .step {
