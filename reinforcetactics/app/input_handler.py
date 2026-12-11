@@ -99,6 +99,10 @@ class InputHandler:
         self.preview_unit = None
         self.preview_positions = []
 
+        # Middle-mouse drag camera panning state
+        self._camera_panning = False
+        self._camera_pan_last_pos: tuple[int, int] | None = None
+
         # Transient on-screen notice, drawn by GameSession. A GUI player
         # never sees stdout, so problems such as a crashed bot turn are
         # reported here as well as logged.
@@ -125,6 +129,28 @@ class InputHandler:
         if unit.ambushed:
             self.show_notice(f"Ambushed! Your {unit.type} stopped at ({unit.x}, {unit.y})")
         self._open_action_menu(unit, current_time)
+
+    def _has_camera(self) -> bool:
+        """Whether ``self.renderer`` is a real camera-capable Renderer (not a Mock)."""
+        return isinstance(getattr(self.renderer, "board_rect", None), pygame.Rect) and isinstance(
+            getattr(self.renderer, "zoom", None), int
+        )
+
+    def _tile_screen_rect(self, x: int, y: int) -> pygame.Rect | None:
+        """Return ``renderer.tile_rect(x, y)`` when it produces a real pygame.Rect."""
+        tile_rect_fn = getattr(self.renderer, "tile_rect", None)
+        if callable(tile_rect_fn):
+            rect = tile_rect_fn(x, y)
+            if isinstance(rect, pygame.Rect):
+                return rect
+        return None
+
+    def _is_on_board(self, mouse_pos) -> bool:
+        """Return whether ``mouse_pos`` lies inside the visible board viewport."""
+        board_rect = self._board_rect()
+        if board_rect is not None:
+            return bool(board_rect.collidepoint(mouse_pos))
+        return True
 
     def handle_keyboard_event(self, event):
         """
@@ -168,12 +194,86 @@ class InputHandler:
             # Save game
             return "save"
 
+        elif event.key == pygame.K_TAB and not self.active_menu and not self.target_selection_mode:
+            reverse = bool(getattr(event, "mod", 0) & pygame.KMOD_SHIFT)
+            self._cycle_idle_unit(reverse=reverse)
+            return None
+
         elif event.key == pygame.K_SPACE and not self.active_menu:
-            # End turn
-            print(f"\nPlayer {self.game.current_player} ended turn")
-            self._end_turn()
+            # End turn (confirm if opt-in setting is enabled and idle units remain)
+            if self._confirm_end_turn_if_needed():
+                print(f"\nPlayer {self.game.current_player} ended turn")
+                self._end_turn()
+
+        elif not self.active_menu and self._has_camera():
+            step = self.renderer.effective_tile_size
+            if event.key == pygame.K_LEFT:
+                self.renderer.pan_camera(-step, 0)
+            elif event.key == pygame.K_RIGHT:
+                self.renderer.pan_camera(step, 0)
+            elif event.key == pygame.K_UP:
+                self.renderer.pan_camera(0, -step)
+            elif event.key == pygame.K_DOWN:
+                self.renderer.pan_camera(0, step)
+            elif event.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
+                self.renderer.zoom_in()
+            elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                self.renderer.zoom_out()
+            elif event.key in (pygame.K_0, pygame.K_KP0):
+                self.renderer.reset_camera()
 
         return None
+
+    def _idle_units_for_current_player(self):
+        """Return own living units that can still move or act, sorted deterministically."""
+        player = self.game.current_player
+        units = [u for u in self.game.units if u.player == player and not u.is_paralyzed() and (u.can_move or u.can_attack)]
+        units.sort(key=lambda u: (u.y, u.x, getattr(u, "unit_id", id(u))))
+        return units
+
+    def _cycle_idle_unit(self, reverse: bool = False):
+        """Select the next (or previous) idle unit owned by the current player."""
+        from reinforcetactics.utils.language import get_language
+
+        idle_units = self._idle_units_for_current_player()
+        if not idle_units:
+            self.show_notice(get_language().get("game.no_idle_units", "No units remaining to act"), duration_ms=2500)
+            return None
+
+        if self.selected_unit in idle_units:
+            idx = idle_units.index(self.selected_unit)
+            step = -1 if reverse else 1
+            target = idle_units[(idx + step) % len(idle_units)]
+        else:
+            target = idle_units[-1] if reverse else idle_units[0]
+
+        self.selected_unit = target
+        self.game.capture_visible_enemies_for_unit(target)
+        if self._has_camera():
+            self.renderer.center_on_tile(target.x, target.y)
+        return target
+
+    def _confirm_end_turn_if_needed(self) -> bool:
+        """Ask confirmation before ending turn if opt-in setting is enabled and idle units exist."""
+        from reinforcetactics.utils.language import get_language
+        from reinforcetactics.utils.settings import get_settings
+
+        if not get_settings().get("game.confirm_end_turn", False):
+            return True
+        idle = self._idle_units_for_current_player()
+        if not idle:
+            return True
+        lang = get_language()
+        dialog = ConfirmationDialog(
+            self.renderer.screen,
+            lang.get("end_turn", "End Turn"),
+            lang.get("game.confirm_end_turn_msg", "{count} unit(s) can still act. End turn?").format(count=len(idle)),
+            confirm_text=lang.get("end_turn", "End Turn"),
+            cancel_text=lang.get("common.cancel", "Cancel"),
+        )
+        confirmed = bool(dialog.run())
+        drain_events()
+        return confirmed
 
     def handle_mouse_click(self, mouse_pos):
         """
@@ -211,18 +311,24 @@ class InputHandler:
             if current_time - self._last_end_turn_click_time < _END_TURN_CLICK_DEBOUNCE_MS:
                 return "continue"
             self._last_end_turn_click_time = current_time
-            print(f"\nPlayer {self.game.current_player} ended turn")
-            self._end_turn()
+            if self._confirm_end_turn_if_needed():
+                print(f"\nPlayer {self.game.current_player} ended turn")
+                self._end_turn()
             return "continue"
 
         if self.renderer.resign_button.collidepoint(mouse_pos):
             # Show confirmation dialog before resigning
+            from reinforcetactics.utils.language import get_language
+
+            lang = get_language()
             dialog = ConfirmationDialog(
                 self.renderer.screen,
-                "Resign Game",
-                f"Player {self.game.current_player}, are you sure you want to resign?",
-                confirm_text="Resign",
-                cancel_text="Cancel",
+                lang.get("game.resign_title", "Resign Game"),
+                lang.get("game.resign_msg", "Player {player}, are you sure you want to resign?").format(
+                    player=self.game.current_player
+                ),
+                confirm_text=lang.get("resign", "Resign"),
+                cancel_text=lang.get("common.cancel", "Cancel"),
             )
             if dialog.run():
                 player = self.game.current_player
@@ -238,6 +344,17 @@ class InputHandler:
         # Priority 3: Handle grid clicks
         return self._handle_grid_click(mouse_pos, current_time)
 
+    def handle_middle_click_press(self, mouse_pos):
+        """Start middle-mouse drag panning when over the board."""
+        if not self.active_menu and self._has_camera() and self._is_on_board(mouse_pos):
+            self._camera_panning = True
+            self._camera_pan_last_pos = mouse_pos
+
+    def handle_middle_click_release(self):
+        """Stop middle-mouse drag panning."""
+        self._camera_panning = False
+        self._camera_pan_last_pos = None
+
     def handle_mouse_motion(self, mouse_pos):
         """
         Handle mouse motion events.
@@ -245,13 +362,28 @@ class InputHandler:
         Args:
             mouse_pos: Tuple of (x, y) mouse position
         """
+        if self._camera_panning and self._camera_pan_last_pos is not None and self._has_camera():
+            dx = self._camera_pan_last_pos[0] - mouse_pos[0]
+            dy = self._camera_pan_last_pos[1] - mouse_pos[1]
+            self.renderer.pan_camera(dx, dy)
+            self._camera_pan_last_pos = mouse_pos
+            return
+
         if self.active_menu and hasattr(self.active_menu, "handle_mouse_motion"):
             self.active_menu.handle_mouse_motion(mouse_pos)
 
-    def handle_mousewheel(self, delta_y):
-        """Forward vertical mouse-wheel scrolling to an open overlay popup menu."""
+    def handle_mousewheel(self, delta_y, mouse_pos=None):
+        """Forward vertical mouse-wheel scrolling to an open popup, or zoom the board camera."""
         if self.active_menu and hasattr(self.active_menu, "handle_mousewheel"):
             self.active_menu.handle_mousewheel(delta_y)
+            return
+        if self._has_camera() and delta_y != 0:
+            anchor = mouse_pos if mouse_pos is not None else pygame.mouse.get_pos()
+            if self._is_on_board(anchor):
+                if delta_y > 0:
+                    self.renderer.zoom_in(anchor_screen_pos=anchor)
+                else:
+                    self.renderer.zoom_out(anchor_screen_pos=anchor)
 
     def handle_right_click_press(self, mouse_pos):
         """
@@ -290,6 +422,8 @@ class InputHandler:
             return
 
         # Priority 3: Show attack range preview (right-click no longer deselects units)
+        if not self._is_on_board(mouse_pos):
+            return
         grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
 
         # Check bounds
@@ -355,6 +489,7 @@ class InputHandler:
             unit,
             board_origin=board_origin,
             board_rect=board_rect,
+            anchor_screen_rect=self._tile_screen_rect(unit.x, unit.y),
         )
         self.target_selection_unit = unit
         self.menu_opened_time = current_time
@@ -367,9 +502,10 @@ class InputHandler:
 
     def _handle_target_selection_click(self, mouse_pos, current_time):
         """Handle clicks during target selection mode."""
-        grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
-
-        clicked_unit = self.game.get_unit_at_position(grid_x, grid_y)
+        clicked_unit = None
+        if self._is_on_board(mouse_pos):
+            grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
+            clicked_unit = self.game.get_unit_at_position(grid_x, grid_y)
         if clicked_unit and self.target_selection_action and clicked_unit in self.target_selection_action["targets"]:
             # Execute the action on the clicked target
             action_type = self.target_selection_action["type"]
@@ -425,6 +561,8 @@ class InputHandler:
 
     def _handle_grid_click(self, mouse_pos, current_time):
         """Handle clicks on the game grid."""
+        if not self._is_on_board(mouse_pos):
+            return None
         grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
 
         # Check bounds
@@ -462,6 +600,7 @@ class InputHandler:
                 board_origin=board_origin,
                 board_rect=board_rect,
                 icon_getter=getattr(self.renderer, "get_unit_icon", None),
+                anchor_screen_rect=self._tile_screen_rect(grid_x, grid_y),
             )
             self.menu_opened_time = current_time
             print(f"Opened unit purchase menu at ({grid_x}, {grid_y})")

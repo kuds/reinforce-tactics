@@ -201,6 +201,7 @@ def play_mode(_args):
                         player_configs=menu_result.get("players"),
                         fog_of_war=menu_result.get("fog_of_war", False),
                         num_players=menu_result.get("num_players"),
+                        max_turns=menu_result.get("max_turns"),
                     )
                 elif menu_result["type"] == "load_game":
                     # The main menu already let the player pick (and parsed) the

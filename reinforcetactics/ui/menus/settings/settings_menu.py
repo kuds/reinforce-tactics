@@ -11,6 +11,7 @@ from reinforcetactics.ui.menus.settings.graphics_menu import GraphicsMenu
 from reinforcetactics.ui.menus.settings.language_menu import LanguageMenu
 from reinforcetactics.ui.menus.settings.units_menu import UnitsMenu
 from reinforcetactics.utils.language import get_language
+from reinforcetactics.utils.settings import get_settings
 
 
 class _SubMenu(Protocol):
@@ -30,8 +31,12 @@ class SettingsMenu(Menu):
             screen: Optional pygame surface. If None, creates its own.
         """
         super().__init__(screen, get_language().get("settings.title", "Settings"))
+        settings = get_settings()
         surface = pygame.display.get_surface()
-        self._fullscreen = bool(surface and surface.get_flags() & pygame.FULLSCREEN)
+        self._fullscreen = bool(
+            (surface and surface.get_flags() & pygame.FULLSCREEN) or settings.get("video.fullscreen", False)
+        )
+        self._confirm_end_turn = bool(settings.get("game.confirm_end_turn", False))
         self._setup_options()
 
     def _setup_options(self) -> None:
@@ -42,6 +47,11 @@ class SettingsMenu(Menu):
         self.add_option(f"{lang.get('settings.sound', 'Sound')} (not implemented)", self._toggle_sound, enabled=False)
         fullscreen_status = "ON" if self._fullscreen else "OFF"
         self.add_option(f"{lang.get('settings.fullscreen', 'Fullscreen')}: {fullscreen_status}", self._toggle_fullscreen)
+        confirm_status = "ON" if self._confirm_end_turn else "OFF"
+        self.add_option(
+            f"{lang.get('settings.confirm_end_turn', 'Confirm End Turn')}: {confirm_status}",
+            self._toggle_confirm_end_turn,
+        )
         self.add_option(lang.get("settings.api_keys", "LLM API Keys"), self._configure_api_keys)
         self.add_option(lang.get("common.back", "Back"), lambda: None)
 
@@ -69,9 +79,17 @@ class SettingsMenu(Menu):
         return "toggled"
 
     def _toggle_fullscreen(self) -> str:
-        """Toggle fullscreen mode."""
+        """Toggle fullscreen mode and persist to settings.json."""
         pygame.display.toggle_fullscreen()
         self._fullscreen = not self._fullscreen
+        get_settings().set("video.fullscreen", self._fullscreen)
+        self._refresh_options()
+        return "toggled"
+
+    def _toggle_confirm_end_turn(self) -> str:
+        """Toggle confirmation dialog when ending turn with idle units."""
+        self._confirm_end_turn = not self._confirm_end_turn
+        get_settings().set("game.confirm_end_turn", self._confirm_end_turn)
         self._refresh_options()
         return "toggled"
 
