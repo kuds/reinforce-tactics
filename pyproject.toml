@@ -1,7 +1,8 @@
 [build-system]
-# >=77: first setuptools release that accepts the PEP 639 SPDX license
-# string used below; older versions satisfying a lower floor fail the build.
-requires = ["setuptools>=77"]
+# >=77: first setuptools release that accepts the PEP 639 SPDX license string
+# used below; >=84.1.0 includes fixes for GHSA-5rjg-fvgr-3xxf,
+# GHSA-h35f-9h28-mq5c, and GHSA-xmj3-9gf7-h52w.
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -27,11 +28,11 @@ classifiers = [
 ]
 dependencies = [
     "gymnasium",
-    "pettingzoo",
     "stable-baselines3",
     "sb3-contrib",
     "numpy",
-    "torch",
+    # >=2.11.0 includes fixes for GHSA-63cw-57p8-fm3p and CVE-2026-4538.
+    "torch>=2.11.0",
     "tensorboard",
     "pandas",
     "PyYAML",
@@ -48,7 +49,8 @@ gui = [
     "pygame-ce",
     "opencv-python",
     "matplotlib",
-    "Pillow",
+    # >=13.0.0 includes fixes for GHSA-5x8w-8jj5-q52h and GHSA-xcvg-w56q-r89m.
+    "Pillow>=13.0.0",
     # Replay video export (reinforcetactics/utils/video.py) imports both.
     # They were listed in requirements.txt but missing here, so a
     # `pip install reinforcetactics[gui]` could not export a video.
@@ -57,7 +59,8 @@ gui = [
 ]
 llm = [
     "openai",
-    "anthropic",
+    # >=0.87.0 includes fixes for GHSA-w828-4qhx-vxx3 and GHSA-q5f5-3gjm-7mfm.
+    "anthropic>=0.87.0",
     "google-genai",
 ]
 cloud = [
@@ -67,8 +70,10 @@ dev = [
     "pytest",
     "pytest-cov",
     "pre-commit",
-    "ruff",
+    # Pinned to match .pre-commit-config.yaml and CI so lint/format rules stay aligned.
+    "ruff==0.17.7",
     "mypy",
+    "pip-audit",
 ]
 all = [
     "reinforcetactics[gui]",

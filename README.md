@@ -58,10 +58,11 @@ pip install -e ".[all]"
 
 | Extra | Packages |
 |-------|----------|
-| *(base)* | gymnasium, pettingzoo, stable-baselines3, sb3-contrib, numpy, torch, tensorboard, pandas |
-| `[gui]` | pygame-ce, opencv-python, matplotlib, Pillow |
+| *(base)* | gymnasium, stable-baselines3, sb3-contrib, numpy, torch, tensorboard, pandas, PyYAML, tqdm, rich |
+| `[gui]` | pygame-ce, opencv-python, matplotlib, Pillow, imageio, imageio-ffmpeg |
 | `[llm]` | openai, anthropic, google-genai |
-| `[dev]` | pytest, pytest-cov, pre-commit, ruff, mypy |
+| `[cloud]` | google-cloud-storage |
+| `[dev]` | pytest, pytest-cov, pre-commit, ruff, mypy, pip-audit |
 | `[all]` | All of the above |
 
 </details>

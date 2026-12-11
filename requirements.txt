@@ -1,5 +1,4 @@
 gymnasium
-pettingzoo
 pygame-ce
 stable-baselines3
 sb3-contrib
@@ -7,11 +6,11 @@ numpy
 opencv-python
 imageio
 imageio-ffmpeg
-torch
+torch>=2.11.0
 tensorboard
 matplotlib
 pandas
-Pillow
+Pillow>=13.0.0
 PyYAML
 # Progress bar for SB3's model.learn(progress_bar=True); see pyproject.toml.
 tqdm
@@ -19,9 +18,9 @@ rich
 
 # Optional: LLM bot dependencies
 # Uncomment the ones you need for your LLM provider:
-# openai          # For OpenAIBot
-# anthropic       # For ClaudeBot
-# google-genai    # For GeminiBot
+# openai            # For OpenAIBot
+# anthropic>=0.87.0 # For ClaudeBot
+# google-genai      # For GeminiBot
 
 # Optional: Cloud training (uploads training artifacts to GCS for Vertex AI jobs)
 # Installed automatically in the Docker image via the [cloud] extra.

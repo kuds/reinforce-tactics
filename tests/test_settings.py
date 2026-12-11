@@ -192,6 +192,22 @@ class TestSettingsAPIKeys:
             s.set_api_key("google", "goog-key")
             assert s.get_api_key("google") == "goog-key"
 
+    def test_settings_file_restricted_permissions_on_posix(self):
+        """settings.json is created and tightened to 0o600 on POSIX."""
+        if os.name != "posix":
+            return
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "settings.json")
+            s = Settings(settings_file=path)
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+            # Simulate a pre-existing world-readable settings.json and verify save() tightens it.
+            os.chmod(path, 0o644)
+            s.set_api_key("openai", "sk-test-secret")
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
 
 class TestSettingsUnits:
     """Tests for unit enable/disable management."""

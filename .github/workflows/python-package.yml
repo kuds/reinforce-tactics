@@ -50,13 +50,15 @@ jobs:
           pyproject.toml
     - name: Install dependencies
       run: |
-        python -m pip install --upgrade pip
+        python -m pip install --upgrade pip "setuptools>=84.1.0"
         # CPU-only torch. GitHub runners have no GPU, and the default CUDA
         # build drags in ~2GB of nvidia-*/triton wheels that are downloaded
-        # and then never used. Installing it first means the plain `torch`
-        # in requirements.txt is already satisfied.
-        pip install torch --index-url https://download.pytorch.org/whl/cpu
-        python -m pip install ruff mypy pytest pytest-cov
+        # and then never used. Installing it first means the `torch>=2.11.0`
+        # requirement in requirements.txt is already satisfied.
+        pip install "torch>=2.11.0" --index-url https://download.pytorch.org/whl/cpu
+        # PyTorch's wheel index mirrors an older filelock (<4.3.0); upgrade from PyPI.
+        pip install --upgrade "filelock>=4.3.0"
+        python -m pip install ruff==0.17.7 mypy pytest pytest-cov pip-audit
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
     - name: Install the package
       # Exercises the pyproject metadata itself (package discovery, extras,
@@ -64,6 +66,9 @@ jobs:
       # the checkout, so a broken [project] table would ship unnoticed.
       run: |
         pip install -e .
+    - name: Audit Python dependencies with pip-audit
+      run: |
+        pip-audit --skip-editable --progress-spinner off --desc on
     - name: Lint with ruff
       run: |
         ruff check .
