@@ -79,6 +79,14 @@ def compare_agents(
     return results
 
 
+def _checkpoint_sort_key(path: Path) -> tuple[tuple[int, int | str], ...]:
+    """Natural numeric sort key so ``ckpt_50000.zip`` precedes ``ckpt_100000.zip``."""
+    import re
+
+    parts = re.split(r"(\d+)", path.name)
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate trained RL agents")
 
@@ -102,7 +110,7 @@ def main():
             print(f"Error: {model_dir} is not a directory")
             return
 
-        model_paths = sorted(model_dir.glob("*.zip"))
+        model_paths = sorted(model_dir.glob("*.zip"), key=_checkpoint_sort_key)
         if not model_paths:
             print(f"No .zip models found in {model_dir}")
             return

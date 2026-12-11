@@ -23,7 +23,17 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
     # Number of action types in the environment (0-9)
     NUM_ACTION_TYPES = 10
 
-    def __init__(self, game_state, player: int = 2, model_path: str | None = None):
+    def __init__(
+        self,
+        game_state,
+        player: int = 2,
+        model_path: str | None = None,
+        *,
+        deterministic: bool = True,
+        max_invalid_actions_per_turn: int = 3,
+        preloaded_model: Any | None = None,
+        preloaded_feudal_ckpt: dict[str, Any] | None = None,
+    ):
         """
         Initialize the model bot.
 
@@ -32,10 +42,23 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             player: Player number for this bot (default 2)
             model_path: Path to the trained model. ``.zip`` -> SB3 (PPO,
                 MaskablePPO, A2C, DQN). ``.pt`` -> ``FeudalRLAgent`` checkpoint.
+            deterministic: Whether policy inference picks argmax actions
+                (default True) or samples stochastically.
+            max_invalid_actions_per_turn: Consecutive invalid action retries
+                permitted before ending the turn (default 3).
+            preloaded_model: Optional already-loaded SB3 model instance to
+                reuse across games without re-reading disk.
+            preloaded_feudal_ckpt: Optional already-loaded feudal checkpoint
+                dict to construct a fresh ``FeudalRLAgent`` without re-reading
+                disk (keeps per-game goal state isolated).
         """
         self.game_state = game_state
         self.bot_player = player
         self.model_path = model_path
+        self.deterministic: bool = bool(deterministic)
+        self._max_invalid_actions_per_turn: int = max(1, int(max_invalid_actions_per_turn))
+        self.turn_errors: int = 0
+        self.invalid_actions: int = 0
         self._max_actions_per_turn = 50  # Fallback for checkpoints without a recorded limit.
         self._observation_scales: dict[str, float] = {}
         self.model: Any | None = None
@@ -69,13 +92,39 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         self._include_action_descriptors: bool = False
         self._flat_actions: list = []
 
-        if model_path:
+        if preloaded_feudal_ckpt is not None:
+            self._load_feudal(Path(model_path) if model_path else None, ckpt=preloaded_feudal_ckpt)
+        elif preloaded_model is not None:
+            self.model = preloaded_model
+            self._configure_from_sb3_model()
+            self._apply_env_settings(
+                getattr(self.model.action_space, "policy_env_settings", None),
+                Path(model_path) if model_path else None,
+            )
+        elif model_path:
             self._load_model(model_path)
 
     @property
     def is_feudal(self) -> bool:
         """True if this bot was loaded from a feudal ``.pt`` checkpoint."""
         return self.feudal_agent is not None
+
+    def _apply_env_settings(self, settings: dict[str, Any] | None, path: Path | None) -> None:
+        """Populate ``_max_actions_per_turn`` and ``_observation_scales`` from metadata or sidecar."""
+        resolved: dict[str, Any] = dict(settings) if isinstance(settings, dict) else {}
+        if not resolved and path is not None and path.exists():
+            from reinforcetactics.rl.saved_policy import recorded_env_kwargs
+
+            sidecar, _ = recorded_env_kwargs(path)
+            if isinstance(sidecar, dict):
+                resolved = dict(sidecar)
+        if resolved.get("max_actions_per_turn") is not None:
+            self._max_actions_per_turn = int(resolved["max_actions_per_turn"])
+        self._observation_scales = {
+            key: float(resolved[key])
+            for key in ("gold_scale", "turn_scale", "unit_count_scale")
+            if resolved.get(key) is not None
+        }
 
     def _load_model(self, model_path: str) -> None:
         """Load either an SB3 ``.zip`` or a feudal ``.pt`` checkpoint.
@@ -92,20 +141,11 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             return
 
         # Keep RL imports lazy so scripted games can run without loading torch.
-        from reinforcetactics.rl.saved_policy import load_saved_policy, recorded_env_kwargs
+        from reinforcetactics.rl.saved_policy import load_saved_policy
 
         self.model = load_saved_policy(path, device="auto")
         self._configure_from_sb3_model()
-        settings = getattr(self.model.action_space, "policy_env_settings", None)
-        if settings is None:
-            settings, _ = recorded_env_kwargs(path)
-        if settings.get("max_actions_per_turn") is not None:
-            self._max_actions_per_turn = int(settings["max_actions_per_turn"])
-        self._observation_scales = {
-            key: float(settings[key])
-            for key in ("gold_scale", "turn_scale", "unit_count_scale")
-            if settings.get(key) is not None
-        }
+        self._apply_env_settings(getattr(self.model.action_space, "policy_env_settings", None), path)
         logger.info("Loaded %s checkpoint: %s", type(self.model).__name__, path)
 
     def _configure_from_sb3_model(self) -> None:
@@ -229,7 +269,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             self._include_action_descriptors,
         )
 
-    def _load_feudal(self, path: Path) -> None:
+    def _load_feudal(self, path: Path | None, ckpt: dict[str, Any] | None = None) -> None:
         """Load a ``FeudalRLAgent`` ``.pt`` checkpoint and stash it for inference.
 
         We construct the agent from the checkpoint's ``hyperparams`` blob so the
@@ -251,10 +291,13 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         except ImportError as e:
             raise ImportError("torch and reinforcetactics.rl.feudal_rl are required to load .pt checkpoints") from e
 
-        # Probe the checkpoint to recover the runtime config without running the
-        # network. The hyperparams dict was added in the recent feudal review;
-        # older checkpoints fall back to defaults that match the legacy agent.
-        ckpt = torch.load(str(path), map_location="cpu", weights_only=True)
+        # Probe the checkpoint once to recover the runtime config without
+        # hitting disk twice. The hyperparams dict was added in the recent
+        # feudal review; older checkpoints fall back to legacy defaults.
+        if ckpt is None:
+            if path is None:
+                raise ValueError("Either path or ckpt must be provided to load a feudal checkpoint")
+            ckpt = torch.load(str(path), map_location="cpu", weights_only=True)
         hp = ckpt.get("hyperparams") or {}
 
         # The feature extractor's linear projection bakes in grid_width *
@@ -294,7 +337,17 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             device="cpu",
             autoregressive_worker=autoregressive,
         )
-        self.feudal_agent.load_checkpoint(str(path))
+        # Pass the already-loaded dict to avoid a second torch.load, and keep
+        # ``agent_player`` pinned to ``self.bot_player`` rather than the seat
+        # recorded at training time.
+        self.feudal_agent.load_checkpoint(ckpt, restore_agent_player=False)
+        self.feudal_agent.agent_player = self.bot_player
+        # Apply recorded observation scales / max_actions_per_turn if present in
+        # hyperparams or an adjacent config.json sidecar (matching SB3 parity).
+        env_settings = {
+            k: hp[k] for k in ("max_actions_per_turn", "gold_scale", "turn_scale", "unit_count_scale") if hp.get(k) is not None
+        }
+        self._apply_env_settings(env_settings or None, path)
         # Inference mode — no dropout / batchnorm twiddling.
         self.feudal_agent.feature_extractor.eval()
         self.feudal_agent.manager.eval()
@@ -302,7 +355,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         # Reset goal so we don't carry over any stale goal_step_counter from
         # training (load_checkpoint doesn't touch the in-memory goal).
         self.feudal_agent.reset_goal()
-        logger.info("Loaded feudal agent from %s (AR=%s, grid=%dx%d)", path, autoregressive, gw, gh)
+        logger.info("Loaded feudal agent from %s (AR=%s, grid=%dx%d)", path or "<preloaded>", autoregressive, gw, gh)
 
     def take_turn(self) -> None:
         """Execute the bot's turn using the trained model.
@@ -312,16 +365,25 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         ``FeudalRLAgent.select_action`` with stage-conditional or per-dim
         masks built from the live ``self.game_state`` rather than an env's.
         """
+        if self.game_state.game_over or self.game_state.current_player != self.bot_player:
+            return
+
         if self.model is None and self.feudal_agent is None:
             logger.warning("No model loaded, ending turn")
             self.game_state.end_turn()
             return
 
         try:
-            # Keep taking actions until we decide to end turn or hit invalid actions
+            # Keep taking actions until we decide to end turn or exceed invalid retries
             actions_taken = 0
+            consecutive_invalid = 0
+            last_invalid_action: np.ndarray | None = None
 
-            while actions_taken < self._max_actions_per_turn and not self.game_state.game_over:
+            while (
+                actions_taken < self._max_actions_per_turn
+                and not self.game_state.game_over
+                and self.game_state.current_player == self.bot_player
+            ):
                 # Get observation from current game state
                 obs = self._get_observation()
 
@@ -336,20 +398,37 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
                 # Execute the action
                 action_valid = self._execute_action(action)
 
-                # If action was end_turn or invalid, stop
-                if not action_valid or self._is_end_turn_action(action):
+                if self._is_end_turn_action(action):
                     break
 
+                if not action_valid:
+                    self.invalid_actions += 1
+                    consecutive_invalid += 1
+                    action_arr = np.asarray(action)
+                    repeated_det = (
+                        self.deterministic
+                        and self.feudal_agent is None
+                        and last_invalid_action is not None
+                        and np.array_equal(action_arr, last_invalid_action)
+                    )
+                    last_invalid_action = action_arr.copy()
+                    if repeated_det or consecutive_invalid >= self._max_invalid_actions_per_turn:
+                        break
+                    continue
+
+                consecutive_invalid = 0
+                last_invalid_action = None
                 actions_taken += 1
 
             # Make sure turn is ended
-            if self.game_state.current_player == self.bot_player:
+            if not self.game_state.game_over and self.game_state.current_player == self.bot_player:
                 self.game_state.end_turn()
 
         except Exception as e:
-            logger.error("Error during model bot turn: %s", e)
+            self.turn_errors += 1
+            logger.error("Error during model bot turn: %s", e, exc_info=True)
             # Fallback: just end turn
-            if self.game_state.current_player == self.bot_player:
+            if not self.game_state.game_over and self.game_state.current_player == self.bot_player:
                 self.game_state.end_turn()
 
     def _predict_sb3(self, obs) -> np.ndarray:
@@ -378,7 +457,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         # mypy and for any direct callers.
         assert self.model is not None
 
-        predict_kwargs: dict = {"deterministic": True}
+        predict_kwargs: dict = {"deterministic": self.deterministic}
 
         if self._action_mode == "flat":
             self._flat_actions = build_flat_actions(
@@ -406,6 +485,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
                 self.game_state.grid.width,
                 self.game_state.grid.height,
                 enabled_units=getattr(self.game_state, "enabled_units", None),
+                player=self.bot_player,
             )
             predict_kwargs["action_masks"] = np.concatenate(
                 [m.astype(np.bool_) for m in (at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask)]
@@ -429,13 +509,19 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         gw = self.game_state.grid.width
         gh = self.game_state.grid.height
         if self.feudal_agent.autoregressive_worker:
-            structured = build_structured_masks(self.game_state, gw, gh)
-            action, _goal = self.feudal_agent.select_action(obs, deterministic=True, structured_masks=structured)
+            structured = build_structured_masks(self.game_state, gw, gh, player=self.bot_player)
+            action, _goal = self.feudal_agent.select_action(obs, deterministic=self.deterministic, structured_masks=structured)
         else:
-            _, at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask = build_per_dim_masks(self.game_state, gw, gh)
+            _, at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask = build_per_dim_masks(
+                self.game_state,
+                gw,
+                gh,
+                enabled_units=getattr(self.game_state, "enabled_units", None),
+                player=self.bot_player,
+            )
             action, _goal = self.feudal_agent.select_action(
                 obs,
-                deterministic=True,
+                deterministic=self.deterministic,
                 action_masks=(at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask),
             )
         return action

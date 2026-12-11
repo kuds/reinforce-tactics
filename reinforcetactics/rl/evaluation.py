@@ -106,6 +106,11 @@ UNIT_TYPE_LETTERS = ("W", "M", "C", "A", "K", "R", "S", "B")
 # can plot e.g. "captures per game" or "damage delta" curves.
 COMBAT_STAT_KEYS = ("captures", "kills", "attacks", "seize_attempts", "damage_dealt", "damage_taken")
 
+# Additional combat attrition and counter-attack stats already computed by
+# StrategyGameEnv; kept separate from COMBAT_STAT_KEYS so viz.py's existing
+# combat panels keep their layout while combat_stats carries the full picture.
+COUNTER_COMBAT_STAT_KEYS = ("units_lost", "counter_kills", "counter_damage_dealt", "counter_damage_taken")
+
 # Structure auto-heal economics surfaced via ``info["episode_stats"]``.
 # Summed across eval episodes into the same ``combat_stats`` dict, but
 # kept out of COMBAT_STAT_KEYS so viz.py's combat plot (which iterates
@@ -114,6 +119,11 @@ COMBAT_STAT_KEYS = ("captures", "kills", "attacks", "seize_attempts", "damage_de
 # ``opp_heal_hp`` = free durability the opponent's rebuild economy
 # received -- the meat-wall / draw-machine probe.
 HEALING_STAT_KEYS = ("own_heal_hp", "own_heal_gold", "opp_heal_hp", "opp_heal_gold")
+
+ALL_COMBAT_STAT_KEYS = (*COMBAT_STAT_KEYS, *COUNTER_COMBAT_STAT_KEYS, *HEALING_STAT_KEYS)
+
+# Support / ability action counters surfaced via ``info["episode_stats"]``.
+ABILITY_STAT_KEYS = ("moves", "heals", "cures", "paralyzes", "hastes", "defence_buffs", "attack_buffs")
 
 # Structure types tracked under ``info["episode_stats"]["captures_by_type"]``.
 # Populated by ``StrategyGameEnv._execute_action`` whenever a seize action
@@ -257,8 +267,228 @@ def _action_type_name(at: Any) -> str | None:
     return None
 
 
+def _can_use_policy_dist(model: Any) -> bool:
+    """Return True when ``model`` exposes an SB3 actor-critic ``policy.get_distribution``."""
+    policy = getattr(model, "policy", None)
+    return (
+        policy is not None
+        and callable(getattr(policy, "get_distribution", None))
+        and callable(getattr(policy, "obs_to_tensor", None))
+    )
+
+
+def _make_episode_generator(ep_seed: int | None, seat: int | None) -> Any:
+    """Create a per-episode CPU torch.Generator seeded from ``policy_sampling_seed``."""
+    if ep_seed is None:
+        return None
+    import torch
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(policy_sampling_seed(ep_seed, seat))
+    return gen
+
+
+def _policy_accepts_action_masks(policy: Any) -> bool:
+    try:
+        sig = inspect.signature(policy.get_distribution)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if "action_masks" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _predict_step(
+    model: Any,
+    obs: Any,
+    *,
+    action_masks: np.ndarray | None,
+    has_action_masks: bool,
+    deterministic: bool,
+    batched: bool,
+    generators: Sequence[Any] | None = None,
+    track_policy_health: bool = False,
+) -> tuple[Any, list[dict[str, Any]] | None]:
+    """Predict next action(s) and optionally extract single-pass policy-health diagnostics.
+
+    When ``model`` exposes an SB3 actor-critic ``policy.get_distribution`` and
+    either ``track_policy_health`` is enabled or per-episode ``generators`` are
+    provided for seeded stochastic evaluation, samples actions directly from the
+    distribution in one forward pass. Per-episode CPU ``torch.Generator`` draws
+    make stochastic evaluation identical between serial (:func:`evaluate_model`)
+    and vectorized (:func:`evaluate_model_vec`) pools of any size.
+    """
+    use_policy_dist = _can_use_policy_dist(model) and (
+        track_policy_health or (not deterministic and generators is not None and any(g is not None for g in generators))
+    )
+    if not use_policy_dist:
+        predict_kwargs: dict[str, Any] = {"deterministic": deterministic}
+        if has_action_masks and action_masks is not None:
+            predict_kwargs["action_masks"] = action_masks
+        actions, _ = model.predict(obs, **predict_kwargs)
+        return actions, None
+
+    import torch
+
+    policy = model.policy
+    was_training = bool(getattr(policy, "training", False))
+    policy.set_training_mode(False)
+    try:
+        with torch.no_grad():
+            obs_t, _ = policy.obs_to_tensor(obs)
+            dist_kwargs: dict[str, Any] = {}
+            mask_2d: np.ndarray | None = None
+            if has_action_masks and action_masks is not None and _policy_accepts_action_masks(policy):
+                mask_arr = np.asarray(action_masks, dtype=np.bool_)
+                mask_2d = mask_arr if batched else mask_arr[None, :]
+                dist_kwargs["action_masks"] = mask_2d
+            dist = policy.get_distribution(obs_t, **dist_kwargs)
+            inner = getattr(dist, "distribution", None)
+            is_multi = isinstance(inner, (list, tuple)) and bool(inner) and all(hasattr(d, "probs") for d in inner)
+            is_single = not is_multi and inner is not None and hasattr(inner, "probs")
+            if not (is_single or is_multi):
+                # Non-categorical distribution: fall back to model.predict().
+                predict_kwargs = {"deterministic": deterministic}
+                if has_action_masks and action_masks is not None:
+                    predict_kwargs["action_masks"] = action_masks
+                actions, _ = model.predict(obs, **predict_kwargs)
+                return actions, None
+
+            values_np: np.ndarray | None = None
+            if track_policy_health and callable(getattr(policy, "predict_values", None)):
+                values_np = policy.predict_values(obs_t).detach().cpu().reshape(-1).numpy()
+
+            if is_single:
+                assert inner is not None
+                probs_cpu = inner.probs.detach().cpu().to(dtype=torch.float32).clamp(min=0.0)
+                batch_size, n_choices = probs_cpu.shape
+                greedy_idx = torch.argmax(probs_cpu, dim=-1)
+                if deterministic:
+                    chosen_idx = greedy_idx
+                elif generators is not None:
+                    rows = []
+                    for k in range(batch_size):
+                        row_p = probs_cpu[k]
+                        gen = generators[k] if k < len(generators) else None
+                        if float(row_p.sum().item()) <= 0.0:
+                            rows.append(int(greedy_idx[k].item()))
+                        elif gen is not None:
+                            rows.append(int(torch.multinomial(row_p, 1, generator=gen).item()))
+                        else:
+                            rows.append(int(torch.multinomial(row_p, 1).item()))
+                    chosen_idx = torch.tensor(rows, dtype=torch.int64)
+                else:
+                    chosen_idx = dist.get_actions(deterministic=False).detach().cpu().reshape(-1).to(dtype=torch.int64)
+
+                diags: list[dict[str, Any]] | None = None
+                if track_policy_health:
+                    ent_cpu = dist.entropy().detach().cpu().reshape(-1).numpy()
+                    diags = []
+                    for k in range(batch_size):
+                        row_p = probs_cpu[k]
+                        n_legal = int(mask_2d[k].sum()) if mask_2d is not None else int((row_p > 1e-12).sum().item())
+                        if n_legal >= 2:
+                            h_val = max(0.0, float(ent_cpu[k]))
+                            norm_h: float | None = min(1.0, h_val / math.log(n_legal))
+                            top2 = torch.topk(row_p, k=min(2, n_choices)).values
+                            top1_p: float | None = float(top2[0].item())
+                            top1_m: float | None = float((top2[0] - top2[1]).item()) if top2.numel() >= 2 else 1.0
+                        else:
+                            norm_h = None
+                            top1_p = None
+                            top1_m = None
+                        diags.append(
+                            {
+                                "norm_entropy": norm_h,
+                                "top1_prob": top1_p,
+                                "top1_margin": top1_m,
+                                "greedy_disagreed": bool(int(chosen_idx[k].item()) != int(greedy_idx[k].item())),
+                                "value_pred": float(values_np[k]) if values_np is not None else None,
+                            }
+                        )
+                actions_np = chosen_idx.numpy()
+                return (actions_np if batched else np.int64(actions_np[0])), diags
+
+            # MultiCategorical (multi_discrete action space)
+            assert isinstance(inner, (list, tuple))
+            sub_probs = [d.probs.detach().cpu().to(dtype=torch.float32).clamp(min=0.0) for d in inner]
+            batch_size = sub_probs[0].shape[0]
+            n_dims = len(sub_probs)
+            greedy_mat = np.stack([torch.argmax(p, dim=-1).numpy() for p in sub_probs], axis=-1)
+            if deterministic:
+                chosen_mat = greedy_mat.copy()
+            elif generators is not None:
+                chosen_mat = np.zeros((batch_size, n_dims), dtype=np.int64)
+                for k in range(batch_size):
+                    gen = generators[k] if k < len(generators) else None
+                    for d_i, p_d in enumerate(sub_probs):
+                        row_p = p_d[k]
+                        if float(row_p.sum().item()) <= 0.0:
+                            chosen_mat[k, d_i] = int(greedy_mat[k, d_i])
+                        elif gen is not None:
+                            chosen_mat[k, d_i] = int(torch.multinomial(row_p, 1, generator=gen).item())
+                        else:
+                            chosen_mat[k, d_i] = int(torch.multinomial(row_p, 1).item())
+            else:
+                chosen_mat = dist.get_actions(deterministic=False).detach().cpu().numpy().reshape(batch_size, n_dims)
+
+            diags = None
+            if track_policy_health:
+                sub_ent = [d.entropy().detach().cpu().reshape(-1).numpy() for d in inner]
+                diags = []
+                for k in range(batch_size):
+                    h_sum = 0.0
+                    log_legal_sum = 0.0
+                    for d_i, p_d in enumerate(sub_probs):
+                        n_leg_d = int((p_d[k] > 1e-12).sum().item())
+                        if n_leg_d >= 2:
+                            h_sum += max(0.0, float(sub_ent[d_i][k]))
+                            log_legal_sum += math.log(n_leg_d)
+                    norm_h = min(1.0, h_sum / log_legal_sum) if log_legal_sum > 0.0 else None
+                    p0 = sub_probs[0][k]
+                    n_leg_0 = int((p0 > 1e-12).sum().item())
+                    if n_leg_0 >= 2:
+                        top2 = torch.topk(p0, k=min(2, p0.numel())).values
+                        top1_p = float(top2[0].item())
+                        top1_m = float((top2[0] - top2[1]).item()) if top2.numel() >= 2 else 1.0
+                    else:
+                        top1_p = None
+                        top1_m = None
+                    diags.append(
+                        {
+                            "norm_entropy": norm_h,
+                            "top1_prob": top1_p,
+                            "top1_margin": top1_m,
+                            "greedy_disagreed": bool(not np.array_equal(chosen_mat[k], greedy_mat[k])),
+                            "value_pred": float(values_np[k]) if values_np is not None else None,
+                        }
+                    )
+            return (chosen_mat if batched else chosen_mat[0]), diags
+    finally:
+        policy.set_training_mode(was_training)
+
+
+def _should_save_replay(
+    outcome: str,
+    end_reason: str | None,
+    replay_triggers: set[str] | None,
+    saved_count: int,
+    max_replays: int | None,
+) -> bool:
+    """Decide whether a finished episode should be captured as a JSON replay."""
+    if max_replays is not None and saved_count >= max_replays:
+        return False
+    if replay_triggers is None:
+        return True
+    if end_reason is not None and end_reason in replay_triggers:
+        return True
+    singular = {"wins": "win", "losses": "loss", "draws": "draw"}.get(outcome, outcome)
+    return outcome in replay_triggers or singular in replay_triggers
+
+
 class _EpisodeTracker:
-    """Accumulates one episode: its return, length, optional breakdown and trace."""
+    """Accumulates one episode: its return, length, optional breakdown, policy health, and trace."""
 
     def __init__(
         self,
@@ -269,6 +499,7 @@ class _EpisodeTracker:
         agent_player: Any,
         track_breakdown: bool,
         keep_trace: bool,
+        track_policy_health: bool = False,
     ) -> None:
         self.index = index
         self.seed = seed
@@ -279,10 +510,48 @@ class _EpisodeTracker:
         self.action_counts = {name: 0 for name in ACTION_TYPE_NAMES} if track_breakdown else None
         self.reward_components = {name: 0.0 for name in REWARD_COMPONENTS} if track_breakdown else None
         self.trace: list[dict] | None = [] if keep_trace else None
+        self.track_policy_health = bool(track_policy_health)
+        self.norm_entropy_sum = 0.0
+        self.top1_prob_sum = 0.0
+        self.top1_margin_sum = 0.0
+        self.multi_legal_steps = 0
+        self.greedy_disagreements = 0
+        self.diag_steps = 0
+        self.value_pred_sum = 0.0
+        self.value_pred_steps = 0
+        self.initial_value_pred: float | None = None
 
-    def on_step(self, action: Any, reward: Any, terminated: bool, truncated: bool, info: Mapping[str, Any]) -> None:
+    def on_step(
+        self,
+        action: Any,
+        reward: Any,
+        terminated: bool,
+        truncated: bool,
+        info: Mapping[str, Any],
+        *,
+        diag: Mapping[str, Any] | None = None,
+    ) -> None:
         self.reward += float(reward)
         self.length += 1
+        if diag is not None:
+            self.diag_steps += 1
+            if diag.get("greedy_disagreed"):
+                self.greedy_disagreements += 1
+            norm_h = diag.get("norm_entropy")
+            if norm_h is not None:
+                self.multi_legal_steps += 1
+                self.norm_entropy_sum += float(norm_h)
+                if diag.get("top1_prob") is not None:
+                    self.top1_prob_sum += float(diag["top1_prob"])
+                if diag.get("top1_margin") is not None:
+                    self.top1_margin_sum += float(diag["top1_margin"])
+            val_pred = diag.get("value_pred")
+            if val_pred is not None:
+                v = float(val_pred)
+                if self.initial_value_pred is None:
+                    self.initial_value_pred = v
+                self.value_pred_sum += v
+                self.value_pred_steps += 1
         if self.action_counts is not None and self.reward_components is not None:
             name = _action_type_name(info.get("action_type"))
             if name is not None:
@@ -358,6 +627,21 @@ class _EpisodeTracker:
                 for record in self.trace:
                     fh.write(json.dumps(record) + "\n")
             trace_path = str(trace_file)
+        policy_health = (
+            {
+                "norm_entropy_sum": self.norm_entropy_sum,
+                "top1_prob_sum": self.top1_prob_sum,
+                "top1_margin_sum": self.top1_margin_sum,
+                "multi_legal_steps": self.multi_legal_steps,
+                "greedy_disagreements": self.greedy_disagreements,
+                "diag_steps": self.diag_steps,
+                "value_pred_sum": self.value_pred_sum,
+                "value_pred_steps": self.value_pred_steps,
+                "initial_value_pred": self.initial_value_pred,
+            }
+            if self.track_policy_health and self.diag_steps > 0
+            else None
+        )
         return {
             "index": self.index,
             "seat": int(agent_player) if isinstance(agent_player, (int, np.integer)) else agent_player,
@@ -369,8 +653,12 @@ class _EpisodeTracker:
             "episode_stats": episode_stats,
             "action_counts": self.action_counts,
             "reward_components": self.reward_components,
+            "policy_health": policy_health,
             "trace_path": trace_path,
         }
+
+
+_SEAT_COMBAT_KEYS = (*COMBAT_STAT_KEYS, *COUNTER_COMBAT_STAT_KEYS)
 
 
 def _outcome_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -391,13 +679,55 @@ def _outcome_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, traced: bool) -> dict[str, Any]:
+def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Per-seat tactical breakdown (lengths, turns, end reasons, builds, captures, combat)."""
+    n = len(records)
+    seat_end_reasons = {reason: 0 for reason in END_REASONS}
+    seat_units = {ut: 0 for ut in UNIT_TYPE_LETTERS}
+    seat_captures = {k: 0 for k in CAPTURE_STRUCTURE_TYPES}
+    seat_combat = {k: 0.0 for k in _SEAT_COMBAT_KEYS}
+    for rec in records:
+        reason = rec.get("end_reason")
+        if reason in seat_end_reasons:
+            seat_end_reasons[reason] += 1
+        ep_stats = rec.get("episode_stats") or {}
+        for ut, count in (ep_stats.get("units_built") or {}).items():
+            if ut in seat_units:
+                seat_units[ut] += int(count)
+        for key in CAPTURE_STRUCTURE_TYPES:
+            val = (ep_stats.get("captures_by_type") or {}).get(key)
+            if val is not None:
+                seat_captures[key] += int(val)
+        for key in _SEAT_COMBAT_KEYS:
+            val = ep_stats.get(key)
+            if val is not None:
+                seat_combat[key] += float(val)
+    return {
+        "episodes": n,
+        "avg_length": float(np.mean([r["length"] for r in records])) if n else 0.0,
+        "avg_turns": float(np.mean([r["turn"] for r in records])) if n else 0.0,
+        "end_reasons": seat_end_reasons,
+        "units_built": seat_units,
+        "captures_by_type": seat_captures,
+        "combat_stats": seat_combat,
+    }
+
+
+def _aggregate(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    track_breakdown: bool,
+    traced: bool,
+    track_policy_health: bool = False,
+    replays: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """The evaluation result for per-episode ``records`` (in episode order)."""
     n_episodes = len(records)
     outcome_reasons = {f"{outcome}_by_{reason}": 0 for outcome in ("wins", "losses", "draws") for reason in END_REASONS}
     end_reasons = {reason: 0 for reason in END_REASONS}
     units_built = {ut: 0 for ut in UNIT_TYPE_LETTERS}
-    combat_stats = {k: 0.0 for k in (*COMBAT_STAT_KEYS, *HEALING_STAT_KEYS)}
+    combat_stats = {k: 0.0 for k in ALL_COMBAT_STAT_KEYS}
+    ability_stats = {k: 0 for k in ABILITY_STAT_KEYS}
     captures_by_type = {k: 0 for k in CAPTURE_STRUCTURE_TYPES}
     seize_available_steps_total = 0
     steps_total = 0
@@ -407,6 +737,18 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
     own_units_sum_total = 0
     peak_gold_banked = 0.0
     gold_banked_sum_total = 0.0
+    # Episode-averaged (unweighted across episodes) accumulators so one
+    # 4,700-step stall draw cannot drown out twenty 200-step wins.
+    ep_own_units_rates: list[float] = []
+    ep_gold_banked_rates: list[float] = []
+    ep_seize_avail_rates: list[float] = []
+    ep_flat_trunc_rates: list[float] = []
+    # Tactical tempo and passivity accumulators.
+    first_capture_turns: list[int] = []
+    first_combat_turns: list[int] = []
+    opening_orders: dict[str, int] = {}
+    agent_turns_total = 0
+    passive_turns_total = 0
     action_counts = {name: 0 for name in ACTION_TYPE_NAMES}
     reward_components = {name: 0.0 for name in REWARD_COMPONENTS}
     # The same components per outcome, and the sum of each episode's
@@ -420,6 +762,18 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
     # Structures the opponent captured: neutral ones (a race lost) and the
     # agent's own (ground lost). episode_stats counts them per episode.
     opponent_captures = {"neutral": 0, "owned": 0}
+    # Policy-health & value-calibration accumulators.
+    ph_norm_entropy_sum = 0.0
+    ph_top1_prob_sum = 0.0
+    ph_top1_margin_sum = 0.0
+    ph_multi_steps = 0
+    ph_disagree = 0
+    ph_diag_steps = 0
+    ph_val_sum = 0.0
+    ph_val_steps = 0
+    ph_init_vals: list[float] = []
+    ph_init_abs_err: list[float] = []
+    ph_init_err: list[float] = []
 
     for rec in records:
         reason = rec["end_reason"]
@@ -431,10 +785,14 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
         for ut, count in (episode_stats.get("units_built") or {}).items():
             if ut in units_built:
                 units_built[ut] += int(count)
-        for key in (*COMBAT_STAT_KEYS, *HEALING_STAT_KEYS):
+        for key in ALL_COMBAT_STAT_KEYS:
             val = episode_stats.get(key)
             if val is not None:
                 combat_stats[key] += float(val)
+        for key in ABILITY_STAT_KEYS:
+            val = episode_stats.get(key)
+            if val is not None:
+                ability_stats[key] += int(val)
         ep_captures_by_type = episode_stats.get("captures_by_type") or {}
         for key in CAPTURE_STRUCTURE_TYPES:
             val = ep_captures_by_type.get(key)
@@ -445,16 +803,43 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
         # ``max_legal_actions`` is the peak legal-set size (flat_discrete
         # truncation guardrail); ``truncated_steps`` counts decision points
         # whose flat table was cut to max_flat_actions.
-        seize_available_steps_total += int(episode_stats.get("seize_available_steps", 0) or 0)
-        steps_total += rec["length"]
+        ep_len = int(rec["length"])
+        ep_seize_steps = int(episode_stats.get("seize_available_steps", 0) or 0)
+        ep_trunc_steps = int(episode_stats.get("truncated_steps", 0) or 0)
+        ep_own_units_sum = int(episode_stats.get("own_units_sum", 0) or 0)
+        ep_gold_sum = float(episode_stats.get("gold_banked_sum", 0.0) or 0.0)
+        seize_available_steps_total += ep_seize_steps
+        steps_total += ep_len
         max_legal_actions = max(max_legal_actions, int(episode_stats.get("max_legal_actions", 0) or 0))
-        truncated_steps_total += int(episode_stats.get("truncated_steps", 0) or 0)
+        truncated_steps_total += ep_trunc_steps
         # Army economy: a high peak army with near-zero banked gold is the
         # economy-funds-mass signature.
         peak_own_units = max(peak_own_units, int(episode_stats.get("peak_own_units", 0) or 0))
-        own_units_sum_total += int(episode_stats.get("own_units_sum", 0) or 0)
+        own_units_sum_total += ep_own_units_sum
         peak_gold_banked = max(peak_gold_banked, float(episode_stats.get("peak_gold_banked", 0.0) or 0.0))
-        gold_banked_sum_total += float(episode_stats.get("gold_banked_sum", 0.0) or 0.0)
+        gold_banked_sum_total += ep_gold_sum
+        if ep_len > 0:
+            ep_own_units_rates.append(ep_own_units_sum / ep_len)
+            ep_gold_banked_rates.append(ep_gold_sum / ep_len)
+            ep_seize_avail_rates.append(ep_seize_steps / ep_len)
+            ep_flat_trunc_rates.append(ep_trunc_steps / ep_len)
+        else:
+            ep_own_units_rates.append(0.0)
+            ep_gold_banked_rates.append(0.0)
+            ep_seize_avail_rates.append(0.0)
+            ep_flat_trunc_rates.append(0.0)
+        fc = episode_stats.get("first_capture_turn")
+        if fc is not None:
+            first_capture_turns.append(int(fc))
+        fk = episode_stats.get("first_combat_turn")
+        if fk is not None:
+            first_combat_turns.append(int(fk))
+        obo = episode_stats.get("opening_build_order")
+        if obo:
+            obo_key = "-".join(str(u) for u in obo)
+            opening_orders[obo_key] = opening_orders.get(obo_key, 0) + 1
+        agent_turns_total += int(episode_stats.get("agent_turns", 0) or 0)
+        passive_turns_total += int(episode_stats.get("passive_turns", 0) or 0)
         opponent_captures["neutral"] += int(episode_stats.get("structures_lost_neutral", 0) or 0)
         opponent_captures["owned"] += int(episode_stats.get("structures_lost_owned", 0) or 0)
         if track_breakdown:
@@ -469,16 +854,38 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
                     components_abs[name] += abs(float(value))
                     if by_outcome is not None:
                         by_outcome[name] += float(value)
+        ph = rec.get("policy_health")
+        if isinstance(ph, Mapping):
+            ph_norm_entropy_sum += float(ph.get("norm_entropy_sum", 0.0))
+            ph_top1_prob_sum += float(ph.get("top1_prob_sum", 0.0))
+            ph_top1_margin_sum += float(ph.get("top1_margin_sum", 0.0))
+            ph_multi_steps += int(ph.get("multi_legal_steps", 0))
+            ph_disagree += int(ph.get("greedy_disagreements", 0))
+            ph_diag_steps += int(ph.get("diag_steps", 0))
+            ph_val_sum += float(ph.get("value_pred_sum", 0.0))
+            ph_val_steps += int(ph.get("value_pred_steps", 0))
+            init_v = ph.get("initial_value_pred")
+            if init_v is not None:
+                v0 = float(init_v)
+                ep_r = float(rec["reward"])
+                ph_init_vals.append(v0)
+                ph_init_abs_err.append(abs(v0 - ep_r))
+                ph_init_err.append(v0 - ep_r)
 
     rewards_arr = np.array([r["reward"] for r in records], dtype=float)
     lengths_arr = np.array([r["length"] for r in records], dtype=float)
     turns_arr = np.array([r["turn"] for r in records], dtype=float)
     summary = _outcome_summary(records)
 
-    # Per-seat outcomes, keyed by the seat as a string (JSON object keys).
+    # Per-seat outcomes (exact lean contract) and tactical breakdowns.
     by_seat: dict[str, dict[str, Any]] = {}
+    by_seat_details: dict[str, dict[str, Any]] = {}
     for seat in sorted({r["seat"] for r in records if r["seat"] is not None}, key=str):
-        by_seat[str(seat)] = _outcome_summary([r for r in records if r["seat"] == seat])
+        seat_records = [r for r in records if r["seat"] == seat]
+        by_seat[str(seat)] = _outcome_summary(seat_records)
+        by_seat_details[str(seat)] = _seat_tactical_summary(seat_records)
+
+    sorted_openings = dict(sorted(opening_orders.items(), key=lambda kv: (-kv[1], kv[0])))
 
     result: dict[str, Any] = {
         "win_rate": summary["win_rate"],
@@ -502,10 +909,12 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
         "outcomes": [str(r["outcome"]) for r in records],
         "seats": [r["seat"] for r in records],
         "by_seat": by_seat,
+        "by_seat_details": by_seat_details,
         "end_reasons": end_reasons,
         "outcome_reasons": outcome_reasons,
         "units_built": units_built,
         "combat_stats": combat_stats,
+        "ability_stats": ability_stats,
         "captures_by_type": captures_by_type,
         "seize_available_rate": (seize_available_steps_total / steps_total) if steps_total > 0 else 0.0,
         "max_legal_actions": int(max_legal_actions),
@@ -514,6 +923,18 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
         "mean_own_units": (own_units_sum_total / steps_total) if steps_total > 0 else 0.0,
         "peak_gold_banked": float(peak_gold_banked),
         "mean_gold_banked": (gold_banked_sum_total / steps_total) if steps_total > 0 else 0.0,
+        "ep_seize_available_rate": float(np.mean(ep_seize_avail_rates)) if n_episodes > 0 else 0.0,
+        "ep_flat_truncated_rate": float(np.mean(ep_flat_trunc_rates)) if n_episodes > 0 else 0.0,
+        "ep_mean_own_units": float(np.mean(ep_own_units_rates)) if n_episodes > 0 else 0.0,
+        "ep_mean_gold_banked": float(np.mean(ep_gold_banked_rates)) if n_episodes > 0 else 0.0,
+        "agent_turns": int(agent_turns_total),
+        "passive_turns": int(passive_turns_total),
+        "passive_turn_rate": (passive_turns_total / agent_turns_total) if agent_turns_total > 0 else 0.0,
+        "episodes_with_capture": len(first_capture_turns),
+        "mean_first_capture_turn": float(np.mean(first_capture_turns)) if first_capture_turns else None,
+        "episodes_with_combat": len(first_combat_turns),
+        "mean_first_combat_turn": float(np.mean(first_combat_turns)) if first_combat_turns else None,
+        "opening_build_orders": sorted_openings,
         "opponent_captures": opponent_captures,
     }
     if track_breakdown:
@@ -521,8 +942,26 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
         result["reward_components"] = reward_components
         result["reward_components_by_outcome"] = components_by_outcome
         result["reward_components_abs"] = components_abs
+    if track_policy_health and ph_diag_steps > 0:
+        n_val_eps = len(ph_init_vals)
+        result["policy_health"] = {
+            "mean_norm_entropy": (ph_norm_entropy_sum / ph_multi_steps) if ph_multi_steps > 0 else None,
+            "mean_top1_prob": (ph_top1_prob_sum / ph_multi_steps) if ph_multi_steps > 0 else None,
+            "mean_top1_margin": (ph_top1_margin_sum / ph_multi_steps) if ph_multi_steps > 0 else None,
+            "greedy_disagreement_rate": (ph_disagree / ph_diag_steps) if ph_diag_steps > 0 else 0.0,
+            "mean_value_pred": (ph_val_sum / ph_val_steps) if ph_val_steps > 0 else None,
+            "mean_initial_value_pred": float(np.mean(ph_init_vals)) if n_val_eps > 0 else None,
+            "value_mae": float(np.mean(ph_init_abs_err)) if n_val_eps > 0 else None,
+            "value_bias": float(np.mean(ph_init_err)) if n_val_eps > 0 else None,
+            "n_decision_steps_multi": int(ph_multi_steps),
+            "n_steps": int(ph_diag_steps),
+            "n_value_steps": int(ph_val_steps),
+            "n_episodes_with_value": int(n_val_eps),
+        }
     if traced:
         result["traces"] = [r["trace_path"] for r in records if r["trace_path"] is not None]
+    if replays is not None:
+        result["replays"] = list(replays)
     return result
 
 
@@ -557,16 +996,19 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
     lengths_arr = np.asarray(lengths, dtype=float)
     turns_arr = np.asarray(turns, dtype=float)
 
-    def _sum_dicts(key: str, *, as_float: bool = False) -> dict[str, Any]:
-        d1 = first.get(key) or {}
-        d2 = second.get(key) or {}
-        merged: dict[str, Any] = {}
-        for k in dict.fromkeys((*d1.keys(), *d2.keys())):
-            v = (float(d1.get(k, 0)) if as_float else int(d1.get(k, 0))) + (
-                float(d2.get(k, 0)) if as_float else int(d2.get(k, 0))
+    def _sum_two_maps(d1: Mapping[str, Any] | None, d2: Mapping[str, Any] | None, *, as_float: bool = False) -> dict[str, Any]:
+        m1 = d1 or {}
+        m2 = d2 or {}
+        merged_map: dict[str, Any] = {}
+        for k in dict.fromkeys((*m1.keys(), *m2.keys())):
+            v = (float(m1.get(k, 0)) if as_float else int(m1.get(k, 0))) + (
+                float(m2.get(k, 0)) if as_float else int(m2.get(k, 0))
             )
-            merged[k] = v
-        return merged
+            merged_map[k] = v
+        return merged_map
+
+    def _sum_dicts(key: str, *, as_float: bool = False) -> dict[str, Any]:
+        return _sum_two_maps(first.get(key), second.get(key), as_float=as_float)
 
     by_seat_1 = first.get("by_seat") or {}
     by_seat_2 = second.get("by_seat") or {}
@@ -597,6 +1039,34 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
         elif s2:
             by_seat[str(seat_key)] = dict(s2)
 
+    by_seat_det_1 = first.get("by_seat_details") or {}
+    by_seat_det_2 = second.get("by_seat_details") or {}
+    by_seat_details: dict[str, dict[str, Any]] = {}
+    for seat_key in sorted(set(by_seat_det_1.keys()) | set(by_seat_det_2.keys()), key=str):
+        d1 = by_seat_det_1.get(seat_key)
+        d2 = by_seat_det_2.get(seat_key)
+        if d1 and d2:
+            dn1 = int(d1.get("episodes", 0))
+            dn2 = int(d2.get("episodes", 0))
+            dn = dn1 + dn2
+            by_seat_details[str(seat_key)] = {
+                "episodes": dn,
+                "avg_length": (
+                    (float(d1.get("avg_length", 0.0)) * dn1 + float(d2.get("avg_length", 0.0)) * dn2) / dn if dn > 0 else 0.0
+                ),
+                "avg_turns": (
+                    (float(d1.get("avg_turns", 0.0)) * dn1 + float(d2.get("avg_turns", 0.0)) * dn2) / dn if dn > 0 else 0.0
+                ),
+                "end_reasons": _sum_two_maps(d1.get("end_reasons"), d2.get("end_reasons")),
+                "units_built": _sum_two_maps(d1.get("units_built"), d2.get("units_built")),
+                "captures_by_type": _sum_two_maps(d1.get("captures_by_type"), d2.get("captures_by_type")),
+                "combat_stats": _sum_two_maps(d1.get("combat_stats"), d2.get("combat_stats"), as_float=True),
+            }
+        elif d1:
+            by_seat_details[str(seat_key)] = dict(d1)
+        elif d2:
+            by_seat_details[str(seat_key)] = dict(d2)
+
     steps1 = int(sum(first.get("lengths") or ()))
     steps2 = int(sum(second.get("lengths") or ()))
     steps_total = steps1 + steps2
@@ -605,6 +1075,9 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
         if steps_total <= 0:
             return 0.0
         return (float(first.get(key, 0.0)) * steps1 + float(second.get(key, 0.0)) * steps2) / steps_total
+
+    def _weighted_ep_rate(key: str) -> float:
+        return (float(first.get(key, 0.0)) * n1 + float(second.get(key, 0.0)) * n2) / total_eps
 
     avg_reward = (
         float(rewards_arr.mean())
@@ -621,6 +1094,24 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
         if turns_arr.size > 0
         else (float(first.get("avg_turns", 0.0)) * n1 + float(second.get("avg_turns", 0.0)) * n2) / total_eps
     )
+
+    agent_turns = int(first.get("agent_turns", 0)) + int(second.get("agent_turns", 0))
+    passive_turns = int(first.get("passive_turns", 0)) + int(second.get("passive_turns", 0))
+
+    def _merge_conditional_mean(count_key: str, mean_key: str) -> tuple[int, float | None]:
+        c1 = int(first.get(count_key, 0) or 0)
+        c2 = int(second.get(count_key, 0) or 0)
+        c = c1 + c2
+        if c <= 0:
+            return 0, None
+        m1 = float(first.get(mean_key) or 0.0)
+        m2 = float(second.get(mean_key) or 0.0)
+        return c, (m1 * c1 + m2 * c2) / c
+
+    ep_cap, mean_fc = _merge_conditional_mean("episodes_with_capture", "mean_first_capture_turn")
+    ep_comb, mean_fk = _merge_conditional_mean("episodes_with_combat", "mean_first_combat_turn")
+    openings_raw = _sum_dicts("opening_build_orders")
+    sorted_openings = dict(sorted(openings_raw.items(), key=lambda kv: (-int(kv[1]), str(kv[0]))))
 
     merged: dict[str, Any] = {
         "win_rate": wins / total_eps,
@@ -643,10 +1134,12 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
         "outcomes": outcomes,
         "seats": seats,
         "by_seat": by_seat,
+        "by_seat_details": by_seat_details,
         "end_reasons": _sum_dicts("end_reasons"),
         "outcome_reasons": _sum_dicts("outcome_reasons"),
         "units_built": _sum_dicts("units_built"),
         "combat_stats": _sum_dicts("combat_stats", as_float=True),
+        "ability_stats": _sum_dicts("ability_stats"),
         "captures_by_type": _sum_dicts("captures_by_type"),
         "seize_available_rate": _weighted_step_rate("seize_available_rate"),
         "max_legal_actions": max(int(first.get("max_legal_actions", 0)), int(second.get("max_legal_actions", 0))),
@@ -655,6 +1148,18 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
         "mean_own_units": _weighted_step_rate("mean_own_units"),
         "peak_gold_banked": max(float(first.get("peak_gold_banked", 0.0)), float(second.get("peak_gold_banked", 0.0))),
         "mean_gold_banked": _weighted_step_rate("mean_gold_banked"),
+        "ep_seize_available_rate": _weighted_ep_rate("ep_seize_available_rate"),
+        "ep_flat_truncated_rate": _weighted_ep_rate("ep_flat_truncated_rate"),
+        "ep_mean_own_units": _weighted_ep_rate("ep_mean_own_units"),
+        "ep_mean_gold_banked": _weighted_ep_rate("ep_mean_gold_banked"),
+        "agent_turns": agent_turns,
+        "passive_turns": passive_turns,
+        "passive_turn_rate": (passive_turns / agent_turns) if agent_turns > 0 else 0.0,
+        "episodes_with_capture": ep_cap,
+        "mean_first_capture_turn": mean_fc,
+        "episodes_with_combat": ep_comb,
+        "mean_first_combat_turn": mean_fk,
+        "opening_build_orders": sorted_openings,
         "opponent_captures": _sum_dicts("opponent_captures"),
     }
 
@@ -676,8 +1181,45 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
                 **{name: float(o1.get(name, 0.0)) + float(o2.get(name, 0.0)) for name in REWARD_COMPONENTS},
             }
         merged["reward_components_by_outcome"] = cbo
+    if "policy_health" in first or "policy_health" in second:
+        p1 = first.get("policy_health") or {}
+        p2 = second.get("policy_health") or {}
+        ms1 = int(p1.get("n_decision_steps_multi", 0) or 0)
+        ms2 = int(p2.get("n_decision_steps_multi", 0) or 0)
+        ms = ms1 + ms2
+        st1 = int(p1.get("n_steps", 0) or 0)
+        st2 = int(p2.get("n_steps", 0) or 0)
+        st = st1 + st2
+        vs1 = int(p1.get("n_value_steps", 0) or 0)
+        vs2 = int(p2.get("n_value_steps", 0) or 0)
+        vs = vs1 + vs2
+        ve1 = int(p1.get("n_episodes_with_value", 0) or 0)
+        ve2 = int(p2.get("n_episodes_with_value", 0) or 0)
+        ve = ve1 + ve2
+
+        def _wavg(k: str, w1: int, w2: int, wtot: int) -> float | None:
+            if wtot <= 0:
+                return None
+            return (float(p1.get(k) or 0.0) * w1 + float(p2.get(k) or 0.0) * w2) / wtot
+
+        merged["policy_health"] = {
+            "mean_norm_entropy": _wavg("mean_norm_entropy", ms1, ms2, ms),
+            "mean_top1_prob": _wavg("mean_top1_prob", ms1, ms2, ms),
+            "mean_top1_margin": _wavg("mean_top1_margin", ms1, ms2, ms),
+            "greedy_disagreement_rate": _wavg("greedy_disagreement_rate", st1, st2, st) or 0.0,
+            "mean_value_pred": _wavg("mean_value_pred", vs1, vs2, vs),
+            "mean_initial_value_pred": _wavg("mean_initial_value_pred", ve1, ve2, ve),
+            "value_mae": _wavg("value_mae", ve1, ve2, ve),
+            "value_bias": _wavg("value_bias", ve1, ve2, ve),
+            "n_decision_steps_multi": ms,
+            "n_steps": st,
+            "n_value_steps": vs,
+            "n_episodes_with_value": ve,
+        }
     if "traces" in first or "traces" in second:
         merged["traces"] = [*(first.get("traces") or []), *(second.get("traces") or [])]
+    if "replays" in first or "replays" in second:
+        merged["replays"] = [*(first.get("replays") or []), *(second.get("replays") or [])]
     return merged
 
 
@@ -720,8 +1262,12 @@ def evaluate_model(
     trace_end_reasons: tuple | None = ("max_steps_truncate",),
     seats: Sequence[int] | None = None,
     render: bool = False,
-    replay_dir: Path | None = None,
+    replay_dir: str | Path | None = None,
     pair_seat_seeds: bool = True,
+    *,
+    track_policy_health: bool = False,
+    replay_end_reasons: tuple[str, ...] | None = None,
+    max_replays: int | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate a trained model and return summary statistics.
@@ -731,7 +1277,14 @@ def evaluate_model(
 
     Args:
         render: Render each step of this serial evaluation.
-        replay_dir: Save a game replay per episode to this directory when supplied.
+        replay_dir: Save game replays to this directory when supplied.
+        replay_end_reasons: Optional tuple of end reasons or outcomes (e.g.
+            ``("loss", "max_turns_draw", "max_steps_truncate")``) filtering
+            which episodes save replays. ``None`` saves every episode.
+        max_replays: Optional cap on the number of replays written per eval.
+        track_policy_health: When True, collect normalized entropy, top-1
+            probability/margin, greedy disagreement, and value calibration
+            diagnostics under ``result["policy_health"]``.
         model: Trained SB3 model (PPO, MaskablePPO, etc.)
         env: Gymnasium environment (single, not vectorized).
         n_episodes: Number of evaluation episodes (per seat when ``seats``
@@ -767,7 +1320,7 @@ def evaluate_model(
         (wins / losses / draws) and agent seat. ``draw_rate`` /
         ``loss_rate`` report draws apart from losses, and ``by_seat`` maps
         each seat played (as a string) to its wins / losses / draws /
-        episodes / rates / avg_reward.
+        episodes / rates / avg_reward and tactical breakdown.
 
         When ``track_breakdown=True`` the dict also includes
         ``action_counts`` (dict keyed by ACTION_TYPE_NAMES, summed over
@@ -810,6 +1363,8 @@ def evaluate_model(
     check_flat_action_version(model, env, what="the evaluation env")
     plan = _episode_plan(n_episodes, seats, pair_seat_seeds)
     trace_dir_path, trace_triggers = _trace_settings(trace_dir, trace_end_reasons)
+    replay_dir_path = Path(replay_dir) if replay_dir is not None else None
+    replay_triggers = set(replay_end_reasons) if replay_end_reasons is not None else None
     seat_tag = seats is not None and len(seats) > 1
     # Only forward action masks to ``model.predict`` when the model itself
     # accepts them. Plain ``stable_baselines3.PPO.predict`` will raise
@@ -824,6 +1379,7 @@ def evaluate_model(
     previous_seat = getattr(env, "agent_seat", None) if set_seat is not None else None
 
     records: list[dict[str, Any]] = []
+    saved_replays: list[str] = []
     # A seeded stochastic eval samples from its own stream (module docstring).
     with _isolated_policy_rng(model, enabled=not deterministic and seed is not None) as reseed:
         _evaluate_serial(
@@ -831,6 +1387,7 @@ def evaluate_model(
             env,
             plan,
             records,
+            saved_replays,
             deterministic=deterministic,
             seed=seed,
             reseed=reseed,
@@ -838,13 +1395,22 @@ def evaluate_model(
             previous_seat=previous_seat,
             has_action_masks=has_action_masks,
             track_breakdown=track_breakdown,
+            track_policy_health=track_policy_health,
             trace_dir_path=trace_dir_path,
             trace_triggers=trace_triggers,
             seat_tag=seat_tag,
             render=render,
-            replay_dir=replay_dir,
+            replay_dir=replay_dir_path,
+            replay_triggers=replay_triggers,
+            max_replays=max_replays,
         )
-    return _aggregate(records, track_breakdown=track_breakdown, traced=trace_dir_path is not None)
+    return _aggregate(
+        records,
+        track_breakdown=track_breakdown,
+        traced=trace_dir_path is not None,
+        track_policy_health=track_policy_health,
+        replays=saved_replays if replay_dir_path is not None else None,
+    )
 
 
 def _evaluate_serial(
@@ -852,6 +1418,7 @@ def _evaluate_serial(
     env: Any,
     plan: Sequence[tuple[int | None, int]],
     records: list[dict[str, Any]],
+    saved_replays: list[str],
     *,
     deterministic: bool,
     seed: Any,
@@ -860,11 +1427,14 @@ def _evaluate_serial(
     previous_seat: Any,
     has_action_masks: bool,
     track_breakdown: bool,
+    track_policy_health: bool,
     trace_dir_path: Path | None,
     trace_triggers: set,
     seat_tag: bool,
     render: bool,
     replay_dir: Path | None,
+    replay_triggers: set[str] | None,
+    max_replays: int | None,
 ) -> None:
     """:func:`evaluate_model`'s episode loop: plays ``plan`` and appends one record per episode."""
     try:
@@ -872,6 +1442,7 @@ def _evaluate_serial(
             if seat is not None and set_seat is not None:
                 set_seat(seat)
             ep_seed = int(seed) + i if seed is not None else None
+            ep_gen = _make_episode_generator(ep_seed, seat) if (not deterministic and ep_seed is not None) else None
             if reseed is not None and ep_seed is not None:
                 reseed(policy_sampling_seed(ep_seed, seat))
             obs, _ = env.reset(seed=ep_seed) if ep_seed is not None else env.reset()
@@ -882,24 +1453,42 @@ def _evaluate_serial(
                 agent_player=_agent_player_of(env),
                 track_breakdown=track_breakdown,
                 keep_trace=trace_dir_path is not None,
+                track_policy_health=track_policy_health,
             )
             done = False
             info: dict[str, Any] = {}
             while not done:
-                predict_kwargs: dict[str, Any] = {"deterministic": deterministic}
-                if has_action_masks:
-                    predict_kwargs["action_masks"] = _flat_mask(env.action_masks())
-                action, _ = model.predict(obs, **predict_kwargs)
+                step_mask = _flat_mask(env.action_masks()) if has_action_masks else None
+                action, diags = _predict_step(
+                    model,
+                    obs,
+                    action_masks=step_mask,
+                    has_action_masks=has_action_masks,
+                    deterministic=deterministic,
+                    batched=False,
+                    generators=[ep_gen] if ep_gen is not None else None,
+                    track_policy_health=track_policy_health,
+                )
                 obs, reward, terminated, truncated, info = env.step(action)
                 done = terminated or truncated
-                tracker.on_step(action, reward, terminated, truncated, info)
+                tracker.on_step(action, reward, terminated, truncated, info, diag=diags[0] if diags else None)
                 if render:
                     env.render()
-            if replay_dir is not None:
-                replay = replay_dir / f"evaluation_{index:04d}_{uuid4().hex}.json"
+            record = tracker.finish(info, trace_dir=trace_dir_path, trace_triggers=trace_triggers, seat_tag=seat_tag)
+            if replay_dir is not None and _should_save_replay(
+                record["outcome"], record["end_reason"], replay_triggers, len(saved_replays), max_replays
+            ):
+                replay_dir.mkdir(parents=True, exist_ok=True)
+                if replay_triggers is None:
+                    replay = replay_dir / f"evaluation_{index:04d}_{uuid4().hex}.json"
+                else:
+                    seat_part = f"_seat{seat}" if seat_tag and seat is not None else ""
+                    tag = record["end_reason"] or record["outcome"]
+                    replay = replay_dir / f"episode_{index:04d}{seat_part}_{tag}.json"
                 if not env.unwrapped.game_state.save_replay_to_file(str(replay)):
                     raise OSError(f"Could not save evaluation replay {replay}")
-            records.append(tracker.finish(info, trace_dir=trace_dir_path, trace_triggers=trace_triggers, seat_tag=seat_tag))
+                saved_replays.append(str(replay))
+            records.append(record)
     finally:
         if set_seat is not None and previous_seat is not None:
             set_seat(previous_seat)
@@ -923,6 +1512,15 @@ def _env_step(env: Any, action: Any, want_masks: bool) -> tuple[Any, float, bool
     done = bool(terminated or truncated)
     mask = _flat_mask(env.action_masks()) if want_masks and not done else None
     return obs, reward, bool(terminated), bool(truncated), info, mask
+
+
+def _env_save_replay(env: Any, path: str) -> bool:
+    base = getattr(env, "unwrapped", env)
+    game_state = getattr(base, "game_state", None)
+    if game_state is None or not hasattr(game_state, "save_replay_to_file"):
+        return False
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    return bool(game_state.save_replay_to_file(str(path)))
 
 
 def _env_probe(env: Any) -> dict[str, Any]:
@@ -958,6 +1556,9 @@ class _LocalEvalPool:
     def set_seat(self, j: int, seat: Any) -> None:
         self.envs[j].set_agent_seat(seat)
 
+    def save_replay(self, j: int, path: str) -> bool:
+        return _env_save_replay(self.envs[j], path)
+
     def close(self) -> None:
         for env in self.envs:
             close = getattr(env, "close", None)
@@ -985,6 +1586,8 @@ def _pool_worker(remote: Any, parent_remote: Any, env_fn_wrapper: Any) -> None:
             elif cmd == "set_seat":
                 env.set_agent_seat(data)
                 remote.send(None)
+            elif cmd == "save_replay":
+                remote.send(_env_save_replay(env, str(data)))
             elif cmd == "close":
                 close = getattr(env, "close", None)
                 if close is not None:
@@ -1058,6 +1661,9 @@ class _ProcessEvalPool:
 
     def set_seat(self, j: int, seat: Any) -> None:
         self._call({j: ("set_seat", seat)})
+
+    def save_replay(self, j: int, path: str) -> bool:
+        return bool(self._call({j: ("save_replay", path)})[j])
 
     def close(self) -> None:
         if self._closed:
@@ -1151,20 +1757,23 @@ def evaluate_model_vec(
     trace_end_reasons: tuple | None = ("max_steps_truncate",),
     seats: Sequence[int] | None = None,
     pair_seat_seeds: bool = True,
+    *,
+    replay_dir: str | Path | None = None,
+    replay_end_reasons: tuple[str, ...] | None = None,
+    max_replays: int | None = None,
+    track_policy_health: bool = False,
 ) -> dict[str, Any]:
     """:func:`evaluate_model` over the K envs of ``pool``, one batched ``predict`` per step.
 
     Every episode of :func:`evaluate_model`'s plan (``n_episodes`` per seat,
     with the same seed layout as serial evaluation) goes, in order, to whichever env
     is free next; the K in-play observations (and action masks) are stacked
-    into one ``model.predict`` call per step. Results are aggregated in
+    into one batched forward pass per step. Results are aggregated in
     episode order, so the returned dict -- keys, per-episode lists and all
-    -- equals :func:`evaluate_model`'s for the same arguments whenever the
-    policy acts deterministically (``deterministic=True``). With sampled
-    actions and a ``seed`` the samples come from a stream of their own,
-    seeded once per call (the global generator is left as it was): the
-    result is reproducible for the same pool size, but the draws differ
-    from the serial path's (see the module docstring).
+    -- equals :func:`evaluate_model`'s for the same arguments both for
+    deterministic policies and for seeded stochastic actor-critic policies
+    (each episode draws from its own CPU generator seeded with
+    :func:`policy_sampling_seed`, independent of ``pool.num_envs``).
 
     The envs' seats are set per episode when ``seats`` is given and
     restored afterwards. ``pool`` stays open (the caller owns it).
@@ -1174,6 +1783,8 @@ def evaluate_model_vec(
     check_flat_action_version(model, pool, what="the evaluation envs")
     plan = _episode_plan(n_episodes, seats, pair_seat_seeds)
     trace_dir_path, trace_triggers = _trace_settings(trace_dir, trace_end_reasons)
+    replay_dir_path = Path(replay_dir) if replay_dir is not None else None
+    replay_triggers = set(replay_end_reasons) if replay_end_reasons is not None else None
     seat_tag = seats is not None and len(seats) > 1
     probe = pool._probe
     want_masks = all(p["has_action_masks"] for p in probe) and _model_accepts_action_masks(model)
@@ -1183,7 +1794,9 @@ def evaluate_model_vec(
         raise ValueError(f"evaluate_model_vec(seats={list(seats)}): the pool's envs have no set_agent_seat()")
 
     records: list[dict[str, Any] | None] = [None] * len(plan)
+    saved_replays: list[str] = []
     trackers: list[_EpisodeTracker | None] = [None] * inner.num_envs
+    generators: list[Any] = [None] * inner.num_envs
     obs: list[Any] = [None] * inner.num_envs
     masks: list[Any] = [None] * inner.num_envs
     next_item = 0
@@ -1195,6 +1808,7 @@ def evaluate_model_vec(
         for j in slots:
             if next_item >= len(plan):
                 trackers[j] = None
+                generators[j] = None
                 continue
             seat, i = plan[next_item]
             ep_seed = int(seed) + i if seed is not None else None
@@ -1204,6 +1818,7 @@ def evaluate_model_vec(
         for j, (ob, agent_player, mask) in inner.reset(requests).items():
             index, ep_seed, seat = planned[j]
             obs[j], masks[j] = ob, mask
+            generators[j] = _make_episode_generator(ep_seed, seat) if (not deterministic and ep_seed is not None) else None
             trackers[j] = _EpisodeTracker(
                 index,
                 seed=ep_seed,
@@ -1211,10 +1826,9 @@ def evaluate_model_vec(
                 agent_player=agent_player,
                 track_breakdown=track_breakdown,
                 keep_trace=trace_dir_path is not None,
+                track_policy_health=track_policy_health,
             )
 
-    # A seeded stochastic eval samples from its own stream, seeded once:
-    # one batched predict draws every in-play env's action together.
     with _isolated_policy_rng(model, enabled=not deterministic and seed is not None) as reseed:
         if reseed is not None:
             reseed(policy_sampling_seed(int(seed)))
@@ -1225,21 +1839,43 @@ def evaluate_model_vec(
                 if not active:
                     break
                 batch_obs = _stack_obs([obs[j] for j in active])
-                predict_kwargs: dict[str, Any] = {"deterministic": deterministic}
-                if want_masks:
-                    predict_kwargs["action_masks"] = np.stack([masks[j] for j in active])
-                actions, _ = model.predict(batch_obs, **predict_kwargs)
+                batch_masks = np.stack([masks[j] for j in active]) if want_masks else None
+                active_gens = [generators[j] for j in active] if (not deterministic and seed is not None) else None
+                actions, diags = _predict_step(
+                    model,
+                    batch_obs,
+                    action_masks=batch_masks,
+                    has_action_masks=want_masks,
+                    deterministic=deterministic,
+                    batched=True,
+                    generators=active_gens,
+                    track_policy_health=track_policy_health,
+                )
                 results = inner.step({j: actions[k] for k, j in enumerate(active)})
                 finished = []
                 for k, j in enumerate(active):
                     ob, reward, terminated, truncated, info, mask = results[j]
                     tracker = trackers[j]
                     assert tracker is not None
-                    tracker.on_step(actions[k], reward, terminated, truncated, info)
+                    tracker.on_step(actions[k], reward, terminated, truncated, info, diag=diags[k] if diags else None)
                     if terminated or truncated:
-                        records[tracker.index] = tracker.finish(
+                        record = tracker.finish(
                             info, trace_dir=trace_dir_path, trace_triggers=trace_triggers, seat_tag=seat_tag
                         )
+                        if replay_dir_path is not None and _should_save_replay(
+                            record["outcome"], record["end_reason"], replay_triggers, len(saved_replays), max_replays
+                        ):
+                            replay_dir_path.mkdir(parents=True, exist_ok=True)
+                            if replay_triggers is None:
+                                replay = replay_dir_path / f"evaluation_{tracker.index:04d}_{uuid4().hex}.json"
+                            else:
+                                seat_part = f"_seat{tracker.seat}" if seat_tag and tracker.seat is not None else ""
+                                tag = record["end_reason"] or record["outcome"]
+                                replay = replay_dir_path / f"episode_{tracker.index:04d}{seat_part}_{tag}.json"
+                            if not inner.save_replay(j, str(replay)):
+                                raise OSError(f"Could not save evaluation replay {replay}")
+                            saved_replays.append(str(replay))
+                        records[tracker.index] = record
                         finished.append(j)
                     else:
                         obs[j], masks[j] = ob, mask
@@ -1253,7 +1889,13 @@ def evaluate_model_vec(
                         inner.set_seat(j, previous)
     done = [r for r in records if r is not None]
     assert len(done) == len(plan), "every planned episode must finish"
-    return _aggregate(done, track_breakdown=track_breakdown, traced=trace_dir_path is not None)
+    return _aggregate(
+        done,
+        track_breakdown=track_breakdown,
+        traced=trace_dir_path is not None,
+        track_policy_health=track_policy_health,
+        replays=saved_replays if replay_dir_path is not None else None,
+    )
 
 
 def _stack_obs(observations: Sequence[Any]) -> Any:

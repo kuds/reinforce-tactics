@@ -7,15 +7,103 @@ tournament data to various formats (JSON, CSV).
 
 import json
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from reinforcetactics.experiments.stats import wilson_interval
+
 from .elo import EloRatingSystem
 
 logger = logging.getLogger(__name__)
+
+
+def _compute_bradley_terry(
+    bot_names: list[str],
+    matchups: dict[str, dict[str, int]],
+    *,
+    prior: float = 1.0,
+    iterations: int = 10_000,
+    tol: float = 1e-10,
+) -> dict[str, dict[str, float]]:
+    """Order-invariant Bradley-Terry ratings on the Elo scale (centered at 0).
+
+    Fits strengths by Hunter's (2004) MM algorithm with ``2 * prior`` virtual
+    games against a strength-1 anchor and computes centered standard errors
+    from the full projected inverse Fisher information matrix ``P H^+ P``.
+    """
+    n_players = len(bot_names)
+    if n_players == 0:
+        return {}
+    index = {name: i for i, name in enumerate(bot_names)}
+    n_ij = [[0.0] * n_players for _ in range(n_players)]
+    wins = [prior] * n_players
+    for key, stats in matchups.items():
+        bot1, bot2 = key.split("|", 1)
+        if bot1 not in index or bot2 not in index or bot1 == bot2:
+            continue
+        i, j = index[bot1], index[bot2]
+        w1 = int(stats.get("bot1_wins", 0))
+        w2 = int(stats.get("bot2_wins", 0))
+        d = int(stats.get("draws", 0))
+        n = w1 + w2 + d
+        if n <= 0:
+            continue
+        n_ij[i][j] += n
+        n_ij[j][i] += n
+        wins[i] += w1 + 0.5 * d
+        wins[j] += w2 + 0.5 * d
+
+    strength = [1.0] * n_players
+    for _ in range(iterations):
+        new: list[float] = []
+        for i in range(n_players):
+            denom = 2.0 * prior / (strength[i] + 1.0)
+            denom += sum(n_ij[i][j] / (strength[i] + strength[j]) for j in range(n_players) if n_ij[i][j])
+            new.append(wins[i] / denom if denom > 0 else strength[i])
+        delta = max(abs(math.log(x) - math.log(y)) for x, y in zip(new, strength, strict=True))
+        strength = new
+        if delta < tol:
+            break
+
+    scale = 400.0 / math.log(10.0)
+    raw_elo = [scale * math.log(s) for s in strength]
+    mean_elo = sum(raw_elo) / n_players
+    centered = [e - mean_elo for e in raw_elo]
+
+    if n_players == 1:
+        se = [0.0]
+    else:
+        import numpy as np
+
+        h_mat = np.zeros((n_players, n_players), dtype=np.float64)
+        for i in range(n_players):
+            diag = 2.0 * prior * strength[i] / (strength[i] + 1.0) ** 2
+            for j in range(n_players):
+                if i != j and n_ij[i][j]:
+                    w = n_ij[i][j] * strength[i] * strength[j] / (strength[i] + strength[j]) ** 2
+                    diag += w
+                    h_mat[i, j] = -w
+            h_mat[i, i] = diag
+        proj = np.eye(n_players, dtype=np.float64) - (1.0 / n_players)
+        cov = proj @ np.linalg.pinv(h_mat) @ proj
+        se = [scale * math.sqrt(max(0.0, float(cov[i, i]))) if h_mat[i, i] > 0.0 else float("inf") for i in range(n_players)]
+
+    ordered = sorted(
+        range(n_players),
+        key=lambda i: centered[i],
+        reverse=True,
+    )
+    return {
+        bot_names[i]: {
+            "elo": round(centered[i], 2),
+            "elo_se": round(se[i], 2) if math.isfinite(se[i]) else None,  # type: ignore[dict-item]
+        }
+        for i in ordered
+    }
 
 
 @dataclass
@@ -35,6 +123,8 @@ class GameResult:
         error: Error message if the game failed (a bot couldn't be built or
             raised, e.g. an LLMBotError). Such a game has no result:
             TournamentResults counts it under ``errors``, not as a draw.
+        end_reason: Engine end reason (e.g. ``hq_capture``, ``elimination``,
+            ``max_turns_draw``), when recorded.
     """
 
     game_id: int
@@ -46,6 +136,7 @@ class GameResult:
     map_name: str
     replay_path: str | None = None
     error: str | None = None
+    end_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -62,6 +153,8 @@ class GameResult:
             result["replay_path"] = self.replay_path
         if self.error:
             result["error"] = self.error
+        if self.end_reason:
+            result["end_reason"] = self.end_reason
         return result
 
 
@@ -80,6 +173,11 @@ class BotStanding:
         per_map_stats: Per-map win/loss/draw breakdown
         errors: Games involving this bot that ended in an error; not part
             of the record, the win rate or Elo
+        p1_stats: Win/loss/draw counts when playing as player 1
+        p2_stats: Win/loss/draw counts when playing as player 2
+        win_rate_ci95: Two-sided 95% Wilson confidence interval for win_rate
+        bradley_terry_elo: Order-invariant Bradley-Terry Elo (centered at 0)
+        bradley_terry_se: Centered Fisher standard error for bradley_terry_elo
     """
 
     bot_name: str
@@ -90,6 +188,11 @@ class BotStanding:
     elo_change: float = 0.0
     per_map_stats: dict[str, dict[str, int]] = field(default_factory=dict)
     errors: int = 0
+    p1_stats: dict[str, int] = field(default_factory=lambda: {"wins": 0, "losses": 0, "draws": 0})
+    p2_stats: dict[str, int] = field(default_factory=lambda: {"wins": 0, "losses": 0, "draws": 0})
+    win_rate_ci95: tuple[float, float] | None = None
+    bradley_terry_elo: float | None = None
+    bradley_terry_se: float | None = None
 
     @property
     def total_games(self) -> int:
@@ -103,6 +206,18 @@ class BotStanding:
             return 0.0
         return self.wins / self.total_games
 
+    @property
+    def p1_win_rate(self) -> float:
+        """Win rate when moving first (player 1)."""
+        n = self.p1_stats["wins"] + self.p1_stats["losses"] + self.p1_stats["draws"]
+        return self.p1_stats["wins"] / n if n else 0.0
+
+    @property
+    def p2_win_rate(self) -> float:
+        """Win rate when moving second (player 2)."""
+        n = self.p2_stats["wins"] + self.p2_stats["losses"] + self.p2_stats["draws"]
+        return self.p2_stats["wins"] / n if n else 0.0
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
@@ -112,8 +227,15 @@ class BotStanding:
             "draws": self.draws,
             "total_games": self.total_games,
             "win_rate": self.win_rate,
+            "win_rate_ci95": [round(x, 4) for x in self.win_rate_ci95] if self.win_rate_ci95 is not None else None,
             "elo": round(self.elo, 0),
             "elo_change": round(self.elo_change, 0),
+            "bradley_terry_elo": round(self.bradley_terry_elo, 2) if self.bradley_terry_elo is not None else None,
+            "bradley_terry_se": round(self.bradley_terry_se, 2) if self.bradley_terry_se is not None else None,
+            "seat_stats": {
+                "p1": {**self.p1_stats, "win_rate": round(self.p1_win_rate, 4)},
+                "p2": {**self.p2_stats, "win_rate": round(self.p2_win_rate, 4)},
+            },
             "per_map_stats": self.per_map_stats,
             "errors": self.errors,
         }
@@ -167,10 +289,21 @@ class TournamentResults:
         self.elo_system = elo_system or EloRatingSystem()
         self.game_results: list[GameResult] = []
         self.bot_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"wins": 0, "losses": 0, "draws": 0})
+        self.seat_stats: dict[str, dict[str, dict[str, int]]] = defaultdict(
+            lambda: {
+                "p1": {"wins": 0, "losses": 0, "draws": 0},
+                "p2": {"wins": 0, "losses": 0, "draws": 0},
+            }
+        )
         self.per_map_stats: dict[str, dict[str, dict[str, int]]] = defaultdict(
             lambda: defaultdict(lambda: {"wins": 0, "losses": 0, "draws": 0})
         )
         self.matchup_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"bot1_wins": 0, "bot2_wins": 0, "draws": 0})
+        self.per_map_matchup_stats: dict[str, dict[str, dict[str, int]]] = defaultdict(
+            lambda: defaultdict(lambda: {"bot1_wins": 0, "bot2_wins": 0, "draws": 0})
+        )
+        self.end_reasons: dict[str, int] = defaultdict(int)
+        self.end_reasons_by_map: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         # Errored games per bot, kept apart from bot_stats (see add_game_result).
         self.error_counts: dict[str, int] = defaultdict(int)
         self.maps_used: list[str] = []
@@ -220,6 +353,10 @@ class TournamentResults:
             )
             return
 
+        if result.end_reason:
+            self.end_reasons[result.end_reason] += 1
+            self.end_reasons_by_map[map_name][result.end_reason] += 1
+
         # Create sorted matchup key
         sorted_bots = tuple(sorted([bot1, bot2]))
         matchup_key = f"{sorted_bots[0]}|{sorted_bots[1]}"
@@ -228,36 +365,56 @@ class TournamentResults:
         if result.winner == 1:  # bot1 wins
             self.bot_stats[bot1]["wins"] += 1
             self.bot_stats[bot2]["losses"] += 1
+            self.seat_stats[bot1]["p1"]["wins"] += 1
+            self.seat_stats[bot2]["p2"]["losses"] += 1
             self.per_map_stats[bot1][map_name]["wins"] += 1
             self.per_map_stats[bot2][map_name]["losses"] += 1
 
             if bot1 == sorted_bots[0]:
                 self.matchup_stats[matchup_key]["bot1_wins"] += 1
+                self.per_map_matchup_stats[map_name][matchup_key]["bot1_wins"] += 1
             else:
                 self.matchup_stats[matchup_key]["bot2_wins"] += 1
+                self.per_map_matchup_stats[map_name][matchup_key]["bot2_wins"] += 1
 
             self.elo_system.update_ratings(bot1, bot2, 1)
 
         elif result.winner == 2:  # bot2 wins
             self.bot_stats[bot2]["wins"] += 1
             self.bot_stats[bot1]["losses"] += 1
+            self.seat_stats[bot2]["p2"]["wins"] += 1
+            self.seat_stats[bot1]["p1"]["losses"] += 1
             self.per_map_stats[bot2][map_name]["wins"] += 1
             self.per_map_stats[bot1][map_name]["losses"] += 1
 
             if bot2 == sorted_bots[0]:
                 self.matchup_stats[matchup_key]["bot1_wins"] += 1
+                self.per_map_matchup_stats[map_name][matchup_key]["bot1_wins"] += 1
             else:
                 self.matchup_stats[matchup_key]["bot2_wins"] += 1
+                self.per_map_matchup_stats[map_name][matchup_key]["bot2_wins"] += 1
 
             self.elo_system.update_ratings(bot2, bot1, 1)
 
         else:  # Draw
             self.bot_stats[bot1]["draws"] += 1
             self.bot_stats[bot2]["draws"] += 1
+            self.seat_stats[bot1]["p1"]["draws"] += 1
+            self.seat_stats[bot2]["p2"]["draws"] += 1
             self.per_map_stats[bot1][map_name]["draws"] += 1
             self.per_map_stats[bot2][map_name]["draws"] += 1
             self.matchup_stats[matchup_key]["draws"] += 1
+            self.per_map_matchup_stats[map_name][matchup_key]["draws"] += 1
             self.elo_system.update_ratings(bot1, bot2, 0)
+
+    def get_bradley_terry_ratings(self, map_name: str | None = None, *, prior: float = 1.0) -> dict[str, dict[str, float]]:
+        """Compute order-invariant Bradley-Terry ratings overall or for one map."""
+        if map_name is None:
+            bot_names = sorted(self.bot_stats)
+            return _compute_bradley_terry(bot_names, self.matchup_stats, prior=prior)
+        map_matchups = self.per_map_matchup_stats.get(map_name, {})
+        bot_names = sorted({name for key in map_matchups for name in key.split("|", 1)})
+        return _compute_bradley_terry(bot_names, map_matchups, prior=prior)
 
     def get_standings(self) -> list[BotStanding]:
         """
@@ -267,12 +424,20 @@ class TournamentResults:
             List of BotStanding objects, sorted by Elo descending
         """
         standings = []
+        bt_overall = self.get_bradley_terry_ratings()
 
         # A bot whose every game errored has no bot_stats entry but must
         # still be listed, so its errors are visible.
         bot_names = list(self.bot_stats) + [name for name in self.error_counts if name not in self.bot_stats]
         for bot_name in bot_names:
             stats = self.bot_stats.get(bot_name, {"wins": 0, "losses": 0, "draws": 0})
+            total = stats["wins"] + stats["losses"] + stats["draws"]
+            ci95 = wilson_interval(stats["wins"], total, 0.95) if total > 0 else None
+            bt = bt_overall.get(bot_name)
+            seats = self.seat_stats.get(
+                bot_name,
+                {"p1": {"wins": 0, "losses": 0, "draws": 0}, "p2": {"wins": 0, "losses": 0, "draws": 0}},
+            )
             standing = BotStanding(
                 bot_name=bot_name,
                 wins=stats["wins"],
@@ -284,6 +449,11 @@ class TournamentResults:
                     map_name: dict(map_stats) for map_name, map_stats in self.per_map_stats.get(bot_name, {}).items()
                 },
                 errors=self.error_counts.get(bot_name, 0),
+                p1_stats=dict(seats["p1"]),
+                p2_stats=dict(seats["p2"]),
+                win_rate_ci95=ci95,
+                bradley_terry_elo=bt["elo"] if bt else None,
+                bradley_terry_se=bt["elo_se"] if bt else None,
             )
             standings.append(standing)
 
@@ -323,6 +493,13 @@ class TournamentResults:
         """
         standings = self.get_standings()
         matchups = self.get_matchups()
+        valid_games = [g for g in self.game_results if not g.error]
+        p1_wins = sum(1 for g in valid_games if g.winner == 1)
+        p2_wins = sum(1 for g in valid_games if g.winner == 2)
+        draws = sum(1 for g in valid_games if g.winner == 0)
+        n_valid = len(valid_games)
+        bt_overall = self.get_bradley_terry_ratings()
+        bt_by_map = {m: self.get_bradley_terry_ratings(map_name=m) for m in self.maps_used}
 
         return {
             "timestamp": self.end_time.isoformat() if self.end_time else datetime.now().isoformat(),
@@ -331,6 +508,20 @@ class TournamentResults:
             "maps_used": self.maps_used,
             "total_games": len(self.game_results),
             "errored_games": sum(1 for g in self.game_results if g.error),
+            "end_reasons": dict(self.end_reasons),
+            "end_reasons_by_map": {m: dict(counts) for m, counts in self.end_reasons_by_map.items()},
+            "seat_summary": {
+                "games": n_valid,
+                "p1_wins": p1_wins,
+                "p2_wins": p2_wins,
+                "draws": draws,
+                "p1_win_rate": round(p1_wins / n_valid, 4) if n_valid else None,
+                "p2_win_rate": round(p2_wins / n_valid, 4) if n_valid else None,
+            },
+            "bradley_terry": {
+                "overall": bt_overall,
+                "by_map": bt_by_map,
+            },
             "standings": [s.to_dict() for s in standings],
             "matchups": [m.to_dict() for m in matchups],
             "elo_history": {

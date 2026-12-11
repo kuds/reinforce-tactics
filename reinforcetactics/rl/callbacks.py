@@ -182,6 +182,7 @@ class TrainingMetricsCallback(BaseCallback):
     _CSV_COLUMNS = (
         "timesteps",
         "stage",
+        "attempt",
         "rollout/ep_rew_mean",
         "rollout/ep_len_mean",
         *TRAIN_KEYS,
@@ -196,10 +197,41 @@ class TrainingMetricsCallback(BaseCallback):
         # Free-form context label (typically the curriculum stage name);
         # stamped onto records committed while it is set.
         self.context: str | None = None
+        # Optional retry/attempt counter stamped onto committed records so
+        # retries within a stage remain distinguishable in train_metrics.csv.
+        self.attempt: int | None = None
         # Called (inside the ``except``) with a description when a CSV append
         # fails; the curriculum runner counts these (review rltrain-21).
         # Unset, the failure is logged with its traceback.
         self.on_write_failure: Callable[[str], None] | None = None
+
+    def truncate_after(self, timestep: int) -> None:
+        """Drop rows with ``timesteps > timestep`` so resume keeps ``train_metrics.csv`` monotonic."""
+        limit = int(timestep)
+        self.records = [r for r in self.records if int(r.get("timesteps", 0)) <= limit]
+        if self.csv_path is None or not self.csv_path.is_file():
+            return
+        try:
+            with self.csv_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                kept: list[dict[str, Any]] = []
+                for row in reader:
+                    ts_raw = row.get("timesteps", "")
+                    try:
+                        ts_val = int(float(ts_raw))
+                    except (TypeError, ValueError):
+                        continue
+                    if ts_val <= limit:
+                        kept.append(row)
+            partial = self.csv_path.with_name(self.csv_path.name + PARTIAL_SUFFIX)
+            with partial.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(self._CSV_COLUMNS))
+                writer.writeheader()
+                for row in kept:
+                    writer.writerow({col: row.get(col, "") for col in self._CSV_COLUMNS})
+            os.replace(partial, self.csv_path)
+        except Exception:  # noqa: BLE001 - best effort; reported, never raised
+            _report_write_failure(self.on_write_failure, f"truncate {self.csv_path} at timestep {limit}")
 
     def _on_step(self) -> bool:
         return True
@@ -208,6 +240,8 @@ class TrainingMetricsCallback(BaseCallback):
         snapshot: dict = {"timesteps": self.num_timesteps}
         if self.context is not None:
             snapshot["stage"] = self.context
+        if self.attempt is not None:
+            snapshot["attempt"] = int(self.attempt)
         ep_buffer = getattr(self.model, "ep_info_buffer", None)
         if ep_buffer:
             rewards = [ep["r"] for ep in ep_buffer if "r" in ep]
@@ -216,6 +250,13 @@ class TrainingMetricsCallback(BaseCallback):
                 snapshot["rollout/ep_rew_mean"] = float(safe_mean(rewards))
             if lengths:
                 snapshot["rollout/ep_len_mean"] = float(safe_mean(lengths))
+        # Ensure TensorBoard records train/ent_coef even on constant-entropy stages
+        # where EntropyScheduleCallback is not installed.
+        ent_coef = getattr(self.model, "ent_coef", None)
+        if isinstance(ent_coef, (int, float)):
+            rec_fn = getattr(getattr(self.model, "logger", None), "record", None)
+            if rec_fn is not None:
+                rec_fn("train/ent_coef", float(ent_coef))
         self._pending = snapshot
 
     def _commit_pending(self) -> None:
@@ -229,8 +270,8 @@ class TrainingMetricsCallback(BaseCallback):
         if isinstance(ent_coef, (int, float)):
             self._pending["train/ent_coef"] = float(ent_coef)
         # Only emit records that contain at least one metric beyond
-        # timesteps and the context label.
-        min_len = 1 + ("stage" in self._pending) + ("train/ent_coef" in self._pending)
+        # timesteps, context, attempt, and ent_coef.
+        min_len = 1 + ("stage" in self._pending) + ("attempt" in self._pending) + ("train/ent_coef" in self._pending)
         if len(self._pending) > min_len:
             self.records.append(self._pending)
             self._append_csv_row(self._pending)
@@ -366,6 +407,10 @@ class PeriodicEvalCallback(BaseCallback):
         screen_threshold: float | None = None,
         screen_confidence: float = 0.99,
         screen_score: str = "win_rate",
+        track_policy_health: bool | None = None,
+        replay_dir: Any = None,
+        replay_end_reasons: tuple[str, ...] | None = None,
+        max_replays: int | None = None,
     ) -> None:
         super().__init__(verbose=verbose)
         if seat_aggregate not in ("mean", "min"):
@@ -402,12 +447,16 @@ class PeriodicEvalCallback(BaseCallback):
         self.best_eligible_after = int(best_eligible_after)
         self.save_dir = Path(save_dir) if save_dir is not None else None
         self.track_breakdown = bool(track_breakdown)
+        self.track_policy_health = self.track_breakdown if track_policy_health is None else bool(track_policy_health)
         # ``trace_dir`` (when set) is the root under which per-eval-block
         # subdirectories are created -- each block's stall-episode JSONL
         # files land in ``trace_dir/eval_<timesteps>/``. Forwarded to
         # ``evaluate_model``; only ``max_steps_truncate`` episodes are
         # dumped, so healthy evals leave no artefacts on disk.
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
+        self.replay_dir = Path(replay_dir) if replay_dir is not None else None
+        self.replay_end_reasons = tuple(replay_end_reasons) if replay_end_reasons is not None else None
+        self.max_replays = int(max_replays) if max_replays is not None else None
         self.results_jsonl_path = Path(results_jsonl_path) if results_jsonl_path is not None else None
         self.deterministic = bool(deterministic)
         self.eval_both_modes = bool(eval_both_modes)
@@ -504,6 +553,7 @@ class PeriodicEvalCallback(BaseCallback):
         track_breakdown: bool,
         n_episodes: int | None = None,
         model: Any = None,
+        replay_dir: Path | None = None,
     ) -> dict:
         kwargs: dict[str, Any] = {
             "n_episodes": self.n_eval_episodes if n_episodes is None else n_episodes,
@@ -511,12 +561,20 @@ class PeriodicEvalCallback(BaseCallback):
             "track_breakdown": track_breakdown,
             "deterministic": deterministic,
         }
+        if self.track_policy_health and track_breakdown:
+            kwargs["track_policy_health"] = True
         if self.seats is not None:
             kwargs["seats"] = self.seats
         if not self.pair_seat_seeds:
             kwargs["pair_seat_seeds"] = False
         if trace_dir is not None:
             kwargs["trace_dir"] = trace_dir
+        if replay_dir is not None:
+            kwargs["replay_dir"] = replay_dir
+            if self.replay_end_reasons is not None:
+                kwargs["replay_end_reasons"] = self.replay_end_reasons
+            if self.max_replays is not None:
+                kwargs["max_replays"] = self.max_replays
         policy = self.model if model is None else model
         if isinstance(self.eval_env, EvalEnvPool):
             return evaluate_model_vec(policy, self.eval_env, **kwargs)
@@ -594,6 +652,8 @@ class PeriodicEvalCallback(BaseCallback):
         # fires, so traces from different evals don't collide and a stalled
         # episode is easy to map back to the eval row in the printed log.
         trace_dir = self.trace_dir / f"eval_{int(self.num_timesteps):09d}" if self.trace_dir is not None else None
+        replay_dir = self.replay_dir / f"eval_{int(self.num_timesteps):09d}" if self.replay_dir is not None else None
+        replay_kw: dict[str, Any] = {"replay_dir": replay_dir} if replay_dir is not None else {}
         started = time.perf_counter()
         primary_started = started
         screen_target = self.screen_threshold if self.screen_threshold is not None else self.best_win_rate
@@ -608,6 +668,7 @@ class PeriodicEvalCallback(BaseCallback):
                 trace_dir=trace_dir,
                 track_breakdown=self.track_breakdown,
                 n_episodes=self.screen_episodes,
+                **replay_kw,
             )
             screen_ucb = gate_upper_bound(
                 screen_m,
@@ -631,11 +692,16 @@ class PeriodicEvalCallback(BaseCallback):
                     trace_dir=trace_dir,
                     track_breakdown=self.track_breakdown,
                     n_episodes=remaining,
+                    **replay_kw,
                 )
                 m = merge_eval_results(screen_m, rest_m)
         else:
             m = self._evaluate(
-                deterministic=self.deterministic, seed=eval_seed, trace_dir=trace_dir, track_breakdown=self.track_breakdown
+                deterministic=self.deterministic,
+                seed=eval_seed,
+                trace_dir=trace_dir,
+                track_breakdown=self.track_breakdown,
+                **replay_kw,
             )
         m["primary_eval_seconds"] = time.perf_counter() - primary_started
         if use_screening:
@@ -755,9 +821,17 @@ class PeriodicEvalCallback(BaseCallback):
             tb_logger = self.logger if getattr(self, "model", None) is not None else None
         except AttributeError:
             tb_logger = None
+        eval_eps = max(1, int(m.get("episodes", 0) or self.n_eval_episodes or 1))
+        combat = m.get("combat_stats") or {}
         if tb_logger is not None:
             tb_logger.record("eval/win_rate", m["win_rate"])
             tb_logger.record("eval/gate_win_rate", m["gate_win_rate"])
+            if m.get("gate_value") is not None:
+                tb_logger.record("eval/gate_value", float(m["gate_value"]))
+            if "gate_passed" in m:
+                tb_logger.record("eval/gate_passed", float(bool(m["gate_passed"])))
+            if m.get("eval_seconds") is not None:
+                tb_logger.record("eval/eval_seconds", float(m["eval_seconds"]))
             if m.get("win_rate_stochastic") is not None:
                 tb_logger.record("eval/win_rate_stochastic", m["win_rate_stochastic"])
             if m.get("win_rate_greedy") is not None:
@@ -787,6 +861,8 @@ class PeriodicEvalCallback(BaseCallback):
                 tb_logger.record("eval/max_legal_actions", m["max_legal_actions"])
             if "flat_truncated_rate" in m:
                 tb_logger.record("eval/flat_truncated_rate", m["flat_truncated_rate"])
+            if "passive_turn_rate" in m:
+                tb_logger.record("eval/passive_turn_rate", float(m["passive_turn_rate"]))
             # Army-economy diagnostics: peak/mean army size and unspent gold.
             # A high peak army with near-zero banked gold means the economy is
             # funding mass (convert-all-gold-to-units) -- the "slow-walk a big
@@ -797,18 +873,43 @@ class PeriodicEvalCallback(BaseCallback):
                 tb_logger.record("eval/mean_own_units", m["mean_own_units"])
                 tb_logger.record("eval/peak_gold_banked", m["peak_gold_banked"])
                 tb_logger.record("eval/mean_gold_banked", m["mean_gold_banked"])
-            # Structure auto-heal economics (sums over the eval in
+            for reason, count in (m.get("end_reasons") or {}).items():
+                tb_logger.record(f"eval/end_reason_{reason}", float(count) / eval_eps)
+            for ut, count in (m.get("units_built") or {}).items():
+                if count:
+                    tb_logger.record(f"eval/units_built_{ut}_per_ep", float(count) / eval_eps)
+            for stype, count in (m.get("captures_by_type") or {}).items():
+                tb_logger.record(f"eval/captures_{stype}_per_ep", float(count) / eval_eps)
+            # Combat and structure auto-heal economics (sums over the eval in
             # ``combat_stats``; normalised per episode here). own_heal_gold is
             # the agent's silent gold drain from parking wounded units on its
             # structures; opp_heal_hp is the free durability the opponent's
             # rebuild economy received -- the meat-wall / draw-machine probe.
-            combat = m.get("combat_stats") or {}
-            heal_eps = max(1, int(m.get("episodes", 0) or self.n_eval_episodes or 1))
+            for key in ("kills", "units_lost", "damage_dealt", "damage_taken", "counter_kills"):
+                if key in combat:
+                    tb_logger.record(f"eval/{key}_per_ep", float(combat[key]) / eval_eps)
             if "own_heal_gold" in combat:
-                tb_logger.record("eval/own_heal_gold_per_ep", combat["own_heal_gold"] / heal_eps)
-                tb_logger.record("eval/own_heal_hp_per_ep", combat.get("own_heal_hp", 0.0) / heal_eps)
-                tb_logger.record("eval/opp_heal_gold_per_ep", combat.get("opp_heal_gold", 0.0) / heal_eps)
-                tb_logger.record("eval/opp_heal_hp_per_ep", combat.get("opp_heal_hp", 0.0) / heal_eps)
+                tb_logger.record("eval/own_heal_gold_per_ep", combat["own_heal_gold"] / eval_eps)
+                tb_logger.record("eval/own_heal_hp_per_ep", combat.get("own_heal_hp", 0.0) / eval_eps)
+                tb_logger.record("eval/opp_heal_gold_per_ep", combat.get("opp_heal_gold", 0.0) / eval_eps)
+                tb_logger.record("eval/opp_heal_hp_per_ep", combat.get("opp_heal_hp", 0.0) / eval_eps)
+            invalid_list = m.get("invalid_actions")
+            if isinstance(invalid_list, Sequence) and invalid_list:
+                tb_logger.record("eval/invalid_actions_per_ep", float(sum(invalid_list)) / len(invalid_list))
+            for comp, val in (m.get("reward_components") or {}).items():
+                tb_logger.record(f"eval/reward_comp_{comp}_per_ep", float(val) / eval_eps)
+            ph = m.get("policy_health")
+            if isinstance(ph, Mapping):
+                for key in (
+                    "mean_norm_entropy",
+                    "mean_top1_prob",
+                    "mean_top1_margin",
+                    "greedy_disagreement_rate",
+                    "value_mae",
+                    "value_bias",
+                ):
+                    if ph.get(key) is not None:
+                        tb_logger.record(f"eval/policy_{key}", float(ph[key]))
             # Flush at the exact eval timestep so eval points are neither shifted
             # to rollout end nor overwritten if two evals fire within one rollout.
             dump = getattr(tb_logger, "dump", None)
@@ -835,7 +936,7 @@ class PeriodicEvalCallback(BaseCallback):
                 f"max_legal={m.get('max_legal_actions', 0)}  "
                 f"army(pk/mn)={m.get('peak_own_units', 0)}/{m.get('mean_own_units', 0.0):.1f}  "
                 f"gold(pk/mn)={m.get('peak_gold_banked', 0.0):.0f}/{m.get('mean_gold_banked', 0.0):.0f}  "
-                f"heal$(own/opp)={combat.get('own_heal_gold', 0.0) / heal_eps:.0f}/{combat.get('opp_heal_gold', 0.0) / heal_eps:.0f}"
+                f"heal$(own/opp)={combat.get('own_heal_gold', 0.0) / eval_eps:.0f}/{combat.get('opp_heal_gold', 0.0) / eval_eps:.0f}"
             )
 
 

@@ -972,6 +972,7 @@ class StrategyGameEnv(gym.Env):
             raise ValueError("max_actions_per_turn must be > 0 (or None to disable)")
         self.max_actions_per_turn = max_actions_per_turn
         self._actions_this_turn = 0
+        self._valid_non_end_actions_this_turn = 0
         self.hierarchical = hierarchical
         self.goal_space_size = goal_space_size
 
@@ -1243,6 +1244,20 @@ class StrategyGameEnv(gym.Env):
             "own_heal_gold": 0,
             "opp_heal_hp": 0,
             "opp_heal_gold": 0,
+            # Support / ability action counters (valid executions by the agent).
+            "moves": 0,
+            "heals": 0,
+            "cures": 0,
+            "paralyzes": 0,
+            "hastes": 0,
+            "defence_buffs": 0,
+            "attack_buffs": 0,
+            # Tactical-tempo and passivity diagnostics.
+            "first_capture_turn": None,
+            "first_combat_turn": None,
+            "opening_build_order": [],
+            "agent_turns": 0,
+            "passive_turns": 0,
         }
 
     def _get_action_space_size(self) -> int:
@@ -1693,8 +1708,11 @@ class StrategyGameEnv(gym.Env):
                 ut_letter = action_dict.get("unit_type")
                 if ut_letter in self.episode_stats["units_built"]:
                     self.episode_stats["units_built"][ut_letter] += 1
+                    if len(self.episode_stats["opening_build_order"]) < 3:
+                        self.episode_stats["opening_build_order"].append(ut_letter)
             elif action_type == 1:
                 reward += rc["move"]
+                self.episode_stats["moves"] += 1
             elif action_type == 2:
                 # HP the target actually lost, not the nominal hit: overkill
                 # on a killing blow used to pay extra here while the same
@@ -1702,6 +1720,8 @@ class StrategyGameEnv(gym.Env):
                 dealt = result_info["target_hp_lost"]
                 reward += dealt * rc["damage_scale"]
                 self.episode_stats["attacks"] += 1
+                if self.episode_stats["first_combat_turn"] is None:
+                    self.episode_stats["first_combat_turn"] = int(self.game_state.turn_number)
                 self.episode_stats["damage_dealt"] += float(dealt)
                 if not result_info["target_alive"]:
                     reward += rc["kill"]
@@ -1726,6 +1746,8 @@ class StrategyGameEnv(gym.Env):
                 self.episode_stats["seize_attempts"] += 1
                 if result_info.get("captured", False):
                     self.episode_stats["captures"] += 1
+                    if self.episode_stats["first_capture_turn"] is None:
+                        self.episode_stats["first_capture_turn"] = int(self.game_state.turn_number)
                     # Bucket the capture by structure type. Tile codes:
                     # "t" = tower, "b" = building, "h" = headquarters.
                     structure_code = result_info.get("structure_type")
@@ -1747,8 +1769,10 @@ class StrategyGameEnv(gym.Env):
             elif action_type == 4:
                 if result_info.get("cured"):
                     reward += rc["cure"]
+                    self.episode_stats["cures"] += 1
                 elif result_info.get("heal_amount", 0) > 0:
                     reward += result_info["heal_amount"] * rc["heal_scale"]
+                    self.episode_stats["heals"] += 1
             elif action_type == 5:
                 reward += rc["turn_penalty"]
                 # Opponent plays (dispatch on opponent_type, not opponent object).
@@ -1845,12 +1869,16 @@ class StrategyGameEnv(gym.Env):
                             self.episode_stats["structures_lost_owned"] += owned_lost
             elif action_type == 6:
                 reward += rc["paralyze"]
+                self.episode_stats["paralyzes"] += 1
             elif action_type == 7:
                 reward += rc["haste"]
+                self.episode_stats["hastes"] += 1
             elif action_type == 8:
                 reward += rc["defence_buff"]
+                self.episode_stats["defence_buffs"] += 1
             elif action_type == 9:
                 reward += rc["attack_buff"]
+                self.episode_stats["attack_buffs"] += 1
 
         return reward, is_valid
 
@@ -2106,6 +2134,17 @@ class StrategyGameEnv(gym.Env):
 
             action_reward, is_valid = self._execute_action(action_dict)
 
+        # Track per-turn activity and passive turns (ending turn after 0 valid
+        # non-end_turn actions while at least one non-end_turn action was legal).
+        if not flat_index_invalid and is_valid:
+            if action_dict["action_type"] == 5:
+                self.episode_stats["agent_turns"] += 1
+                if self._valid_non_end_actions_this_turn == 0 and n_legal_pre_truncation > 1:
+                    self.episode_stats["passive_turns"] += 1
+                self._valid_non_end_actions_this_turn = 0
+            else:
+                self._valid_non_end_actions_this_turn += 1
+
         # Determine terminal status BEFORE shaping so potential-based shaping
         # can charge ``-Phi(s_prev)`` on a real termination (where
         # Phi(terminal) must be 0 for the shaping to be policy-invariant).
@@ -2298,6 +2337,7 @@ class StrategyGameEnv(gym.Env):
         )
         self.current_step = 0
         self._actions_this_turn = 0
+        self._valid_non_end_actions_this_turn = 0
         # The flat_discrete table described the previous game; it is rebuilt
         # for this one on the next action_masks() / step() (review rlenv-6).
         self._current_actions = []

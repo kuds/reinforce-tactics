@@ -2128,7 +2128,10 @@ def _run_curriculum_body(
         promoted = False
         eval_cb: Any = None
         resume_pending = resume_state is not None
+        if resume_pending:
+            metrics_callback.truncate_after(int(model.num_timesteps))
         while True:
+            metrics_callback.attempt = attempt
             # A retry killed before its first checkpoint restarts from the
             # weights it began with: a fresh attempt in all but its number.
             restart = resume_pending and bool((resume_state or {}).get("restart_attempt"))
