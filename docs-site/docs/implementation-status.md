@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 6
 id: implementation-status
 title: Implementation Status
 ---
@@ -24,7 +24,7 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 - [x] `reinforcetactics/core/visibility.py` - Fog of war visibility system
 
 ### Game Mechanics
-- [x] `reinforcetactics/game/mechanics.py` - Combat, healing, structures, income, all special abilities
+- [x] `reinforcetactics/core/mechanics.py` - Combat, healing, structures, income, all special abilities
 - [x] `reinforcetactics/game/bot.py` - SimpleBot, MediumBot, AdvancedBot, MasterBot, and MixedBot (curriculum bridge) AI for training
 - [x] `reinforcetactics/game/llm_bot.py` - LLM-powered bots (OpenAI GPT, Claude, Gemini)
 - [x] `reinforcetactics/game/model_bot.py` - Trained model bot for tournament play
@@ -33,7 +33,7 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 ### UI Components
 - [x] `reinforcetactics/ui/renderer.py` - Pygame rendering system with sprite animations
 - [x] `reinforcetactics/ui/icons.py` - Unit and terrain icons
-- [x] `reinforcetactics/ui/menus/` - Complete menu system (30 files across 5 subdirectories)
+- [x] `reinforcetactics/ui/menus/` - Complete menu system (34 files across 5 subdirectories)
 - [x] `reinforcetactics/ui/menus/map_editor/` - Full map editor GUI
 
 ### Reinforcement Learning
@@ -63,7 +63,7 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 - [x] `reinforcetactics/utils/settings.py` - Settings management with API keys
 - [x] `reinforcetactics/utils/language.py` - Multi-language support (English, Korean, Spanish, French, Chinese)
 - [x] `reinforcetactics/utils/replay_player.py` - Replay playback system with video export
-- [x] `reinforcetactics/utils/experiment_tracker.py` - RL experiment logging
+- [x] `reinforcetactics/experiments/` - Experiment run summaries, multi-seed tracking, and statistics
 
 ### Training & Documentation
 - [x] `main.py` - Complete CLI entry point with train/evaluate/play modes

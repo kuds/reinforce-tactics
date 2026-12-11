@@ -1,7 +1,6 @@
-import { type ReactNode, useState, useEffect, useRef } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
-import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
 import Heading from '@theme/Heading';
 import Head from '@docusaurus/Head';
@@ -14,6 +13,10 @@ function useScrollReveal(): React.RefObject<HTMLElement | null> {
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      el.classList.add(styles.visible);
+      return;
+    }
     const observer = new IntersectionObserver(
       ([entry]) => {
         if (entry.isIntersecting) {
@@ -29,7 +32,7 @@ function useScrollReveal(): React.RefObject<HTMLElement | null> {
   return ref;
 }
 
-// ===== Featured Units (trimmed to 4 for landing page) =====
+// ===== All 8 Unit Types =====
 const featuredUnits = [
   {
     name: 'Warrior',
@@ -44,10 +47,10 @@ const featuredUnits = [
     color: '#4a148c',
   },
   {
-    name: 'Knight',
-    role: 'Heavy Cavalry',
-    gif: '/img/units/knight_idle.gif',
-    color: '#5c5c5c',
+    name: 'Cleric',
+    role: 'Support Healer',
+    gif: '/img/units/cleric_idle.gif',
+    color: '#2d5a3d',
   },
   {
     name: 'Archer',
@@ -56,16 +59,28 @@ const featuredUnits = [
     color: '#1e3a5f',
   },
   {
+    name: 'Knight',
+    role: 'Heavy Cavalry',
+    gif: '/img/units/knight_idle.gif',
+    color: '#5c5c5c',
+  },
+  {
     name: 'Rogue',
     role: 'Stealth Assassin',
     gif: '/img/units/rogue_idle.gif',
     color: '#2d2d2d',
   },
   {
-    name: 'Cleric',
-    role: 'Support Healer',
-    gif: '/img/units/cleric_idle.gif',
-    color: '#2d5a3d',
+    name: 'Sorcerer',
+    role: 'Support Caster',
+    gif: '/img/units/sorcerer_idle.gif',
+    color: '#6a1b9a',
+  },
+  {
+    name: 'Barbarian',
+    role: 'Heavy Raider',
+    gif: '/img/units/barbarian_idle.gif',
+    color: '#9c4221',
   },
 ];
 
@@ -122,7 +137,7 @@ function HeroSection(): ReactNode {
             <Link
               className={styles.btnSecondary}
               to="https://github.com/kuds/reinforce-tactics">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
               GitHub
             </Link>
           </div>
@@ -137,21 +152,19 @@ function HeroSection(): ReactNode {
           <div className={styles.terminalBody}>
             <code>
               <span className={styles.terminalPrompt}>$</span>{' '}
-              <span className={styles.terminalCmd}>pip install</span> reinforcetactics
+              <span className={styles.terminalCmd}>pip install</span> &quot;.[llm]&quot;
               {'\n\n'}
               <span className={styles.terminalPrompt}>$</span>{' '}
-              <span className={styles.terminalCmd}>python</span> -m reinforcetactics tournament \{'\n'}
-              {'  '}--agents gpt-4o claude-sonnet gemini-pro \{'\n'}
-              {'  '}--rounds 50 \{'\n'}
-              {'  '}--map crossroads
+              <span className={styles.terminalCmd}>python3</span> scripts/tournament.py \{'\n'}
+              {'  '}--maps maps/1v1/crossroads.csv \{'\n'}
+              {'  '}--games-per-side 5
               {'\n\n'}
               <span className={styles.terminalOutput}>
-                {'Tournament started: 3 agents, 50 rounds\n'}
-                {'Round 50/50 complete\n'}
-                {'─────────────────────────────\n'}
-                {'  #1  claude-sonnet   ELO 1847\n'}
-                {'  #2  gpt-4o          ELO 1723\n'}
-                {'  #3  gemini-pro      ELO 1630\n'}
+                {'Round-robin tournament complete\n'}
+                {'───────────────────────────────\n'}
+                {'  #1  AdvancedBot       ELO 1702\n'}
+                {'  #2  Gemini 3.0 Flash  ELO 1646\n'}
+                {'  #3  MediumBot         ELO 1618\n'}
               </span>
             </code>
           </div>
@@ -170,21 +183,21 @@ function ValuePropsSection(): ReactNode {
         <div className={styles.valueGrid}>
           <div className={styles.valueCard}>
             <div className={styles.valueIcon}>
-              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             </div>
             <h3>LLM Evaluation</h3>
             <p>Benchmark GPT, Claude, Gemini, and custom models on strategic reasoning, spatial awareness, and multi-step planning.</p>
           </div>
           <div className={styles.valueCard}>
             <div className={styles.valueIcon}>
-              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
             </div>
             <h3>RL Training</h3>
             <p>Full Gymnasium environment with multi-discrete action space, configurable reward shaping, and headless mode for fast training.</p>
           </div>
           <div className={styles.valueCard}>
             <div className={styles.valueIcon}>
-              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5C7 4 9 7 12 7s5-3 7.5-3a2.5 2.5 0 0 1 0 5H18"/><path d="M18 15h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M6 15H4.5a2.5 2.5 0 0 1 0-5H6"/><line x1="6" y1="9" x2="6" y2="15"/><line x1="18" y1="9" x2="18" y2="15"/><path d="M6 15a6 6 0 0 0 12 0"/></svg>
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5C7 4 9 7 12 7s5-3 7.5-3a2.5 2.5 0 0 1 0 5H18"/><path d="M18 15h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M6 15H4.5a2.5 2.5 0 0 1 0-5H6"/><line x1="6" y1="9" x2="6" y2="15"/><line x1="18" y1="9" x2="18" y2="15"/><path d="M6 15a6 6 0 0 0 12 0"/></svg>
             </div>
             <h3>Tournaments</h3>
             <p>Automated round-robin tournaments with ELO ratings, replay recording, and detailed performance analytics.</p>
@@ -276,21 +289,21 @@ function HowItWorksSection(): ReactNode {
             <div className={styles.stepNumber}>1</div>
             <span className={styles.stepConnector} />
             <h3>Install</h3>
-            <p>Install via pip with optional GPU, GUI, and LLM extras. Works on Python 3.11–3.13.</p>
-            <code className={styles.stepCode}>pip install reinforcetactics[llm]</code>
+            <p>Clone the repo and install via pip with optional GUI, LLM, and cloud extras. Works on Python 3.11–3.13.</p>
+            <code className={styles.stepCode}>pip install &quot;.[llm]&quot;</code>
           </div>
           <div className={styles.step}>
             <div className={styles.stepNumber}>2</div>
             <span className={styles.stepConnector} />
             <h3>Configure</h3>
-            <p>Pick your agents — LLM bots, RL models, rule-based bots, or your own custom agent.</p>
-            <code className={styles.stepCode}>--agents gpt-4o claude-sonnet</code>
+            <p>Add LLM API keys in settings.json, drop trained models into models/, or benchmark built-in scripted bots.</p>
+            <code className={styles.stepCode}>--maps maps/1v1/crossroads.csv</code>
           </div>
           <div className={styles.step}>
             <div className={styles.stepNumber}>3</div>
             <h3>Compete</h3>
             <p>Run tournaments, compare ELO ratings, analyze replays, and iterate on your models.</p>
-            <code className={styles.stepCode}>python -m reinforcetactics tournament</code>
+            <code className={styles.stepCode}>python3 scripts/tournament.py</code>
           </div>
         </div>
       </div>
@@ -310,42 +323,42 @@ function FeaturesSection(): ReactNode {
         <div className={styles.featuresGrid}>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
             </div>
             <h4>Gymnasium Compatible</h4>
             <p>Standard RL interface with observation and action spaces, reward shaping, and episode management.</p>
           </div>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             </div>
-            <h4>Multi-Agent Support</h4>
-            <p>PettingZoo integration for multi-agent RL. Train cooperative and competitive policies.</p>
+            <h4>Multi-Player &amp; Self-Play</h4>
+            <p>Play 1v1, 1v1v1 free-for-all, and 2v2 team maps, or train RL agents with self-play opponent pools and curriculum bridges.</p>
           </div>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
             </div>
-            <h4>Replay & Analysis</h4>
+            <h4>Replay &amp; Analysis</h4>
             <p>Record battles, export to video, and analyze decision patterns for model interpretability.</p>
           </div>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
             </div>
             <h4>Extensible Architecture</h4>
             <p>Add custom units, maps, reward functions, and AI agents with a clean Python API.</p>
           </div>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
             </div>
             <h4>Multiple AI Backends</h4>
             <p>OpenAI, Anthropic, and Google Gemini SDKs built-in. Plug in any LLM via API.</p>
           </div>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
             </div>
             <h4>Docker Tournaments</h4>
             <p>Containerized tournament runner for reproducible benchmarks at scale.</p>
@@ -372,7 +385,7 @@ function CTASection(): ReactNode {
             Read the Docs
           </Link>
           <Link className={styles.btnSecondary} to="https://github.com/kuds/reinforce-tactics">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>
             Star on GitHub
           </Link>
         </div>
@@ -383,7 +396,6 @@ function CTASection(): ReactNode {
 
 // ===== Main Page Component =====
 export default function Home(): ReactNode {
-  const { siteConfig } = useDocusaurusContext();
   return (
     <Layout
       title="LLM Evaluation & Reinforcement Learning Benchmark"
@@ -394,7 +406,6 @@ export default function Home(): ReactNode {
         <meta property="og:type" content="website" />
         <meta property="og:site_name" content="Reinforce Tactics" />
         <meta name="twitter:card" content="summary_large_image" />
-        <link rel="canonical" href="https://reinforcetactics.com" />
         <script type="application/ld+json">
           {JSON.stringify(structuredData)}
         </script>

@@ -32,13 +32,6 @@ const config: Config = {
         content: 'website',
       },
     },
-    {
-      tagName: 'link',
-      attributes: {
-        rel: 'canonical',
-        href: 'https://reinforcetactics.com',
-      },
-    },
   ],
 
   // Future flags, see https://docusaurus.io/docs/api/docusaurus-config#future
@@ -59,6 +52,12 @@ const config: Config = {
 
   onBrokenLinks: 'throw',
 
+  markdown: {
+    hooks: {
+      onBrokenMarkdownLinks: 'throw',
+    },
+  },
+
   // Even if you don't use internationalization, you can use this field to set
   // useful metadata like html lang. For example, if your site is Chinese, you
   // may want to replace "en" with "zh-Hans".
@@ -67,14 +66,52 @@ const config: Config = {
     locales: ['en'],
   },
 
+  plugins: [
+    // Set Google Consent Mode v2 defaults before gtag.js initializes so
+    // analytics stays denied until the visitor explicitly accepts cookies.
+    function googleConsentDefaultPlugin() {
+      return {
+        name: 'google-consent-default',
+        injectHtmlTags() {
+          return {
+            headTags: [
+              {
+                tagName: 'script',
+                innerHTML: `window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+var rtConsent = 'denied';
+try {
+  if (localStorage.getItem('cookie-consent') === 'accepted') {
+    rtConsent = 'granted';
+  }
+} catch (e) {}
+gtag('consent', 'default', {
+  analytics_storage: rtConsent,
+  ad_storage: 'denied',
+  ad_user_data: 'denied',
+  ad_personalization: 'denied',
+});`,
+              },
+            ],
+          };
+        },
+      };
+    },
+    [
+      '@docusaurus/plugin-google-gtag',
+      {
+        trackingID: 'G-7ETBJXYY4L',
+        anonymizeIP: true,
+      },
+    ],
+  ],
+
   presets: [
     [
       'classic',
       {
         docs: {
           sidebarPath: './sidebars.ts',
-          // Please change this to your repo.
-          // Remove this to remove the "edit this page" links.
           editUrl:
             'https://github.com/kuds/reinforce-tactics/tree/main/docs-site/',
         },
@@ -82,28 +119,13 @@ const config: Config = {
         theme: {
           customCss: './src/css/custom.css',
         },
-        // Configure Google Analytics plugin
-        // IMPORTANT: Replace 'G-XXXXXXXXXX' with your actual Google Analytics 4 (GA4) Measurement ID
-        //
-        // To get your tracking ID:
-        // 1. Go to Google Analytics (https://analytics.google.com/)
-        // 2. Navigate to Admin > Data Streams
-        // 3. Select your web stream
-        // 4. Copy the Measurement ID (format: G-XXXXXXXXXX)
-        //
-        // Note: If you don't replace this placeholder, analytics tracking will not work,
-        // but the site will still function normally.
-        gtag: {
-          trackingID: 'G-7ETBJXYY4L', // Replace with your actual GA4 Measurement ID
-          anonymizeIP: true,
-        },
       } satisfies Preset.Options,
     ],
   ],
 
   themeConfig: {
     // Social card and SEO metadata
-    image: 'img/docusaurus-social-card.jpg',
+    image: 'img/social-card.jpg',
     metadata: [
       {
         name: 'description',
