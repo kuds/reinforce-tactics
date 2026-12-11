@@ -1,0 +1,59 @@
+# Phase B PPO bootstrap curriculum: extends the canonical bootstrap.yaml with
+# the four Phase B architectural and algorithmic unlocks:
+#
+#   1. Action-conditioned SpatialPointerPolicy (spatial ResNet + permutation-
+#      equivariant candidate action scoring over obs['action_descriptors']).
+#   2. Turn-level discounting (ppo.turn_discounting: true) paired with
+#      per-turn potential shaping (env.per_turn_potential: true) so credit
+#      assignment spans game turns rather than micro-actions while preserving
+#      exact Ng et al. (1999) policy invariance.
+#   3. Non-farmable seize shaping (seize_progress: 0.0 replaced by
+#      seize_progress_potential: 1.5 inside Phi(s)).
+#   4. Progressive screening evaluation (eval.screen_episodes: 24 at 99%
+#      Wilson upper-bound early stop) plus annealed entropy floor 0.01 on
+#      target / map-top stages.
+#
+# Run with:
+#   python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_phase_b.yaml --strict
+extends: bootstrap.yaml
+
+env:
+  per_turn_potential: true
+  include_action_descriptors: true
+  reward_config:
+    seize_progress: 0.0
+    seize_progress_potential: 1.5
+
+ppo:
+  policy: SpatialPointerPolicy
+  turn_discounting: true
+  policy_kwargs:
+    __replace__: true
+    channels: 64
+    num_res_blocks: 4
+    global_hidden_dim: 128
+    action_hidden_dim: 64
+    coord_conv: true
+    net_arch:
+      vf: [128, 128]
+
+eval:
+  screen_episodes: 24
+  screen_confidence: 0.99
+
+curriculum:
+  stages:
+    - name: starter_medium
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
+    - name: beginner_mixed_50
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
+    - name: beginner_mixed_med_adv_50
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
+    - name: beginner_advanced
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
+    - name: intermediate_medium
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
+    - name: skirmish_advanced
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
+    - name: corner_points_medium
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}

@@ -37,6 +37,7 @@ converted to callback calls (one call = ``n_envs`` timesteps) internally.
 import argparse
 import json
 import logging
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,7 @@ from typing import Any
 import numpy as np
 import torch
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
-from stable_baselines3.common.utils import set_random_seed
+from stable_baselines3.common.utils import ConstantSchedule, set_random_seed
 from stable_baselines3.common.vec_env import VecMonitor
 
 from reinforcetactics.game.bot_registry import accepted_names
@@ -59,6 +60,7 @@ from reinforcetactics.rl.gym_env import (
     sync_policy_env_settings,
 )
 from reinforcetactics.rl.masking import make_maskable_env
+from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors, resolve_policy_spec
 
 # Local imports
 from reinforcetactics.rl.self_play import (
@@ -72,12 +74,74 @@ from reinforcetactics.rl.self_play import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+_PPO_OVERRIDABLE_KEYS: tuple[str, ...] = (
+    "learning_rate",
+    "n_steps",
+    "batch_size",
+    "n_epochs",
+    "gamma",
+    "gae_lambda",
+    "clip_range",
+    "ent_coef",
+    "vf_coef",
+    "max_grad_norm",
+)
+
 
 def _enabled_units_list(value: Any) -> Any:
     """``--enabled-units`` (a comma-separated string) as the config's list."""
     if isinstance(value, str):
         return [u.strip() for u in value.split(",") if u.strip()]
     return value
+
+
+def _checkpoint_has_action_descriptors(path: str | Path) -> bool:
+    """Return True if an SB3 archive's observation space includes ``action_descriptors``."""
+    from gymnasium import spaces
+    from stable_baselines3.common.save_util import json_to_data
+
+    meta = checkpoint_metadata(path)
+    obs_space = json_to_data(json.dumps({"observation_space": meta.get("observation_space")})).get("observation_space")
+    return isinstance(obs_space, spaces.Dict) and "action_descriptors" in obs_space.spaces
+
+
+def _apply_ppo_resume_overrides(model: Any, args: argparse.Namespace, explicit_keys: set[str]) -> None:
+    """Apply explicitly requested PPO hyperparameter overrides onto a resumed SB3 model."""
+    if not explicit_keys:
+        return
+    if "learning_rate" in explicit_keys:
+        lr = float(args.learning_rate)
+        model.learning_rate = lr
+        model.lr_schedule = ConstantSchedule(lr)
+        optimizer = getattr(getattr(model, "policy", None), "optimizer", None)
+        if optimizer is not None:
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = lr
+    if "clip_range" in explicit_keys:
+        model.clip_range = ConstantSchedule(float(args.clip_range))
+    for key in ("ent_coef", "gamma", "gae_lambda", "vf_coef", "max_grad_norm"):
+        if key in explicit_keys:
+            setattr(model, key, float(getattr(args, key)))
+    for key in ("n_epochs", "batch_size"):
+        if key in explicit_keys:
+            setattr(model, key, int(getattr(args, key)))
+    rollout_buffer = getattr(model, "rollout_buffer", None)
+    if rollout_buffer is not None:
+        if "gamma" in explicit_keys:
+            rollout_buffer.gamma = model.gamma
+        if "gae_lambda" in explicit_keys:
+            rollout_buffer.gae_lambda = model.gae_lambda
+    if "n_steps" in explicit_keys and int(args.n_steps) != int(model.n_steps):
+        model.n_steps = int(args.n_steps)
+        model.rollout_buffer = model.rollout_buffer_class(
+            model.n_steps,
+            model.observation_space,
+            model.action_space,
+            device=model.device,
+            gamma=model.gamma,
+            gae_lambda=model.gae_lambda,
+            n_envs=model.n_envs,
+        )
 
 
 def build_env_kwargs(args) -> dict[str, Any]:
@@ -92,6 +156,14 @@ def build_env_kwargs(args) -> dict[str, Any]:
     """
     enabled_units = _enabled_units_list(args.enabled_units)
     pad_to_size = tuple(args.pad_to_size) if args.pad_to_size else None
+    explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
+    resume_from = getattr(args, "resume_from", None)
+    gamma = float(checkpoint_metadata(resume_from)["gamma"]) if (resume_from and "gamma" not in explicit_ppo) else args.gamma
+    include_descriptors = bool(
+        getattr(args, "include_action_descriptors", False)
+        or policy_requires_action_descriptors(getattr(args, "policy", "MultiInputPolicy"))
+        or (resume_from and _checkpoint_has_action_descriptors(resume_from))
+    )
     return {
         "map_file": args.map_file,
         "max_steps": args.max_steps,
@@ -103,7 +175,7 @@ def build_env_kwargs(args) -> dict[str, Any]:
         "max_actions_per_turn": args.max_actions_per_turn,
         # Potential-based shaping is only policy-invariant for the
         # trainer's own discount.
-        "gamma": float(checkpoint_metadata(args.resume_from)["gamma"]) if getattr(args, "resume_from", None) else args.gamma,
+        "gamma": gamma,
         "pad_to_size": pad_to_size,
         "fog_of_war": args.fog_of_war,
         "engine_overrides": args.engine_overrides,
@@ -113,10 +185,12 @@ def build_env_kwargs(args) -> dict[str, Any]:
         # The bot workers' and the eval env's seat (self-play workers follow
         # --swap-players).
         "agent_seat": args.agent_seat,
+        "per_turn_potential": bool(getattr(args, "per_turn_potential", False)),
+        "include_action_descriptors": include_descriptors,
         "flat_action_version": resolve_flat_action_version(
             args.flat_action_version,
             action_space_type=args.action_space_type,
-            checkpoint_path=getattr(args, "resume_from", None),
+            checkpoint_path=resume_from,
         ),
     }
 
@@ -129,12 +203,13 @@ def run_record(args, env_kwargs: dict[str, Any], model=None) -> dict[str, Any]:
     ``flat_action_version: null`` whether a resume kept a version-1 table or
     a cold start used the latest policy encoding.
     """
-    record = dict(vars(args))
+    record = {k: v for k, v in vars(args).items() if not k.startswith("_")}
     record["flat_action_version"] = env_kwargs["flat_action_version"]
+    record["include_action_descriptors"] = env_kwargs["include_action_descriptors"]
     record["env_kwargs"] = dict(env_kwargs)
     if args.resume_from and model is not None:
-        # A continuation inherits PPO settings from the archive. Retain the
-        # requested values separately for provenance (including unused defaults).
+        # A continuation inherits PPO settings from the archive unless explicitly
+        # overridden via CLI/config. Retain the requested values separately.
         keys = (
             "learning_rate",
             "n_steps",
@@ -170,13 +245,16 @@ class SelfPlayEvalCallback(PeriodicEvalCallback):
         self.eval_dir = log_dir / "eval"
         best_dir = log_dir / "best_model"
         best_dir.mkdir(exist_ok=True)
+        # Evaluate paired seats when self-play swaps seats or agent_seat is
+        # random; respect fixed seat when swap_players is explicitly disabled.
+        seats: tuple[int, ...] = (1, 2) if (args.swap_players or args.agent_seat == "random") else (int(args.agent_seat),)
         super().__init__(
             env,
             eval_freq=args.eval_freq,
             n_eval_episodes=args.n_eval_episodes,
             eval_seed_base=args.seed + 10_000,
             deterministic=True,
-            seats=(1, 2),
+            seats=seats,
             track_breakdown=False,
             save_dir=best_dir,
             results_jsonl_path=self.eval_dir / "outcomes.jsonl",
@@ -266,135 +344,150 @@ def train_self_play(args) -> Path:
     # with the learner, so its win rate says nothing about progress.
     eval_env = make_maskable_env(opponent=args.eval_opponent, seed=args.seed + 10_000, **env_kwargs)
 
-    # Import MaskablePPO
     try:
-        from sb3_contrib import MaskablePPO
+        # Import MaskablePPO / TurnDiscountedMaskablePPO
+        algo_cls: Any
+        try:
+            if getattr(args, "turn_discounting", False):
+                from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
 
-        logger.info("Using MaskablePPO from sb3-contrib")
-    except ImportError:
-        raise ImportError("sb3-contrib is required for self-play training. Install with: pip install sb3-contrib")
+                algo_cls = TurnDiscountedMaskablePPO
+                logger.info("Using TurnDiscountedMaskablePPO")
+            else:
+                from sb3_contrib import MaskablePPO
 
-    # Create or load model
-    if args.resume_from:
-        logger.info("Resuming from checkpoint: %s", args.resume_from)
-        model = MaskablePPO.load(
-            args.resume_from, env=vec_env, device=args.device, tensorboard_log=str(log_dir / "tensorboard")
-        )
-        # The loaded model keeps the checkpoint's action space. If the envs
-        # now use another flat_discrete table (an explicit
-        # --flat-action-version), record that on the model so the
-        # checkpoints saved from here on decode (ModelBot) with the table
-        # the policy actually plays.
-        sync_policy_env_settings(model, vec_env)
-        env_version = env_kwargs["flat_action_version"]
-        if args.action_space_type == "flat_discrete" and flat_action_version_of(model) != env_version:
-            logger.info(
-                "Checkpoint was trained on flat_action_version %d; continuing on version %d",
-                flat_action_version_of(model),
-                env_version,
+                algo_cls = MaskablePPO
+                logger.info("Using MaskablePPO from sb3-contrib")
+        except ImportError:
+            raise ImportError("sb3-contrib is required for self-play training. Install with: pip install sb3-contrib")
+
+        # Create or load model
+        if args.resume_from:
+            logger.info("Resuming from checkpoint: %s", args.resume_from)
+            model = algo_cls.load(
+                args.resume_from, env=vec_env, device=args.device, tensorboard_log=str(log_dir / "tensorboard")
             )
-            stamp_flat_action_version(model, env_version)
-    else:
-        from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs
+            explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
+            if explicit_ppo:
+                logger.info("Applying explicit PPO overrides on resume: %s", sorted(explicit_ppo))
+                _apply_ppo_resume_overrides(model, args, explicit_ppo)
+            # The loaded model keeps the checkpoint's action space. If the envs
+            # now use another flat_discrete table (an explicit
+            # --flat-action-version), record that on the model so the
+            # checkpoints saved from here on decode (ModelBot) with the table
+            # the policy actually plays.
+            sync_policy_env_settings(model, vec_env)
+            env_version = env_kwargs["flat_action_version"]
+            if args.action_space_type == "flat_discrete" and flat_action_version_of(model) != env_version:
+                logger.info(
+                    "Checkpoint was trained on flat_action_version %d; continuing on version %d",
+                    flat_action_version_of(model),
+                    env_version,
+                )
+                stamp_flat_action_version(model, env_version)
+        else:
+            from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs
 
-        model = MaskablePPO(
-            "MultiInputPolicy",
+            policy = resolve_policy_spec(getattr(args, "policy", "MultiInputPolicy"))
+            model = algo_cls(
+                policy,
+                vec_env,
+                learning_rate=args.learning_rate,
+                n_steps=args.n_steps,
+                batch_size=args.batch_size,
+                n_epochs=args.n_epochs,
+                gamma=args.gamma,
+                gae_lambda=args.gae_lambda,
+                clip_range=args.clip_range,
+                ent_coef=args.ent_coef,
+                vf_coef=args.vf_coef,
+                max_grad_norm=args.max_grad_norm,
+                verbose=1,
+                tensorboard_log=str(log_dir / "tensorboard"),
+                device=args.device,
+                # ppo.policy_kwargs (net_arch, features extractor); dotted class
+                # names resolved the way the curriculum runner resolves them.
+                policy_kwargs=_resolve_policy_kwargs(args.policy_kwargs),
+            )
+
+        # Create callbacks
+        callbacks: list[BaseCallback] = []
+
+        # Self-play callback. It gets the VecEnv itself (not a list of env
+        # objects): it pushes opponent snapshots through env_method, which
+        # reaches SubprocVecEnv workers, and raises if no worker is a
+        # SelfPlayEnv. It also initializes the opponents at training start.
+        self_play_callback = SelfPlayCallback(
             vec_env,
-            learning_rate=args.learning_rate,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            clip_range=args.clip_range,
-            ent_coef=args.ent_coef,
-            vf_coef=args.vf_coef,
-            max_grad_norm=args.max_grad_norm,
+            opponent_pool=opponent_pool,
+            update_freq=_per_call(args.opponent_update_freq, args.n_envs),
+            add_to_pool_freq=_per_call(args.add_to_pool_freq, args.n_envs),
+            min_win_rate_for_pool=args.min_win_rate_for_pool,
             verbose=1,
-            tensorboard_log=str(log_dir / "tensorboard"),
-            device=args.device,
-            # ppo.policy_kwargs (net_arch, features extractor); dotted class
-            # names resolved the way the curriculum runner resolves them.
-            policy_kwargs=_resolve_policy_kwargs(args.policy_kwargs),
+        )
+        callbacks.append(self_play_callback)
+
+        # Checkpoint callback. Atomic: vertex_train.py syncs logs/ while this runs
+        # (and on SIGTERM), and an in-place save could publish a truncated zip.
+        checkpoint_callback = AtomicCheckpointCallback(
+            save_freq=_per_call(args.checkpoint_freq, args.n_envs),
+            save_path=str(checkpoint_dir),
+            name_prefix="mixed" if mixed else "self_play",
+        )
+        callbacks.append(checkpoint_callback)
+
+        callbacks.append(SelfPlayEvalCallback(eval_env, log_dir, args, start_step=model.num_timesteps))
+
+        # Save training config
+        config = run_record(args, env_kwargs, model)
+        config_path = log_dir / "config.json"
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(
+                config,
+                f,
+                indent=2,
+                default=lambda obj: f"{obj.__module__}.{obj.__qualname__}" if isinstance(obj, type) else str(obj),
+            )
+        logger.info("Saved config to %s", config_path)
+
+        # Train
+        logger.info("Starting training for %s timesteps...", f"{args.total_timesteps:,}")
+        logger.info("Opponent update frequency: %d timesteps", args.opponent_update_freq)
+        if mixed:
+            logger.info("Bot ratio: %.2f%% (opponent: %s)", bot_ratio * 100, args.bot_opponent)
+        if opponent_pool:
+            logger.info("Add to pool frequency: %d timesteps", args.add_to_pool_freq)
+            logger.info("Min win rate for pool: %.2f%%", args.min_win_rate_for_pool * 100)
+
+        self_play_callback.prime_opponents(model)
+        model.learn(
+            total_timesteps=args.total_timesteps,
+            callback=CallbackList(callbacks),
+            progress_bar=args.progress_bar,
+            # Continue the step counter (and schedules) of a resumed run.
+            reset_num_timesteps=not args.resume_from,
         )
 
-    # Create callbacks
-    callbacks: list[BaseCallback] = []
+        # Save final model
+        final_path = log_dir / "final_model.zip"
+        save_model_atomically(model, final_path)
+        logger.info("Training complete! Model saved to %s", final_path)
 
-    # Self-play callback. It gets the VecEnv itself (not a list of env
-    # objects): it pushes opponent snapshots through env_method, which
-    # reaches SubprocVecEnv workers, and raises if no worker is a
-    # SelfPlayEnv. It also initializes the opponents at training start.
-    self_play_callback = SelfPlayCallback(
-        vec_env,
-        opponent_pool=opponent_pool,
-        update_freq=_per_call(args.opponent_update_freq, args.n_envs),
-        add_to_pool_freq=_per_call(args.add_to_pool_freq, args.n_envs),
-        min_win_rate_for_pool=args.min_win_rate_for_pool,
-        verbose=1,
-    )
-    callbacks.append(self_play_callback)
+        # Save final statistics
+        stats = {
+            "total_timesteps": args.total_timesteps,
+            "final_win_rate": self_play_callback._get_average_win_rate(),
+            "win_rate_history": self_play_callback.win_rate_history,
+            "pool_additions": self_play_callback.pool_additions,
+            "pool_size": opponent_pool.size if opponent_pool else 0,
+        }
+        stats_path = log_dir / "final_stats.json"
+        with open(stats_path, "w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2)
+    finally:
+        vec_env.close()
+        eval_env.close()
 
-    # Checkpoint callback. Atomic: vertex_train.py syncs logs/ while this runs
-    # (and on SIGTERM), and an in-place save could publish a truncated zip.
-    checkpoint_callback = AtomicCheckpointCallback(
-        save_freq=_per_call(args.checkpoint_freq, args.n_envs),
-        save_path=str(checkpoint_dir),
-        name_prefix="mixed" if mixed else "self_play",
-    )
-    callbacks.append(checkpoint_callback)
-
-    callbacks.append(SelfPlayEvalCallback(eval_env, log_dir, args, start_step=model.num_timesteps))
-
-    # Save training config
-    config = run_record(args, env_kwargs, model)
-    config_path = log_dir / "config.json"
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(
-            config,
-            f,
-            indent=2,
-            default=lambda obj: f"{obj.__module__}.{obj.__qualname__}" if isinstance(obj, type) else str(obj),
-        )
-    logger.info("Saved config to %s", config_path)
-
-    # Train
-    logger.info("Starting training for %s timesteps...", f"{args.total_timesteps:,}")
-    logger.info("Opponent update frequency: %d timesteps", args.opponent_update_freq)
-    if mixed:
-        logger.info("Bot ratio: %.2f%% (opponent: %s)", bot_ratio * 100, args.bot_opponent)
-    if opponent_pool:
-        logger.info("Add to pool frequency: %d timesteps", args.add_to_pool_freq)
-        logger.info("Min win rate for pool: %.2f%%", args.min_win_rate_for_pool * 100)
-
-    self_play_callback.prime_opponents(model)
-    model.learn(
-        total_timesteps=args.total_timesteps,
-        callback=CallbackList(callbacks),
-        progress_bar=args.progress_bar,
-        # Continue the step counter (and schedules) of a resumed run.
-        reset_num_timesteps=not args.resume_from,
-    )
-
-    # Save final model
-    final_path = log_dir / "final_model.zip"
-    save_model_atomically(model, final_path)
-    logger.info("Training complete! Model saved to %s", final_path)
-
-    # Save final statistics
-    stats = {
-        "total_timesteps": args.total_timesteps,
-        "final_win_rate": self_play_callback._get_average_win_rate(),
-        "win_rate_history": self_play_callback.win_rate_history,
-        "pool_additions": self_play_callback.pool_additions,
-        "pool_size": opponent_pool.size if opponent_pool else 0,
-    }
-    stats_path = log_dir / "final_stats.json"
-    with open(stats_path, "w", encoding="utf-8") as f:
-        json.dump(stats, f, indent=2)
-
-    vec_env.close()
-    eval_env.close()
     return log_dir
 
 
@@ -410,6 +503,8 @@ _ARG_TO_CONFIG_PATH = {
     "enabled_units": "env.enabled_units",
     "fog_of_war": "env.fog_of_war",
     "agent_seat": "env.agent_seat",
+    "per_turn_potential": "env.per_turn_potential",
+    "include_action_descriptors": "env.include_action_descriptors",
     "engine_overrides": "env.engine_overrides",
     "gold_scale": "env.gold_scale",
     "turn_scale": "env.turn_scale",
@@ -423,6 +518,8 @@ _ARG_TO_CONFIG_PATH = {
     "total_timesteps": "total_timesteps",
     "seed": "seed",
     "device": "ppo.device",
+    "policy": "ppo.policy",
+    "turn_discounting": "ppo.turn_discounting",
     "learning_rate": "ppo.learning_rate",
     "n_steps": "ppo.n_steps",
     "batch_size": "ppo.batch_size",
@@ -566,7 +663,7 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
         "--pool-strategy",
         type=str,
         default="uniform",
-        choices=["uniform", "recent", "prioritized"],
+        choices=["uniform", "recent", "prioritized", "pfsp"],
         help="Opponent selection strategy",
     )
     parser.add_argument("--add-to-pool-freq", type=int, default=50000, help="How often to add model to pool (timesteps)")
@@ -653,6 +750,18 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
         "Self-play workers follow --swap-players.",
     )
     parser.add_argument(
+        "--per-turn-potential",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Apply potential-based shaping only at game-turn boundaries",
+    )
+    parser.add_argument(
+        "--include-action-descriptors",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include action_descriptors in flat_discrete observations (auto-enabled for SpatialPointerPolicy)",
+    )
+    parser.add_argument(
         "--engine-overrides",
         type=json.loads,
         default=None,
@@ -673,6 +782,18 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
     parser.add_argument("--progress-bar", action=argparse.BooleanOptionalAction, default=True, help="Show SB3's progress bar")
 
     # PPO hyperparameters
+    parser.add_argument(
+        "--policy",
+        type=str,
+        default="MultiInputPolicy",
+        help="Policy class: 'MultiInputPolicy', 'SpatialPointerPolicy', or a dotted 'pkg.module.Class' path",
+    )
+    parser.add_argument(
+        "--turn-discounting",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Discount PPO returns and GAE only at game-turn boundaries (TurnDiscountedMaskablePPO)",
+    )
     parser.add_argument("--learning-rate", type=float, default=3e-4, help="Learning rate")
     parser.add_argument("--n-steps", type=int, default=2048, help="Number of steps per update")
     parser.add_argument("--batch-size", type=int, default=64, help="Batch size")
@@ -727,6 +848,34 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
     return parser
 
 
+def _detect_explicit_ppo_overrides(
+    parser: argparse.ArgumentParser,
+    argv: list[str] | None,
+    raw_config: dict[str, Any] | None,
+) -> set[str]:
+    """Identify which PPO hyperparameters were explicitly specified via ``--config`` or CLI."""
+    explicit: set[str] = set()
+    if raw_config and isinstance(raw_config.get("ppo"), dict):
+        for key in _PPO_OVERRIDABLE_KEYS:
+            if key in raw_config["ppo"]:
+                explicit.add(key)
+
+    opt_to_dest: dict[str, str] = {}
+    for action in parser._actions:
+        if action.dest in _PPO_OVERRIDABLE_KEYS:
+            for opt in action.option_strings:
+                opt_to_dest[opt] = action.dest
+
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    for tok in tokens:
+        if not tok.startswith("-"):
+            continue
+        flag = tok.split("=", 1)[0]
+        if flag in opt_to_dest:
+            explicit.add(opt_to_dest[flag])
+    return explicit
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line and validate the settings the run will use.
 
@@ -749,14 +898,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ``--resume-from`` checkpoint that does not exist. Each used to fail only
     once the run had created its log directory.
     """
-    from reinforcetactics.rl.config import check_ignored_config_fields, effective_config, load_config
+    from reinforcetactics.rl.config import check_ignored_config_fields, effective_config, load_config, read_config_tree
 
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", type=str, default=None)
     pre_args, _ = pre_parser.parse_known_args(argv)
+    raw_cfg = read_config_tree(pre_args.config) if pre_args.config else None
     cfg = load_config(pre_args.config) if pre_args.config else None
     parser = build_parser(cfg=cfg)
     args = parser.parse_args(argv)
+    args._explicit_ppo_overrides = _detect_explicit_ppo_overrides(parser, argv, raw_cfg)
     if cfg is not None:
         check_ignored_config_fields(
             cfg,

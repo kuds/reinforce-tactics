@@ -42,6 +42,7 @@ scenarios:
     n_episodes: 60
     max_turns: 75
     weight: 1.0
+    stochastic_tiebreak: true
 
   # AdvancedBot demonstrator vs MediumBot. Slightly higher-quality
   # demonstrations; AdvancedBot uses map analysis and ability heuristics
@@ -54,6 +55,7 @@ scenarios:
     n_episodes: 40
     max_turns: 75
     weight: 1.0
+    stochastic_tiebreak: true
 
   # Exposure to stochastic opponents -- the exact failure mode the
   # curriculum stalls on. MediumBot vs RandomBot teaches the policy that
@@ -107,6 +109,7 @@ scenarios:
     n_episodes: 40
     max_turns: 75
     weight: 1.0
+    stochastic_tiebreak: true
 
   - name: medium_vs_random_starter
     map_file: maps/1v1/starter.csv

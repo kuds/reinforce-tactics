@@ -66,6 +66,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         self._flat_action_version: int = 1
         self._pad_to: tuple | None = None
         self._accepts_action_masks: bool = False
+        self._include_action_descriptors: bool = False
         self._flat_actions: list = []
 
         if model_path:
@@ -210,15 +211,22 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
                 f"Unsupported action space {act_space} in checkpoint; expected Discrete (flat_discrete) or MultiDiscrete."
             )
 
+        self._include_action_descriptors = "action_descriptors" in obs_space.spaces
+        if self._include_action_descriptors and self._action_mode != "flat":
+            raise ValueError(
+                "Checkpoint observation space includes 'action_descriptors' which requires a Discrete (flat_discrete) action space."
+            )
+
         # MaskablePPO.predict accepts ``action_masks``; plain PPO/A2C/DQN
         # raise TypeError on the kwarg, so probe the signature once here.
         self._accepts_action_masks = _model_accepts_action_masks(self.model)
         logger.info(
-            "ModelBot configured: mode=%s%s pad_to=%s masked_predict=%s",
+            "ModelBot configured: mode=%s%s pad_to=%s masked_predict=%s action_descriptors=%s",
             self._action_mode,
             f"(n={self._max_flat_actions}, v{self._flat_action_version})" if self._action_mode == "flat" else "",
             self._pad_to,
             self._accepts_action_masks,
+            self._include_action_descriptors,
         )
 
     def _load_feudal(self, path: Path) -> None:
@@ -364,7 +372,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         """
         # Lazy import: mirrors _get_observation (reinforcetactics.game loads
         # before reinforcetactics.rl during package init).
-        from reinforcetactics.rl.gym_env import build_flat_actions, build_per_dim_masks
+        from reinforcetactics.rl.gym_env import build_flat_actions, build_per_dim_masks, pack_action_descriptors
 
         # take_turn guards this already; the assert narrows the Optional for
         # mypy and for any direct callers.
@@ -376,6 +384,9 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             self._flat_actions = build_flat_actions(
                 self.game_state, self.bot_player, self._max_flat_actions, version=self._flat_action_version
             )
+            if self._include_action_descriptors:
+                obs = dict(obs)
+                obs["action_descriptors"] = pack_action_descriptors(self._flat_actions, self._max_flat_actions)
             if self._accepts_action_masks:
                 mask = np.zeros(self._max_flat_actions, dtype=bool)
                 mask[: len(self._flat_actions)] = True

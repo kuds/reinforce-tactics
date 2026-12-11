@@ -348,42 +348,57 @@ def _resume_if_exists(args) -> int | None:
 def _bc_build(cfg, output_dir: Path, args):
     """Build a BC warm-start checkpoint and point cfg.warm_start_path at it."""
     from reinforcetactics.rl import load_scenarios_from_yaml, make_maskable_env, make_warm_started_model
-    from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs
+    from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs, resolve_config
     from reinforcetactics.rl.callbacks import save_model_atomically
 
-    if cfg.env.action_space_type != "multi_discrete":
-        raise SystemExit(
-            f"--build-bc requires action_space_type=multi_discrete; config has "
-            f"'{cfg.env.action_space_type}'. Use e.g. configs/ppo/bootstrap_sweep/v33_production_bc_warmstart.yaml."
-        )
+    resolved = resolve_config(cfg)
+    env_cfg = resolved.env
 
     scenarios = load_scenarios_from_yaml(args.bc_scenarios)
     print(f"BC: {len(scenarios)} scenarios from {args.bc_scenarios}; training {args.bc_epochs} epochs")
 
-    first_stage = cfg.curriculum.stages[0]
+    first_stage = resolved.curriculum.stages[0]
     template_env = make_maskable_env(
         map_file=first_stage.map_file,
         opponent="medium",  # arbitrary; only used for obs/action shape resolution
-        action_space_type=cfg.env.action_space_type,
-        enabled_units=cfg.env.enabled_units,
-        max_turns=first_stage.resolve_max_turns(cfg.env),
+        action_space_type=env_cfg.action_space_type,
+        max_flat_actions=env_cfg.max_flat_actions,
+        flat_action_version=env_cfg.flat_action_version,
+        pad_to_size=env_cfg.pad_to_size,
+        enabled_units=env_cfg.enabled_units,
+        max_turns=first_stage.resolve_max_turns(env_cfg),
+        fog_of_war=env_cfg.fog_of_war,
+        engine_overrides=env_cfg.engine_overrides,
+        gold_scale=env_cfg.gold_scale,
+        turn_scale=env_cfg.turn_scale,
+        unit_count_scale=env_cfg.unit_count_scale,
+        include_action_descriptors=env_cfg.include_action_descriptors,
     )
 
-    # Forward the curriculum's policy_kwargs so the BC checkpoint state dict
-    # matches what bootstrap.py loads via set_parameters(exact_match=True).
-    bc_policy_kwargs = _resolve_policy_kwargs(cfg.ppo.policy_kwargs)
-    ppo_kwargs = {"verbose": 0, **({"policy_kwargs": bc_policy_kwargs} if bc_policy_kwargs else {})}
+    # Forward the curriculum's policy_kwargs and device so the BC checkpoint
+    # state dict matches what bootstrap.py loads via set_parameters(exact_match=True).
+    bc_policy_kwargs = _resolve_policy_kwargs(resolved.ppo.policy_kwargs)
+    ppo_kwargs = {
+        "verbose": 0,
+        "device": resolved.ppo.device,
+        **({"policy_kwargs": bc_policy_kwargs} if bc_policy_kwargs else {}),
+    }
 
-    bc_model, bc_dataset, bc_stats = make_warm_started_model(
-        env=template_env,
-        n_epochs=args.bc_epochs,
-        batch_size=args.bc_batch_size,
-        learning_rate=args.bc_learning_rate,
-        seed=args.bc_seed,
-        ppo_kwargs=ppo_kwargs,
-        scenarios=scenarios,
-        end_turn_weight=args.bc_end_turn_weight,
-    )
+    try:
+        bc_model, bc_dataset, bc_stats = make_warm_started_model(
+            env=template_env,
+            n_epochs=args.bc_epochs,
+            batch_size=args.bc_batch_size,
+            learning_rate=args.bc_learning_rate,
+            seed=args.bc_seed,
+            ppo_kwargs=ppo_kwargs,
+            scenarios=scenarios,
+            end_turn_weight=args.bc_end_turn_weight,
+            policy=resolved.ppo.policy,
+            turn_discounting=resolved.ppo.turn_discounting,
+        )
+    finally:
+        template_env.close()
 
     checkpoint = output_dir / "bc_warmstart.zip"
     save_model_atomically(bc_model, checkpoint)

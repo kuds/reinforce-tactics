@@ -141,6 +141,15 @@ class EnvConfig:
     # env (self-play workers follow self_play.swap_players). Which seats the
     # curriculum's evals measure is ``eval.eval_seats``.
     agent_seat: int | str = 1
+    # Apply potential-based shaping (Phi) only at game-turn boundaries
+    # (end_turn / termination) instead of every intra-turn micro-action.
+    # Pairs with ``ppo.turn_discounting: true`` to preserve Ng et al. (1999)
+    # invariance while removing the per-micro-action (gamma - 1) * Phi drain.
+    per_turn_potential: bool = False
+    # Include ``action_descriptors`` (shape ``(max_flat_actions, 6)`` int16)
+    # in flat_discrete observations for action-conditioned policies such as
+    # :class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`.
+    include_action_descriptors: bool = False
 
 
 @dataclass
@@ -159,6 +168,10 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     use_action_masking: bool = True
     device: str = "auto"
+    # Policy class or SB3 name: ``"MultiInputPolicy"`` (default),
+    # ``"SpatialPointerPolicy"`` (action-conditioned spatial pointer head), or
+    # a dotted ``"pkg.module.PolicyClass"`` reference.
+    policy: str = "MultiInputPolicy"
     # LR schedule. ``constant`` keeps the base LR; ``linear`` anneals it to
     # zero. Feudal training anneals over its total budget; the curriculum
     # runner anneals per stage, from ``learning_rate`` to 0 over the stage's
@@ -179,13 +192,15 @@ class PPOConfig:
     # substituted action), so PPO's ratio stays internally consistent.
     # Per-stage overrides live on :class:`CurriculumStage`.
     purchase_explore_eps: float = 0.0
+    # Apply gamma and gae_lambda only at game-turn boundaries
+    # (``info["is_turn_end"]``), using 1.0 within a turn. Stretches credit
+    # assignment from <1 turn to tens of turns on micro-action episodes.
+    turn_discounting: bool = False
 
     def as_sb3_kwargs(self) -> dict[str, Any]:
         """Return the subset of fields accepted by PPO/MaskablePPO __init__."""
-        # Both feudal-only (``lr_schedule``) and PPO-bootstrap-only
-        # (``purchase_explore_eps``) fields need to be filtered before
-        # forwarding to SB3, which doesn't recognize either kwarg.
-        skip = {"use_action_masking", "lr_schedule", "purchase_explore_eps"}
+        # Non-SB3 PPO config knobs filtered before forwarding to SB3.
+        skip = {"use_action_masking", "lr_schedule", "purchase_explore_eps", "turn_discounting", "policy"}
         return {f.name: getattr(self, f.name) for f in fields(self) if f.name not in skip}
 
 
@@ -623,6 +638,7 @@ class CurriculumStage:
     # to default to a hidden 30 that ignored ``eval.n_eval_episodes``
     # entirely (review rltrain-9).
     n_eval_episodes: int | None = None
+    screen_episodes: int | None = None
     # Optional per-stage overrides. None = inherit from cfg.env / cfg.ppo.
     max_steps: int | None = None
     max_turns: int | None = None
@@ -705,6 +721,8 @@ class CurriculumStage:
             )
         if self.n_eval_episodes is not None and self.n_eval_episodes <= 0:
             raise ValueError(f"stage '{self.name}': n_eval_episodes must be > 0 (or null to inherit eval.n_eval_episodes)")
+        if self.screen_episodes is not None and self.screen_episodes < 0:
+            raise ValueError(f"stage '{self.name}': screen_episodes must be >= 0 (or null to inherit eval.screen_episodes)")
         if self.max_steps is not None and self.max_steps <= 0:
             raise ValueError(f"stage '{self.name}': max_steps override must be > 0")
         if self.max_turns is not None and self.max_turns <= 0:
@@ -823,6 +841,10 @@ class CurriculumStage:
     def resolve_n_eval_episodes(self, eval_cfg: EvalConfig) -> int:
         """Eval episodes for this stage: its own override, else ``eval.n_eval_episodes``."""
         return self.n_eval_episodes if self.n_eval_episodes is not None else eval_cfg.n_eval_episodes
+
+    def resolve_screen_episodes(self, eval_cfg: EvalConfig) -> int:
+        """Fast-screen episodes per seat for this stage (0 disables screening)."""
+        return self.screen_episodes if self.screen_episodes is not None else eval_cfg.screen_episodes
 
     def resolve_max_steps(self, env: EnvConfig) -> int:
         return self.max_steps if self.max_steps is not None else env.max_steps
@@ -1043,6 +1065,12 @@ class EvalConfig:
 
     eval_freq: int = 10000
     n_eval_episodes: int = 10
+    # Progressive screening: run ``screen_episodes`` per seat first and only
+    # expand to the full ``n_eval_episodes`` when the screen's upper Wilson
+    # confidence bound (at ``screen_confidence``) can reach the stage's
+    # promotion threshold. 0 disables screening (always run the full block).
+    screen_episodes: int = 0
+    screen_confidence: float = 0.99
     # Fresh episodes per seat to confirm a candidate promotion. Zero keeps the historical gate.
     confirmation_episodes: int = 0
     # Curriculum: stage-relative env steps between rolling checkpoints
@@ -1185,6 +1213,10 @@ class TrainingConfig:
             env.action_space_type in ("multi_discrete", "flat_discrete"),
             f"env.action_space_type must be 'multi_discrete' or 'flat_discrete', got '{env.action_space_type}'",
         )
+        _require(
+            not env.include_action_descriptors or env.action_space_type == "flat_discrete",
+            "env.include_action_descriptors requires env.action_space_type='flat_discrete'",
+        )
         _require(env.max_flat_actions >= 1, f"env.max_flat_actions must be >= 1, got {env.max_flat_actions}")
         _require(
             env.flat_action_version is None or env.flat_action_version in FLAT_ACTION_VERSIONS,
@@ -1249,6 +1281,16 @@ class TrainingConfig:
         _require(ppo.vf_coef >= 0, f"ppo.vf_coef must be >= 0, got {ppo.vf_coef}")
         _require(ppo.max_grad_norm > 0, f"ppo.max_grad_norm must be > 0, got {ppo.max_grad_norm}")
         _require(
+            bool(ppo.policy)
+            and (ppo.policy in ("MultiInputPolicy", "MlpPolicy", "CnnPolicy", "SpatialPointerPolicy") or "." in ppo.policy),
+            f"ppo.policy must be 'MultiInputPolicy', 'SpatialPointerPolicy', or a dotted import path, got {ppo.policy!r}",
+        )
+        if ppo.policy == "SpatialPointerPolicy" or ppo.policy.endswith(".SpatialPointerPolicy"):
+            _require(
+                env.action_space_type == "flat_discrete",
+                "ppo.policy='SpatialPointerPolicy' requires env.action_space_type='flat_discrete'",
+            )
+        _require(
             ppo.lr_schedule in ("constant", "linear"),
             f"ppo.lr_schedule must be 'constant' or 'linear', got {ppo.lr_schedule!r}",
         )
@@ -1261,6 +1303,11 @@ class TrainingConfig:
         _require(ev.eval_freq > 0, f"eval.eval_freq must be > 0, got {ev.eval_freq}")
         _require(ev.confirmation_episodes >= 0, "eval.confirmation_episodes must be >= 0")
         _require(ev.n_eval_episodes > 0, f"eval.n_eval_episodes must be > 0, got {ev.n_eval_episodes}")
+        _require(ev.screen_episodes >= 0, f"eval.screen_episodes must be >= 0, got {ev.screen_episodes}")
+        _require(
+            0.5 <= ev.screen_confidence < 1.0,
+            f"eval.screen_confidence must be in [0.5, 1), got {ev.screen_confidence}",
+        )
         _require(ev.checkpoint_freq > 0, f"eval.checkpoint_freq must be > 0, got {ev.checkpoint_freq}")
         _require(ev.seed_offset >= 0, f"eval.seed_offset must be >= 0, got {ev.seed_offset}")
         _require(
@@ -1280,8 +1327,8 @@ class TrainingConfig:
 
         # -- self_play ------------------------------------------------------
         _require(
-            sp.pool_strategy in ("uniform", "recent", "prioritized"),
-            "self_play.pool_strategy must be 'uniform', 'recent', or 'prioritized'",
+            sp.pool_strategy in ("uniform", "recent", "prioritized", "pfsp"),
+            "self_play.pool_strategy must be 'uniform', 'recent', 'prioritized', or 'pfsp'",
         )
         _require(0.0 <= sp.min_win_rate_for_pool <= 1.0, "self_play.min_win_rate_for_pool must be in [0, 1]")
         _require(

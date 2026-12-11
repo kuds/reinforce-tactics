@@ -734,6 +734,23 @@ def build_flat_actions(
     return flat_action_table(game_state, player, max_flat_actions, version=version).actions
 
 
+ACTION_DESCRIPTOR_DIM = 6
+
+
+def pack_action_descriptors(actions: list[np.ndarray] | tuple[np.ndarray, ...], max_flat_actions: int) -> np.ndarray:
+    """Pack a flat_discrete legal-action list into a fixed ``(max_flat_actions, 6)`` int16 array.
+
+    Each row ``i < len(actions)`` holds ``[action_type, unit_type, from_x, from_y, to_x, to_y]``
+    matching ``actions[i]``. Trailing unused slots are zero-filled (and masked out by
+    ``action_masks()``).
+    """
+    out = np.zeros((int(max_flat_actions), ACTION_DESCRIPTOR_DIM), dtype=np.int16)
+    n = min(len(actions), int(max_flat_actions))
+    if n > 0:
+        out[:n] = np.asarray(actions[:n], dtype=np.int16)
+    return out
+
+
 class StrategyGameEnv(gym.Env):
     """
     Gymnasium environment for turn-based strategy game.
@@ -794,6 +811,8 @@ class StrategyGameEnv(gym.Env):
         flat_action_version: int = FLAT_ACTION_VERSION_LATEST,  # flat policy encoding
         agent_seat: int | str = 1,  # 1, 2 or "random" (drawn per reset); see set_agent_seat
         map_seed: int | None = None,
+        per_turn_potential: bool = False,
+        include_action_descriptors: bool = False,
     ):
         """
         Initialize environment.
@@ -987,10 +1006,16 @@ class StrategyGameEnv(gym.Env):
         # gamma reintroduces bias.
         self._prev_potential = 0.0
         self.gamma = float(gamma)
+        self.per_turn_potential = bool(per_turn_potential)
 
         # Action space configuration
         self.action_space_type = action_space_type
         self.max_flat_actions = int(max_flat_actions)
+        self.include_action_descriptors = bool(include_action_descriptors)
+        if self.include_action_descriptors and action_space_type != "flat_discrete":
+            raise ValueError(
+                f"include_action_descriptors=True requires action_space_type='flat_discrete', got {action_space_type!r}"
+            )
         # Legal action list for flat_discrete mode. Each entry is a 6-element
         # int array [action_type, unit_type, from_x, from_y, to_x, to_y] --
         # the same layout as a MultiDiscrete action -- built by
@@ -1059,6 +1084,16 @@ class StrategyGameEnv(gym.Env):
                 high=2,  # 0=unexplored, 1=shrouded, 2=visible
                 shape=(self.pad_height, self.pad_width),
                 dtype=np.uint8,
+            )
+
+        # Add candidate action descriptors when requested (for SpatialPointerPolicy)
+        if self.include_action_descriptors:
+            max_coord = max(10, self.pad_width, self.pad_height)
+            obs_dict["action_descriptors"] = spaces.Box(
+                low=0,
+                high=max_coord,
+                shape=(self.max_flat_actions, ACTION_DESCRIPTOR_DIM),
+                dtype=np.int16,
             )
 
         self.observation_space = spaces.Dict(obs_dict)
@@ -1216,7 +1251,12 @@ class StrategyGameEnv(gym.Env):
             return self.max_flat_actions
         return 10 * self.grid_width * self.grid_height
 
-    def _get_obs(self, player: int | None = None) -> dict[str, np.ndarray]:
+    def _get_obs(
+        self,
+        player: int | None = None,
+        *,
+        flat_actions: list[np.ndarray] | None = None,
+    ) -> dict[str, np.ndarray]:
         """Get the configured observation for a seat (the agent by default).
 
         The action mask is intentionally not included in the returned dict;
@@ -1226,7 +1266,7 @@ class StrategyGameEnv(gym.Env):
         pad_to: tuple[int, int] | None = None
         if self.pad_height != self.grid_height or self.pad_width != self.grid_width:
             pad_to = (self.pad_height, self.pad_width)
-        return build_observation(
+        obs = build_observation(
             self.game_state,
             perspective_player=self.agent_player if player is None else player,
             flat_policy_version=self.flat_action_version if self.action_space_type == "flat_discrete" else None,
@@ -1237,6 +1277,22 @@ class StrategyGameEnv(gym.Env):
             turn_scale=self.turn_scale,
             unit_count_scale=self.unit_count_scale,
         )
+        if self.include_action_descriptors:
+            if flat_actions is not None:
+                actions = flat_actions
+            elif player is None:
+                if self._flat_actions_key != self._flat_state_key():
+                    self._build_flat_actions()
+                actions = self._current_actions
+            else:
+                actions = build_flat_actions(
+                    self.game_state,
+                    player,
+                    self.max_flat_actions,
+                    version=self.flat_action_version,
+                )
+            obs["action_descriptors"] = pack_action_descriptors(actions, self.max_flat_actions)
+        return obs
 
     def _build_masks(
         self,
@@ -1870,10 +1926,17 @@ class StrategyGameEnv(gym.Env):
             structures_opp = len(self.game_state.grid.get_capturable_tiles(player=opp))
             potential += (structures_agent - structures_opp) * self.reward_config["structure_control"]
 
+        if self.reward_config["seize_progress_potential"] != 0:
+            seize_frac = 0.0
+            for tile in self.game_state.grid.get_capturable_tiles():
+                if tile.player != ap and tile.max_health and tile.health is not None and tile.health < tile.max_health:
+                    seize_frac += min(1.0, max(0.0, (tile.max_health - tile.health) / tile.max_health))
+            potential += seize_frac * self.reward_config["seize_progress_potential"]
+
         return potential
 
     def _calculate_reward(
-        self, action_reward: float, is_valid: bool, terminated: bool = False
+        self, action_reward: float, is_valid: bool, terminated: bool = False, is_turn_end: bool = False
     ) -> tuple[float, dict[str, float]]:
         """Calculate total reward including potential-based shaping terms.
 
@@ -1887,6 +1950,9 @@ class StrategyGameEnv(gym.Env):
                 Pass False for a step-limit truncation: the state is real and
                 the learner bootstraps its value, so the ordinary
                 ``gamma*Phi(s') - Phi(s)`` delta is the correct one there.
+            is_turn_end: True when this step validly ended the agent's turn
+                (``action_type == 5``). Used when ``per_turn_potential=True``
+                to evaluate potential deltas only at game-turn boundaries.
 
         Returns:
             (total_reward, breakdown) where breakdown has keys
@@ -1928,12 +1994,14 @@ class StrategyGameEnv(gym.Env):
         # NOTE on magnitude: the per-step delta for a quiet board is
         # ``(gamma - 1) * Phi``, i.e. a drain proportional to *step count*.
         # At gamma=0.99 over ~1900 micro-actions that is ~-190 per episode for
-        # a 10-structure lead. This terminal charge makes the *discounted*
-        # shaping return exactly -Phi(s_0); it does not shrink the per-step
-        # drain. That is governed by ``(1 - gamma)`` and by how many env steps
-        # an episode takes -- see docs/REVIEW_rl_pipeline_2026-07-24.md 2.1.
+        # a 10-structure lead. Setting ``per_turn_potential=True`` (paired with
+        # ``ppo.turn_discounting=True``) defers potential evaluation to
+        # game-turn boundaries so intra-turn micro-actions pay 0 delta while
+        # preserving the exact telescoping sum ``-Phi(s_0)``.
         if terminated:
             delta = -self._prev_potential
+        elif self.per_turn_potential and not is_turn_end:
+            delta = 0.0
         else:
             current_potential = self._compute_potential()
             delta = self.gamma * current_potential - self._prev_potential
@@ -2043,9 +2111,10 @@ class StrategyGameEnv(gym.Env):
         # Phi(terminal) must be 0 for the shaping to be policy-invariant).
         terminated = self.game_state.game_over
         truncated = self.current_step >= self.max_steps
+        is_turn_end = bool(not flat_index_invalid and action_dict["action_type"] == 5 and is_valid)
 
         # Calculate total reward
-        reward, breakdown = self._calculate_reward(action_reward, is_valid, terminated=terminated)
+        reward, breakdown = self._calculate_reward(action_reward, is_valid, terminated=terminated, is_turn_end=is_turn_end)
 
         # How the episode ended, for eval/diagnostics (win/loss/draw split by
         # the actual game-over condition) and for the terminal bonus
@@ -2165,6 +2234,7 @@ class StrategyGameEnv(gym.Env):
             "end_reason": end_reason,
             "turn": self.game_state.turn_number,
             "valid_action": is_valid,
+            "is_turn_end": is_turn_end,
             # INVALID_FLAT_INDEX_ACTION_TYPE (-1) when a flat_discrete index
             # named no table entry and nothing ran.
             "action_type": action_dict["action_type"],

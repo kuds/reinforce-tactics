@@ -124,7 +124,7 @@ def main() -> int:
         make_maskable_env,
         make_warm_started_model,
     )
-    from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs
+    from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs, resolve_config
     from reinforcetactics.rl.config import load_config
 
     output_path = _resolve_output_path(args.output)
@@ -136,30 +136,33 @@ def main() -> int:
         return 1
     scenarios = load_scenarios_from_yaml(str(scenarios_path))
 
-    # Pull policy_kwargs from the curriculum config the BC checkpoint will
-    # feed into. The downstream load uses set_parameters(exact_match=True),
-    # so the BC MaskablePPO must be built with the same features extractor
-    # class and net_arch as the curriculum's model. Without this the BC ckpt
-    # has SB3 defaults (CombinedExtractor + [64, 64] MLP) and the load fails
-    # with "Missing keys ... features_extractor.cnn.*" and a 64-vs-256
-    # size mismatch on the MLP heads.
+    # Pull policy / env contract from the curriculum config the BC checkpoint
+    # will feed into. The downstream load uses set_parameters(exact_match=True),
+    # so the BC MaskablePPO must be built with the same policy class, features
+    # extractor, action space, padding, FOW, and scales as the curriculum.
     curriculum_config_path = Path(args.curriculum_config)
     if not curriculum_config_path.is_file():
         print(f"Error: curriculum config not found: {curriculum_config_path}", file=sys.stderr)
         return 1
-    curriculum_cfg = load_config(str(curriculum_config_path))
+    curriculum_cfg = resolve_config(load_config(str(curriculum_config_path)))
     policy_kwargs = _resolve_policy_kwargs(curriculum_cfg.ppo.policy_kwargs)
+    env_cfg = curriculum_cfg.env
 
-    # Template env: the policy network shapes are built around this env's
-    # spaces, so it must match the curriculum env v33 will use. Action space
-    # is multi_discrete (BC infra requirement); enabled_units / map / max_turns
-    # are set explicitly to mirror v33's beginner stages.
     template_env = make_maskable_env(
         map_file=args.map_file,
         opponent="medium",  # arbitrary -- template env never trains, only provides shapes
-        action_space_type="multi_discrete",
+        action_space_type=env_cfg.action_space_type,
+        max_flat_actions=env_cfg.max_flat_actions,
+        flat_action_version=env_cfg.flat_action_version,
+        pad_to_size=env_cfg.pad_to_size,
         enabled_units=args.enabled_units,
         max_turns=args.max_turns,
+        fog_of_war=env_cfg.fog_of_war,
+        engine_overrides=env_cfg.engine_overrides,
+        gold_scale=env_cfg.gold_scale,
+        turn_scale=env_cfg.turn_scale,
+        unit_count_scale=env_cfg.unit_count_scale,
+        include_action_descriptors=env_cfg.include_action_descriptors,
     )
 
     print("=" * 64)
@@ -170,15 +173,17 @@ def main() -> int:
     print(f"  total weighted episodes: ~{total_eps}")
     print(
         f"  template env: map={args.map_file} units={args.enabled_units} "
-        f"max_turns={args.max_turns} action_space=multi_discrete"
+        f"max_turns={args.max_turns} action_space={env_cfg.action_space_type} "
+        f"pad_to={env_cfg.pad_to_size} fow={env_cfg.fog_of_war} "
+        f"descriptors={env_cfg.include_action_descriptors}"
     )
-    print(f"  curriculum config (policy_kwargs source): {curriculum_config_path}")
+    print(f"  curriculum config (policy source): {curriculum_config_path} (policy={curriculum_cfg.ppo.policy})")
     if policy_kwargs:
         fe_class = policy_kwargs.get("features_extractor_class")
-        fe_name = getattr(fe_class, "__name__", str(fe_class)) if fe_class else "(SB3 default)"
+        fe_name = getattr(fe_class, "__name__", str(fe_class)) if fe_class else "(default)"
         print(f"    features_extractor: {fe_name}")
         print(f"    net_arch: {policy_kwargs.get('net_arch')}")
-    print(f"  BC: {args.epochs} epochs, batch={args.batch_size}, lr={args.learning_rate}")
+    print(f"  BC: {args.epochs} epochs, batch={args.batch_size}, lr={args.learning_rate}, device={curriculum_cfg.ppo.device}")
     if args.end_turn_weight is None:
         print("  end_turn_weight: auto (n_non_end / n_end)")
     else:
@@ -186,21 +191,26 @@ def main() -> int:
     print(f"  output: {output_path}")
     print("=" * 64)
 
-    ppo_kwargs: dict[str, Any] = {"verbose": 0}
+    ppo_kwargs: dict[str, Any] = {"verbose": 0, "device": curriculum_cfg.ppo.device}
     if policy_kwargs:
         ppo_kwargs["policy_kwargs"] = policy_kwargs
 
     t0 = time.time()
-    model, dataset, bc_stats = make_warm_started_model(
-        env=template_env,
-        n_epochs=args.epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate,
-        seed=args.seed,
-        ppo_kwargs=ppo_kwargs,
-        scenarios=scenarios,
-        end_turn_weight=args.end_turn_weight,
-    )
+    try:
+        model, dataset, bc_stats = make_warm_started_model(
+            env=template_env,
+            n_epochs=args.epochs,
+            batch_size=args.batch_size,
+            learning_rate=args.learning_rate,
+            seed=args.seed,
+            ppo_kwargs=ppo_kwargs,
+            scenarios=scenarios,
+            end_turn_weight=args.end_turn_weight,
+            policy=curriculum_cfg.ppo.policy,
+            turn_discounting=curriculum_cfg.ppo.turn_discounting,
+        )
+    finally:
+        template_env.close()
     elapsed = time.time() - t0
 
     print("\n--- BC summary ---")
@@ -216,8 +226,7 @@ def main() -> int:
     model.save(str(output_path))
     print(f"BC checkpoint written: {output_path}")
     print()
-    print("Next step: set this path in v33's warm_start_path and run the")
-    print("production curriculum:")
+    print("Next step: set this path in your curriculum's warm_start_path and run:")
     print(f"  warm_start_path: {output_path}")
     return 0
 
