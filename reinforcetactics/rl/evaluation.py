@@ -152,6 +152,23 @@ def wilson_lower_bound(successes: float, n: int, z: float) -> float:
     return max(0.0, (centre - margin) / denom)
 
 
+def wilson_upper_bound(successes: float, n: int, z: float) -> float:
+    """Upper end of the Wilson score interval for ``successes`` out of ``n`` trials.
+
+    Used by progressive screening (:class:`PeriodicEvalCallback`) to test
+    whether a fast screen block could plausibly clear the promotion gate
+    without running the remaining episodes. ``n == 0`` returns 1.0.
+    """
+    if n <= 0:
+        return 1.0
+    p = min(max(float(successes) / n, 0.0), 1.0)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    centre = p + z2 / (2.0 * n)
+    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
+    return min(1.0, (centre + margin) / denom)
+
+
 # ---------------------------------------------------------------------------
 # The policy's own random stream for a seeded stochastic evaluation
 # ---------------------------------------------------------------------------
@@ -507,6 +524,161 @@ def _aggregate(records: Sequence[Mapping[str, Any]], *, track_breakdown: bool, t
     if traced:
         result["traces"] = [r["trace_path"] for r in records if r["trace_path"] is not None]
     return result
+
+
+def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> dict[str, Any]:
+    """Combine two disjoint evaluation result dicts into one exact aggregate.
+
+    Used by progressive screening (:class:`PeriodicEvalCallback`): when a fast
+    screen passes its upper confidence bound, the remaining episodes run on
+    disjoint seeds and are merged here so the combined metrics match a single
+    full-size evaluation across all fields.
+    """
+    n1 = int(first.get("episodes", int(first.get("wins", 0)) + int(first.get("losses", 0)) + int(first.get("draws", 0))))
+    n2 = int(second.get("episodes", int(second.get("wins", 0)) + int(second.get("losses", 0)) + int(second.get("draws", 0))))
+    if n1 <= 0:
+        return dict(second)
+    if n2 <= 0:
+        return dict(first)
+
+    rewards = [*(first.get("rewards") or []), *(second.get("rewards") or [])]
+    lengths = [*(first.get("lengths") or []), *(second.get("lengths") or [])]
+    invalid_actions = [*(first.get("invalid_actions") or []), *(second.get("invalid_actions") or [])]
+    turns = [*(first.get("turns") or []), *(second.get("turns") or [])]
+    outcomes = [*(first.get("outcomes") or []), *(second.get("outcomes") or [])]
+    seats = [*(first.get("seats") or []), *(second.get("seats") or [])]
+
+    wins = int(first.get("wins", 0)) + int(second.get("wins", 0))
+    losses = int(first.get("losses", 0)) + int(second.get("losses", 0))
+    draws = int(first.get("draws", 0)) + int(second.get("draws", 0))
+    total_eps = n1 + n2
+
+    rewards_arr = np.asarray(rewards, dtype=float)
+    lengths_arr = np.asarray(lengths, dtype=float)
+    turns_arr = np.asarray(turns, dtype=float)
+
+    def _sum_dicts(key: str, *, as_float: bool = False) -> dict[str, Any]:
+        d1 = first.get(key) or {}
+        d2 = second.get(key) or {}
+        merged: dict[str, Any] = {}
+        for k in dict.fromkeys((*d1.keys(), *d2.keys())):
+            v = (float(d1.get(k, 0)) if as_float else int(d1.get(k, 0))) + (
+                float(d2.get(k, 0)) if as_float else int(d2.get(k, 0))
+            )
+            merged[k] = v
+        return merged
+
+    by_seat_1 = first.get("by_seat") or {}
+    by_seat_2 = second.get("by_seat") or {}
+    by_seat: dict[str, dict[str, Any]] = {}
+    for seat_key in sorted(set(by_seat_1.keys()) | set(by_seat_2.keys()), key=str):
+        s1 = by_seat_1.get(seat_key)
+        s2 = by_seat_2.get(seat_key)
+        if s1 and s2:
+            sw = int(s1.get("wins", 0)) + int(s2.get("wins", 0))
+            sl = int(s1.get("losses", 0)) + int(s2.get("losses", 0))
+            sd = int(s1.get("draws", 0)) + int(s2.get("draws", 0))
+            sn1 = int(s1.get("episodes", 0))
+            sn2 = int(s2.get("episodes", 0))
+            sn = sn1 + sn2
+            avg_r = (float(s1.get("avg_reward", 0.0)) * sn1 + float(s2.get("avg_reward", 0.0)) * sn2) / sn if sn > 0 else 0.0
+            by_seat[str(seat_key)] = {
+                "wins": sw,
+                "losses": sl,
+                "draws": sd,
+                "episodes": sn,
+                "win_rate": sw / sn if sn else 0.0,
+                "loss_rate": sl / sn if sn else 0.0,
+                "draw_rate": sd / sn if sn else 0.0,
+                "avg_reward": avg_r,
+            }
+        elif s1:
+            by_seat[str(seat_key)] = dict(s1)
+        elif s2:
+            by_seat[str(seat_key)] = dict(s2)
+
+    steps1 = int(sum(first.get("lengths") or ()))
+    steps2 = int(sum(second.get("lengths") or ()))
+    steps_total = steps1 + steps2
+
+    def _weighted_step_rate(key: str) -> float:
+        if steps_total <= 0:
+            return 0.0
+        return (float(first.get(key, 0.0)) * steps1 + float(second.get(key, 0.0)) * steps2) / steps_total
+
+    avg_reward = (
+        float(rewards_arr.mean())
+        if rewards_arr.size > 0
+        else (float(first.get("avg_reward", 0.0)) * n1 + float(second.get("avg_reward", 0.0)) * n2) / total_eps
+    )
+    avg_length = (
+        float(lengths_arr.mean())
+        if lengths_arr.size > 0
+        else (float(first.get("avg_length", 0.0)) * n1 + float(second.get("avg_length", 0.0)) * n2) / total_eps
+    )
+    avg_turns = (
+        float(turns_arr.mean())
+        if turns_arr.size > 0
+        else (float(first.get("avg_turns", 0.0)) * n1 + float(second.get("avg_turns", 0.0)) * n2) / total_eps
+    )
+
+    merged: dict[str, Any] = {
+        "win_rate": wins / total_eps,
+        "avg_reward": avg_reward,
+        "std_reward": float(rewards_arr.std()) if rewards_arr.size > 0 else 0.0,
+        "avg_length": avg_length,
+        "std_length": float(lengths_arr.std()) if lengths_arr.size > 0 else 0.0,
+        "avg_turns": avg_turns,
+        "std_turns": float(turns_arr.std()) if turns_arr.size > 0 else 0.0,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "episodes": total_eps,
+        "loss_rate": losses / total_eps,
+        "draw_rate": draws / total_eps,
+        "rewards": rewards,
+        "lengths": lengths,
+        "invalid_actions": invalid_actions,
+        "turns": turns,
+        "outcomes": outcomes,
+        "seats": seats,
+        "by_seat": by_seat,
+        "end_reasons": _sum_dicts("end_reasons"),
+        "outcome_reasons": _sum_dicts("outcome_reasons"),
+        "units_built": _sum_dicts("units_built"),
+        "combat_stats": _sum_dicts("combat_stats", as_float=True),
+        "captures_by_type": _sum_dicts("captures_by_type"),
+        "seize_available_rate": _weighted_step_rate("seize_available_rate"),
+        "max_legal_actions": max(int(first.get("max_legal_actions", 0)), int(second.get("max_legal_actions", 0))),
+        "flat_truncated_rate": _weighted_step_rate("flat_truncated_rate"),
+        "peak_own_units": max(int(first.get("peak_own_units", 0)), int(second.get("peak_own_units", 0))),
+        "mean_own_units": _weighted_step_rate("mean_own_units"),
+        "peak_gold_banked": max(float(first.get("peak_gold_banked", 0.0)), float(second.get("peak_gold_banked", 0.0))),
+        "mean_gold_banked": _weighted_step_rate("mean_gold_banked"),
+        "opponent_captures": _sum_dicts("opponent_captures"),
+    }
+
+    if "action_counts" in first or "action_counts" in second:
+        merged["action_counts"] = _sum_dicts("action_counts")
+    if "reward_components" in first or "reward_components" in second:
+        merged["reward_components"] = _sum_dicts("reward_components", as_float=True)
+    if "reward_components_abs" in first or "reward_components_abs" in second:
+        merged["reward_components_abs"] = _sum_dicts("reward_components_abs", as_float=True)
+    if "reward_components_by_outcome" in first or "reward_components_by_outcome" in second:
+        cbo1 = first.get("reward_components_by_outcome") or {}
+        cbo2 = second.get("reward_components_by_outcome") or {}
+        cbo: dict[str, dict[str, Any]] = {}
+        for outcome in ("wins", "draws", "losses"):
+            o1 = cbo1.get(outcome) or {}
+            o2 = cbo2.get(outcome) or {}
+            cbo[outcome] = {
+                "episodes": int(o1.get("episodes", 0)) + int(o2.get("episodes", 0)),
+                **{name: float(o1.get(name, 0.0)) + float(o2.get(name, 0.0)) for name in REWARD_COMPONENTS},
+            }
+        merged["reward_components_by_outcome"] = cbo
+    if "traces" in first or "traces" in second:
+        merged["traces"] = [*(first.get("traces") or []), *(second.get("traces") or [])]
+    return merged
 
 
 def _episode_plan(n_episodes: int, seats: Sequence[int] | None, pair_seat_seeds: bool = True) -> list[tuple[int | None, int]]:

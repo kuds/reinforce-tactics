@@ -38,8 +38,18 @@ import numpy as np
 
 from reinforcetactics.core.game_state import GameState, derive_seed
 from reinforcetactics.game.bot_registry import STOCHASTIC_BOTS, build_scripted, canonical_name
-from reinforcetactics.rl.gym_env import build_per_dim_masks
-from reinforcetactics.rl.observation import build_observation
+from reinforcetactics.rl.gym_env import (
+    FLAT_ACTION_VERSION_LATEST,
+    build_per_dim_masks,
+    flat_action_table,
+    pack_action_descriptors,
+)
+from reinforcetactics.rl.observation import (
+    GOLD_SCALE,
+    TURN_SCALE,
+    UNIT_COUNT_SCALE,
+    build_observation,
+)
 from reinforcetactics.rules import ALL_UNIT_TYPES, UNIT_TYPE_TO_IDX
 from reinforcetactics.utils.file_io import FileIO
 
@@ -127,13 +137,16 @@ class Demonstration:
 
     obs: dict[str, np.ndarray]
     action: np.ndarray  # shape (6,), int64
-    # Per-dimension boolean masks, same layout MaskablePPO consumes.
-    at_mask: np.ndarray  # (10,)
-    ut_mask: np.ndarray  # (8,)
-    fx_mask: np.ndarray  # (W,)
-    fy_mask: np.ndarray  # (H,)
-    tx_mask: np.ndarray  # (W,)
-    ty_mask: np.ndarray  # (H,)
+    # Per-dimension boolean masks (multi_discrete mode); None in flat_discrete mode.
+    at_mask: np.ndarray | None = None  # (10,)
+    ut_mask: np.ndarray | None = None  # (8,)
+    fx_mask: np.ndarray | None = None  # (W,)
+    fy_mask: np.ndarray | None = None  # (H,)
+    tx_mask: np.ndarray | None = None  # (W,)
+    ty_mask: np.ndarray | None = None  # (H,)
+    # Flat-discrete target index and boolean mask (flat_discrete mode).
+    flat_action_index: int | None = None
+    flat_mask: np.ndarray | None = None  # (max_flat_actions,)
 
 
 @dataclass
@@ -237,8 +250,8 @@ class DemonstrationDataset:
     """Stacked demonstrations as numpy arrays ready for batched BC training."""
 
     obs: dict[str, np.ndarray]
-    actions: np.ndarray  # (N, 6), int64
-    masks_concat: np.ndarray  # (N, 10+8+W+H+W+H), bool
+    actions: np.ndarray  # (N, 6) int64 for multi_discrete, or (N,) int64 for flat_discrete
+    masks_concat: np.ndarray  # (N, 10+8+W+H+W+H) or (N, max_flat_actions), bool
     # Dimension sizes used to split ``masks_concat`` back per-dim if needed.
     dim_sizes: tuple[int, ...] = field(default_factory=tuple)
     # Per-scenario outcomes. Empty when the dataset is built by
@@ -246,6 +259,11 @@ class DemonstrationDataset:
     # ``collect_demonstrations_multi`` so callers can plot demonstrator
     # win-rates alongside BC training curves.
     scenario_stats: list[ScenarioStats] = field(default_factory=list)
+    # Action-space contract ("multi_discrete" or "flat_discrete") and per-row
+    # action_type (shape (N,) int64) so class balancing and histograms work
+    # identically for both spaces.
+    action_space_type: str = "multi_discrete"
+    action_types: np.ndarray | None = None
 
     def __len__(self) -> int:
         return int(self.actions.shape[0])
@@ -258,12 +276,28 @@ class DemonstrationDataset:
         # Stack observation dict (assumes consistent key set).
         keys = list(demos[0].obs.keys())
         obs_stacked: dict[str, np.ndarray] = {k: np.stack([d.obs[k] for d in demos], axis=0) for k in keys}
+        action_types = np.array([int(d.action[0]) for d in demos], dtype=np.int64)
+
+        if demos[0].flat_action_index is not None:
+            flat_actions = np.array([int(d.flat_action_index) for d in demos], dtype=np.int64)  # type: ignore[arg-type]
+            flat_masks = np.stack([np.asarray(d.flat_mask, dtype=np.bool_) for d in demos], axis=0)
+            return cls(
+                obs=obs_stacked,
+                actions=flat_actions,
+                masks_concat=flat_masks,
+                dim_sizes=(int(flat_masks.shape[1]),),
+                action_space_type="flat_discrete",
+                action_types=action_types,
+            )
 
         actions = np.stack([d.action for d in demos], axis=0).astype(np.int64)
 
         # Concatenate per-dim masks in the order MaskablePPO splits them.
         mask_blocks = []
         for d in demos:
+            assert d.at_mask is not None and d.ut_mask is not None
+            assert d.fx_mask is not None and d.fy_mask is not None
+            assert d.tx_mask is not None and d.ty_mask is not None
             mask_blocks.append(
                 np.concatenate(
                     [d.at_mask, d.ut_mask, d.fx_mask, d.fy_mask, d.tx_mask, d.ty_mask],
@@ -272,6 +306,9 @@ class DemonstrationDataset:
             )
         masks_concat = np.stack(mask_blocks, axis=0)
 
+        assert demos[0].at_mask is not None and demos[0].ut_mask is not None
+        assert demos[0].fx_mask is not None and demos[0].fy_mask is not None
+        assert demos[0].tx_mask is not None and demos[0].ty_mask is not None
         dim_sizes = (
             demos[0].at_mask.shape[0],
             demos[0].ut_mask.shape[0],
@@ -281,7 +318,14 @@ class DemonstrationDataset:
             demos[0].ty_mask.shape[0],
         )
 
-        return cls(obs=obs_stacked, actions=actions, masks_concat=masks_concat, dim_sizes=dim_sizes)
+        return cls(
+            obs=obs_stacked,
+            actions=actions,
+            masks_concat=masks_concat,
+            dim_sizes=dim_sizes,
+            action_space_type="multi_discrete",
+            action_types=action_types,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +371,15 @@ class _ActionRecorder:
         height: int,
         enabled_units: list[str],
         fog_of_war: bool,
+        *,
+        action_space_type: str = "multi_discrete",
+        max_flat_actions: int = 512,
+        flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
+        pad_to_size: tuple[int, int] | None = None,
+        include_action_descriptors: bool = False,
+        gold_scale: float = GOLD_SCALE,
+        turn_scale: float = TURN_SCALE,
+        unit_count_scale: float = UNIT_COUNT_SCALE,
     ) -> None:
         self.game_state = game_state
         self.demonstrator_player = demonstrator_player
@@ -334,6 +387,16 @@ class _ActionRecorder:
         self.height = height
         self.enabled_units = enabled_units
         self.fog_of_war = fog_of_war
+        self.action_space_type = action_space_type
+        self.max_flat_actions = int(max_flat_actions)
+        self.flat_action_version = int(flat_action_version)
+        self.pad_to_size: tuple[int, int] | None = (
+            (int(pad_to_size[0]), int(pad_to_size[1])) if pad_to_size is not None else None
+        )
+        self.include_action_descriptors = bool(include_action_descriptors)
+        self.gold_scale = float(gold_scale)
+        self.turn_scale = float(turn_scale)
+        self.unit_count_scale = float(unit_count_scale)
         self.demos: list[Demonstration] = []
         self._originals: dict[str, Callable[..., Any]] = {}
         self._installed = False
@@ -341,6 +404,71 @@ class _ActionRecorder:
     # -- snapshot helpers --------------------------------------------------
 
     def _snapshot(self, action: np.ndarray) -> None:
+        if self.action_space_type == "flat_discrete":
+            table = flat_action_table(
+                self.game_state,
+                self.demonstrator_player,
+                self.max_flat_actions,
+                version=self.flat_action_version,
+            )
+            a_type = int(action[0])
+            if a_type == END_TURN_ACTION_IDX:
+                target_key = (END_TURN_ACTION_IDX, 0, 0, 0, 0, 0)
+            else:
+                target_key = (
+                    a_type,
+                    int(action[1]) if a_type == 0 else 0,
+                    int(action[2]),
+                    int(action[3]),
+                    int(action[4]),
+                    int(action[5]),
+                )
+            flat_idx: int | None = None
+            for idx, entry in enumerate(table.actions):
+                if (
+                    int(entry[0]) == target_key[0]
+                    and int(entry[1]) == target_key[1]
+                    and int(entry[2]) == target_key[2]
+                    and int(entry[3]) == target_key[3]
+                    and int(entry[4]) == target_key[4]
+                    and int(entry[5]) == target_key[5]
+                ):
+                    flat_idx = idx
+                    break
+            if flat_idx is None:
+                logger.debug(
+                    "Skipping flat_discrete demonstration %s absent from flat action table (len=%d, truncated=%s)",
+                    target_key,
+                    len(table.actions),
+                    table.truncated,
+                )
+                return
+
+            obs = build_observation(
+                self.game_state,
+                perspective_player=self.demonstrator_player,
+                flat_policy_version=self.flat_action_version,
+                action_mask=None,
+                fog_of_war=self.fog_of_war,
+                pad_to=self.pad_to_size,
+                gold_scale=self.gold_scale,
+                turn_scale=self.turn_scale,
+                unit_count_scale=self.unit_count_scale,
+            )
+            if self.include_action_descriptors:
+                obs["action_descriptors"] = pack_action_descriptors(table.actions, self.max_flat_actions)
+            flat_mask = np.zeros(self.max_flat_actions, dtype=bool)
+            flat_mask[: len(table.actions)] = True
+            self.demos.append(
+                Demonstration(
+                    obs=obs,
+                    action=action.astype(np.int64),
+                    flat_action_index=flat_idx,
+                    flat_mask=flat_mask,
+                )
+            )
+            return
+
         # Shared mask builder (same layout as StrategyGameEnv._build_masks),
         # callable without instantiating an env. Masks the current player,
         # which during recording is always the demonstrator.
@@ -354,6 +482,10 @@ class _ActionRecorder:
             perspective_player=self.demonstrator_player,
             action_mask=None,
             fog_of_war=self.fog_of_war,
+            pad_to=self.pad_to_size,
+            gold_scale=self.gold_scale,
+            turn_scale=self.turn_scale,
+            unit_count_scale=self.unit_count_scale,
         )
 
         # Sanity: ensure each component of the recorded action is permitted
@@ -600,6 +732,16 @@ def _play_episode(
     seed: int | None,
     demonstrator_player: int,
     stochastic_tiebreak: bool = False,
+    *,
+    action_space_type: str = "multi_discrete",
+    max_flat_actions: int = 512,
+    flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
+    pad_to_size: tuple[int, int] | None = None,
+    include_action_descriptors: bool = False,
+    engine_overrides: dict[str, Any] | None = None,
+    gold_scale: float = GOLD_SCALE,
+    turn_scale: float = TURN_SCALE,
+    unit_count_scale: float = UNIT_COUNT_SCALE,
 ) -> tuple[list[Demonstration], EpisodeOutcome]:
     """Internal driver. Plays one game, returns demos plus end-state outcome.
 
@@ -635,6 +777,7 @@ def _play_episode(
         max_turns=max_turns,
         enabled_units=units,
         fog_of_war=fog_of_war,
+        engine_overrides=engine_overrides,
         # The combat RNG (Rogue evade) gets its own stream from the episode
         # seed, like tiebreak_rng above, so a seeded dataset is reproducible
         # without shifting either bot stream (review core-10). None draws a
@@ -652,6 +795,14 @@ def _play_episode(
         height=height,
         enabled_units=units,
         fog_of_war=fog_of_war,
+        action_space_type=action_space_type,
+        max_flat_actions=max_flat_actions,
+        flat_action_version=flat_action_version,
+        pad_to_size=pad_to_size,
+        include_action_descriptors=include_action_descriptors,
+        gold_scale=gold_scale,
+        turn_scale=turn_scale,
+        unit_count_scale=unit_count_scale,
     )
     recorder.install()
 
@@ -729,6 +880,16 @@ def record_episode(
     seed: int | None = None,
     demonstrator_player: int = 1,
     stochastic_tiebreak: bool = False,
+    *,
+    action_space_type: str = "multi_discrete",
+    max_flat_actions: int = 512,
+    flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
+    pad_to_size: tuple[int, int] | None = None,
+    include_action_descriptors: bool = False,
+    engine_overrides: dict[str, Any] | None = None,
+    gold_scale: float = GOLD_SCALE,
+    turn_scale: float = TURN_SCALE,
+    unit_count_scale: float = UNIT_COUNT_SCALE,
 ) -> list[Demonstration]:
     """Play one bot-vs-bot game and return demos from ``demonstrator_player``.
 
@@ -752,8 +913,28 @@ def record_episode(
         seed=seed,
         demonstrator_player=demonstrator_player,
         stochastic_tiebreak=stochastic_tiebreak,
+        action_space_type=action_space_type,
+        max_flat_actions=max_flat_actions,
+        flat_action_version=flat_action_version,
+        pad_to_size=pad_to_size,
+        include_action_descriptors=include_action_descriptors,
+        engine_overrides=engine_overrides,
+        gold_scale=gold_scale,
+        turn_scale=turn_scale,
+        unit_count_scale=unit_count_scale,
     )
     return demos
+
+
+def _resolve_demonstrator_seat(demonstrator_player: int | str, ep: int) -> int:
+    """Resolve ``demonstrator_player`` (``1``, ``2``, or ``'both'``) for episode ``ep``."""
+    if isinstance(demonstrator_player, str):
+        if demonstrator_player.strip().lower() == "both":
+            return 1 if ep % 2 == 0 else 2
+        raise ValueError(f"demonstrator_player must be 1, 2, or 'both', got {demonstrator_player!r}")
+    if isinstance(demonstrator_player, bool) or demonstrator_player not in (1, 2):
+        raise ValueError(f"demonstrator_player must be 1, 2, or 'both', got {demonstrator_player!r}")
+    return int(demonstrator_player)
 
 
 def collect_demonstrations(
@@ -765,10 +946,20 @@ def collect_demonstrations(
     max_turns: int = 200,
     fog_of_war: bool = False,
     seed: int | None = None,
-    demonstrator_player: int = 1,
+    demonstrator_player: int | str = 1,
     progress: bool = False,
     scenario_name: str | None = None,
     stochastic_tiebreak: bool = False,
+    *,
+    action_space_type: str = "multi_discrete",
+    max_flat_actions: int = 512,
+    flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
+    pad_to_size: tuple[int, int] | None = None,
+    include_action_descriptors: bool = False,
+    engine_overrides: dict[str, Any] | None = None,
+    gold_scale: float = GOLD_SCALE,
+    turn_scale: float = TURN_SCALE,
+    unit_count_scale: float = UNIT_COUNT_SCALE,
 ) -> DemonstrationDataset:
     """Collect demonstrations from ``n_episodes`` bot-vs-bot games.
 
@@ -778,11 +969,17 @@ def collect_demonstrations(
     surfaces demonstrator quality so callers can sanity-check BC label
     quality before training.
 
+    Pass ``demonstrator_player="both"`` to alternate seat 1 and seat 2 across
+    episodes so BC covers both first-mover and second-mover perspectives.
+
     When ``stochastic_tiebreak=True``, deterministic bots receive the
     per-episode rng so equal-scoring decisions resolve randomly. Each
     episode gets a different ``seed + ep`` rng, so N episodes produce
     N distinct trajectories instead of N copies of the same game.
     """
+    # Validate demonstrator_player eagerly before simulating anything.
+    _resolve_demonstrator_seat(demonstrator_player, 0)
+
     all_demos: list[Demonstration] = []
     stats = ScenarioStats(
         name=scenario_name or f"{demonstrator}_vs_{opponent}",
@@ -794,6 +991,7 @@ def collect_demonstrations(
 
     for ep in range(n_episodes):
         ep_seed = None if seed is None else seed + ep
+        seat = _resolve_demonstrator_seat(demonstrator_player, ep)
         ep_demos, outcome = _play_episode(
             demonstrator=demonstrator,
             opponent=opponent,
@@ -802,8 +1000,17 @@ def collect_demonstrations(
             max_turns=max_turns,
             fog_of_war=fog_of_war,
             seed=ep_seed,
-            demonstrator_player=demonstrator_player,
+            demonstrator_player=seat,
             stochastic_tiebreak=stochastic_tiebreak,
+            action_space_type=action_space_type,
+            max_flat_actions=max_flat_actions,
+            flat_action_version=flat_action_version,
+            pad_to_size=pad_to_size,
+            include_action_descriptors=include_action_descriptors,
+            engine_overrides=engine_overrides,
+            gold_scale=gold_scale,
+            turn_scale=turn_scale,
+            unit_count_scale=unit_count_scale,
         )
         all_demos.extend(ep_demos)
         stats.record(outcome)
@@ -856,7 +1063,7 @@ class DemonstrationScenario:
         n_episodes: Episodes to play for this scenario.
         max_turns: Per-episode turn cap.
         fog_of_war: Whether to enable FOW for this scenario.
-        demonstrator_player: 1 or 2 — which side the recorder follows.
+        demonstrator_player: ``1``, ``2``, or ``"both"`` (alternates seats).
         weight: Optional sampling weight applied at concat time. Values >1
             duplicate demos from this scenario; <1 subsamples. Use sparingly
             — duplication grows memory linearly.
@@ -877,7 +1084,7 @@ class DemonstrationScenario:
     n_episodes: int = 10
     max_turns: int = 200
     fog_of_war: bool = False
-    demonstrator_player: int = 1
+    demonstrator_player: int | str = 1
     weight: float = 1.0
     name: str | None = None  # Free-form label used in logs only
     stochastic_tiebreak: bool = False
@@ -894,6 +1101,15 @@ def _grid_dims_from_map(map_file: str | None) -> tuple[int, int]:
     # disposable game_state to match exactly.
     gs = GameState(map_data, num_players=2)
     return gs.grid.width, gs.grid.height
+
+
+def _dataset_action_types(dataset: DemonstrationDataset) -> np.ndarray:
+    """Return 1D int64 action_type vector for both multi_discrete and flat_discrete datasets."""
+    if dataset.action_types is not None:
+        return dataset.action_types
+    if dataset.actions.ndim == 2:
+        return dataset.actions[:, 0]
+    raise ValueError("flat_discrete DemonstrationDataset is missing action_types metadata")
 
 
 def _resample_dataset(
@@ -918,6 +1134,8 @@ def _resample_dataset(
             masks_concat=dataset.masks_concat,
             dim_sizes=dataset.dim_sizes,
             scenario_stats=list(dataset.scenario_stats),
+            action_space_type=dataset.action_space_type,
+            action_types=dataset.action_types,
         )
     if target < n:
         idx = rng.choice(n, size=target, replace=False)
@@ -936,6 +1154,8 @@ def _resample_dataset(
         masks_concat=dataset.masks_concat[idx],
         dim_sizes=dataset.dim_sizes,
         scenario_stats=list(dataset.scenario_stats),
+        action_space_type=dataset.action_space_type,
+        action_types=dataset.action_types[idx] if dataset.action_types is not None else None,
     )
 
 
@@ -948,6 +1168,8 @@ def _concat_datasets(parts: list[DemonstrationDataset]) -> DemonstrationDataset:
 
     ref = parts[0]
     for i, p in enumerate(parts[1:], start=1):
+        if p.action_space_type != ref.action_space_type:
+            raise ValueError(f"Scenario {i} has action_space_type={p.action_space_type!r} vs {ref.action_space_type!r}.")
         if p.dim_sizes != ref.dim_sizes:
             raise ValueError(
                 f"Scenario {i} has incompatible mask dim_sizes {p.dim_sizes} "
@@ -966,6 +1188,11 @@ def _concat_datasets(parts: list[DemonstrationDataset]) -> DemonstrationDataset:
     obs = {k: np.concatenate([p.obs[k] for p in parts], axis=0) for k in ref.obs}
     actions = np.concatenate([p.actions for p in parts], axis=0)
     masks_concat = np.concatenate([p.masks_concat for p in parts], axis=0)
+    action_types = (
+        np.concatenate([_dataset_action_types(p) for p in parts], axis=0)
+        if any(p.action_types is not None for p in parts)
+        else None
+    )
     merged_stats: list[ScenarioStats] = []
     for p in parts:
         merged_stats.extend(p.scenario_stats)
@@ -975,6 +1202,8 @@ def _concat_datasets(parts: list[DemonstrationDataset]) -> DemonstrationDataset:
         masks_concat=masks_concat,
         dim_sizes=ref.dim_sizes,
         scenario_stats=merged_stats,
+        action_space_type=ref.action_space_type,
+        action_types=action_types,
     )
 
 
@@ -983,13 +1212,24 @@ def collect_demonstrations_multi(
     seed: int = 0,
     progress: bool = False,
     shuffle: bool = True,
+    *,
+    action_space_type: str = "multi_discrete",
+    max_flat_actions: int = 512,
+    flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
+    pad_to_size: tuple[int, int] | None = None,
+    include_action_descriptors: bool = False,
+    fog_of_war: bool | None = None,
+    engine_overrides: dict[str, Any] | None = None,
+    gold_scale: float = GOLD_SCALE,
+    turn_scale: float = TURN_SCALE,
+    unit_count_scale: float = UNIT_COUNT_SCALE,
 ) -> DemonstrationDataset:
     """Round-robin collect demonstrations across multiple scenarios.
 
     Each scenario contributes ``n_episodes`` games; recorded demos are
-    concatenated into a single dataset. All scenarios must share the same
-    grid size and fog-of-war setting (otherwise mask shapes / obs shapes
-    don't stack cleanly).
+    concatenated into a single dataset. In ``multi_discrete`` mode all
+    scenarios must share the same grid size; in ``flat_discrete`` mode with
+    ``pad_to_size`` set, scenarios may mix map sizes up to ``pad_to_size``.
 
     Args:
         scenarios: Ordered list of scenarios. Order does not affect the
@@ -999,28 +1239,43 @@ def collect_demonstrations_multi(
         shuffle: Shuffle the concatenated dataset so mini-batches mix
             scenarios (matters for BC — without shuffling, the optimizer
             sees all of scenario 1, then all of scenario 2, etc.).
+        action_space_type: ``"multi_discrete"`` (default) or ``"flat_discrete"``.
+        max_flat_actions: Action table cap for ``flat_discrete``.
+        flat_action_version: Flat table encoding version for ``flat_discrete``.
+        pad_to_size: Optional ``(pad_h, pad_w)`` spatial padding target.
+        include_action_descriptors: Include ``obs["action_descriptors"]`` for
+            :class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`.
+        fog_of_war: Optional override applied to every scenario when not ``None``.
+        engine_overrides: Optional sparse engine-constant overlay.
+        gold_scale / turn_scale / unit_count_scale: Observation tanh divisors.
 
     Returns:
         A single ``DemonstrationDataset`` ready to pass to ``behavior_clone``.
-
-    Raises:
-        ValueError: If any two scenarios disagree on grid size or
-            fog_of_war (the obs/mask shapes would not stack).
     """
     if not scenarios:
         raise ValueError("scenarios must contain at least one entry")
 
     # Pre-validate grid dimensions so users see the failure before any
     # episodes are simulated (collecting demos is the slow part).
-    ref_dims = _grid_dims_from_map(scenarios[0].map_file)
-    for i, sc in enumerate(scenarios[1:], start=1):
-        dims = _grid_dims_from_map(sc.map_file)
-        if dims != ref_dims:
-            raise ValueError(
-                f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
-                f"grid {dims} but scenario 0 has {ref_dims}. All scenarios "
-                f"must share the same map dimensions."
-            )
+    if action_space_type == "flat_discrete" and pad_to_size is not None:
+        pad_h, pad_w = int(pad_to_size[0]), int(pad_to_size[1])
+        for i, sc in enumerate(scenarios):
+            w, h = _grid_dims_from_map(sc.map_file)
+            if h > pad_h or w > pad_w:
+                raise ValueError(
+                    f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
+                    f"grid ({h}, {w}) exceeding pad_to_size=({pad_h}, {pad_w})."
+                )
+    else:
+        ref_dims = _grid_dims_from_map(scenarios[0].map_file)
+        for i, sc in enumerate(scenarios[1:], start=1):
+            dims = _grid_dims_from_map(sc.map_file)
+            if dims != ref_dims:
+                raise ValueError(
+                    f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
+                    f"grid {dims} but scenario 0 has {ref_dims}. All scenarios "
+                    f"must share the same map dimensions."
+                )
 
     rng = np.random.default_rng(seed)
     parts: list[DemonstrationDataset] = []
@@ -1044,17 +1299,27 @@ def collect_demonstrations_multi(
             map_file=sc.map_file,
             enabled_units=sc.enabled_units,
             max_turns=sc.max_turns,
-            fog_of_war=sc.fog_of_war,
+            fog_of_war=sc.fog_of_war if fog_of_war is None else bool(fog_of_war),
             seed=scenario_seed,
             demonstrator_player=sc.demonstrator_player,
             progress=False,
             scenario_name=sc.name or sc.map_file or f"scenario_{i}",
             stochastic_tiebreak=sc.stochastic_tiebreak,
+            action_space_type=action_space_type,
+            max_flat_actions=max_flat_actions,
+            flat_action_version=flat_action_version,
+            pad_to_size=pad_to_size,
+            include_action_descriptors=include_action_descriptors,
+            engine_overrides=engine_overrides,
+            gold_scale=gold_scale,
+            turn_scale=turn_scale,
+            unit_count_scale=unit_count_scale,
         )
         if sc.weight != 1.0:
             ds = _resample_dataset(ds, sc.weight, rng)
         if progress:
             s = ds.scenario_stats[0] if ds.scenario_stats else None
+            at_hist = np.bincount(_dataset_action_types(ds), minlength=NUM_ACTION_TYPES).tolist()
             if s is not None:
                 logger.info(
                     "  -> %d demos | demonstrator W/L/D %d/%d/%d (WR=%.1f%%) | avg_turns=%.1f | action_type histogram: %s",
@@ -1064,13 +1329,13 @@ def collect_demonstrations_multi(
                     s.draws,
                     100.0 * s.demo_win_rate,
                     s.avg_turns,
-                    np.bincount(ds.actions[:, 0], minlength=NUM_ACTION_TYPES).tolist(),
+                    at_hist,
                 )
             else:
                 logger.info(
                     "  -> %d demos (action_type histogram: %s)",
                     len(ds),
-                    np.bincount(ds.actions[:, 0], minlength=NUM_ACTION_TYPES).tolist(),
+                    at_hist,
                 )
         parts.append(ds)
 
@@ -1084,6 +1349,8 @@ def collect_demonstrations_multi(
             masks_concat=combined.masks_concat[order],
             dim_sizes=combined.dim_sizes,
             scenario_stats=combined.scenario_stats,
+            action_space_type=combined.action_space_type,
+            action_types=combined.action_types[order] if combined.action_types is not None else None,
         )
 
     return combined
@@ -1221,15 +1488,19 @@ def behavior_clone(
 ) -> list[BCStats]:
     """Behavior-clone ``model.policy`` on ``dataset`` via masked cross-entropy.
 
-    Only the policy (action) head is updated. The value head is left alone —
-    PPO's first updates will fit it; pre-training a value function from
-    demonstrations is a separate (and noisier) problem.
+    Supports both ``MultiDiscrete`` and ``Discrete`` (``flat_discrete``)
+    ``MaskableActorCriticPolicy`` models, including
+    :class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`.
+
+    Only the policy (action) head and shared encoder are updated. The value
+    head is left alone — PPO's first updates will fit it; pre-training a value
+    function from demonstrations is a separate (and noisier) problem.
 
     Args:
-        model: A constructed ``MaskablePPO`` instance. Its policy must be a
-            ``MaskableActorCriticPolicy`` over a ``MultiDiscrete`` action
-            space (the default for ``make_maskable_env``).
-        dataset: Output of :func:`collect_demonstrations`.
+        model: A constructed ``MaskablePPO`` (or ``TurnDiscountedMaskablePPO``)
+            instance.
+        dataset: Output of :func:`collect_demonstrations` or
+            :func:`collect_demonstrations_multi`.
         n_epochs: Number of full passes over the dataset.
         batch_size: Mini-batch size for each gradient step.
         learning_rate: Adam learning rate for the BC phase.
@@ -1254,9 +1525,18 @@ def behavior_clone(
     device = policy.device
 
     # Filter parameters belonging to the policy / feature extractor only.
-    # ``value_net`` is preserved in MaskableActorCriticPolicy but excluded
-    # from the BC optimizer to avoid biasing it toward demo states.
-    bc_params = [p for n, p in policy.named_parameters() if not n.startswith("value_net")]
+    # Critic modules are excluded from the BC optimizer to avoid biasing value
+    # predictions toward demonstration states.
+    bc_params = [
+        p
+        for n, p in policy.named_parameters()
+        if not (
+            n.startswith("value_net")
+            or n.startswith("value_mlp")
+            or n.startswith("mlp_extractor.value_net")
+            or n.startswith("vf_features_extractor")
+        )
+    ]
     optimizer = th.optim.Adam(bc_params, lr=learning_rate)
 
     rng = np.random.default_rng(seed)
@@ -1264,13 +1544,15 @@ def behavior_clone(
     if n == 0:
         raise ValueError("Empty demonstration dataset")
 
+    is_flat = dataset.action_space_type == "flat_discrete" or dataset.actions.ndim == 1
+
     # Auto-balance the end_turn class when no explicit weight was passed.
     # The ratio is computed once over the whole dataset (not per-batch) so
     # mini-batches that happen to contain zero end_turn samples don't
     # destabilise the gradient scale.
-    action_types = dataset.actions[:, 0]
-    n_end = int((action_types == END_TURN_ACTION_IDX).sum())
-    n_non_end = int(action_types.shape[0] - n_end)
+    action_types_np = _dataset_action_types(dataset)
+    n_end = int((action_types_np == END_TURN_ACTION_IDX).sum())
+    n_non_end = int(action_types_np.shape[0] - n_end)
     if end_turn_weight is None:
         resolved_end_turn_weight = float(n_non_end) / max(n_end, 1) if n_end > 0 else 1.0
     else:
@@ -1286,6 +1568,7 @@ def behavior_clone(
     def _to_tensor(arr: np.ndarray) -> th.Tensor:
         return th.as_tensor(arr, device=device)
 
+    policy.set_training_mode(True)
     stats: list[BCStats] = []
     for epoch in range(n_epochs):
         epoch_loss = 0.0
@@ -1296,22 +1579,19 @@ def behavior_clone(
         for batch_idx in _iter_minibatches(dataset, batch_size, rng):
             obs_batch = {k: _to_tensor(v[batch_idx]) for k, v in dataset.obs.items()}
             actions = _to_tensor(dataset.actions[batch_idx]).long()
+            batch_atypes = _to_tensor(action_types_np[batch_idx]).long()
             masks = _to_tensor(dataset.masks_concat[batch_idx])
 
-            _values, log_prob, _entropy = policy.evaluate_actions(obs_batch, actions, action_masks=masks)
+            dist = policy.get_distribution(obs_batch, action_masks=masks)
+            log_prob = dist.log_prob(actions)
             # Weighted NLL: end_turn samples get ``resolved_end_turn_weight``,
             # everything else stays at 1.0. Normalised by batch size N (not
             # ``sum_w``) so each end_turn sample contributes exactly ``w``x
             # the gradient of a non-end_turn sample regardless of batch
-            # composition. Dividing by ``sum_w`` (the prior formulation)
-            # partially cancelled the upweighting: a batch that happened
-            # to draw many end_turn samples had a larger denominator that
-            # diluted the per-sample weight, and an all-end_turn batch
-            # collapsed back to effective weight 1. ``.mean()`` preserves
-            # the "end_turn samples weigh ``w``x" contract per batch.
+            # composition.
             sample_w = th.ones_like(log_prob)
             sample_w = th.where(
-                actions[:, 0] == END_TURN_ACTION_IDX,
+                batch_atypes == END_TURN_ACTION_IDX,
                 th.full_like(log_prob, resolved_end_turn_weight),
                 sample_w,
             )
@@ -1325,17 +1605,23 @@ def behavior_clone(
             with th.no_grad():
                 # Greedy decode under masking for accuracy diagnostics.
                 policy.set_training_mode(False)
-                pred_actions, _ = policy.predict(
-                    {k: v.cpu().numpy() for k, v in obs_batch.items()},
-                    deterministic=True,
-                    action_masks=masks.cpu().numpy(),
-                )
+                eval_dist = policy.get_distribution(obs_batch, action_masks=masks)
+                pred_t = eval_dist.get_actions(deterministic=True).long()
                 policy.set_training_mode(True)
 
-                pred_t = th.as_tensor(pred_actions, device=device).long()
-                # action_type matches column 0
-                epoch_correct_atype += int((pred_t[:, 0] == actions[:, 0]).sum().item())
-                epoch_correct_full += int((pred_t == actions).all(dim=1).sum().item())
+                if is_flat:
+                    pred_flat = pred_t.reshape(-1)
+                    epoch_correct_full += int((pred_flat == actions).sum().item())
+                    if "action_descriptors" in obs_batch:
+                        row_idx = th.arange(actions.shape[0], device=device)
+                        pred_atypes = obs_batch["action_descriptors"][row_idx, pred_flat, 0].long()
+                        epoch_correct_atype += int((pred_atypes == batch_atypes).sum().item())
+                    else:
+                        epoch_correct_atype += int((pred_flat == actions).sum().item())
+                else:
+                    # action_type matches column 0
+                    epoch_correct_atype += int((pred_t[:, 0] == actions[:, 0]).sum().item())
+                    epoch_correct_full += int((pred_t == actions).all(dim=1).sum().item())
                 epoch_count += int(actions.shape[0])
                 epoch_loss += float(loss.item()) * int(actions.shape[0])
 
@@ -1375,7 +1661,7 @@ def make_warm_started_model(
     map_file: str | None = None,
     enabled_units: list[str] | None = None,
     max_turns: int = 200,
-    fog_of_war: bool = False,
+    fog_of_war: bool | None = None,
     batch_size: int = 64,
     learning_rate: float = 3e-4,
     seed: int = 0,
@@ -1383,42 +1669,110 @@ def make_warm_started_model(
     scenarios: list[DemonstrationScenario] | None = None,
     end_turn_weight: float | None = None,
     stochastic_tiebreak: bool = False,
+    *,
+    policy: Any = "MultiInputPolicy",
+    turn_discounting: bool = False,
+    demonstrator_player: int | str = 1,
+    action_space_type: str | None = None,
+    max_flat_actions: int | None = None,
+    flat_action_version: int | None = None,
+    pad_to_size: tuple[int, int] | None = None,
+    include_action_descriptors: bool | None = None,
+    engine_overrides: dict[str, Any] | None = None,
+    gold_scale: float | None = None,
+    turn_scale: float | None = None,
+    unit_count_scale: float | None = None,
 ) -> tuple[Any, DemonstrationDataset, list[BCStats]]:
     """Build a MaskablePPO model and warm-start it via behavior cloning.
 
     The ``env`` argument is the environment MaskablePPO will be trained on
-    after this call (single env or vec env). The demonstration generation is
-    independent and uses fresh GameState instances configured to mirror the
-    env (same map / unit roster / fog-of-war flag), so the BC observations
-    have the same shape and semantics as what the policy will see during
-    PPO fine-tuning.
+    after this call (single env or vec env). Environment contract parameters
+    (``action_space_type``, ``max_flat_actions``, ``flat_action_version``,
+    ``pad_to_size``, ``include_action_descriptors``, ``fog_of_war``,
+    ``engine_overrides``, and observation scales) are automatically inferred
+    from ``env.unwrapped`` when omitted so BC observations and action spaces
+    match PPO fine-tuning.
 
     When ``scenarios`` is provided, the single-source ``demonstrator`` /
     ``opponent`` / ``map_file`` / ``enabled_units`` / ``max_turns`` /
-    ``fog_of_war`` / ``stochastic_tiebreak`` arguments are ignored and
-    demonstrations are collected via :func:`collect_demonstrations_multi`
-    instead -- each scenario's own ``stochastic_tiebreak`` field then
-    controls the behaviour per scenario.
-
-    ``stochastic_tiebreak`` only applies to the single-source path. When
-    True, the deterministic-bot demonstrator/opponent receive a
-    per-episode rng so equal-scoring decisions resolve randomly --
-    required to get distinct trajectories from an all-deterministic
-    matchup (e.g. ``demonstrator='advanced', opponent='advanced'``)
-    which otherwise produces N byte-identical copies of one game.
+    ``stochastic_tiebreak`` arguments are ignored and demonstrations are
+    collected via :func:`collect_demonstrations_multi` instead.
 
     Returns:
         Tuple of (model, dataset, bc_stats). Call ``model.learn(...)`` next.
     """
+    algo_cls: Any
     try:
-        from sb3_contrib import MaskablePPO
+        if turn_discounting:
+            from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+
+            algo_cls = TurnDiscountedMaskablePPO
+        else:
+            from sb3_contrib import MaskablePPO
+
+            algo_cls = MaskablePPO
     except ImportError as exc:
         raise ImportError("sb3-contrib is required for imitation warm-start. Install with: pip install sb3-contrib") from exc
 
+    from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors, resolve_policy_spec
+
+    base = getattr(env, "unwrapped", None)
+    if base is None and hasattr(env, "envs") and env.envs:
+        base = getattr(env.envs[0], "unwrapped", None)
+
+    resolved_action_space: str = str(action_space_type or getattr(base, "action_space_type", "multi_discrete"))
+    resolved_max_flat = int(max_flat_actions if max_flat_actions is not None else getattr(base, "max_flat_actions", 512))
+    resolved_flat_ver = int(
+        flat_action_version
+        if flat_action_version is not None
+        else getattr(base, "flat_action_version", FLAT_ACTION_VERSION_LATEST)
+    )
+    resolved_descriptors = (
+        bool(include_action_descriptors)
+        if include_action_descriptors is not None
+        else bool(getattr(base, "include_action_descriptors", False) or policy_requires_action_descriptors(policy))
+    )
+    if pad_to_size is not None:
+        resolved_pad: tuple[int, int] | None = (int(pad_to_size[0]), int(pad_to_size[1]))
+    elif (
+        resolved_action_space == "flat_discrete"
+        and base is not None
+        and hasattr(base, "pad_height")
+        and hasattr(base, "pad_width")
+    ):
+        resolved_pad = (int(base.pad_height), int(base.pad_width))
+    else:
+        resolved_pad = None
+    resolved_engine_overrides = engine_overrides if engine_overrides is not None else getattr(base, "engine_overrides", None)
+    resolved_gold_scale = float(gold_scale if gold_scale is not None else getattr(base, "gold_scale", GOLD_SCALE))
+    resolved_turn_scale = float(turn_scale if turn_scale is not None else getattr(base, "turn_scale", TURN_SCALE))
+    resolved_unit_scale = float(
+        unit_count_scale if unit_count_scale is not None else getattr(base, "unit_count_scale", UNIT_COUNT_SCALE)
+    )
+    env_fow = getattr(base, "fog_of_war", None)
+
     if scenarios:
-        dataset = collect_demonstrations_multi(scenarios, seed=seed, progress=True)
+        # Honor explicit fog_of_war override or an env with fog_of_war=True;
+        # otherwise let each scenario specify its own fog_of_war.
+        multi_fow = fog_of_war if fog_of_war is not None else (True if env_fow else None)
+        dataset = collect_demonstrations_multi(
+            scenarios,
+            seed=seed,
+            progress=True,
+            action_space_type=resolved_action_space,
+            max_flat_actions=resolved_max_flat,
+            flat_action_version=resolved_flat_ver,
+            pad_to_size=resolved_pad,
+            include_action_descriptors=resolved_descriptors,
+            fog_of_war=multi_fow,
+            engine_overrides=resolved_engine_overrides,
+            gold_scale=resolved_gold_scale,
+            turn_scale=resolved_turn_scale,
+            unit_count_scale=resolved_unit_scale,
+        )
         logger.info("Collected %d demonstrations across %d scenarios", len(dataset), len(scenarios))
     else:
+        resolved_fow = bool(fog_of_war) if fog_of_war is not None else bool(env_fow)
         dataset = collect_demonstrations(
             n_episodes=n_episodes,
             demonstrator=demonstrator,
@@ -1426,10 +1780,20 @@ def make_warm_started_model(
             map_file=map_file,
             enabled_units=enabled_units,
             max_turns=max_turns,
-            fog_of_war=fog_of_war,
+            fog_of_war=resolved_fow,
             seed=seed,
+            demonstrator_player=demonstrator_player,
             progress=True,
             stochastic_tiebreak=stochastic_tiebreak,
+            action_space_type=resolved_action_space,
+            max_flat_actions=resolved_max_flat,
+            flat_action_version=resolved_flat_ver,
+            pad_to_size=resolved_pad,
+            include_action_descriptors=resolved_descriptors,
+            engine_overrides=resolved_engine_overrides,
+            gold_scale=resolved_gold_scale,
+            turn_scale=resolved_turn_scale,
+            unit_count_scale=resolved_unit_scale,
         )
         logger.info("Collected %d demonstrations across %d episodes", len(dataset), n_episodes)
 
@@ -1437,12 +1801,14 @@ def make_warm_started_model(
         "learning_rate": 3e-4,
         "n_steps": 2048,
         "batch_size": 64,
+        "seed": seed,
         "verbose": 0,
     }
     if ppo_kwargs:
         default_ppo.update(ppo_kwargs)
 
-    model = MaskablePPO("MultiInputPolicy", env, **default_ppo)
+    policy_spec = resolve_policy_spec(policy)
+    model = algo_cls(policy_spec, env, **default_ppo)
 
     bc_stats = behavior_clone(
         model=model,

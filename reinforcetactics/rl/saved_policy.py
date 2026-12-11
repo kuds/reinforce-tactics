@@ -164,6 +164,7 @@ def make_saved_policy_env(
     if grid_shape is None or len(grid_shape) != 3:
         raise ValueError("Expected the checkpoint grid shape to be (height, width, channels)")
     kwargs.setdefault("fog_of_war", "visibility" in obs.spaces)
+    kwargs.setdefault("include_action_descriptors", "action_descriptors" in obs.spaces)
     kwargs.setdefault("gamma", model.gamma)
     if isinstance(model.action_space, spaces.Discrete):
         kwargs.setdefault("action_space_type", "flat_discrete")

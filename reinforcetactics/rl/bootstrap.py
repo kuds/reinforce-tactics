@@ -396,6 +396,7 @@ def resolve_config(cfg: TrainingConfig) -> TrainingConfig:
     Idempotent: resolving a resolved config changes nothing.
     """
     from reinforcetactics.rl.gym_env import resolve_flat_action_version
+    from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 
     resolved = copy.deepcopy(cfg)
     resolved.env.pad_to_size = _resolve_curriculum_pad_size(cfg)
@@ -404,6 +405,8 @@ def resolve_config(cfg: TrainingConfig) -> TrainingConfig:
         action_space_type=cfg.env.action_space_type,
         checkpoint_path=cfg.warm_start_path,
     )
+    if policy_requires_action_descriptors(cfg.ppo.policy):
+        resolved.env.include_action_descriptors = True
     resolved.eval.eval_seats = cfg.eval.resolve_eval_seats(cfg.env)
     return resolved
 
@@ -437,6 +440,8 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "env.turn_scale",
         "env.unit_count_scale",
         "env.agent_seat",
+        "env.per_turn_potential",
+        "env.include_action_descriptors",
         "env.n_envs",
         "env.use_subprocess",
         # MaskablePPO's constructor kwargs (PPOConfig.as_sb3_kwargs) and the
@@ -452,14 +457,18 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "ppo.vf_coef",
         "ppo.max_grad_norm",
         "ppo.device",
+        "ppo.policy",
         "ppo.policy_kwargs",
         "ppo.purchase_explore_eps",
+        "ppo.turn_discounting",
         # Annealed per stage by LRScheduleCallback (review rltrain-8).
         "ppo.lr_schedule",
         "curriculum.*",
         "eval.eval_freq",
         "eval.confirmation_episodes",
         "eval.n_eval_episodes",
+        "eval.screen_episodes",
+        "eval.screen_confidence",
         # The rolling <stage>/latest.zip that --resume continues from.
         "eval.checkpoint_freq",
         "eval.seed_offset",
@@ -546,14 +555,27 @@ def _resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, An
     return resolved
 
 
-def _default_model_factory(vec_env, cfg: TrainingConfig, output_dir: Path):
+def _ppo_cls(cfg: TrainingConfig) -> Any:
+    """Return ``TurnDiscountedMaskablePPO`` when ``ppo.turn_discounting`` is set, else ``MaskablePPO``."""
+    if cfg.ppo.turn_discounting:
+        from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+
+        return TurnDiscountedMaskablePPO
     from sb3_contrib import MaskablePPO
 
+    return MaskablePPO
+
+
+def _default_model_factory(vec_env, cfg: TrainingConfig, output_dir: Path):
+    from reinforcetactics.rl.pointer_policy import resolve_policy_spec
+
+    algo_cls = _ppo_cls(cfg)
+    policy = resolve_policy_spec(cfg.ppo.policy)
     sb3_kwargs = cfg.ppo.as_sb3_kwargs()
     sb3_kwargs["policy_kwargs"] = _resolve_policy_kwargs(sb3_kwargs.get("policy_kwargs"))
 
-    return MaskablePPO(
-        "MultiInputPolicy",
+    return algo_cls(
+        policy,
         vec_env,
         seed=cfg.seed,
         # SB3 verbose=1 prints rollout/train tables every iteration, which
@@ -573,9 +595,8 @@ def _default_model_loader(path: Path, vec_env: Any, cfg: TrainingConfig, output_
     timeline continue) along with the policy and optimizer state. Bound to
     ``vec_env``, whose spaces must match the checkpoint's.
     """
-    from sb3_contrib import MaskablePPO
-
-    return MaskablePPO.load(str(path), env=vec_env, device=cfg.ppo.device, tensorboard_log=str(output_dir / "tensorboard"))
+    algo_cls = _ppo_cls(cfg)
+    return algo_cls.load(str(path), env=vec_env, device=cfg.ppo.device, tensorboard_log=str(output_dir / "tensorboard"))
 
 
 class _MetadataFailures:
@@ -2192,6 +2213,10 @@ def _run_curriculum_body(
                 best_state=best_state,
                 row_extra={"attempt": attempt, **matchup},
                 on_write_failure=failures.record,
+                screen_episodes=stage.resolve_screen_episodes(cfg.eval),
+                screen_threshold=promotion["threshold"],
+                screen_confidence=cfg.eval.screen_confidence,
+                screen_score=promotion["score"],
             )
             eval_cb.results.extend(kept_rows)
             promote_cb = PromotionCallback(
@@ -2783,6 +2808,8 @@ def _stage_env_kwargs(
         # 1 (default), 2 or "random" (critic-gaps-2). The eval callback sets
         # each eval episode's seat itself (``eval.eval_seats``).
         "agent_seat": env_cfg.agent_seat,
+        "per_turn_potential": env_cfg.per_turn_potential,
+        "include_action_descriptors": env_cfg.include_action_descriptors,
     }
 
 

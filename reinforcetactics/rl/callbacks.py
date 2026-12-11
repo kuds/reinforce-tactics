@@ -51,7 +51,9 @@ from reinforcetactics.rl.evaluation import (
     EvalEnvPool,
     evaluate_model,
     evaluate_model_vec,
+    merge_eval_results,
     wilson_lower_bound,
+    wilson_upper_bound,
     z_for_confidence,
 )
 
@@ -360,13 +362,26 @@ class PeriodicEvalCallback(BaseCallback):
         best_state: Mapping[str, Any] | None = None,
         row_extra: Mapping[str, Any] | None = None,
         on_write_failure: Callable[[str], None] | None = None,
+        screen_episodes: int = 0,
+        screen_threshold: float | None = None,
+        screen_confidence: float = 0.99,
+        screen_score: str = "win_rate",
     ) -> None:
         super().__init__(verbose=verbose)
         if seat_aggregate not in ("mean", "min"):
             raise ValueError(f"seat_aggregate must be 'mean' or 'min', got {seat_aggregate!r}")
+        if screen_episodes < 0:
+            raise ValueError(f"screen_episodes must be >= 0, got {screen_episodes}")
+        if not 0.5 <= screen_confidence < 1.0:
+            raise ValueError(f"screen_confidence must be in [0.5, 1), got {screen_confidence}")
         self.eval_env = eval_env
         self.eval_freq = int(eval_freq)
         self.n_eval_episodes = int(n_eval_episodes)
+        self.screen_episodes = int(screen_episodes)
+        self.screen_threshold = float(screen_threshold) if screen_threshold is not None else None
+        self.screen_confidence = float(screen_confidence)
+        self.screen_score = str(screen_score)
+        self._screen_z = z_for_confidence(self.screen_confidence)
         self.eval_seed_base = int(eval_seed_base)
         # When False (the default) every eval in this stage replays the *same*
         # ``n_eval_episodes`` seeds, so consecutive evals measure the same
@@ -581,10 +596,53 @@ class PeriodicEvalCallback(BaseCallback):
         trace_dir = self.trace_dir / f"eval_{int(self.num_timesteps):09d}" if self.trace_dir is not None else None
         started = time.perf_counter()
         primary_started = started
-        m = self._evaluate(
-            deterministic=self.deterministic, seed=eval_seed, trace_dir=trace_dir, track_breakdown=self.track_breakdown
-        )
+        screen_target = self.screen_threshold if self.screen_threshold is not None else self.best_win_rate
+        use_screening = 0 < self.screen_episodes < self.n_eval_episodes and screen_target is not None
+        screened_out = False
+        screen_ucb: float | None = None
+        if use_screening:
+            assert screen_target is not None
+            screen_m = self._evaluate(
+                deterministic=self.deterministic,
+                seed=eval_seed,
+                trace_dir=trace_dir,
+                track_breakdown=self.track_breakdown,
+                n_episodes=self.screen_episodes,
+            )
+            screen_ucb = gate_upper_bound(
+                screen_m,
+                score=self.screen_score,
+                z=self._screen_z,
+                seat_aggregate=self.seat_aggregate,
+            )
+            if screen_ucb < screen_target:
+                screened_out = True
+                m = screen_m
+            else:
+                remaining = self.n_eval_episodes - self.screen_episodes
+                seed_step = (
+                    self.screen_episodes
+                    if (self.pair_seat_seeds or not self.seats)
+                    else len(self.seats) * self.screen_episodes
+                )
+                rest_m = self._evaluate(
+                    deterministic=self.deterministic,
+                    seed=eval_seed + seed_step,
+                    trace_dir=trace_dir,
+                    track_breakdown=self.track_breakdown,
+                    n_episodes=remaining,
+                )
+                m = merge_eval_results(screen_m, rest_m)
+        else:
+            m = self._evaluate(
+                deterministic=self.deterministic, seed=eval_seed, trace_dir=trace_dir, track_breakdown=self.track_breakdown
+            )
         m["primary_eval_seconds"] = time.perf_counter() - primary_started
+        if use_screening:
+            m["screened_out"] = screened_out
+            m["screen_episodes"] = self.screen_episodes
+            m["screen_ucb"] = screen_ucb
+            m["full_eval_episodes"] = self.n_eval_episodes
         m["timesteps"] = int(self.num_timesteps)
         m["eval_seed"] = eval_seed
         m["pair_seat_seeds"] = self.pair_seat_seeds
@@ -595,7 +653,14 @@ class PeriodicEvalCallback(BaseCallback):
         mode_wr = {self.deterministic: float(m["win_rate"])}
         if self.eval_both_modes:
             other_started = time.perf_counter()
-            other = self._evaluate(deterministic=not self.deterministic, seed=eval_seed, trace_dir=None, track_breakdown=False)
+            other_n = self.screen_episodes if screened_out else self.n_eval_episodes
+            other = self._evaluate(
+                deterministic=not self.deterministic,
+                seed=eval_seed,
+                trace_dir=None,
+                track_breakdown=False,
+                n_episodes=other_n,
+            )
             m["other_mode_seconds"] = time.perf_counter() - other_started
             mode_wr[not self.deterministic] = float(other["win_rate"])
             m["other_mode"] = {
@@ -617,6 +682,15 @@ class PeriodicEvalCallback(BaseCallback):
         # a carry-in baseline row from a row this stage actually earned.
         stage_elapsed = int(self.num_timesteps) - self._stage_start_step
         best_eligible = stage_elapsed >= self.best_eligible_after
+        # A noisy screened-out evaluation should not overwrite a strong
+        # full-eval best checkpoint once best_win_rate has reached the screen target.
+        if (
+            screened_out
+            and screen_target is not None
+            and self.best_win_rate is not None
+            and self.best_win_rate >= screen_target
+        ):
+            best_eligible = False
         m["stage_steps"] = stage_elapsed
         m["best_eligible"] = bool(best_eligible)
 
@@ -812,6 +886,28 @@ def gate_statistic(
     for wins, draws, n in groups:
         successes = wins + 0.5 * draws if score == "win_plus_half_draw" else wins
         values.append(wilson_lower_bound(successes, n, z) if criterion == "wilson" else successes / n)
+    return float(min(values))
+
+
+def gate_upper_bound(
+    row: Mapping[str, Any],
+    *,
+    score: str = "win_rate",
+    z: float = 2.3263478740408408,
+    seat_aggregate: str = "mean",
+) -> float:
+    """Upper Wilson confidence bound matching :func:`gate_statistic`'s score and seat rule.
+
+    Used by progressive screening: if this upper bound on a small screen block
+    is already below the stage threshold, the full block is skipped.
+    """
+    groups = _seat_counts(row, seat_aggregate)
+    if groups is None:
+        return 1.0
+    values = []
+    for wins, draws, n in groups:
+        successes = wins + 0.5 * draws if score == "win_plus_half_draw" else wins
+        values.append(wilson_upper_bound(successes, n, z))
     return float(min(values))
 
 
@@ -1063,6 +1159,8 @@ class PromotionCallback(BaseCallback):
                 continue
             val = self._row_statistic(pending)
             _, passed, _, new_window = self._judge(val, window)
+            if pending.get("screened_out"):
+                passed = False
             window = new_window
             streak = streak + 1 if passed else 0
             if streak >= self.patience and self.confirmation_seeds is not None:
@@ -1085,6 +1183,8 @@ class PromotionCallback(BaseCallback):
             return
         streak_before, window_before = self._effective_state_before_row()
         gate_value, passed, compared, _ = self._judge(value, window_before)
+        if row.get("screened_out"):
+            passed = False
         # A rolling window still filling compared nothing: no gate value (the
         # partial mean would chart as a comparison that never happened).
         row["gate_value"], row["gate_passed"] = (gate_value if compared else None), bool(passed)
@@ -1146,6 +1246,8 @@ class PromotionCallback(BaseCallback):
             self._note_pooled(row)
             self.last_statistic = value
             gate_value, passed, compared, window = self._judge(value, list(self._window))
+            if row.get("screened_out"):
+                passed = False
             self._window.clear()
             self._window.extend(window)
             self.last_gate_value = gate_value if compared else None

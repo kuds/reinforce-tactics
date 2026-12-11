@@ -184,6 +184,8 @@ def _build_strategy_env(
     flat_action_version: int | None,
     agent_seat: int | str,
     map_seed: int | None = None,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ) -> StrategyGameEnv:
     """Construct a ``StrategyGameEnv`` from the shared parameter set.
 
@@ -223,6 +225,8 @@ def _build_strategy_env(
         engine_overrides=engine_overrides,
         fog_of_war=fog_of_war,
         agent_seat=agent_seat,
+        per_turn_potential=per_turn_potential,
+        include_action_descriptors=include_action_descriptors,
         **optional_kwargs,
     )
 
@@ -251,6 +255,8 @@ def make_maskable_env(
     flat_action_version: int | None = None,
     agent_seat: int | str = 1,
     map_seed: int | None = None,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ) -> ActionMaskedEnv:
     """
     Create a single environment ready for use with MaskablePPO.
@@ -312,6 +318,8 @@ def make_maskable_env(
         flat_action_version=flat_action_version,
         agent_seat=agent_seat,
         map_seed=map_seed,
+        per_turn_potential=per_turn_potential,
+        include_action_descriptors=include_action_descriptors,
     )
     if seed is not None:
         env.reset(seed=seed)
@@ -341,6 +349,8 @@ def _make_env_fn(
     fog_of_war: bool = False,
     flat_action_version: int | None = None,
     agent_seat: int | str = 1,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ) -> Callable[[], gym.Env]:
     """
     Create a function that creates an environment.
@@ -378,6 +388,8 @@ def _make_env_fn(
             fog_of_war=fog_of_war,
             flat_action_version=flat_action_version,
             agent_seat=agent_seat,
+            per_turn_potential=per_turn_potential,
+            include_action_descriptors=include_action_descriptors,
         )
         env.reset(seed=seed + rank)
         # Monitor must be the outer wrapper: it injects the ``episode``
@@ -417,6 +429,8 @@ def make_maskable_vec_env(
     fog_of_war: bool = False,
     flat_action_version: int | None = None,
     agent_seat: int | str = 1,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ):
     """
     Create vectorized environments for parallel training with MaskablePPO.
@@ -478,6 +492,8 @@ def make_maskable_vec_env(
             fog_of_war=fog_of_war,
             flat_action_version=flat_action_version,
             agent_seat=agent_seat,
+            per_turn_potential=per_turn_potential,
+            include_action_descriptors=include_action_descriptors,
         )
         for i in range(n_envs)
     ]

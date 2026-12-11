@@ -212,7 +212,13 @@ class OpponentPool:
 
     def add_params(self, params: dict[str, np.ndarray], timestep: int = 0, win_rate: float = 0.5) -> None:
         """Add an already-copied parameter dict (no disk write)."""
-        metadata = {"timestep": timestep, "win_rate": win_rate, "index": len(self.models)}
+        metadata = {
+            "timestep": int(timestep),
+            "win_rate": float(win_rate),
+            "games": 0,
+            "wins": 0,
+            "index": len(self.models),
+        }
         self.models.append(params)
         self.metadata.append(metadata)
         self._update_selection_weights()
@@ -257,6 +263,21 @@ class OpponentPool:
             total = sum(weights)
             self._selection_weights = [w / total for w in weights]
 
+        elif self.selection_strategy == "pfsp":
+            # Prioritized Fictitious Self-Play (AlphaStar): weight each
+            # historical opponent by (1 - learner_win_rate)^2 so harder
+            # opponents that the learner beats less often are sampled more.
+            win_rates = [float(np.clip(m.get("win_rate", 0.5), 0.0, 1.0)) for m in self.metadata]
+            weights = [max(0.05, (1.0 - wr) ** 2) for wr in win_rates]
+            total = sum(weights)
+            self._selection_weights = [w / total for w in weights]
+
+        else:
+            raise ValueError(
+                f"Unknown selection_strategy {self.selection_strategy!r}; "
+                "expected 'uniform', 'recent', 'prioritized', or 'pfsp'"
+            )
+
     def _sample_index(self, rng: np.random.Generator | None) -> int:
         if len(self._selection_weights) != len(self.models):
             # Entries appended to ``models`` directly (bypassing add_params)
@@ -294,8 +315,66 @@ class OpponentPool:
     def update_win_rate(self, model_idx: int, new_win_rate: float) -> None:
         """Update a model's win rate in the pool."""
         if 0 <= model_idx < len(self.metadata):
-            self.metadata[model_idx]["win_rate"] = new_win_rate
+            self.metadata[model_idx]["win_rate"] = float(new_win_rate)
             self._update_selection_weights()
+
+    def update_win_rate_by_timestep(self, timestep: int, new_win_rate: float) -> bool:
+        """Update a pool member's win rate keyed by its recorded timestep."""
+        updated = False
+        for meta in self.metadata:
+            if int(meta.get("timestep", -1)) == int(timestep):
+                meta["win_rate"] = float(new_win_rate)
+                updated = True
+        if updated:
+            self._update_selection_weights()
+        return updated
+
+    def record_outcome_by_timestep(
+        self,
+        timestep: int,
+        agent_wins: int,
+        games: int,
+        *,
+        alpha: float = 0.15,
+    ) -> bool:
+        """Update a pool member's tracked win rate from recent learner outcomes.
+
+        Uses an exponential moving average (``weight = 1 - (1 - alpha) ** games``)
+        so weights adapt to the non-stationary learner. For ``pfsp`` the stored
+        ``win_rate`` tracks the learner's win rate against that opponent; for
+        ``prioritized`` it tracks the opponent's strength (``1 - learner_wr``).
+        """
+        if games <= 0:
+            return False
+        learner_wr = float(agent_wins) / float(games)
+        target = learner_wr if self.selection_strategy == "pfsp" else 1.0 - learner_wr
+        weight = 1.0 - (1.0 - float(alpha)) ** int(games)
+        updated = False
+        for meta in self.metadata:
+            if int(meta.get("timestep", -1)) == int(timestep):
+                old = float(meta.get("win_rate", 0.5))
+                meta["win_rate"] = (1.0 - weight) * old + weight * target
+                meta["games"] = int(meta.get("games", 0)) + int(games)
+                meta["wins"] = int(meta.get("wins", 0)) + int(agent_wins)
+                updated = True
+        if updated:
+            self._update_selection_weights()
+        return updated
+
+    def win_rates_by_timestep(self) -> dict[int, float]:
+        """Return ``{timestep: win_rate}`` for mirroring pool weights into workers."""
+        return {int(meta.get("timestep", idx)): float(meta.get("win_rate", 0.5)) for idx, meta in enumerate(self.metadata)}
+
+    @staticmethod
+    def _opponent_file_sort_key(path: Path) -> tuple[int, int, str]:
+        """Sort ``opponent_<timestep>.zip`` numerically by timestep instead of lexicographically."""
+        parts = path.stem.split("_", 1)
+        if len(parts) == 2:
+            try:
+                return (0, int(parts[1]), path.name)
+            except ValueError:
+                pass
+        return (1, 0, path.name)
 
     def load_from_disk(self, model_class: Any) -> int:
         """
@@ -311,13 +390,21 @@ class OpponentPool:
             return 0
 
         loaded = 0
-        for path in sorted(self.save_dir.glob("opponent_*.zip")):
+        for path in sorted(self.save_dir.glob("opponent_*.zip"), key=self._opponent_file_sort_key):
             try:
                 model = model_class.load(str(path))
                 params = self._copy_model_params(model)
                 timestep = int(path.stem.split("_")[1])
                 self.models.append(params)
-                self.metadata.append({"timestep": timestep, "win_rate": 0.5, "index": len(self.models) - 1})
+                self.metadata.append(
+                    {
+                        "timestep": timestep,
+                        "win_rate": 0.5,
+                        "games": 0,
+                        "wins": 0,
+                        "index": len(self.models) - 1,
+                    }
+                )
                 loaded += 1
             except Exception as exc:
                 logger.warning("Failed to load opponent %s: %s", path, exc)
@@ -443,6 +530,8 @@ class SelfPlayEnv(gym.Wrapper):
         self._latest_params: dict[str, np.ndarray] | None = None
         self._opponent_params: dict[str, np.ndarray] | None = None
         self._opponent_source = "random"
+        self._current_pool_timestep: int | None = None
+        self._pending_pool_outcomes: dict[int, list[int]] = {}
         self._pending_snapshot: Mapping[str, Any] | None = None
         self._opponent_acted = False
 
@@ -520,19 +609,29 @@ class SelfPlayEnv(gym.Wrapper):
         snapshot = self._pending_snapshot
         if snapshot is None:
             return
-        import torch
-
-        # Constructor initialization must not draw from an in-process learner's RNG.
-        with torch.random.fork_rng(devices=[]):
-            policy = snapshot["policy_class"](**snapshot["policy_kwargs"])
         params = snapshot["state_dict"]
-        _load_numpy_state_dict(policy, params)
-        policy.set_training_mode(False)
-        self._opponent_policy = policy
-        self._opponent_accepts_masks = _accepts_action_masks(policy)
+        reused = False
+        if self._opponent_policy is not None and type(self._opponent_policy) is snapshot["policy_class"]:
+            try:
+                _load_numpy_state_dict(self._opponent_policy, params)
+                self._opponent_policy.set_training_mode(False)
+                reused = True
+            except Exception:
+                reused = False
+        if not reused:
+            import torch
+
+            # Constructor initialization must not draw from an in-process learner's RNG.
+            with torch.random.fork_rng(devices=[]):
+                policy = snapshot["policy_class"](**snapshot["policy_kwargs"])
+            _load_numpy_state_dict(policy, params)
+            policy.set_training_mode(False)
+            self._opponent_policy = policy
+            self._opponent_accepts_masks = _accepts_action_masks(policy)
         self._latest_params = params
         self._opponent_params = params
         self._opponent_source = "latest"
+        self._current_pool_timestep = None
         self._pending_snapshot = None
 
     def update_opponent_from_current(self) -> None:
@@ -551,10 +650,32 @@ class SelfPlayEnv(gym.Wrapper):
         """
         if self.opponent_pool is None or self.opponent_pool.size == 0:
             return False
-        params = self.opponent_pool.sample_opponent(rng=self._base_env.np_random)
-        if params is None:
+        sampled = self.opponent_pool.sample_opponent_with_metadata(rng=self._base_env.np_random)
+        if sampled is None:
             return False
-        return self._load_opponent_params(params, source="pool")
+        params, meta = sampled
+        loaded = self._load_opponent_params(params, source="pool")
+        self._current_pool_timestep = int(meta.get("timestep", 0)) if loaded else None
+        return loaded
+
+    def drain_pool_outcomes(self) -> dict[int, tuple[int, int]]:
+        """Return and clear accumulated ``{pool_timestep: (agent_wins, games)}`` outcomes."""
+        drained = {ts: (counts[0], counts[1]) for ts, counts in self._pending_pool_outcomes.items()}
+        self._pending_pool_outcomes.clear()
+        return drained
+
+    def sync_pool_win_rates(self, rates_by_timestep: Mapping[int, float]) -> None:
+        """Mirror trainer-aggregated pool win rates into this worker's opponent pool."""
+        if self.opponent_pool is None or not rates_by_timestep:
+            return
+        updated = False
+        for meta in self.opponent_pool.metadata:
+            ts = int(meta.get("timestep", -1))
+            if ts in rates_by_timestep:
+                meta["win_rate"] = float(rates_by_timestep[ts])
+                updated = True
+        if updated:
+            self.opponent_pool._update_selection_weights()
 
     def add_opponent_to_pool(self, params: dict[str, np.ndarray], metadata: Mapping[str, Any] | None = None) -> bool:
         """Mirror a pool addition made in the trainer process into this env's pool.
@@ -622,11 +743,13 @@ class SelfPlayEnv(gym.Wrapper):
         if self.opponent_pool is None or self.opponent_pool.size == 0:
             if self._latest_params is not None:
                 self._load_opponent_params(self._latest_params, source="latest")
+            self._current_pool_timestep = None
             return
         p = self.latest_opponent_prob
         if p >= 1.0 or (p > 0.0 and float(self._base_env.np_random.random()) < p):
             if self._latest_params is not None:
                 self._load_opponent_params(self._latest_params, source="latest")
+            self._current_pool_timestep = None
             return
         self.update_opponent_from_pool()
 
@@ -697,11 +820,11 @@ class SelfPlayEnv(gym.Wrapper):
 
         base_env = self._base_env
         try:
-            obs = self._build_obs_for_player(player)
             if base_env.action_space_type == "flat_discrete":
                 actions = build_flat_actions(
                     base_env.game_state, player, base_env.max_flat_actions, version=base_env.flat_action_version
                 )
+                obs = base_env._get_obs(player, flat_actions=actions)
                 mask = np.zeros(base_env.max_flat_actions, dtype=bool)
                 mask[: len(actions)] = True
                 raw = self._predict_opponent(policy, obs, mask if accepts_masks else None)
@@ -710,6 +833,7 @@ class SelfPlayEnv(gym.Wrapper):
                     return actions[idx]
                 return np.array(_END_TURN, dtype=np.int32)
 
+            obs = self._build_obs_for_player(player)
             per_dim = self._opponent_per_dim_masks(player)
             mask = np.concatenate([m.astype(np.bool_) for m in per_dim])
             raw = self._predict_opponent(policy, obs, mask if accepts_masks else None)
@@ -845,15 +969,22 @@ class SelfPlayEnv(gym.Wrapper):
 
     def _record_outcome(self, winner: int | None, terminated: bool) -> None:
         """Count a finished episode, whichever move (agent's or opponent's) ended it."""
+        agent_won = False
         if not terminated:
             self.stats["truncations"] += 1
         elif winner == self.agent_player:
             self.stats["agent_wins"] += 1
+            agent_won = True
         elif winner is not None:
             self.stats["opponent_wins"] += 1
         else:
             self.stats["draws"] += 1
         self.stats["total_games"] += 1
+        if self._opponent_source == "pool" and self._current_pool_timestep is not None:
+            rec = self._pending_pool_outcomes.setdefault(self._current_pool_timestep, [0, 0])
+            if agent_won:
+                rec[0] += 1
+            rec[1] += 1
 
     def reset(self, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
         """
@@ -1130,8 +1261,32 @@ def _make_callback_class():
             wins, games = self._collect_stats()
             return wins / games if games else 0.5
 
+        def _sync_pool_outcomes(self) -> None:
+            """Drain per-opponent pool outcomes from workers, update pool weights, and broadcast."""
+            pool = self._resolve_pool()
+            if pool is None or pool.size == 0:
+                return
+            worker_outcomes = self._call("drain_pool_outcomes")
+            aggregated: dict[int, list[int]] = {}
+            for outcomes in worker_outcomes:
+                if not outcomes:
+                    continue
+                for ts, (wins, games) in outcomes.items():
+                    rec = aggregated.setdefault(int(ts), [0, 0])
+                    rec[0] += int(wins)
+                    rec[1] += int(games)
+            if not aggregated:
+                return
+            updated = False
+            for ts, (wins, games) in aggregated.items():
+                if pool.record_outcome_by_timestep(ts, wins, games):
+                    updated = True
+            if updated:
+                self._call("sync_pool_win_rates", pool.win_rates_by_timestep())
+
         def _update_opponents(self, log: bool = True) -> None:
             """Install a snapshot of the current model as every env's latest opponent."""
+            self._sync_pool_outcomes()
             self._call("set_opponent_snapshot", policy_snapshot(self.model))
 
             if log and self.verbose >= 1:
@@ -1171,6 +1326,7 @@ def _make_callback_class():
             pool = self._resolve_pool()
             if pool is None:
                 return
+            self._sync_pool_outcomes()
 
             wins, games = self._collect_stats()
             prev_wins, prev_games = self._pool_window_start
@@ -1184,13 +1340,14 @@ def _make_callback_class():
             self.win_rate_history.append(win_rate)
 
             if win_rate >= self.min_win_rate_for_pool:
-                params = pool.add_model(self.model, timestep=self.num_timesteps, win_rate=win_rate)
+                initial_wr = 0.5 if pool.selection_strategy == "pfsp" else win_rate
+                params = pool.add_model(self.model, timestep=self.num_timesteps, win_rate=initial_wr)
                 if params is None:
                     return
                 self.pool_additions += 1
                 # Mirror into the envs' own pools (worker processes hold
                 # copies; in-process envs sharing ``pool`` skip it).
-                self._call("add_opponent_to_pool", params, {"timestep": self.num_timesteps, "win_rate": win_rate})
+                self._call("add_opponent_to_pool", params, {"timestep": self.num_timesteps, "win_rate": initial_wr})
                 if self.verbose >= 1:
                     logger.info(
                         "Step %d: Added model to pool (win rate: %.2f%% over %d games, pool size: %d)",
@@ -1233,6 +1390,8 @@ def _env_kwargs(
     unit_count_scale: float | None,
     flat_action_version: int | None,
     agent_seat: int | str = 1,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ) -> dict[str, Any]:
     """The StrategyGameEnv construction kwargs shared by self-play and bot workers.
 
@@ -1264,6 +1423,8 @@ def _env_kwargs(
         # The bot workers' seat. A self-play worker's seat follows
         # ``swap_players`` instead: SelfPlayEnv sets it on the base env.
         "agent_seat": agent_seat,
+        "per_turn_potential": bool(per_turn_potential),
+        "include_action_descriptors": bool(include_action_descriptors),
     }
 
 
@@ -1306,6 +1467,8 @@ def make_self_play_env(
     flat_action_version: int | None = None,
     latest_opponent_prob: float = 0.0,
     agent_seat: int | str = 1,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ) -> SelfPlayEnv:
     """
     Create a single self-play environment.
@@ -1363,6 +1526,8 @@ def make_self_play_env(
             unit_count_scale=unit_count_scale,
             flat_action_version=flat_action_version,
             agent_seat=agent_seat,
+            per_turn_potential=per_turn_potential,
+            include_action_descriptors=include_action_descriptors,
         ),
         opponent_pool,
         swap_players,
@@ -1487,6 +1652,8 @@ def make_self_play_vec_env(
     bot_opponent_kwargs: dict[str, Any] | None = None,
     latest_opponent_prob: float = 0.0,
     agent_seat: int | str = 1,
+    per_turn_potential: bool = False,
+    include_action_descriptors: bool = False,
 ):
     """
     Create vectorized self-play environments for parallel training.
@@ -1564,6 +1731,8 @@ def make_self_play_vec_env(
         unit_count_scale=unit_count_scale,
         flat_action_version=flat_action_version,
         agent_seat=agent_seat,
+        per_turn_potential=per_turn_potential,
+        include_action_descriptors=include_action_descriptors,
     )
     env_fns: list[Callable[[], gym.Env]] = [
         _make_self_play_env_fn(
