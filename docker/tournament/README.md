@@ -210,9 +210,9 @@ The tournament requires at least 2 bots. If LLM bots are skipped due to missing 
 
 ### Permission Denied on Output
 
-Make sure the `output/` directory is writable:
+The container runs as non-root user `appuser` (UID `1000`). Make sure the host `output/` directory is owned by UID `1000` (or pass `--user "$(id -u):$(id -g)"` to `docker run`):
 ```bash
-chmod -R 777 output/
+chown -R 1000:1000 output/
 ```
 
 ## Advanced Features
