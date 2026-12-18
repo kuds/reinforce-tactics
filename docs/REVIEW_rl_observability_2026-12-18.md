@@ -12,6 +12,12 @@ next to the run is effectively lost. "Logging" here covers Python `logging`,
 `print()`, `warnings`, TensorBoard, and the structured artifacts written into the
 run directory. It also asks which reporting code is duplicated and can be merged.
 
+> **Update:** the repo-wide logging design in
+> [`REVIEW_logging_design_2026-12-18.md`](REVIEW_logging_design_2026-12-18.md)
+> replaces F1 (§2.2) with a module for every area, `reinforcetactics/logsetup.py`.
+> It also revises step 1 of the sequencing (§6). Its §7.4 maps each F-item and step
+> to its new place.
+
 Reward design, hyperparameters and algorithm choices are out of scope. They are
 covered by [`REVIEW_rl_pipeline_2026-07-24.md`](REVIEW_rl_pipeline_2026-07-24.md) and
 [`REVIEW_full_2026-09-26.md`](REVIEW_full_2026-09-26.md).
