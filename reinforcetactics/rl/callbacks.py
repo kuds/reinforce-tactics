@@ -93,7 +93,7 @@ def _report_write_failure(hook: Callable[[str], None] | None, what: str) -> None
     if hook is not None:
         hook(what)
     else:
-        logger.warning("could not %s", what, exc_info=True)
+        logger.warning("could not %s", what, exc_info=True)  # noqa: LOG014 - callers are inside except blocks
 
 
 class AtomicCheckpointCallback(CheckpointCallback):

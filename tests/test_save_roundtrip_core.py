@@ -132,6 +132,7 @@ class TestEveryFieldSurvivesAReload:
             original_map_data=None,
         )
 
+        caplog.clear()  # only from_dict's records count, not move_unit's above
         with caplog.at_level(logging.WARNING, logger="reinforcetactics.core.game_state"):
             loaded = GameState.from_dict(data)
 

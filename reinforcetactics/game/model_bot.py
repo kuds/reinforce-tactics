@@ -446,7 +446,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
 
         except Exception as e:
             self.turn_errors += 1
-            logger.error("Error during model bot turn: %s", e, exc_info=True)
+            logger.exception("Error during model bot turn: %s", e)
             # Fallback: just end turn
             if not self.game_state.game_over and self.game_state.current_player == self.bot_player:
                 self.game_state.end_turn()

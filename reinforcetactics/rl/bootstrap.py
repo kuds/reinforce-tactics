@@ -627,7 +627,7 @@ class _MetadataFailures:
     def record(self, what: str) -> None:
         self.count += 1
         self.what.append(what)
-        logger.warning("could not %s", what, exc_info=True)
+        logger.warning("could not %s", what, exc_info=True)  # noqa: LOG014 - always called from an except block
 
     def attempt(self, what: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> bool:
         """Run ``fn(*args, **kwargs)``; on an exception record it. Returns whether it succeeded."""
