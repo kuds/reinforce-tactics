@@ -64,12 +64,14 @@ def _run(
     cwd: Path | None = None,
     as_file: Path | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run ``code`` on this interpreter with RT_LOG_* cleared.
+    """Run ``code`` on this interpreter with RT_LOG_*, OPENAI_LOG and ANTHROPIC_LOG cleared.
 
     Pass ``as_file`` when child processes must import ``__main__`` (spawn and
     forkserver cannot re-import a ``-c`` script).
     """
-    child_env = {k: v for k, v in os.environ.items() if not k.startswith("RT_LOG_")}
+    child_env = {
+        k: v for k, v in os.environ.items() if not k.startswith("RT_LOG_") and k not in {"OPENAI_LOG", "ANTHROPIC_LOG"}
+    }
     child_env.update(env or {})
     child_env["PYTHONPATH"] = str(ROOT) + os.pathsep + child_env.get("PYTHONPATH", "")
     if as_file is not None:
@@ -287,13 +289,129 @@ def test_threads_logging_while_the_file_opens_lose_and_double_nothing(tmp_path, 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
     for thread in threads:
         thread.start()
-    start.wait()
-    path = logsetup.add_log_file(tmp_path, "train")
-    for thread in threads:
-        thread.join()
+    try:
+        start.wait()
+        path = logsetup.add_log_file(tmp_path, "train")
+    finally:  # a failure here must not leave threads logging into the next test
+        for thread in threads:
+            thread.join()
     assert path is not None
     seen = collections.Counter(re.findall(r"t\d-\d+$", _read(path), re.M))
     assert len(seen) == 800 and set(seen.values()) == {1}
+
+
+class _Quiet(logging.Handler):
+    def emit(self, record):
+        pass
+
+
+def _buffer() -> logsetup._EarlyBuffer:
+    (buffer,) = [h for h in _owned() if isinstance(h, logsetup._EarlyBuffer)]
+    return buffer
+
+
+def test_a_record_already_on_its_way_through_the_buffer_reaches_the_file(tmp_path, files):
+    logsetup.configure_logging()
+    buffer = _buffer()
+    path = logsetup.add_log_file(tmp_path, "train")
+    # A thread that read root.handlers before the swap still calls the buffer.
+    buffer.handle(log.makeRecord(log.name, logging.INFO, __file__, 1, "straggler", (), None))
+    assert "straggler" in _read(path)
+
+
+def test_a_thread_logging_during_the_replay_lands_after_it_once(tmp_path, files):
+    logsetup.configure_logging()
+    threads = []
+
+    class LogsFromAnotherThread:
+        def __str__(self):  # runs while add_log_file replays the buffer, which holds its lock
+            if not threads:
+                thread = threading.Thread(target=log.info, args=("from a thread",))
+                thread.start()
+                thread.join(0.5)
+                threads.append(thread)
+            return "replayed"
+
+    record = log.makeRecord(log.name, logging.INFO, __file__, 1, LogsFromAnotherThread(), None, None)
+    record.rt_ctx, record.rt_ctx_text = {}, ""
+    _buffer().records.append(record)
+    try:
+        path = logsetup.add_log_file(tmp_path, "train")
+    finally:
+        for thread in threads:
+            thread.join()
+    text = _read(path)
+    assert text.count("from a thread") == 1 and text.index("replayed") < text.index("from a thread")
+
+
+def test_the_file_takes_the_buffers_place_among_root_handlers(tmp_path, files):
+    logsetup.configure_logging()
+    root = logging.getLogger()
+    later = _Quiet()  # a handler added after configure_logging, say by a host app
+    root.addHandler(later)
+    try:
+        slot = root.handlers.index(_buffer())
+        logsetup.add_log_file(tmp_path, "train")
+        assert getattr(root.handlers[slot], "_rt_file", False)
+        assert root.handlers.index(later) == slot + 1
+    finally:
+        root.removeHandler(later)
+
+
+def test_a_handler_removed_on_another_thread_during_the_swap_is_respected(tmp_path):
+    # root.handlers is a list that hands control to another thread, which
+    # removes a foreign handler, at the moment add_log_file swaps the file in.
+    result = _run(
+        """
+        import logging, sys, threading, time, traceback
+        from reinforcetactics import logsetup
+
+        root = logging.getLogger()
+        fired = []
+
+        class Handlers(list):
+            def _switch(self):
+                if not fired and any(f.name == "_replace" for f in traceback.extract_stack()):
+                    fired.append(True)
+                    remover.start()
+                    time.sleep(0.05)
+
+            def index(self, *args):
+                found = super().index(*args)
+                self._switch()
+                return found
+
+            def __iter__(self):
+                self._switch()
+                return super().__iter__()
+
+        class Quiet(logging.Handler):
+            def emit(self, record):
+                pass
+
+        early, late = Quiet(), Quiet()
+        root.addHandler(early)
+        logsetup.configure_logging("INFO", force_console=True, console_level="CRITICAL")
+        root.addHandler(late)
+        remover = threading.Thread(target=root.removeHandler, args=(early,))
+        root.handlers = Handlers(root.handlers)
+        path = logsetup.add_log_file(sys.argv[1], "train")
+        if fired:
+            remover.join()
+        logging.getLogger("reinforcetactics.x").info("one line")
+        names = [type(h).__name__ for h in root.handlers]
+        logsetup.reset()
+        left = [h for h in root.handlers if getattr(h, "_rt_owned", False)]
+        print(bool(fired), names, late in root.handlers, early in root.handlers, len(left))
+        print(path.read_text().count("one line"))
+        """,
+        str(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["True ['_StderrHandler', 'FileHandler', 'Quiet'] True False 0", "1"], (
+        result.stdout,
+        result.stderr,
+    )
 
 
 def test_early_buffer_is_bounded_and_says_what_it_dropped(tmp_path, files, monkeypatch):
@@ -324,6 +442,49 @@ def test_json_console_format(monkeypatch, capfd):
     log.warning("as json")
     line = [ln for ln in capfd.readouterr().err.splitlines() if "as json" in ln][-1]
     assert json.loads(line)["message"] == "as json"
+
+
+class _Unprintable:
+    def __str__(self):
+        raise RuntimeError("no str")
+
+    __repr__ = __str__
+
+    def __format__(self, spec):
+        raise RuntimeError("no format")
+
+
+class _LazyMapping(dict):
+    def items(self):  # json reads a dict subclass through items(); repr does not
+        raise RuntimeError("backend unavailable")
+
+
+def test_json_keeps_a_record_whose_context_cannot_be_serialised(monkeypatch, capsys):
+    monkeypatch.setenv("RT_LOG_FORMAT", "json")
+    logsetup.configure_logging(force_console=True)
+    cycle = []
+    cycle.append(cycle)
+    cases = [
+        ("unprintable", _Unprintable()),
+        ("nested", {"seed": 7, "policy": _Unprintable()}),  # the value keeps its shape
+        ("tuple_keys", {(1, 2): 3}),
+        ("cycle", cycle),
+        ("lazy", _LazyMapping(a=1)),
+    ]
+    for name, value in cases:
+        logsetup.set_context(obj=value)
+        log.warning("record with %s", name)
+    logsetup.set_context(obj=None)
+    err = capsys.readouterr().err
+    assert "Logging error" not in err, err
+    lines = [json.loads(ln) for ln in err.splitlines() if "record with" in ln]
+    assert [(line["message"], line["obj"]) for line in lines] == [
+        ("record with unprintable", "<unprintable>"),
+        ("record with nested", {"seed": 7, "policy": "<unprintable>"}),
+        ("record with tuple_keys", "{(1, 2): 3}"),
+        ("record with cycle", "[[...]]"),
+        ("record with lazy", "{'a': 1}"),
+    ]
 
 
 def test_console_level_filters_only_the_console(tmp_path, files, capfd):
@@ -374,6 +535,12 @@ def test_registered_secrets_are_redacted(tmp_path, files, monkeypatch):
     log.warning("keys %s and %s", "plainvalue-123456", "hunter2hunter2")
     text = _read(path)
     assert "plainvalue" not in text and "hunter2" not in text and text.count("<redacted>") == 2
+
+
+def test_short_values_are_not_registered_as_secrets():
+    logsetup.register_secret("short7!")  # 7 characters: would mask ordinary words
+    logsetup.register_secret("eight-ch")
+    assert logsetup.redact("short7! and eight-ch") == "short7! and <redacted>"
 
 
 # ----------------------------------------------------------------------------- warnings
@@ -528,6 +695,15 @@ def test_reset_clears_log_once(caplog):
     assert caplog.text.count("once per process") == 2
 
 
+def test_reset_closes_a_scope_left_open():
+    scope = logsetup.log_context(game=1)
+    scope.__enter__()  # never exited, as when a test fails inside the block
+    logsetup.reset()
+    logsetup.update_context(stage="x")  # outside any scope again: a logged no-op
+    assert logsetup.current_context() == {}
+    del scope  # keep it referenced until here, or finalising it closes the scope early
+
+
 def test_signal_note_writes_to_fd2(capfd):
     logsetup.signal_note("received SIGTERM")
     assert capfd.readouterr().err == "received SIGTERM\n"
@@ -667,13 +843,18 @@ def test_spawn_worker_uses_the_spec_format_redacts_env_keys_and_drops_attempt(tm
 def test_fork_worker_survives_a_held_lock_and_leaves_the_parents_scope(tmp_path):
     result = _run(
         """
-        import json, multiprocessing as mp, threading
+        import json, logging, multiprocessing as mp, threading
         from reinforcetactics import logsetup
 
+        log = logging.getLogger("reinforcetactics.x")
+
         def job():
+            logsetup.update_context(stage="changed")  # no scope is open in the worker
+            logsetup.log_once(log, logging.WARNING, "k", "once in the worker")  # a fresh once-cache
             print(json.dumps(logsetup.current_context(), sort_keys=True), flush=True)
 
         logsetup.configure_logging("INFO")
+        logsetup.log_once(log, logging.WARNING, "k", "once in the parent")
         fns = logsetup.wrap_worker_fns([job], kind="pool", stage="s1")
         held, release = threading.Event(), threading.Event()
 
@@ -697,6 +878,32 @@ def test_fork_worker_survives_a_held_lock_and_leaves_the_parents_scope(tmp_path)
         """
     )
     assert result.stdout.split("\n")[:2] == ['{"rank": 0, "stage": "s1"}', "0"], (result.stdout, result.stderr)
+    assert "once in the worker" in result.stderr, result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_fork_worker_steps_aside_for_an_inherited_foreign_handler():
+    result = _run(
+        """
+        import logging, multiprocessing as mp, sys
+        from reinforcetactics import logsetup
+
+        def job():
+            logging.getLogger("reinforcetactics.x").warning("from the worker")
+            print(sorted(type(h).__name__ for h in logging.getLogger().handlers if getattr(h, "_rt_owned", False)))
+
+        logging.basicConfig(level=logging.INFO, format="FOREIGN %(message)s", stream=sys.stderr)
+        logsetup.configure_logging("INFO")
+        fns = logsetup.wrap_worker_fns([job], kind="pool")
+        proc = mp.get_context("fork").Process(target=fns[0])
+        proc.start()
+        proc.join(30)
+        print(proc.exitcode)
+        """
+    )
+    assert result.stdout.splitlines() == ["[]", "0"], (result.stdout, result.stderr)
+    worker = [ln for ln in result.stderr.splitlines() if "from the worker" in ln]
+    assert worker == ["FOREIGN from the worker"], result.stderr  # only through the inherited handler
 
 
 def test_thread_crash_is_recorded_and_thread_exit_is_not(tmp_path):
@@ -952,6 +1159,49 @@ def test_warnings_in_a_plain_interpreter_print_once_and_respect_filters(tmp_path
     assert result.stderr.count("UserWarning: shown") == 1 and "filtered" not in result.stderr
     text = Path(result.stdout.strip()).read_text()
     assert "WARNING py.warnings" in text and "UserWarning: shown" in text and "filtered" not in text
+
+
+def test_console_redacted_only_when_no_foreign_handler_writes():
+    result = _run(
+        """
+        import logging, sys
+        from reinforcetactics import logsetup
+
+        def redacted():
+            return logsetup.describe()["console_redacted"]
+
+        flags = [redacted()]  # nothing configured: logging.lastResort prints in clear
+        logsetup.configure_logging("INFO")
+        flags.append(redacted())
+        owned, logging.root.handlers = logging.root.handlers, []  # a host empties root: lastResort again
+        flags.append(redacted())
+        logging.root.handlers = owned
+        logsetup.reset()
+        flags.append(redacted())
+        logging.basicConfig(level=logging.INFO, format="FOREIGN %(message)s", stream=sys.stdout)
+        logsetup.notebook("INFO", force_console=True)  # ours beside the kernel's, which stays unredacted
+        flags.append(redacted())
+        logsetup.register_secret("hunter2hunter2")
+        logging.getLogger("reinforcetactics.x").warning("key hunter2hunter2")
+        print(flags)
+        """
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["FOREIGN key hunter2hunter2", "[False, True, False, False, False]"], result.stdout
+    assert "key <redacted>" in result.stderr
+
+
+def test_explain_and_the_notice_cope_with_no_stderr(monkeypatch):
+    monkeypatch.setenv("RT_LOG_EXPLAIN", "1")
+    monkeypatch.setattr(sys, "stderr", None)  # pythonw, a windowless service
+    logsetup.configure_logging()
+    logsetup.notebook()  # pytest's handlers are on root, so this takes the notice path
+
+
+def test_anthropic_log_debug_is_flagged(monkeypatch, caplog):
+    monkeypatch.setenv("ANTHROPIC_LOG", "debug")
+    logsetup.configure_logging()
+    assert "ANTHROPIC_LOG=debug at DEBUG can write" in caplog.text
 
 
 def test_explain_prints_the_setup():

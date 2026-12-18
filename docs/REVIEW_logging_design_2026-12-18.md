@@ -123,10 +123,10 @@ It is the only code that adds handlers, sets levels or installs hooks:
 | Who configures? | Only applications: `scripts/**`, `docker/**`, `benchmarks/**`, `examples/**`, `main.py`, `cli/main.py`, notebooks. Library code only emits. | The standard library-vs-application split. It is enforceable by lint (§5). | — |
 | `basicConfig`, `dictConfig` or a config file? | None of them. `logsetup` tags the handlers it owns and drops and re-adds only those, so calls are idempotent. | `basicConfig` is a no-op whenever root already has a handler, which is always true under pytest. `dictConfig` closes existing handlers and disables existing loggers. `force=True` removes pytest's capture handler. | A `RT_LOG_CONFIG` dictConfig file (handler classes are an injection surface; a file under `configs/` would also trip the shipped-config glob tests) |
 | Touch the root logger's level? | Never. Levels are set on the `reinforcetactics` tree and on named loggers only. | Notebook users' own loggers and other libraries keep their behaviour. | Forcing root to `WARNING` (silences a notebook user's own `INFO`) |
-| What if root already has a handler (pytest, Jupyter, a host app)? | The console handler **steps aside**, so lines aren't duplicated. The file is still attached. `describe()` and `RT_LOG_EXPLAIN=1` show what happened; `force_console=True` overrides. | Duplicate console lines are the commonest logging complaint. Stepping aside keeps `caplog` intact. | Adding our console handler alongside (duplicates); stepping aside silently |
+| What if root already has a handler (pytest, Jupyter, a host app)? | The console handler **steps aside**, so lines aren't duplicated. The file is still attached. `describe()` and `RT_LOG_EXPLAIN=1` show what happened. `force_console=True` adds ours anyway; the foreign handler stays, unredacted. | Duplicate console lines are the commonest logging complaint. Stepping aside keeps `caplog` intact. | Adding our console handler alongside (duplicates); stepping aside silently |
 | How are warnings captured? | A **chaining** `warnings.showwarning` hook: it records the warning, then forwards to the previous hook. `logging.captureWarnings` is banned. | `captureWarnings(True)` called inside a `catch_warnings` block is undone when the block exits, and every later `captureWarnings(True)` is then a no-op (checked on 3.11, 3.12, 3.13). pytest wraps every test in such a block. The chained hook keeps `pytest.warns` and `catch_warnings(record=True)` working. | `captureWarnings` (both other designs); toggling it off and on inside a recorder, which steals warnings from active recorders and would break `tests/test_config_consumption.py:365-369` and `tests/test_entry_point_config_fixes.py:546-569` |
-| How are uncaught exceptions handled? | Chain `sys.excepthook` and `threading.excepthook`. The first writes a file-only `CRITICAL` record (`INFO` for `KeyboardInterrupt`); the second an `ERROR` record, and none for `SystemExit`, which Python ignores in a thread. Then each calls the previous hook. `faulthandler.enable()` unless already enabled. | Exactly one traceback on stderr plus a record in the file. IPython's hook is preserved, and `notebook()` installs no hooks. | Replacing the hook (loses IPython's); also logging the traceback to the console (doubles it) |
-| Which formats? | One UTC text format, the same for console and file, with `[pid=… k=v …]`. JSON lines are opt-in (`RT_LOG_FORMAT=json`). No colours and no `RichHandler`. | One greppable format everywhere, with the pid to tell workers apart. Cloud Logging's handling of JSON on Vertex stderr is unverified (§10). | Local-time console with UTC files; an automatic JSON switch on GCP; `RichHandler` (misbehaves under `rich.live` and when output is captured) |
+| How are uncaught exceptions handled? | Chain `sys.excepthook` and `threading.excepthook`. The first writes a file-only `CRITICAL` record (`INFO` for `KeyboardInterrupt`); the second an `ERROR` record, and none for `SystemExit`, which Python ignores in a thread. Then each calls the previous hook. `faulthandler.enable()` unless already enabled. | Exactly one traceback on stderr plus a record in the file. IPython's hook is preserved, and `notebook()` installs no exception hooks (only the chaining warnings hook). | Replacing the hook (loses IPython's); also logging the traceback to the console (doubles it) |
+| Which formats? | One UTC text format, the same for console and file, with `[pid=… k=v …]`. JSON lines are opt-in (`RT_LOG_FORMAT=json`). No colours and no `RichHandler`. | One greppable format everywhere, with the pid to tell workers apart. Cloud Logging's handling of JSON on Vertex stderr is unverified (§11). | Local-time console with UTC files; an automatic JSON switch on GCP; `RichHandler` (misbehaves under `rich.live` and when output is captured) |
 | How are files laid out? | One file per process, `<dir>/<name>.<UTC>[.<run>-s<seed>].p<pid>.log`; workers never open files. | Matches the runbook glob `train.*.log` (`docs/validation_run.md:162`). Per-pid files avoid shared `O_APPEND`, which is unsafe on GCS FUSE and NFS. Restarts never clobber earlier files. | One shared file per run |
 | When is the file attached? | After argument validation, `--check-only` and the run lock (`train_bootstrap.py:697-699`). Records emitted earlier are buffered and flushed into the file (§3.1). | A check-only run or a lock failure must not create files in someone else's run dir, but config warnings must still land in the run log. | Attaching at configure time |
 | Which context mechanism? | Two tiers. A **process tier** (`set_context`), set by entry points and seen by every thread. A **scoped tier** (`log_context`, `update_context`, `@context_scope`) backed by a `ContextVar`, used by library loops. | A library loop like `run_curriculum` would otherwise leave a stale `stage`/`attempt` behind in a long-lived notebook kernel. | Letting the library set process context; per-module `LoggerAdapter`s (don't reach other modules' loggers) |
@@ -145,7 +145,7 @@ It is the only code that adds handlers, sets levels or installs hooks:
 
 | Function | Behaviour | Called from |
 |---|---|---|
-| `configure_logging(level=None, *, default="INFO", console_level=None, force_console=False, hooks=True, log_file=True)` | Idempotent. Checks every argument before it changes anything. Applies the level spec to the `reinforcetactics` tree and named loggers, resetting levels a previous call applied. Caps the noisy third-party loggers (§3.8). Reads `RT_LOG_CONTEXT` into the process context and registers the value of every `*_API_KEY` env var as a secret. Adds a stderr console handler unless root already has a foreign handler. Installs the chaining warnings hook; with `hooks=True`, also the chained excepthooks and `faulthandler`. Attaches a bounded in-memory buffer so records emitted before `add_log_file()` are not lost. The buffer stays until `add_log_file()` runs, so a process that never opens a file (eval and report scripts) passes `log_file=False`. A malformed log call is reported the way `logging` reports one (`--- Logging error ---`) and never raises into the caller, from the buffer or from a context value that cannot be formatted. | First line of every application `main()` after `parse_args()`. `cli/main.py` calls it twice: once before `get_settings()` (`:34`) so settings warnings are formatted, then again after `parse_args()` (`:97`) with `--log-level`. |
+| `configure_logging(level=None, *, default="INFO", console_level=None, force_console=False, hooks=True, log_file=True)` | Idempotent. Checks every argument before it changes anything. Applies the level spec to the `reinforcetactics` tree and named loggers, resetting levels a previous call applied. Caps the noisy third-party loggers (§3.8). Reads `RT_LOG_CONTEXT` into the process context and registers the value of every `*_API_KEY` env var as a secret. Adds a stderr console handler unless root already has a foreign handler. Installs the chaining warnings hook; with `hooks=True`, also the chained excepthooks and `faulthandler`. Attaches a bounded in-memory buffer so records emitted before `add_log_file()` are not lost. The buffer stays until `add_log_file()` runs, so a process that never opens a file (eval and report scripts) passes `log_file=False`. A malformed log call is reported the way `logging` reports one (`--- Logging error ---`) and never raises into the caller. A context value that cannot be formatted is written as `<unprintable>`, in text and JSON alike. | First line of every application `main()` after `parse_args()`. `cli/main.py` calls it twice: once before `get_settings()` (`:34`) so settings warnings are formatted, then again after `parse_args()` (`:97`) with `--log-level`. |
 | `add_log_file(log_dir, name) -> Path \| None` | Opens a file handler **eagerly** inside `try` (see §9 for why) at `<log_dir>/<name>.<UTC>[.<run>-s<seed>].p<pid>.log`. If the context from a parent (`RT_LOG_CONTEXT`) has `run`/`seed`, they form the bracketed tag, so files from different seeds sharing a directory never collide. Flushes the early-record buffer into it, then takes the buffer's place on root, so a record another thread sends meanwhile lands exactly once, after the buffered ones. Replaces any earlier owned file. It never raises on I/O errors: on `OSError` it logs one `WARNING` and returns `None`. A `name` that is not a plain stem (`[A-Za-z0-9_.-]+`) is a `ValueError`, a programming mistake. Returns `None` when `RT_LOG_FILES=0`. With `RT_LOG_CAPTURED=1` it writes `events.<UTC>[.<run>-s<seed>].p<pid>.jsonl` instead (§3.2). | Entry points, after validation and locking |
 | `notebook(level=None, *, force_console=False, export_env=False) -> dict` | `configure_logging(hooks=False, log_file=False)`, leaving IPython's excepthooks alone and keeping no early buffer (a kernel has no run log until step 3). Prints a one-line notice when it steps aside for a kernel handler. Returns `describe()`. | The first code cell after a notebook's setup/install cell |
 | `set_context(**fields)` | Process-wide fields; `None` deletes one. The dict is swapped copy-on-write, so formatters on other threads never see it mid-update. | Entry points only (and `RunContext`, §7) |
@@ -162,8 +162,8 @@ It is the only code that adds handlers, sets levels or installs hooks:
 | `say(text, *, file=None, logger=None)` | `print(text)` unchanged, plus a file-only `INFO` record. The record is handed straight to the owned file handler (or the early buffer), bypassing the logger hierarchy, so no foreign handler sees it and it never doubles on a console. It is written when `reinforcetactics.console` (or `logger`) is enabled for `INFO`, so a `WARNING` default leaves it out of the file. | Library narrative that users read on stdout (`rl/bootstrap.py`, `rl/callbacks.py`, `rl/imitation.py`, `rl/saved_policy.py`) |
 | `log_once(logger, level, key, msg, *args)`, `throttled(logger, interval_s)` | Once-per-process and time-throttled emission; the throttled line after a quiet spell says how many were suppressed, whatever the message's `%` and args. Generalizes `_RateLimitedWarning` (`gym_env.py:505`). | Per-step and per-turn warnings in `rl/**`, `game/**` |
 | `signal_note(msg)` | Async-signal-safe `os.write(2, …)` | Signal handlers (§3.6) |
-| `register_secret(value)`, `redact(text)` | Owned handlers redact registered values and key-shaped patterns (§3.8). Values shorter than 8 characters are ignored. | `configure_logging`, LLM key resolution, the UI API-keys menu |
-| `current_log_file()`, `describe()`, `reset()` | The current file path (to print it for users); a dict of levels, handlers, step-aside state, whether the console redacts (`console_redacted`), file and context; and a reset for tests that restores hooks and only the levels `logsetup` itself set, removes owned handlers, clears context and the `log_once` cache | Entry points; `RT_LOG_EXPLAIN`; `tests/conftest.py` |
+| `register_secret(value)`, `redact(text)` | Owned handlers redact registered values and key-shaped patterns (§3.8). Values shorter than 8 characters are ignored. A registered value belongs to its process: fork workers inherit it, but spawn and forkserver workers register only `*_API_KEY` env values. | `configure_logging`, LLM key resolution, the UI API-keys menu |
+| `current_log_file()`, `describe()`, `reset()` | The current file path (to print it for users); a dict with `levels`, `level_source`, `root_handlers`, `stepped_aside`, `console_redacted` (true only when our console is on root and no foreign handler is), `file`, `context`, `warnings_hook` and `excepthook`; and a reset for tests that restores hooks and only the levels `logsetup` itself set, removes owned handlers, clears context and the `log_once` cache | Entry points; `RT_LOG_EXPLAIN`; `tests/conftest.py` |
 
 ### 3.2 Formats and files
 
@@ -313,8 +313,9 @@ still at `NOTSET`: `httpx`, `httpcore`, `urllib3`, `PIL`, `matplotlib`, `google`
 `WARNING`, so the caps only matter when a host lowers root, for example a notebook
 `basicConfig(level=INFO)` or pytest's `--log-level`. An explicit setting, including
 the SDKs' own `OPENAI_LOG`/`ANTHROPIC_LOG` env vars, is respected, but `logsetup`
-logs one `WARNING` when an SDK or HTTP logger is at `DEBUG`: through the SPEC, a
-direct `setLevel`, or `OPENAI_LOG`/`ANTHROPIC_LOG=debug` (the SDKs read those when
+logs one `WARNING` when `httpx`, `httpcore`, `openai`, `anthropic` or
+`google_genai` is at `DEBUG`: through the SPEC, a direct `setLevel` made before
+`configure_logging`, or `OPENAI_LOG`/`ANTHROPIC_LOG=debug` (the SDKs read those when
 imported, which `llm_bot` does lazily, after configure). Adding a noisy dependency
 means adding its name to the list, with a one-line reason.
 
@@ -325,16 +326,21 @@ Bridging its key-value metrics into records is a follow-up (§8).
 **Secrets.**
 - Owned handlers redact values registered with `register_secret` (every
   `*_API_KEY` env var, at configure time and again in each worker, plus keys
-  resolved by `llm_bot` and the UI menu).
+  resolved by `llm_bot` and the UI menu). A registered value belongs to its
+  process. Fork workers inherit it; spawn and forkserver workers redact only
+  `*_API_KEY` env values and key-shaped tokens, so a worker that resolves or
+  receives a key calls `register_secret` itself. Secrets are never pickled into
+  the worker spec.
 - They also redact key-shaped tokens: `sk-…`/`sk-ant-…`/`sk-proj-…` with a left
   boundary and a minimum length, `AIza…`, and `Bearer <token>`. The left boundary
   matters: without it, names like `no-mask-ablation_…` and `risk-adjusted_…` get
   mangled.
 - Model prompts and responses are logged at `DEBUG` only.
 - Clipboard and map-editor content is never logged.
-- Redaction applies only to owned handlers. When the console steps aside for a
-  foreign handler, that handler's output is not redacted. `describe()` says so
-  (`console_redacted: false`), and so will `docs/logging.md`.
+- Redaction applies only to owned handlers. A foreign handler's output is not
+  redacted, whether our console steps aside for it or `force_console=True` adds
+  ours beside it. `describe()` reports `console_redacted: false` in both cases,
+  and `docs/logging.md` will say so.
 
 ### 3.9 Notebooks, tests and the pygame app
 
@@ -351,11 +357,14 @@ Bridging its key-value metrics into records is a follow-up (§8).
 
 **Tests.**
 - An autouse fixture in `tests/conftest.py` snapshots and restores every
-  `RT_LOG_*` variable, sets `RT_LOG_FILES=0` (inherited by subprocess tests), and
+  `RT_LOG_*` variable and the SDKs' `OPENAI_LOG`/`ANTHROPIC_LOG`, sets
+  `RT_LOG_FILES=0` (inherited by subprocess tests), and
   calls `logsetup.reset()` after each test. It then fails that test if an owned
-  hook, handler or context survived, so a leak is reported where it happens.
+  hook or handler, context, a registered secret, a `log_once` key or an open scope
+  survived, so a leak is reported where it happens.
 - Under pytest, root holds pytest's capture handler, so the console steps aside and
-  `caplog` sees every record.
+  `caplog` sees every logger record. `say()` narrative, warnings and crash records
+  are file-only and never reach it; use `capsys` or the file for those.
 - `test_search_clone_core.py:21` moves into a fixture.
 
 **The pygame app.**
@@ -425,20 +434,21 @@ Lint (the repo pins ruff 0.17.7, where all four rule families are stable):
 | Rule | Policy | Today |
 |---|---|---|
 | `LOG` (flake8-logging) | Enable | 2 `LOG014` hits (`rl/bootstrap.py`, `rl/callbacks.py`): fix or `noqa` |
-| `G` (logging-format) | Enable | 72 `G004` (f-string), 4 `G201`, 2 `G003`. Fix the `G201`, the `G003` and the 5 `G004` in `core/game_state` now. The other 67 `G004`, all in tournament code, go on a shrink-only list. |
+| `G` (logging-format) | Enable | 72 `G004` (f-string), 4 `G201`, 2 `G003`. Fix the `G201`, the `G003` and the 5 `G004` in `core/game_state` now. The other 67 `G004` are tournament code: 3 go with the `G201` rewrites and 64 go on a shrink-only list. |
 | `T20` (print) | Enable for `reinforcetactics/**`; ignore `scripts/`, `examples/`, `benchmarks/`, `docker/`, `tests/`, notebooks and the root `main.py` (written `./main.py`: a bare `main.py` would also match `cli/main.py`) | 208 prints in 22 library files go on a shrink-only list with per-file counts |
-| `TID251` (banned API) | Ban `logging.basicConfig`, `logging.captureWarnings`, `logging.config.dictConfig`, `logging.config.fileConfig`, `logging.NullHandler` and `logging.FileHandler` everywhere except `logsetup.py` | Flags all 7 `basicConfig` sites, notebook cells included. Each carries a line-level `noqa` until PR 1b, so nothing else banned can slip into those files; so do the two deliberate `captureWarnings` calls in `tests/test_logsetup.py`. |
+| `TID251` (banned API) | Ban `logging.basicConfig`, `logging.captureWarnings`, `logging.config.dictConfig`, `logging.config.fileConfig`, `logging.NullHandler` and `logging.FileHandler` everywhere except `logsetup.py` | Flags all 7 `basicConfig` sites, notebook cells included. Each carries a line-level `noqa` until PR 1b, and so do the two deliberate `captureWarnings` calls in `tests/test_logsetup.py`. Rule 8 counts the banned uses themselves, so nothing else banned can slip into those files short of dynamic access. |
 
-The counts above were reproduced with ruff on this commit.
+The counts above were reproduced with ruff before PR 1a (`fe4d17d`). After it, `G004` is 64 and `G201` and `G003` are 0.
 
-`tests/test_logging_conventions.py` (AST):
+`tests/test_logging_conventions.py` (AST, and ruff for rule 8):
 1. Every `__main__`-guarded file under `scripts/`, `examples/`, `docker/`,
    `benchmarks/`, plus `main.py` and `reinforcetactics/cli/`, calls
    `logsetup.configure_logging` in `main()`, or is allowlisted with a reason.
    `tests/` is excluded. The initial allowlist covers `generate_map_previews.py`,
    `generate_unit_gifs.py` and `split_spritesheet.py` (they never import the
    package) and `main.py` (it delegates to `cli/main.py`).
-2. Script logger stems are unique.
+2. Script logger stems are unique, however `script_logger` is imported (star
+   imports are rejected, rule 8).
 3. Every `SubprocVecEnv(…)`, eval-pool `Process` and `ProcessPoolExecutor(…)` gets
    wrapped env fns or `initializer=worker_init`.
 4. No `addHandler`, `removeHandler`, `setLevel` or `logging.disable` in
@@ -448,13 +458,29 @@ The counts above were reproduced with ruff on this commit.
 6. `set_context` and `add_log_file` appear only in entry points and in
    `experiments/run_context.py` (step 3), however they are imported.
 7. No `logger.*` or `print` inside a function registered with `signal.signal`.
-8. The grandfathered debt only shrinks. Per-file counts of library prints,
-   f-string log calls and `noqa` comments covering `TID251` are exact: a file may
-   lose violations (and must then lower its count) but never gain any, and no
-   other file may have any. The counts come from the code, so a `noqa` or a wider
-   ignore cannot hide a new one. The ruff configuration is checked too: the
-   rules stay selected and unignored, the per-file-ignores equal the known lists
-   (any selector spelling or glob counts), and there is no nested ruff config.
+   The two handlers named in §3.6 are grandfathered in a shrink-only set until
+   step 2 makes them set flags only.
+8. The grandfathered debt only shrinks. Per-file counts of library prints
+   (`T201`, `T203`), f-string log calls (`G004`) and uses of a banned API (`TID251`)
+   are exact: a file may lose violations (and must then lower its count) but never
+   gain any, and no other file may have any. The counts come from ruff itself, run
+   with `--isolated --ignore-noqa` and the test's own list of banned APIs over every
+   file git tracks or would add. So no `noqa` (line or file level), per-file-ignore,
+   exclude, `.gitignore` entry or nested config can hide a new one. Star imports of
+   `logging`, `logging.config` and `logsetup` are rejected, since ruff sees no banned
+   name behind them and rules 2 and 6 resolve only names imported one by one. Two
+   gaps are left: ruff flags `from logging import FileHandler` once, at the import,
+   so more calls through that name are not counted (a new banned name still needs a
+   new import); and no lint sees dynamic access such as `getattr(logging, …)`.
+   `ruff check .` must keep reporting every logging rule as well. The test asks
+   ruff itself, with the project's configuration, what it would report for a probe
+   holding one violation of every `LOG`, `G`, `T20` code and each banned API, placed
+   at the path of every file. It must report all of them except where policy or the
+   debt lists allow, and `ruff check . --show-files` must list every file. A
+   select, ignore, remapped code, per-file-ignore, `include`, exclude, ignore file
+   or nested config that drops a rule therefore fails, whatever its spelling, and
+   so does a grandfathered ignore left behind once its file is fixed. These tests
+   need the pinned ruff: without it they skip locally and fail under CI.
 
 Review checklist for logging changes:
 - `%`-style arguments;
@@ -477,7 +503,7 @@ Review checklist for logging changes:
 | Tournaments and bots | PR 1b: configure plus `add_log_file`, a per-game `log_context`, and turn/player updates. Area step: §7.3. |
 | LLM bots | Register keys as secrets where they are resolved, keep model text at `DEBUG`, and verify what the SDK and HTTP loggers emit at `DEBUG` before documenting it |
 | Eval scripts | Configure (default `WARNING`), plus the initializer at `bot_ladder.py:905` |
-| GUI app and CLI | PR 1b: two-phase configure in `cli/main.py` and a play log file. Area step: triage the ~109 prints in `app/` and `cli/commands`. |
+| GUI app and CLI | PR 1b: two-phase configure in `cli/main.py` and a play log file. Area step: triage the 111 prints in `app/` and `cli/commands`. |
 | Utils | `file_io` and `settings` prints become logger calls with `exc_info` |
 | Benchmarks | `--log-level` per subparser, with default `ERROR` replacing `:268` |
 | Notebooks | §3.9 |
@@ -508,8 +534,8 @@ Neither PR changes the text of any log line or print.
   The 7 existing `basicConfig` sites carry a line-level `noqa` until PR 1b. Fix
   the 4 `G201`, the 2 `G003` and the 5 `G004` in `core/game_state` (three of the
   `G201` rewrites also remove a tournament `G004`, leaving 64).
-- `tests/test_logging_conventions.py` with the rules that hold already: 4, the
-  library half of 6, 7 and 8.
+- `tests/test_logging_conventions.py` with rules 2, 4, the library half of 6, 7
+  (the two existing handlers grandfathered until step 2) and 8.
 
 **PR 1b: wiring (M).**
 1. Every `main()` calls `configure_logging` with `--log-level`:
@@ -568,7 +594,7 @@ These items change behaviour and need one Vertex smoke run:
 |---|---|
 | Step 3: `RunContext` (the prior review's step 2) | F3 `sessions.jsonl`, crash records and F6 end-of-run records. Lives in `reinforcetactics/experiments/run_context.py` and calls `add_log_file`, `set_context` and `current_log_file`; the AST test allowlists it. |
 | Steps 4–8 | The prior review's steps 3–7, unchanged except that they use the `logsetup` context keys and F5 is already done |
-| Tournament and bots | Convert the 67 grandfathered `G004` sites. Add a per-tournament `session` id and a stable game key (round, matchup index, seat): today `game_id` starts at 0 at schedule time (`schedule.py:172`), is renumbered on resume, and is absent from replay `game_info`. Write both into the log context and the replays. Move `TournamentRunner` construction inside `try`, and upload `logs/` in `finally`. LLM request ids and latency go into records. |
+| Tournament and bots | Convert the 64 grandfathered `G004` sites. Add a per-tournament `session` id and a stable game key (round, matchup index, seat): today `game_id` starts at 0 at schedule time (`schedule.py:172`), is renumbered on resume, and is absent from replay `game_info`. Write both into the log context and the replays. Move `TournamentRunner` construction inside `try`, and upload `logs/` in `finally`. LLM request ids and latency go into records. |
 | App, GUI and CLI print triage (M–L) | Product output stays `print`; diagnostics go to a logger; narrative goes to `say()`. Shrink the `T20` list. Tests assert CLI stdout, so this needs care. |
 | Library print ratchet (the prior review's step 8, revised) | `rl/bootstrap` 29, `rl/imitation` 9, `rl/viz` 9, `rl/callbacks` 6, `rl/saved_policy` 1, and `utils/file_io` 18, `settings` 7, … become `say()` or logger calls. Each PR removes its files from the `T20` list. |
 
@@ -651,12 +677,12 @@ written. Every item below is already folded into §§3–7.
 PR 1a's code was reviewed through four lenses (module correctness, conformance to
 this document, tests and tooling, and the message-neutral edits). An adversarial
 verifier re-ran every reproduction. All 28 findings held, some with a corrected
-severity; none was refuted. All are fixed in PR 1a, each with a test, and the
-sections above describe the result.
+severity; none was refuted. All are fixed in PR 1a, each change of behaviour
+with a test, and the sections above describe the result.
 
 | Severity | Problem | Fix |
 |---|---|---|
-| Major | A malformed log call (`%d` given `None`, an argument whose `__str__` raises) raised into the caller while the early buffer was attached, and so did a context value that cannot be formatted. Processes that never open a file kept the buffer for their whole run. | The buffer and the context filter report errors the way `logging` does. `configure_logging(log_file=False)` skips the buffer; `notebook()` uses it. |
+| Major | A malformed log call (`%d` given `None`, an argument whose `__str__` raises) raised into the caller while the early buffer was attached, and so did a context value that cannot be formatted. Processes that never open a file kept the buffer for their whole run. | The buffer reports a bad log call the way `logging` does; a context value that cannot be formatted is written as `<unprintable>`. `configure_logging(log_file=False)` skips the buffer; `notebook()` uses it. |
 | Major | The ratchet could be bypassed: a glob or another spelling of a rule code (`T201`, `TID`, `ALL`) in the per-file-ignores, `extend-ignore`, or a known entry left behind after its file was fixed. It was also per file, so new prints in a grandfathered file passed. | Exact per-file counts taken from the code; the ruff config itself is checked (§5, rule 8). |
 | Minor | `add_log_file` raised "deque mutated during iteration" and lost buffered records when another thread logged while the buffer drained. | Drain under the buffer's lock, then put the file in the buffer's slot on root. A concurrent record lands once, after the buffered ones. |
 | Minor | A fork made while another thread held the module lock deadlocked the worker in `worker_init`. | The lock is re-created in the child (`os.register_at_fork`). |
@@ -666,10 +692,44 @@ sections above describe the result.
 | Minor | An invalid `console_level` raised after levels and handlers had already changed. | Every argument is checked first. |
 | Minor | Only four named `*_API_KEY` variables were registered; the SDK-at-`DEBUG` warning missed levels set directly or by `OPENAI_LOG`/`ANTHROPIC_LOG`; `describe()` did not say that a foreign console is unredacted. | Every `*_API_KEY`; the warning covers all three sources, once; `describe()["console_redacted"]`. |
 | Minor | `TID251` was waived for all of `tests/**`; `"main.py"` also matched `cli/main.py`; rule 4 skipped `scripts/`; rule 6 missed `from … import set_context`. | Line-level `noqa` on the deliberate calls; `./main.py`; both rules widened. |
-| Minor | The hook-restore test passed whenever an earlier test had leaked the hook, and nine promised behaviours had no test that failed when they regressed (console idempotence, `hooks=False`, `faulthandler`, UTC, ANSI, JSON `exc`, worker format, a swapped `sys.stderr`, the thread and `KeyboardInterrupt` hooks). | Absolute hook checks in the test and in the conftest teardown; a test for each. |
+| Minor | The hook-restore test passed whenever an earlier test had leaked the hook, and ten promised behaviours had no test that failed when they regressed (console idempotence, `hooks=False`, `faulthandler`, UTC, ANSI, JSON `exc`, worker format, a swapped `sys.stderr`, the thread and `KeyboardInterrupt` hooks). | Absolute hook checks in the test and in the conftest teardown; a test for each. |
 | Minor | Scoping `test_search_clone_core`'s level exposed `test_save_roundtrip_core` asserting on records from before its `caplog` block under `--log-level=DEBUG`. | That test clears `caplog` first. |
 | Minor | A test assumed the forkserver started inside it; in a full run SB3's `SubprocVecEnv` starts it first, and its children write to that earlier stderr. | The scenario runs in a fresh interpreter. |
 | Doc | The SPEC replacement rule, the file-name tag, `add_log_file`'s `ValueError`, the file-only mechanism, the thread hook's level, `group` vs `run` in the Vertex context, worker step-aside, short secrets and the bad-`RT_LOG_LEVEL` fallback were wrong or missing here. | Corrected in §§2–7. |
+
+### 9.2 What the second review pass changed
+
+A second adversarial pass checked the fixes through four lenses: whether the 28
+findings were closed, regressions, whether the tests fail when a fix is
+reverted, and whether this document matches the code. 24 of the 28 were fully
+closed and 4 partly. The pass raised 28 findings, most about the ratchet, the
+tests and this document. A verifier reproduced every one (seven with a
+correction to the finding or its fix) and refuted none. All are fixed in PR 1a.
+
+| Severity | Problem | Fix |
+|---|---|---|
+| Minor | The ratchet counted forms narrower than ruff's: not `pprint`, `builtins.print`, `logger.log(level, f"…")`, `msg=f"…"` or receivers such as `log_`, and no notebooks for `G004`. For `TID251` it counted `noqa` comments, not uses, so a file-level `noqa`, a second call on a `noqa`'d line, an `exclude`, `extend`, `.gitignore` entry, nested `pyproject.toml` or new top-level directory let new debt in. | The counts come from ruff with `--isolated --ignore-noqa` over every file git tracks or would add (§5, rule 8). |
+| Minor | The config check missed per-file-ignores of `LOG` codes and of `G` codes other than `G004`, two of the six banned APIs, and `exclude`, `extend` or a nested `pyproject.toml`. Rule 2 missed `from … import script_logger`. | All checked. |
+| Minor | `add_log_file` swapped the file into root's handler list without `logging`'s lock. A handler removed on another thread at that moment made it raise `IndexError`, overwrite a foreign handler, or (3.13) leave the file off root. | The swap runs under `logging`'s lock on a fresh copy of the list. |
+| Minor | With JSON output, a context value that cannot be formatted (or a dict with non-string keys, or a cycle) dropped every record while it stayed in context. | JSON falls back to the text rendering of each context value. |
+| Minor | `describe()["console_redacted"]` was true under `force_console=True` while the foreign handler beside ours printed secrets in clear. | True only when our console is on root and no foreign handler is. The notebook notice says what `force_console=True` does. |
+| Minor | Fixes no test guarded: the drain race (caught only by chance on 3.11 and 3.12), the worker's `log_once` cache and scope reset, `reset()` closing an abandoned scope or clearing secrets, the `None`-stderr guards, `ANTHROPIC_LOG`, short secrets, worker step-aside. | A deterministic test for each. The conftest teardown also checks secrets, the `log_once` cache and open scopes. |
+| Doc | Secrets registered in the parent read as if they reached every worker; `caplog` "saw every record"; `notebook()` "installed no hooks"; the SDK warning named no loggers; `describe()`'s keys, the `G004` and print counts, the rules §7.1 lists, a cross-reference and "nine" behaviours were wrong. | Corrected. |
+
+A third, smaller pass (code, ratchet, doc) checked these fixes and raised 14
+findings. A verifier confirmed 13 and found the last (a directory symlink that
+makes script code importable as library code) to be deliberate circumvention, on
+a par with `out = print`, so nothing changes for it. The 13 are fixed:
+
+| Severity | Problem | Fix |
+|---|---|---|
+| Major | The nested-config check passed bare file names to `git ls-files`, which match only at the root, so it never found a nested config. | Replaced by asking ruff what `ruff check .` reports in every file (§5, rule 8). |
+| Minor | The config check missed remapped codes (`PGH002` for `G010`, `I25` for `TID25`), the `T` alias, a `select` narrowed to one code per family, `include`, `.ignore` files and tracked files listed in `.gitignore`. Narrowing a `T20` ignore to `T201` failed it. | The same ruff-resolved check, and `ruff check . --show-files` against every file. |
+| Minor | Star imports of `logging` or `logsetup` hid banned calls from ruff and from rules 2 and 6. | Rejected. |
+| Minor | A file ruff cannot parse crashed the count tests with `KeyError`; `CI=false` counted as CI. | A clear failure naming the file; `CI` is read as a flag. |
+| Minor | `console_redacted` stayed true when a host emptied root, where `logging.lastResort` prints in clear. | Computed from root's handlers. |
+| Minor | A mapping whose `items()` raises still dropped JSON records. | The JSON fallback catches any error. |
+| Minor | Tests depended on `OPENAI_LOG`/`ANTHROPIC_LOG` in the developer's shell. | The conftest fixture and the subprocess helper clear them. |
 
 ---
 

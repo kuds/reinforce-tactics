@@ -10,28 +10,54 @@ rest by reading the source:
 * script loggers have unique names;
 * the grandfathered debt only shrinks. The per-file counts below are exact: a
   file may lose violations (then lower its count) but never gain them, and no
-  file outside the lists may have any. The counts are taken from the code, so a
-  noqa comment or a wider ruff ignore cannot hide a new print or f-string log call,
-  and the ruff configuration itself is checked so the lint keeps running.
+  file outside the lists may have any. The counts come from ruff itself, run
+  with --isolated --ignore-noqa over every file git tracks or would add, so
+  neither a noqa comment (line or file level) nor anything in a ruff config
+  (ignores, excludes, a nested config) can hide a new one;
+* ``ruff check .`` keeps reporting every logging rule in every file, except
+  where policy or the debt lists allow. That is asked of ruff, with the
+  project's configuration, so every way to select, ignore, exclude or nest
+  settings is covered.
 """
 
 from __future__ import annotations
 
 import ast
+import collections
 import functools
+import importlib.util
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 import tomllib
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 APPLICATION_DIRS = ("scripts", "examples", "benchmarks", "docker")
-LINTED = ("reinforcetactics", *APPLICATION_DIRS, "tests", "main.py")  # what `ruff check .` sees, notebooks aside
 LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}
 LOGGING_RULES = ("T20", "G004", "TID251")
+# Every code of the logging linters in ruff 0.17.7: `ruff check .` reports each one everywhere,
+# except T20 and TID251 where ALLOWED_IGNORES says so and the grandfathered debt below.
+RULE_CODES = (
+    *("G001", "G002", "G003", "G004", "G010", "G101", "G201", "G202"),
+    *("LOG001", "LOG002", "LOG004", "LOG007", "LOG009", "LOG014", "LOG015"),
+    *("T201", "T203", "TID251"),
+)
+BANNED_APIS = (
+    "logging.basicConfig",
+    "logging.config.dictConfig",
+    "logging.config.fileConfig",
+    "logging.captureWarnings",
+    "logging.FileHandler",
+    "logging.NullHandler",
+)
 
 # Library modules allowed to call the entry-point half of logsetup.
 ENTRY_POINT_MODULES = {
@@ -51,7 +77,7 @@ KNOWN_SIGNAL_HANDLERS_THAT_LOG = {
     ("reinforcetactics/rl/alphazero_trainer.py", "_request_stop"),
     ("scripts/train/train_feudal_rl.py", "_request_stop"),
 }
-# print() calls in library code (T20 per-file-ignores), converted per area.
+# print() and pprint() calls in library code (T20 per-file-ignores), converted per area.
 KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/app/action_executor.py": 9,
     "reinforcetactics/app/bot_factory.py": 4,
@@ -76,7 +102,6 @@ KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/utils/settings.py": 7,
     "reinforcetactics/utils/video.py": 2,
 }
-SANCTIONED_PRINTS = {"reinforcetactics/logsetup.py": 1}  # say()
 # f-string log calls (G004 per-file-ignores), converted to %-style in the tournament step.
 KNOWN_FSTRING_LOG_CALLS = {
     "docker/tournament/run_tournament.py": 22,
@@ -85,8 +110,9 @@ KNOWN_FSTRING_LOG_CALLS = {
     "reinforcetactics/tournament/runner.py": 18,
     "scripts/tournament.py": 6,
 }
-# Line-level noqa comments for TID251: the logging.basicConfig sites, until each entry point calls logsetup.
-KNOWN_BANNED_API_NOQA = {
+# Uses of a banned API (TID251, each behind a line-level noqa): the logging.basicConfig
+# sites, until each entry point calls logsetup.
+KNOWN_BANNED_API_USES = {
     "docker/tournament/run_tournament.py": 1,
     "notebooks/balance_analysis.ipynb": 1,
     "notebooks/llm_bot_tournament.ipynb": 1,
@@ -109,10 +135,6 @@ def _python_files(*dirs: str) -> Iterator[Path]:
             yield base
         else:
             yield from sorted(p for p in base.rglob("*.py") if "__pycache__" not in p.parts)
-
-
-def _notebooks() -> Iterator[Path]:
-    yield from sorted(p for p in (ROOT / "notebooks").rglob("*.ipynb") if ".ipynb_checkpoints" not in p.parts)
 
 
 @functools.cache
@@ -149,10 +171,6 @@ def _is_log_call(call: ast.Call) -> bool:
         return _is_logger_name(owner.attr)
     # logging.getLogger(...).info(...)
     return isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute) and owner.func.attr == "getLogger"
-
-
-def _is_fstring_log_call(call: ast.Call) -> bool:
-    return _is_log_call(call) and bool(call.args) and isinstance(call.args[0], ast.JoinedStr)
 
 
 # ----------------------------------------------------------------------------- library code only emits
@@ -250,16 +268,23 @@ def test_signal_handlers_neither_log_nor_print():
 # ----------------------------------------------------------------------------- script loggers
 
 
+def _calls_script_logger(path: Path) -> bool:
+    modules, functions = _logsetup_names(_tree(path))
+    return any(
+        _logsetup_function(call, modules, functions) == "script_logger"
+        or (isinstance(call.func, ast.Attribute) and call.func.attr == "script_logger")
+        for call in _file_calls(path)
+    )
+
+
 def test_script_logger_names_are_unique():
     stems: dict[str, str] = {}
     duplicates = []
     for path in _python_files(*APPLICATION_DIRS, "main.py"):
-        for call in _file_calls(path):
-            func = call.func
-            if isinstance(func, ast.Attribute) and func.attr == "script_logger":
-                if path.stem in stems:
-                    duplicates.append(f"{_rel(path)} and {stems[path.stem]}")
-                stems[path.stem] = _rel(path)
+        if _calls_script_logger(path):  # however it is imported
+            if path.stem in stems:
+                duplicates.append(f"{_rel(path)} and {stems[path.stem]}")
+            stems[path.stem] = _rel(path)
     assert not duplicates, f"script_logger() names clash: {duplicates}"
 
 
@@ -277,109 +302,248 @@ def _ratchet(counts: dict[str, int], known: dict[str, int], what: str) -> list[s
     return problems
 
 
-def test_library_prints_only_shrink():
-    counts = {}
-    for path in _python_files("reinforcetactics"):
-        found = sum(_is_print(c) for c in _file_calls(path))
-        if found:
-            counts[_rel(path)] = found
-    problems = _ratchet(counts, {**KNOWN_LIBRARY_PRINTS, **SANCTIONED_PRINTS}, "print() calls")
-    assert not problems, "Library code logs or uses logsetup.say():\n" + "\n".join(problems)
+def _ruff_command() -> list[str]:
+    """The pinned ruff, or a skip (a failure under CI, where the ratchet must run)."""
+    pinned = next(
+        dep.split("==")[1]
+        for dep in tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"][
+            "dev"
+        ]
+        if dep.startswith("ruff==")
+    )
+    found = shutil.which("ruff")
+    command = [sys.executable, "-m", "ruff"] if importlib.util.find_spec("ruff") else [found] if found else None
+    version = command and subprocess.run([*command, "--version"], capture_output=True, text=True).stdout.split()[-1:]
+    if version != [pinned]:
+        reason = f"the ratchet counts with ruff=={pinned}; found {version[0] if version else 'no ruff'}"
+        if os.environ.get("CI", "").strip().lower() not in {"", "0", "false", "no"}:
+            pytest.fail(reason)
+        pytest.skip(reason)
+    assert command is not None
+    return command
 
 
-def test_fstring_log_calls_only_shrink():
-    counts = {}
-    for path in _python_files(*LINTED):
-        found = sum(_is_fstring_log_call(c) for c in _file_calls(path))
-        if found:
-            counts[_rel(path)] = found
-    problems = _ratchet(counts, KNOWN_FSTRING_LOG_CALLS, "f-string log calls")
-    assert not problems, 'Pass arguments instead: logger.info("x=%s", x).\n' + "\n".join(problems)
+def _candidate_files(*patterns: str) -> list[str]:
+    """Every file git tracks or would add (ignored files aside), or every file under ROOT without git."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *patterns],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if listed.returncode == 0:
+        return sorted({f for f in listed.stdout.split("\0") if f and (ROOT / f).is_file()})
+    return sorted(
+        _rel(p)
+        for pattern in patterns
+        for p in ROOT.rglob(pattern)
+        if not any(part.startswith(".") or part in {"node_modules", "__pycache__"} for part in p.relative_to(ROOT).parts[:-1])
+    )
 
 
-# A noqa comment: line-level, bare or with codes, or file-level with a ruff: or flake8: prefix.
-_NOQA = re.compile(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa(?::\s*([A-Za-z][A-Za-z0-9]*(?:[\s,]+[A-Za-z][A-Za-z0-9]*)*))?", re.I)
+@functools.cache
+def _ruff_counts() -> dict[str, collections.Counter[str]]:
+    """Per-file counts of T20, G004 and TID251 findings, ignoring every noqa and every project ruff setting.
+
+    Files are passed explicitly, so ruff lints them whatever an exclude, a
+    .gitignore entry or a nested config says; the banned APIs come from this
+    test, not pyproject.toml.
+    """
+    banned = ", ".join(f'"{api}".msg = "banned"' for api in BANNED_APIS)
+    result = subprocess.run(
+        [
+            *_ruff_command(),
+            *("check", "--isolated", "--ignore-noqa", "--no-cache", "--exit-zero", "--output-format", "json"),
+            *("--select", "T20,G004,TID251", "--config", f"lint.flake8-tidy-imports.banned-api = {{{banned}}}"),
+            *_candidate_files("*.py", "*.pyi", "*.ipynb"),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0 and "Failed to lint" not in result.stderr, result.stderr
+    counts: dict[str, collections.Counter[str]] = {rule: collections.Counter() for rule in LOGGING_RULES}
+    unreadable = []
+    for finding in json.loads(result.stdout):
+        rel = _rel(Path(finding["filename"]).resolve())
+        rule = "T20" if finding["code"].startswith("T20") else finding["code"]
+        if rule in counts:
+            counts[rule][rel] += 1
+        else:  # invalid-syntax: ruff could not parse the file, so nothing in it was counted
+            unreadable.append(f"{rel}: {finding['message']}")
+    assert not unreadable, "ruff cannot parse these files, so the ratchet cannot count them:\n" + "\n".join(unreadable)
+    return counts
 
 
-def _suppresses(line: str, rule: str) -> bool:
-    """True when ``line`` has a noqa comment that covers ``rule`` (a bare noqa covers everything)."""
-    for match in _NOQA.finditer(line):
-        codes = match.group(1)
-        if codes is None or _covers(re.split(r"[\s,]+", codes.strip()), rule):
+def _allowed(rel: str, rule: str) -> bool:
+    """Whether a policy per-file-ignore (ALLOWED_IGNORES) covers ``rel``."""
+    for pattern in ALLOWED_IGNORES[rule]:
+        pattern = pattern.removeprefix("./")
+        if rel == pattern or (pattern.endswith("/**") and rel.startswith(pattern[:-2])):
             return True
     return False
 
 
-def _source_lines(path: Path) -> list[str]:
-    if path.suffix == ".ipynb":
-        cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
-        sources = ["".join(c["source"]) if isinstance(c["source"], list) else c["source"] for c in cells]
-        return "\n".join(sources).splitlines()
-    return path.read_text(encoding="utf-8").splitlines()
+def _debt(rule: str) -> dict[str, int]:
+    return {rel: n for rel, n in _ruff_counts()[rule].items() if not _allowed(rel, rule)}
 
 
-def test_banned_api_noqa_only_shrinks():
-    counts = {}
-    for path in [*_python_files(*LINTED), *_notebooks()]:
-        rel = _rel(path)
-        if rel == "reinforcetactics/logsetup.py":
-            continue
-        found = sum(_suppresses(line, "TID251") for line in _source_lines(path))
-        if found:
-            counts[rel] = found
-    problems = _ratchet(counts, {**KNOWN_BANNED_API_NOQA, **TESTS_OF_BANNED_APIS}, "noqa comments covering TID251")
+def test_library_prints_only_shrink():
+    problems = _ratchet(_debt("T20"), KNOWN_LIBRARY_PRINTS, "print()/pprint() calls")
+    assert not problems, "Library code logs or uses logsetup.say():\n" + "\n".join(problems)
+
+
+def test_fstring_log_calls_only_shrink():
+    problems = _ratchet(_debt("G004"), KNOWN_FSTRING_LOG_CALLS, "f-string log calls")
+    assert not problems, 'Pass arguments instead: logger.info("x=%s", x).\n' + "\n".join(problems)
+
+
+def test_banned_api_uses_only_shrink():
+    problems = _ratchet(_debt("TID251"), {**KNOWN_BANNED_API_USES, **TESTS_OF_BANNED_APIS}, "uses of a banned API")
     assert not problems, "Call reinforcetactics.logsetup instead of the banned API:\n" + "\n".join(problems)
+
+
+def _parsed_sources(rel: str) -> Iterator[ast.Module]:
+    """The module, or each notebook code cell that parses (magics and shell lines dropped)."""
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    if not rel.endswith(".ipynb"):
+        yield ast.parse(text, filename=rel)
+        return
+    for cell in json.loads(text).get("cells", []):
+        if cell.get("cell_type") == "code":
+            source = "".join(cell["source"]) if isinstance(cell["source"], list) else cell["source"]
+            lines = [ln for ln in source.splitlines() if not ln.lstrip().startswith(("%", "!"))]
+            try:
+                yield ast.parse("\n".join(lines))
+            except SyntaxError:
+                continue
+
+
+def test_no_star_imports_of_logging_or_logsetup():
+    # ruff flags no banned API reached through `from logging import *`, and the
+    # AST rules above resolve only names imported one by one.
+    found = []
+    for rel in _candidate_files("*.py", "*.ipynb"):
+        if not re.search(r"import\s+\*", (ROOT / rel).read_text(encoding="utf-8")):
+            continue
+        for tree in _parsed_sources(rel):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                    module = node.module or ""
+                    if module in {"logging", "logging.config"} or module.split(".")[-1] == "logsetup":
+                        found.append(f"{rel}:{node.lineno}: from {'.' * node.level}{module} import *")
+    assert not found, "Import names one by one:\n" + "\n".join(found)
 
 
 # ----------------------------------------------------------------------------- the lint keeps running
 
+# One violation of each rule in RULE_CODES, and a use of each banned API.
+_PROBE = """\
+import logging
+import logging.config
+from pprint import pprint
 
-def _covers(codes: list[str], rule: str) -> bool:
-    """Whether ruff ``codes`` (selectors such as T, T2, T201 or ALL) cover ``rule``."""
-    return any(c.upper() == "ALL" or rule.startswith(c.upper()) or c.upper().startswith(rule) for c in codes if c)
-
-
-def _ruff_config() -> tuple[dict, dict]:
-    ruff = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ruff"]
-    return ruff, ruff.get("lint", {})
+logger = logging.getLogger(__name__)
 
 
-def test_logging_rules_stay_selected_and_unignored():
-    ruff, lint = _ruff_config()
-    selected = [*lint.get("select", []), *lint.get("extend-select", [])]
-    ignored = [
-        *lint.get("ignore", []),
-        *lint.get("extend-ignore", []),
-        *ruff.get("ignore", []),
-        *ruff.get("extend-ignore", []),
-    ]
-    for rule in (*LOGGING_RULES, "LOG", "G"):
-        assert _covers(selected, rule), f"{rule} is no longer selected in [tool.ruff.lint]"
-        assert not _covers(ignored, rule), f"{rule} is ignored in [tool.ruff]"
-    banned = lint.get("flake8-tidy-imports", {}).get("banned-api", {})
-    for api in ("logging.basicConfig", "logging.captureWarnings", "logging.FileHandler", "logging.config.dictConfig"):
-        assert api in banned, f"{api} is no longer in banned-api"
-    nested = [
-        _rel(p)
-        for name in ("ruff.toml", ".ruff.toml")
-        for p in ROOT.rglob(name)
-        if not any(part.startswith(".") or part == "node_modules" for part in p.relative_to(ROOT).parts[:-1])
-    ]
-    assert not nested, f"a nested ruff config can switch the logging rules off: {nested}"
+def probe(x):
+    logger.info("{}".format(x))  # G001
+    logger.info("%s" % x)  # G002
+    logger.info("a" + str(x))  # G003
+    logger.info(f"{x}")  # G004
+    logger.warn("x")  # G010
+    logger.info("x", extra={"name": x})  # G101
+    try:
+        x()
+    except Exception:
+        logger.error("x", exc_info=True)  # G201
+    try:
+        x()
+    except Exception:
+        logger.exception("x", exc_info=True)  # G202
+    logging.Logger("x")  # LOG001
+    logging.getLogger(__file__)  # LOG002
+    logger.exception("x")  # LOG004
+    try:
+        x()
+    except Exception:
+        logger.exception("x", exc_info=False)  # LOG007
+    logger.setLevel(logging.WARN)  # LOG009
+    logger.info("x", exc_info=True)  # LOG014
+    logging.info("x")  # LOG015
+    print(x)  # T201
+    pprint(x)  # T203
+    logging.basicConfig()  # TID251, once per banned API
+    logging.config.dictConfig({})
+    logging.config.fileConfig("x")
+    logging.captureWarnings(True)
+    logging.FileHandler("x")
+    logging.NullHandler()
+"""
 
 
-@pytest.mark.parametrize("rule", LOGGING_RULES)
-def test_per_file_ignores_match_the_known_debt(rule):
-    ruff, lint = _ruff_config()
-    entries: dict[str, list[str]] = {}
-    for table in (ruff, lint):
-        for key in ("per-file-ignores", "extend-per-file-ignores"):
-            for pattern, codes in table.get(key, {}).items():
-                entries.setdefault(pattern, []).extend(codes)
-    ignored = {pattern for pattern, codes in entries.items() if _covers(codes, rule)}
-    debt = {"T20": set(KNOWN_LIBRARY_PRINTS), "G004": set(KNOWN_FSTRING_LOG_CALLS), "TID251": set()}[rule]
-    expected = ALLOWED_IGNORES[rule] | debt
-    assert ignored == expected, (
-        f"{rule} per-file-ignores in pyproject.toml differ from this test's lists. "
-        f"New: {sorted(ignored - expected)}. Missing: {sorted(expected - ignored)}."
+def _probe_findings(rel: str) -> collections.Counter[str]:
+    """What `ruff check .` reports for the probe placed at ``rel``, with the project's configuration."""
+    probe = _PROBE
+    if rel.endswith(".ipynb"):
+        cell: dict[str, object] = {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": probe,
+        }
+        probe = json.dumps({"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 5})
+    result = subprocess.run(
+        [*_ruff_command(), "check", "--no-cache", "--exit-zero", "--output-format", "json", "--stdin-filename", rel, "-"],
+        input=probe,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return collections.Counter(f["code"] for f in json.loads(result.stdout) if f["code"] in RULE_CODES)
+
+
+def _required_codes(rel: str) -> set[str]:
+    """The logging rules `ruff check .` must report in ``rel``: all but policy exemptions and grandfathered debt."""
+    waived = set()
+    if _allowed(rel, "T20") or rel in KNOWN_LIBRARY_PRINTS:
+        waived |= {"T201", "T203"}
+    if _allowed(rel, "TID251"):
+        waived.add("TID251")
+    if rel in KNOWN_FSTRING_LOG_CALLS:
+        waived.add("G004")
+    return set(RULE_CODES) - waived
+
+
+def test_ruff_check_reports_every_logging_rule_in_every_file():
+    paths = _candidate_files("*.py", "*.ipynb")
+    assert {"main.py", "reinforcetactics/logsetup.py", "notebooks/balance_analysis.ipynb"} <= set(paths), paths[:5]
+    with ThreadPoolExecutor(8) as pool:
+        reported = dict(zip(paths, pool.map(_probe_findings, paths), strict=True))
+    problems = []
+    for rel, found in reported.items():
+        required = _required_codes(rel)
+        missing = sorted(required - set(found))
+        if missing:
+            problems.append(f"{rel}: {', '.join(missing)}")
+        elif "TID251" in required and found["TID251"] != len(BANNED_APIS):
+            problems.append(f"{rel}: TID251 for {found['TID251']} of the {len(BANNED_APIS)} banned APIs")
+    assert not problems, (
+        "`ruff check .` no longer reports these logging rules. A select, ignore, per-file-ignore, banned-api "
+        "or nested ruff config changed, or a fixed file still has its grandfathered ignore:\n" + "\n".join(problems)
+    )
+
+
+def test_ruff_check_lints_every_file():
+    result = subprocess.run(
+        [*_ruff_command(), "check", "--no-cache", "--show-files", "."], cwd=ROOT, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    shown = {_rel(Path(line).resolve()) for line in result.stdout.splitlines() if line.strip()}
+    skipped = sorted(set(_candidate_files("*.py", "*.pyi", "*.ipynb")) - shown)
+    assert not skipped, (
+        "`ruff check .` skips these files (an include, exclude, .gitignore or .ignore entry, or a nested config):\n"
+        + "\n".join(skipped)
     )

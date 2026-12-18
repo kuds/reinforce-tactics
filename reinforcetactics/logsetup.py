@@ -247,7 +247,19 @@ class _JsonFormatter(logging.Formatter):
             record.exc_text = self.formatException(record.exc_info)
         if record.exc_text:
             obj["exc"] = record.exc_text
-        return redact(json.dumps(obj, default=str, ensure_ascii=False))
+        try:
+            text = json.dumps(obj, default=_context_value, ensure_ascii=False)
+        except Exception:
+            # A context value json cannot take (non-str keys, a cycle, a mapping
+            # whose items() raises): write every context value as text, as the
+            # text format does, so the record is kept.
+            context = getattr(record, "rt_ctx", None) or {}
+            text = json.dumps(
+                {k: _context_value(v) if k in context else v for k, v in obj.items()},
+                default=_context_value,
+                ensure_ascii=False,
+            )
+        return redact(text)
 
 
 def _formatter(fmt: str | None) -> logging.Formatter:
@@ -323,12 +335,20 @@ def _attach(handler: logging.Handler, *, file: bool = False) -> None:
 
 
 def _replace(old: logging.Handler, new: logging.Handler) -> None:
-    """Put ``new`` in ``old``'s slot on root: a record on another thread reaches exactly one of them."""
-    handlers = logging.getLogger().handlers
-    try:
-        handlers[handlers.index(old)] = new
-    except ValueError:
-        logging.getLogger().addHandler(new)
+    """Put ``new`` in ``old``'s slot on root: a record on another thread reaches exactly one of them.
+
+    Done under the lock ``addHandler``/``removeHandler`` take, on a fresh copy of
+    the list, so a handler added or removed on another thread at the same moment
+    is neither lost nor overwritten (3.13 replaces the list on removal).
+    """
+    root = logging.getLogger()
+    with logging._lock:  # type: ignore[attr-defined]
+        handlers = list(root.handlers)
+        if old in handlers:
+            handlers[handlers.index(old)] = new
+        else:
+            handlers.append(new)
+        root.handlers = handlers
     _S["handlers"] = [new if h is old else h for h in _S["handlers"]]
 
 
@@ -495,7 +515,7 @@ def _configure(
             sys.stderr.write(
                 "reinforcetactics.logsetup: the root logger already has "
                 f"{', '.join(type(h).__name__ for h in foreign)}; records go there, without context or redaction. "
-                "Pass force_console=True to add ours.\n"
+                "Pass force_console=True to add ours as well (lines then print twice, and theirs stay unredacted).\n"
             )
         early = _owned(_EarlyBuffer)
         if not log_file:
@@ -646,15 +666,18 @@ def current_log_file() -> Path | None:
 
 def describe() -> dict[str, Any]:
     """What is configured: levels, root handlers, step-aside, file, context and hooks."""
-    root = logging.getLogger()
+    on_root = list(logging.getLogger().handlers)
     spec = _S["spec"] or {}
     return {
         "levels": {n: logging.getLevelName(logging.getLogger(n).getEffectiveLevel()) for n in spec.get("levels", {})},
         "level_source": _S["spec_source"],
-        "root_handlers": [type(h).__name__ + (" (owned)" if getattr(h, "_rt_owned", False) else "") for h in root.handlers],
+        "root_handlers": [type(h).__name__ + (" (owned)" if getattr(h, "_rt_owned", False) else "") for h in on_root],
         "stepped_aside": _S["stepped_aside"],
-        # A foreign console handler gets records without context or redaction.
-        "console_redacted": bool(_owned(_StderrHandler)),
+        # True only when our console is on root and nothing else is: a foreign
+        # handler, kept beside ours by force_console=True, writes secrets in clear,
+        # and so does logging.lastResort when a host has emptied root.
+        "console_redacted": any(isinstance(h, _StderrHandler) and getattr(h, "_rt_owned", False) for h in on_root)
+        and all(getattr(h, "_rt_owned", False) for h in on_root),
         "file": str(_S["file"]) if _S["file"] else None,
         "context": current_context(),
         "warnings_hook": bool(getattr(warnings.showwarning, "_rt_owned", False)),
