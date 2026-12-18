@@ -18,7 +18,15 @@ from reinforcetactics.game.bot import AdvancedBot, MediumBot
 from reinforcetactics.rl.mcts import _execute_action_on_state, _resolve_action_refs
 from reinforcetactics.utils.file_io import FileIO
 
-logging.getLogger("reinforcetactics").setLevel(logging.WARNING)
+
+@pytest.fixture(autouse=True)
+def _quiet_package_logs():
+    """Search runs many games; keep their INFO out of the captured output (for this module only)."""
+    package = logging.getLogger("reinforcetactics")
+    before = package.level
+    package.setLevel(logging.WARNING)
+    yield
+    package.setLevel(before)
 
 
 def _midgame(fog_of_war: bool = False, turns: int = 14) -> GameState:

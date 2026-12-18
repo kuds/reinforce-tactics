@@ -777,7 +777,7 @@ class GameState:
             return None
         steps = legal_actions.move_paths(self, unit, came_from=came_from).get((to_x, to_y))
         if steps is None and log:
-            logger.debug(f"Cannot move to ({to_x}, {to_y}): not reachable or occupied")
+            logger.debug("Cannot move to (%s, %s): not reachable or occupied", to_x, to_y)
         return steps
 
     def _may_create(self, unit_type: str, x: int, y: int, player: int, log: bool = True) -> bool:
@@ -943,7 +943,7 @@ class GameState:
         # actions can find this unit even after it moves.
         self.record_action("create_unit", unit_type=unit_type, x=x, y=y, player=player, unit_id=unit.unit_id)
 
-        logger.debug(f"Player {player} created {unit_type} at ({x}, {y})")
+        logger.debug("Player %s created %s at (%s, %s)", player, unit_type, x, y)
         return unit
 
     def move_unit(self, unit: Unit, to_x: int, to_y: int) -> bool:
@@ -1009,7 +1009,13 @@ class GameState:
                 steps = path.index((to_x, to_y))
                 del path[steps + 1 :]
                 logger.debug(
-                    f"{unit.type} ambushed by {ambusher.type} at ({ambusher.x}, {ambusher.y}); stopped at ({to_x}, {to_y})"
+                    "%s ambushed by %s at (%s, %s); stopped at (%s, %s)",
+                    unit.type,
+                    ambusher.type,
+                    ambusher.x,
+                    ambusher.y,
+                    to_x,
+                    to_y,
                 )
 
         # Execute move
@@ -1038,7 +1044,7 @@ class GameState:
             **({"ambushed": True} if ambusher is not None else {}),
         )
 
-        logger.debug(f"Moved {unit.type} from ({from_x}, {from_y}) to ({to_x}, {to_y})")
+        logger.debug("Moved %s from (%s, %s) to (%s, %s)", unit.type, from_x, from_y, to_x, to_y)
         self._invalidate_cache()
 
         # Update visibility for the moving player
@@ -1491,8 +1497,15 @@ class GameState:
                 )
 
                 logger.debug(
-                    f"Healed {unit.type} on {structure_name} at ({unit.x}, {unit.y}): "
-                    f"{actual_heal} HP ({old_health} → {unit.health}) for ${actual_cost}"
+                    "Healed %s on %s at (%s, %s): %s HP (%s → %s) for $%s",
+                    unit.type,
+                    structure_name,
+                    unit.x,
+                    unit.y,
+                    actual_heal,
+                    old_health,
+                    unit.health,
+                    actual_cost,
                 )
 
         # Game-lifetime accumulator (see __init__): the per-call stats

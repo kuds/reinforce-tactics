@@ -226,7 +226,7 @@ def _periodic_sync_loop(
 def main() -> int:
     # Configured here rather than at import so importing this module (the
     # tests do) leaves the root logger alone.
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - [vertex_train] %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - [vertex_train] %(message)s")  # noqa: TID251 - until this entry point calls logsetup
     command = sys.argv[1:] or _default_command()
 
     base_uri = resolve_output_base()

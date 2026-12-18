@@ -125,15 +125,15 @@ It is the only code that adds handlers, sets levels or installs hooks:
 | Touch the root logger's level? | Never. Levels are set on the `reinforcetactics` tree and on named loggers only. | Notebook users' own loggers and other libraries keep their behaviour. | Forcing root to `WARNING` (silences a notebook user's own `INFO`) |
 | What if root already has a handler (pytest, Jupyter, a host app)? | The console handler **steps aside**, so lines aren't duplicated. The file is still attached. `describe()` and `RT_LOG_EXPLAIN=1` show what happened; `force_console=True` overrides. | Duplicate console lines are the commonest logging complaint. Stepping aside keeps `caplog` intact. | Adding our console handler alongside (duplicates); stepping aside silently |
 | How are warnings captured? | A **chaining** `warnings.showwarning` hook: it records the warning, then forwards to the previous hook. `logging.captureWarnings` is banned. | `captureWarnings(True)` called inside a `catch_warnings` block is undone when the block exits, and every later `captureWarnings(True)` is then a no-op (checked on 3.11, 3.12, 3.13). pytest wraps every test in such a block. The chained hook keeps `pytest.warns` and `catch_warnings(record=True)` working. | `captureWarnings` (both other designs); toggling it off and on inside a recorder, which steals warnings from active recorders and would break `tests/test_config_consumption.py:365-369` and `tests/test_entry_point_config_fixes.py:546-569` |
-| How are uncaught exceptions handled? | Chain `sys.excepthook` and `threading.excepthook`: a file-only `CRITICAL` record (`INFO` for `KeyboardInterrupt`), then the previous hook. `faulthandler.enable()` unless already enabled. | Exactly one traceback on stderr plus a record in the file. IPython's hook is preserved, and `notebook()` installs no hooks. | Replacing the hook (loses IPython's); also logging the traceback to the console (doubles it) |
+| How are uncaught exceptions handled? | Chain `sys.excepthook` and `threading.excepthook`. The first writes a file-only `CRITICAL` record (`INFO` for `KeyboardInterrupt`); the second an `ERROR` record, and none for `SystemExit`, which Python ignores in a thread. Then each calls the previous hook. `faulthandler.enable()` unless already enabled. | Exactly one traceback on stderr plus a record in the file. IPython's hook is preserved, and `notebook()` installs no hooks. | Replacing the hook (loses IPython's); also logging the traceback to the console (doubles it) |
 | Which formats? | One UTC text format, the same for console and file, with `[pid=… k=v …]`. JSON lines are opt-in (`RT_LOG_FORMAT=json`). No colours and no `RichHandler`. | One greppable format everywhere, with the pid to tell workers apart. Cloud Logging's handling of JSON on Vertex stderr is unverified (§10). | Local-time console with UTC files; an automatic JSON switch on GCP; `RichHandler` (misbehaves under `rich.live` and when output is captured) |
-| How are files laid out? | One file per process, `<dir>/<name>.<UTC>.p<pid>.log`; workers never open files. | Matches the runbook glob `train.*.log` (`docs/validation_run.md:162`). Per-pid files avoid shared `O_APPEND`, which is unsafe on GCS FUSE and NFS. Restarts never clobber earlier files. | One shared file per run |
+| How are files laid out? | One file per process, `<dir>/<name>.<UTC>[.<run>-s<seed>].p<pid>.log`; workers never open files. | Matches the runbook glob `train.*.log` (`docs/validation_run.md:162`). Per-pid files avoid shared `O_APPEND`, which is unsafe on GCS FUSE and NFS. Restarts never clobber earlier files. | One shared file per run |
 | When is the file attached? | After argument validation, `--check-only` and the run lock (`train_bootstrap.py:697-699`). Records emitted earlier are buffered and flushed into the file (§3.1). | A check-only run or a lock failure must not create files in someone else's run dir, but config warnings must still land in the run log. | Attaching at configure time |
 | Which context mechanism? | Two tiers. A **process tier** (`set_context`), set by entry points and seen by every thread. A **scoped tier** (`log_context`, `update_context`, `@context_scope`) backed by a `ContextVar`, used by library loops. | A library loop like `run_curriculum` would otherwise leave a stale `stage`/`attempt` behind in a long-lived notebook kernel. | Letting the library set process context; per-module `LoggerAdapter`s (don't reach other modules' loggers) |
 | How do workers get their config? | A picklable spec passed through the env-fn wrapper or the executor `initargs`, with an origin-pid check. | Forkserver preloads only `__main__`, and env vars set after the forkserver starts are stale. The pid check makes in-process pools a no-op. Under forkserver, `parent_process()` is the forkserver, not the origin. Python 3.14 makes forkserver the Linux default for every pool, so this matters beyond SB3. | Environment variables; a `parent_process()` check; `sitecustomize` |
 | How do child interpreters get context? | `child_env()` returns `RT_LOG_LEVEL`, `RT_LOG_CONTEXT` (JSON) and `RT_LOG_CAPTURED` for the caller to merge into the child's environment. | `run_seeds` and `vertex_train` start fresh interpreters. The JSON survives the `yaml_squote` quoting in `submit_vertex_job.sh`. | Appending CLI flags to the child's command (every trainer parser would need them) |
 | What can the user set? | `--log-level SPEC` > `RT_LOG_LEVEL` > the entry point's default. Never in training YAML or tournament JSON. | Logging is an operator concern. It must not change config digests or `--strict` validation. | A `logging:` section in the training YAML |
-| What happens to `print()`? | Product output stays `print`. Library narrative uses `say()` (§3.7). Diagnostics use a logger. Lint stops new library prints now, with a shrink-only list for the existing ones. | Stops new debt at once without a big-bang conversion that would break tests asserting on stdout. | Converting all prints in step 1; enabling the rule only after converting |
+| What happens to `print()`? | Product output stays `print`. Library narrative uses `say()` (§3.7). Diagnostics use a logger. Lint plus a per-file count ratchet stop new library prints now; each file's existing count may only go down (§5). | Stops new debt at once without a big-bang conversion that would break tests asserting on stdout. | Converting all prints in step 1; enabling the rule only after converting |
 | Should logs become the structured event bus? | No. The JSONL/JSON artifacts stay the system of record; logs share their context keys so the two can be joined (§3.10). | Metrics readers need versioned schemas, and log lines don't have them. | Emitting metrics as log records |
 | A `NullHandler` on `reinforcetactics`? | No. | With no handlers configured, `logging.lastResort` still shows WARNING and above to someone who imports the package from an ad-hoc script. A `NullHandler` would hide them. | The usual library `NullHandler` idiom |
 
@@ -145,25 +145,25 @@ It is the only code that adds handlers, sets levels or installs hooks:
 
 | Function | Behaviour | Called from |
 |---|---|---|
-| `configure_logging(level=None, *, default="INFO", console_level=None, force_console=False, hooks=True)` | Idempotent. Applies the level spec to the `reinforcetactics` tree and named loggers, resetting levels a previous call applied. Caps the noisy third-party loggers (§3.8). Reads `RT_LOG_CONTEXT` into the process context and registers `*_API_KEY` values as secrets. Adds a stderr console handler unless root already has a foreign handler. Installs the chaining warnings hook; with `hooks=True`, also the chained excepthooks and `faulthandler`. Attaches a bounded in-memory buffer so records emitted before `add_log_file()` are not lost. | First line of every application `main()` after `parse_args()`. `cli/main.py` calls it twice: once before `get_settings()` (`:34`) so settings warnings are formatted, then again after `parse_args()` (`:97`) with `--log-level`. |
-| `add_log_file(log_dir, name) -> Path \| None` | Opens a file handler **eagerly** inside `try` (see §9 for why) at `<log_dir>/<name>.<UTC>.p<pid>.log`. If the process context has `run`/`seed` from a parent, they are added to the name so files from different seeds sharing a directory never collide. Flushes the early-record buffer into it. Replaces any earlier owned file. On `OSError` it logs one `WARNING` and returns `None`; it never raises. Returns `None` when `RT_LOG_FILES=0`. With `RT_LOG_CAPTURED=1` it writes `events.<UTC>.p<pid>.jsonl` instead (§3.2). | Entry points, after validation and locking |
-| `notebook(level=None, *, force_console=False, export_env=False) -> dict` | `configure_logging(hooks=False)`, leaving IPython's excepthook alone. Prints a one-line notice when it steps aside for a kernel handler. Returns `describe()`. | The first code cell after a notebook's setup/install cell |
+| `configure_logging(level=None, *, default="INFO", console_level=None, force_console=False, hooks=True, log_file=True)` | Idempotent. Checks every argument before it changes anything. Applies the level spec to the `reinforcetactics` tree and named loggers, resetting levels a previous call applied. Caps the noisy third-party loggers (§3.8). Reads `RT_LOG_CONTEXT` into the process context and registers the value of every `*_API_KEY` env var as a secret. Adds a stderr console handler unless root already has a foreign handler. Installs the chaining warnings hook; with `hooks=True`, also the chained excepthooks and `faulthandler`. Attaches a bounded in-memory buffer so records emitted before `add_log_file()` are not lost. The buffer stays until `add_log_file()` runs, so a process that never opens a file (eval and report scripts) passes `log_file=False`. A malformed log call is reported the way `logging` reports one (`--- Logging error ---`) and never raises into the caller, from the buffer or from a context value that cannot be formatted. | First line of every application `main()` after `parse_args()`. `cli/main.py` calls it twice: once before `get_settings()` (`:34`) so settings warnings are formatted, then again after `parse_args()` (`:97`) with `--log-level`. |
+| `add_log_file(log_dir, name) -> Path \| None` | Opens a file handler **eagerly** inside `try` (see §9 for why) at `<log_dir>/<name>.<UTC>[.<run>-s<seed>].p<pid>.log`. If the context from a parent (`RT_LOG_CONTEXT`) has `run`/`seed`, they form the bracketed tag, so files from different seeds sharing a directory never collide. Flushes the early-record buffer into it, then takes the buffer's place on root, so a record another thread sends meanwhile lands exactly once, after the buffered ones. Replaces any earlier owned file. It never raises on I/O errors: on `OSError` it logs one `WARNING` and returns `None`. A `name` that is not a plain stem (`[A-Za-z0-9_.-]+`) is a `ValueError`, a programming mistake. Returns `None` when `RT_LOG_FILES=0`. With `RT_LOG_CAPTURED=1` it writes `events.<UTC>[.<run>-s<seed>].p<pid>.jsonl` instead (§3.2). | Entry points, after validation and locking |
+| `notebook(level=None, *, force_console=False, export_env=False) -> dict` | `configure_logging(hooks=False, log_file=False)`, leaving IPython's excepthooks alone and keeping no early buffer (a kernel has no run log until step 3). Prints a one-line notice when it steps aside for a kernel handler. Returns `describe()`. | The first code cell after a notebook's setup/install cell |
 | `set_context(**fields)` | Process-wide fields; `None` deletes one. The dict is swapped copy-on-write, so formatters on other threads never see it mid-update. | Entry points only (and `RunContext`, §7) |
 | `log_context(**fields)` (context manager) | Pushes scoped fields and restores them on exit. A new thread does not inherit them unless the caller uses `contextvars.copy_context().run`. | `runner._execute_game` (`runner.py:299`), the GUI game session |
 | `update_context(**fields)` | Updates the innermost open scope. Outside a scope it is a no-op that logs once; it never raises from an observability call. | `run_curriculum` stage loop (`bootstrap.py:1981`) and attempt bump (`:2137`); per-turn updates in the tournament runner (`:403`) |
 | `@context_scope` | Runs the function in a copied context with a scope open, so updates are discarded on return. | `bootstrap.run_curriculum` (`:1764`), `TournamentRunner.run` |
 | `current_context() -> dict` | Process tier merged with the scoped tier | `worker_spec`, `child_env`, `RunContext` |
 | `child_env(*, captured=False, **fields) -> dict[str, str]` | `RT_LOG_CONTEXT` (JSON of `current_context()` plus fields), `RT_LOG_LEVEL` if set, `RT_LOG_CAPTURED=1` if the child's stdout already goes to a file | `run_seeds` call site, `vertex_train` child env (`:255`), the Vertex job env |
-| `worker_spec(**fields) -> dict` | Picklable snapshot: levels, console level, format, context, origin pid | `wrap_worker_fns`, executor `initargs` |
-| `worker_init(spec=None, *, rank=None, kind="worker")` | No-op in the origin process (in-process `DummyVecEnv` or a local pool). Otherwise it does five things. It names the process `<kind>-<rank>:<stage>`. It drops inherited owned handlers, so file descriptors are never shared after `fork`. It applies the levels, format and context plus `rank`. It adds a stderr console (workers never open files). It installs the warnings hook and `faulthandler`, then logs `worker started`. | `_WorkerFn.__call__`; `ProcessPoolExecutor(initializer=…)` |
+| `worker_spec(**fields) -> dict` | Picklable snapshot: levels, console level, format, context (less `attempt`, unless `fields` names it), origin pid | `wrap_worker_fns`, executor `initargs` |
+| `worker_init(spec=None, *, rank=None, kind="worker")` | No-op in the origin process (in-process `DummyVecEnv` or a local pool). Otherwise it does five things. It names the process `<kind>-<rank>:<stage>`. It drops inherited owned handlers, so file descriptors are never shared after `fork`. It applies the levels, format and context plus `rank`; under `fork` it also drops the forking thread's scoped context, so the context is the spec's whatever the start method. It adds a stderr console (workers never open files), unless root has a foreign handler inherited through `fork`, in which case it steps aside as `configure_logging` does. It registers the `*_API_KEY` env values as secrets, installs the warnings hook and `faulthandler`, then logs `worker started`. A fork made while another thread was inside `logsetup` cannot deadlock it: the module lock is re-created in the child. | `_WorkerFn.__call__`; `ProcessPoolExecutor(initializer=…)` |
 | `wrap_worker_fns(fns, *, kind="env", **fields) -> list` | Wraps each env fn in a picklable callable that runs `worker_init` and then the fn. SB3's worker calls the env fn inside the child (`subproc_vec_env.py:29`, SB3 2.9.2), and so does `_pool_worker`, so config runs before the env is built. | `masking.py:502`, `self_play.py:1769`, `train_feudal_rl.py:178`, and inside `_ProcessEvalPool.__init__` |
 | `script_logger(__file__) -> Logger` | `getLogger("reinforcetactics.scripts.<stem>")`. It uses the stem, not the path, because `docker/tournament/Dockerfile` copies `run_tournament.py` to `/app/`. | Module level of every script |
 | `add_log_level_argument(parser)` | Adds `--log-level SPEC` with standard help | Every argparse entry point, once per subparser |
-| `say(text, *, file=None, logger=None)` | `print(text)` unchanged, plus a file-only `INFO` record. The record goes through a non-propagating logger whose only handler is the owned file, so it never doubles on a foreign console. | Library narrative that users read on stdout (`rl/bootstrap.py`, `rl/callbacks.py`, `rl/imitation.py`, `rl/saved_policy.py`) |
-| `log_once(logger, level, key, msg, *args)`, `throttled(logger, interval_s)` | Once-per-process and time-throttled emission. Generalizes `_RateLimitedWarning` (`gym_env.py:505`). | Per-step and per-turn warnings in `rl/**`, `game/**` |
+| `say(text, *, file=None, logger=None)` | `print(text)` unchanged, plus a file-only `INFO` record. The record is handed straight to the owned file handler (or the early buffer), bypassing the logger hierarchy, so no foreign handler sees it and it never doubles on a console. It is written when `reinforcetactics.console` (or `logger`) is enabled for `INFO`, so a `WARNING` default leaves it out of the file. | Library narrative that users read on stdout (`rl/bootstrap.py`, `rl/callbacks.py`, `rl/imitation.py`, `rl/saved_policy.py`) |
+| `log_once(logger, level, key, msg, *args)`, `throttled(logger, interval_s)` | Once-per-process and time-throttled emission; the throttled line after a quiet spell says how many were suppressed, whatever the message's `%` and args. Generalizes `_RateLimitedWarning` (`gym_env.py:505`). | Per-step and per-turn warnings in `rl/**`, `game/**` |
 | `signal_note(msg)` | Async-signal-safe `os.write(2, …)` | Signal handlers (§3.6) |
-| `register_secret(value)`, `redact(text)` | Owned handlers redact registered values and key-shaped patterns (§3.8) | `configure_logging`, LLM key resolution, the UI API-keys menu |
-| `current_log_file()`, `describe()`, `reset()` | The current file path (to print it for users); a dict of levels, handlers, step-aside state, file and context; and a reset for tests that restores hooks and only the levels `logsetup` itself set, removes owned handlers, clears context and the `log_once` cache | Entry points; `RT_LOG_EXPLAIN`; `tests/conftest.py` |
+| `register_secret(value)`, `redact(text)` | Owned handlers redact registered values and key-shaped patterns (§3.8). Values shorter than 8 characters are ignored. | `configure_logging`, LLM key resolution, the UI API-keys menu |
+| `current_log_file()`, `describe()`, `reset()` | The current file path (to print it for users); a dict of levels, handlers, step-aside state, whether the console redacts (`console_redacted`), file and context; and a reset for tests that restores hooks and only the levels `logsetup` itself set, removes owned handlers, clears context and the `log_once` cache | Entry points; `RT_LOG_EXPLAIN`; `tests/conftest.py` |
 
 ### 3.2 Formats and files
 
@@ -184,8 +184,8 @@ Where files go:
 
 | Entry point | Log file |
 |---|---|
-| `train_bootstrap` | `<run>/logs/train.<UTC>.p<pid>.log` (still matches the runbook's `train.*.log`) |
-| `run_seeds` children | Their stdout already goes to `<run>/logs/train.<UTC>.log` (`seed_runs.py:1102-1104`). The child gets `RT_LOG_CAPTURED=1`, so `logsetup` writes `<run>/logs/events.<UTC>.p<pid>.jsonl` rather than a second text copy. |
+| `train_bootstrap` | `<run>/logs/train.<UTC>[.<run>-s<seed>].p<pid>.log` (still matches the runbook's `train.*.log`). The tag appears only when a parent passed `run`/`seed`; it is reduced to `[A-Za-z0-9_.-]` and at most 80 characters. |
+| `run_seeds` children | Their stdout already goes to `<run>/logs/train.<UTC>.log` (`seed_runs.py:1102-1104`). The child gets `RT_LOG_CAPTURED=1`, so `logsetup` writes `<run>/logs/events.<UTC>.<run>-s<seed>.p<pid>.jsonl` rather than a second text copy. |
 | `train_self_play` | `<log_dir>/<name>_<ts>/logs/` |
 | `train_feudal_rl` | its run dir `/logs/` |
 | `train_alphazero` | `<checkpoint_dir>/logs/` until it gets a per-run directory (§8) |
@@ -196,6 +196,10 @@ Where files go:
 ### 3.3 Levels and knobs
 
 - **Precedence:** `--log-level SPEC` > `RT_LOG_LEVEL` > the entry point's default.
+  The SPEC that wins replaces the default one: the default's per-logger entries
+  are dropped, and only its bare level still applies when the winner names no
+  bare level. A bad `--log-level` is an argparse error; a bad `RT_LOG_LEVEL` is
+  ignored with a `WARNING`, and the default applies.
 - **SPEC:** `LEVEL` or `LEVEL,logger=LEVEL,…`. A bare `LEVEL` applies to
   `reinforcetactics`. `root=` is rejected, because root is never touched.
 - **Defaults:**
@@ -232,8 +236,8 @@ Level policy:
 | `DEBUG` | Per-step and per-turn detail; LLM prompts and responses; UI and game-state breadcrumbs. Off by default. | env truncation detail; `llm_bot` model text |
 | `INFO` | Lifecycle | stage start/end, checkpoint saved, game finished, `worker started`, GCS sync progress, `say()` narrative (file-only) |
 | `WARNING` | Degraded but continuing | `Final GCS sync failed`, the rate-limited truncation warning, file logging disabled, an SDK logger set to DEBUG |
-| `ERROR` | An operation failed and the run continues. Always with `exc_info` inside `except`. | a game error in the tournament runner |
-| `CRITICAL` | The process is about to die. Only the uncaught-exception hook uses it. | — |
+| `ERROR` | An operation failed and the run continues. Always with `exc_info` inside `except`. | a game error in the tournament runner; an uncaught exception in a thread |
+| `CRITICAL` | The process is about to die. Only the `sys.excepthook` chain uses it. | — |
 
 Config-time user mistakes stay on `warnings.warn`, which the hook records.
 
@@ -254,7 +258,7 @@ Propagation:
 | Boundary | How context crosses it |
 |---|---|
 | Threads | The process tier is automatic. The scoped tier is not: `ThreadPoolExecutor.submit` does not copy `contextvars` (checked on 3.11–3.13). Open the scope on the worker thread, as `_execute_game` does, or submit through `copy_context().run`. |
-| Worker processes | The spec is snapshot when the pool is built. `stage` is correct because bootstrap rebuilds its vec envs per stage. `attempt` is excluded because workers outlive attempts. `rank` is added by the wrapper. |
+| Worker processes | The spec is snapshot when the pool is built. `stage` is correct because bootstrap rebuilds its vec envs per stage. `attempt` is excluded because workers outlive attempts. `rank` is added by the wrapper. Under `fork` the worker drops the scope it inherited from the forking thread. |
 | Child interpreters | `RT_LOG_CONTEXT` via `child_env()` |
 
 ### 3.5 Processes and child interpreters
@@ -267,7 +271,7 @@ Propagation:
 | Tournament `ThreadPoolExecutor`, `runner.py:223-224` | threads | Process tier automatic; `_execute_game` opens `log_context(game=…)` on the pool thread |
 | `run_seeds` children | new interpreter | Merge `child_env(captured=True, run=…, seed=…)` at the call site. `build_child_env` stays as is, because `tests/test_seed_runs.py:362-371` asserts its exact output. |
 | Vertex child, `vertex_train.py:283` | new interpreter | Merge `child_env()` into the env built at `:255` |
-| Vertex job container | `submit_vertex_job.sh` | `RT_LOG_LEVEL`, and `RT_LOG_CONTEXT` carrying group, seed and job name. `JOB_NAME` itself never reaches the container env, and whether Vertex sets `CLOUD_ML_JOB_ID` is unverified. |
+| Vertex job container | `submit_vertex_job.sh` | `RT_LOG_LEVEL`, and `RT_LOG_CONTEXT` carrying `run` (the group's run-directory name), `seed` and `job`. Only `run` and `seed` feed the file-name tag (§3.2), so the group must travel as `run`, not as a `group` key. `JOB_NAME` itself never reaches the container env, and whether Vertex sets `CLOUD_ML_JOB_ID` is unverified. |
 
 Worker death stays the parent's job. SB3 raises `EOFError` in the parent when a
 worker dies. In step 2 the parent logs the dead worker's rank, pid and exit code,
@@ -278,12 +282,14 @@ and the eval pool gets the F5 `poll(timeout)`.
 - **Warnings.** The chaining `showwarning` hook writes a record, then forwards to
   the previous hook. The console therefore shows each warning once (via the
   previous hook), and filters (`-W`, `filterwarnings`) are respected. In the main
-  process the record is file-only, written through the same non-propagating
-  file logger as `say()`. In workers, which have no file, the record goes to the
+  process the record is file-only, handed straight to the owned file as `say()`'s
+  is. In workers, which have no file, the record goes to the
   console with context and the chained plain-text print is suppressed.
 - **Exceptions.** Inside `except`, use `logger.exception` or `exc_info=True`,
-  never `str(e)` alone. The chained excepthooks write one file-only `CRITICAL`
-  record, and the previous hook prints the traceback once. `faulthandler.enable()`
+  never `str(e)` alone. The chained `sys.excepthook` writes one file-only
+  `CRITICAL` record (`INFO` for `KeyboardInterrupt`), and `threading.excepthook`
+  an `ERROR` record (none for `SystemExit`); the previous hook prints the traceback
+  once. `faulthandler.enable()`
   writes to stderr from step 1; the file and `SIGUSR1` dump come in step 2.
 - **Signals.** A handler only sets a flag; the main loop logs. Calling
   `logger.*` or `print` inside a signal handler can deadlock on the handler lock
@@ -307,7 +313,9 @@ still at `NOTSET`: `httpx`, `httpcore`, `urllib3`, `PIL`, `matplotlib`, `google`
 `WARNING`, so the caps only matter when a host lowers root, for example a notebook
 `basicConfig(level=INFO)` or pytest's `--log-level`. An explicit setting, including
 the SDKs' own `OPENAI_LOG`/`ANTHROPIC_LOG` env vars, is respected, but `logsetup`
-logs a `WARNING` when an SDK or HTTP logger is at `DEBUG`. Adding a noisy dependency
+logs one `WARNING` when an SDK or HTTP logger is at `DEBUG`: through the SPEC, a
+direct `setLevel`, or `OPENAI_LOG`/`ANTHROPIC_LOG=debug` (the SDKs read those when
+imported, which `llm_bot` does lazily, after configure). Adding a noisy dependency
 means adding its name to the list, with a one-line reason.
 
 **stable-baselines3.** SB3's `Logger` is not standard logging; it prints to stdout.
@@ -315,9 +323,9 @@ That output is persisted by the `run_seeds` redirect and, on Vertex, by the F2 t
 Bridging its key-value metrics into records is a follow-up (§8).
 
 **Secrets.**
-- Owned handlers redact values registered with `register_secret` (the
-  `*_API_KEY` env vars at configure time, plus keys resolved by `llm_bot` and the
-  UI menu).
+- Owned handlers redact values registered with `register_secret` (every
+  `*_API_KEY` env var, at configure time and again in each worker, plus keys
+  resolved by `llm_bot` and the UI menu).
 - They also redact key-shaped tokens: `sk-…`/`sk-ant-…`/`sk-proj-…` with a left
   boundary and a minimum length, `AIza…`, and `Bearer <token>`. The left boundary
   matters: without it, names like `no-mask-ablation_…` and `risk-adjusted_…` get
@@ -325,8 +333,8 @@ Bridging its key-value metrics into records is a follow-up (§8).
 - Model prompts and responses are logged at `DEBUG` only.
 - Clipboard and map-editor content is never logged.
 - Redaction applies only to owned handlers. When the console steps aside for a
-  foreign handler, that handler's output is not redacted. `describe()` and
-  `docs/logging.md` say so.
+  foreign handler, that handler's output is not redacted. `describe()` says so
+  (`console_redacted: false`), and so will `docs/logging.md`.
 
 ### 3.9 Notebooks, tests and the pygame app
 
@@ -344,7 +352,8 @@ Bridging its key-value metrics into records is a follow-up (§8).
 **Tests.**
 - An autouse fixture in `tests/conftest.py` snapshots and restores every
   `RT_LOG_*` variable, sets `RT_LOG_FILES=0` (inherited by subprocess tests), and
-  calls `logsetup.reset()` after each test.
+  calls `logsetup.reset()` after each test. It then fails that test if an owned
+  hook, handler or context survived, so a leak is reported where it happens.
 - Under pytest, root holds pytest's capture handler, so the console steps aside and
   `caplog` sees every record.
 - `test_search_clone_core.py:21` moves into a fixture.
@@ -374,14 +383,15 @@ A new application entry point (a script, CLI subcommand, docker job or benchmark
 follows these steps:
 
 ```python
-log = logsetup.script_logger(__file__)          # in the package: logging.getLogger(__name__)
+log = logsetup.script_logger(__file__)  # in the package: logging.getLogger(__name__)
+
 
 def main():
     parser = argparse.ArgumentParser(...)
-    logsetup.add_log_level_argument(parser)       # per subparser for subcommand CLIs
+    logsetup.add_log_level_argument(parser)  # per subparser for subcommand CLIs
     args = parser.parse_args()
     logsetup.configure_logging(args.log_level, default="INFO")  # or "WARNING" for reports
-    ...                                           # validate, --check-only, take locks
+    ...  # validate, --check-only, take locks
     path = logsetup.add_log_file(run_dir / "logs", "<name>")
     logsetup.set_context(run=run_dir.name, seed=args.seed)
 ```
@@ -416,8 +426,8 @@ Lint (the repo pins ruff 0.17.7, where all four rule families are stable):
 |---|---|---|
 | `LOG` (flake8-logging) | Enable | 2 `LOG014` hits (`rl/bootstrap.py`, `rl/callbacks.py`): fix or `noqa` |
 | `G` (logging-format) | Enable | 72 `G004` (f-string), 4 `G201`, 2 `G003`. Fix the `G201`, the `G003` and the 5 `G004` in `core/game_state` now. The other 67 `G004`, all in tournament code, go on a shrink-only list. |
-| `T20` (print) | Enable for `reinforcetactics/**`; ignore `scripts/`, `examples/`, `benchmarks/`, `docker/`, `tests/`, notebooks, `main.py` | 208 prints in 22 library files go on a shrink-only list |
-| `TID251` (banned API) | Ban `logging.basicConfig`, `logging.captureWarnings`, `logging.config.dictConfig`, `logging.NullHandler` and `logging.FileHandler` everywhere except `logsetup.py` | Flags all 7 `basicConfig` sites, notebook cells included |
+| `T20` (print) | Enable for `reinforcetactics/**`; ignore `scripts/`, `examples/`, `benchmarks/`, `docker/`, `tests/`, notebooks and the root `main.py` (written `./main.py`: a bare `main.py` would also match `cli/main.py`) | 208 prints in 22 library files go on a shrink-only list with per-file counts |
+| `TID251` (banned API) | Ban `logging.basicConfig`, `logging.captureWarnings`, `logging.config.dictConfig`, `logging.config.fileConfig`, `logging.NullHandler` and `logging.FileHandler` everywhere except `logsetup.py` | Flags all 7 `basicConfig` sites, notebook cells included. Each carries a line-level `noqa` until PR 1b, so nothing else banned can slip into those files; so do the two deliberate `captureWarnings` calls in `tests/test_logsetup.py`. |
 
 The counts above were reproduced with ruff on this commit.
 
@@ -436,8 +446,15 @@ The counts above were reproduced with ruff on this commit.
 5. Every notebook that imports the package calls `logsetup.notebook` in the first
    code cell after its setup cell.
 6. `set_context` and `add_log_file` appear only in entry points and in
-   `experiments/run_context.py` (step 3).
+   `experiments/run_context.py` (step 3), however they are imported.
 7. No `logger.*` or `print` inside a function registered with `signal.signal`.
+8. The grandfathered debt only shrinks. Per-file counts of library prints,
+   f-string log calls and `noqa` comments covering `TID251` are exact: a file may
+   lose violations (and must then lower its count) but never gain any, and no
+   other file may have any. The counts come from the code, so a `noqa` or a wider
+   ignore cannot hide a new one. The ruff configuration is checked too: the
+   rules stay selected and unignored, the per-file-ignores equal the known lists
+   (any selector spelling or glob counts), and there is no nested ruff config.
 
 Review checklist for logging changes:
 - `%`-style arguments;
@@ -488,9 +505,11 @@ Neither PR changes the text of any log line or print.
 - `tests/conftest.py`: the autouse fixture; move `test_search_clone_core.py:21`
   into a fixture.
 - `pyproject.toml`: `LOG`, `G`, `T20` and `TID251` with their shrink-only lists.
-  The 7 existing `basicConfig` sites are ignored until PR 1b. Fix the 4 `G201`,
-  the 2 `G003` and the 5 `G004` in `core/game_state`.
-- `tests/test_logging_conventions.py` with the library-only rules (4 and 7).
+  The 7 existing `basicConfig` sites carry a line-level `noqa` until PR 1b. Fix
+  the 4 `G201`, the 2 `G003` and the 5 `G004` in `core/game_state` (three of the
+  `G201` rewrites also remove a tournament `G004`, leaving 64).
+- `tests/test_logging_conventions.py` with the rules that hold already: 4, the
+  library half of 6, 7 and 8.
 
 **PR 1b: wiring (M).**
 1. Every `main()` calls `configure_logging` with `--log-level`:
@@ -524,7 +543,7 @@ Neither PR changes the text of any log line or print.
 Risk: medium. Library `INFO` that was silently dropped in `train_bootstrap`,
 `run_seeds` and `train_feudal_rl` now reaches the console, and its volume is
 unmeasured. If it is too noisy, use a per-logger SPEC in that entry point's
-default. Worker console lines change format, and the notebook diffs are noisy.
+default; a user's `--log-level` or `RT_LOG_LEVEL` replaces that SPEC (§3.3). Worker console lines change format, and the notebook diffs are noisy.
 
 ### 7.2 Step 2: operator PR (M)
 
@@ -612,7 +631,7 @@ written. Every item below is already folded into §§3–7.
 | Severity | Problem | Fix applied |
 |---|---|---|
 | Blocker | `add_log_file` opened the file lazily (`delay=True`). If the file can't be opened, Python 3.11 and 3.12 raise the error **into whatever code made the logging call**; 3.13 prints a logging error per record instead. The training image is 3.12 (`Dockerfile:1-3`). Confirmed by hand on 3.11.18, 3.12.3 and 3.13.18. | Open eagerly inside `try`; on failure, warn once and return `None`. Add a test. |
-| Major | Under a foreign root handler, `say()` lines, warning records and crash records were emitted twice, because the file-only marker was honoured only by the owned console | File-only records go through a non-propagating logger whose only handler is the owned file |
+| Major | Under a foreign root handler, `say()` lines, warning records and crash records were emitted twice, because the file-only marker was honoured only by the owned console | File-only records are handed straight to the owned file handler, bypassing the logger hierarchy |
 | Major | Calling `notebook()` in cell 1 breaks fresh Colab/Kaggle runs, where cell 1 installs the repo. Exporting `RT_LOG_LEVEL` leaked into the pytest session. | First cell after setup; Kaggle smoke test exempt; `export_env=False`; conftest restores `RT_LOG_*` |
 | Major | 10 entry points were neither wired nor allowlisted, so PR 1b would fail its own AST rule; test files with `__main__` guards were not excluded | Wire the 9 that import the package; allowlist the 3 asset scripts that don't (a hand check found `generate_map_previews.py` doesn't import it either); scope the rule away from `tests/` |
 | Major | `vertex_train` runs as PID 1 in every seed's container, and every seed in a group syncs `./logs` to one GCS prefix, so `<name>.<UTC>.p1.log` files could overwrite each other and carry no seed. The `JOB_NAME` fallback can't work, because `JOB_NAME` never reaches the container. | Run and seed go into the file name via `RT_LOG_CONTEXT`, which is added to the submit env; `CLOUD_ML_JOB_ID` is best-effort until verified |
@@ -626,6 +645,31 @@ written. Every item below is already folded into §§3–7.
 | Minor | `update_context` raised outside a scope; two-phase configure kept stale per-logger levels; `reset()` undid `caplog` levels and kept the `log_once` cache; the context dict was mutated in place across threads; SPEC allowed `root=` | No-op plus `log_once`; reset applied levels on reconfigure; `reset()` restores only its own levels and clears the cache; copy-on-write; `root=` rejected |
 | Minor | Logging and printing inside signal handlers was not addressed | Flag-only handlers, `signal_note()`, and AST rule 7 |
 | Minor | Wrong citations: the alias logger is `core/serialization.py:41` and is deliberate; the stage loop is at `bootstrap.py:1981` | Corrected; the alias is a documented exception |
+
+### 9.1 What the PR 1a review changed
+
+PR 1a's code was reviewed through four lenses (module correctness, conformance to
+this document, tests and tooling, and the message-neutral edits). An adversarial
+verifier re-ran every reproduction. All 28 findings held, some with a corrected
+severity; none was refuted. All are fixed in PR 1a, each with a test, and the
+sections above describe the result.
+
+| Severity | Problem | Fix |
+|---|---|---|
+| Major | A malformed log call (`%d` given `None`, an argument whose `__str__` raises) raised into the caller while the early buffer was attached, and so did a context value that cannot be formatted. Processes that never open a file kept the buffer for their whole run. | The buffer and the context filter report errors the way `logging` does. `configure_logging(log_file=False)` skips the buffer; `notebook()` uses it. |
+| Major | The ratchet could be bypassed: a glob or another spelling of a rule code (`T201`, `TID`, `ALL`) in the per-file-ignores, `extend-ignore`, or a known entry left behind after its file was fixed. It was also per file, so new prints in a grandfathered file passed. | Exact per-file counts taken from the code; the ruff config itself is checked (§5, rule 8). |
+| Minor | `add_log_file` raised "deque mutated during iteration" and lost buffered records when another thread logged while the buffer drained. | Drain under the buffer's lock, then put the file in the buffer's slot on root. A concurrent record lands once, after the buffered ones. |
+| Minor | A fork made while another thread held the module lock deadlocked the worker in `worker_init`. | The lock is re-created in the child (`os.register_at_fork`). |
+| Minor | A fork worker kept the forking thread's `log_context`; a spawn or forkserver worker redacted no `*_API_KEY` values; `worker_spec` kept a stale `attempt`. | `worker_init` clears the scoped context and registers env secrets; `worker_spec` drops `attempt` unless named. |
+| Minor | `threading.excepthook` wrote a false `ERROR` traceback for `sys.exit()` in a thread. | `SystemExit` is passed straight to the previous hook. |
+| Minor | `throttled()` broke a message with a literal `%` and no args, or mapping args, once it appended the suppressed count. | The suffix is added after formatting, lazily. |
+| Minor | An invalid `console_level` raised after levels and handlers had already changed. | Every argument is checked first. |
+| Minor | Only four named `*_API_KEY` variables were registered; the SDK-at-`DEBUG` warning missed levels set directly or by `OPENAI_LOG`/`ANTHROPIC_LOG`; `describe()` did not say that a foreign console is unredacted. | Every `*_API_KEY`; the warning covers all three sources, once; `describe()["console_redacted"]`. |
+| Minor | `TID251` was waived for all of `tests/**`; `"main.py"` also matched `cli/main.py`; rule 4 skipped `scripts/`; rule 6 missed `from … import set_context`. | Line-level `noqa` on the deliberate calls; `./main.py`; both rules widened. |
+| Minor | The hook-restore test passed whenever an earlier test had leaked the hook, and nine promised behaviours had no test that failed when they regressed (console idempotence, `hooks=False`, `faulthandler`, UTC, ANSI, JSON `exc`, worker format, a swapped `sys.stderr`, the thread and `KeyboardInterrupt` hooks). | Absolute hook checks in the test and in the conftest teardown; a test for each. |
+| Minor | Scoping `test_search_clone_core`'s level exposed `test_save_roundtrip_core` asserting on records from before its `caplog` block under `--log-level=DEBUG`. | That test clears `caplog` first. |
+| Minor | A test assumed the forkserver started inside it; in a full run SB3's `SubprocVecEnv` starts it first, and its children write to that earlier stderr. | The scenario runs in a fresh interpreter. |
+| Doc | The SPEC replacement rule, the file-name tag, `add_log_file`'s `ValueError`, the file-only mechanism, the thread hook's level, `group` vs `run` in the Vertex context, worker step-aside, short secrets and the bad-`RT_LOG_LEVEL` fallback were wrong or missing here. | Corrected in §§2–7. |
 
 ---
 

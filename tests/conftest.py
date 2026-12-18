@@ -1,11 +1,45 @@
 """Pytest configuration and shared fixtures for testing."""
 
+import logging
+import os
+import sys
+import threading
+import warnings
+
 import numpy as np
 import pytest
 
+from reinforcetactics import logsetup
 from reinforcetactics.core.grid import TileGrid
 from reinforcetactics.core.tile import Tile
 from reinforcetactics.core.unit import Unit
+
+
+@pytest.fixture(autouse=True)
+def _isolate_logging_setup():
+    """Keep logsetup state and RT_LOG_* variables from leaking between tests.
+
+    No log files unless a test asks for them (subprocesses inherit
+    RT_LOG_FILES=0 too). Afterwards logsetup.reset() undoes handlers, levels,
+    hooks and context, and the RT_LOG_* variables are restored exactly, even if
+    the test set one through os.environ (a notebook cell exporting
+    RT_LOG_LEVEL) rather than monkeypatch. A reset() that misses something
+    fails the test that leaked it, not a later one.
+    """
+    saved = {k: v for k, v in os.environ.items() if k.startswith("RT_LOG_")}
+    for key in saved:
+        del os.environ[key]
+    os.environ["RT_LOG_FILES"] = "0"
+    try:
+        yield
+    finally:
+        logsetup.reset()
+        for key in [k for k in os.environ if k.startswith("RT_LOG_")]:
+            del os.environ[key]
+        os.environ.update(saved)
+    hooks = (sys.excepthook, threading.excepthook, warnings.showwarning, *logging.getLogger().handlers)
+    leaked = [h for h in hooks if getattr(h, "_rt_owned", False)]
+    assert not leaked and logsetup.current_context() == {}, f"logsetup.reset() left {leaked or 'context'} behind"
 
 
 @pytest.fixture

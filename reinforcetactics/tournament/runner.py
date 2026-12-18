@@ -464,7 +464,7 @@ class TournamentRunner:
             )
 
         except Exception as e:
-            logger.error(f"Error in game: {e}", exc_info=True)
+            logger.exception("Error in game: %s", e)
             return GameResult(
                 game_id=scheduled_game.game_id,
                 bot1_name=bot1_desc.name,

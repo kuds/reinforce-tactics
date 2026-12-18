@@ -71,7 +71,7 @@ from reinforcetactics.rl.self_play import (
 )
 
 # Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")  # noqa: TID251 - until this entry point calls logsetup
 logger = logging.getLogger(__name__)
 
 _PPO_OVERRIDABLE_KEYS: tuple[str, ...] = (
@@ -288,9 +288,9 @@ def train_self_play(args) -> Path:
     mixed = args.mode == "mixed"
     bot_ratio = args.bot_ratio if mixed else 0.0
 
-    logger.info("\n" + "=" * 60)
+    logger.info("\n%s", "=" * 60)
     logger.info("Mixed Training (Self-Play + Bots)" if mixed else "Self-Play Training")
-    logger.info("=" * 60 + "\n")
+    logger.info("%s\n", "=" * 60)
 
     # Resolved before any output exists: it reads a --resume-from
     # checkpoint's flat table, which can fail.

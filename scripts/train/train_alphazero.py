@@ -36,7 +36,7 @@ if str(project_root) not in sys.path:
 from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer  # noqa: E402
 
 # Configure logging
-logging.basicConfig(
+logging.basicConfig(  # noqa: TID251 - until this entry point calls logsetup
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )

@@ -42,7 +42,7 @@ from reinforcetactics.tournament.bots import SCRIPTED_TOURNAMENT_TYPES
 from reinforcetactics.tournament.schedule import CompletedMatchInfo
 
 # Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")  # noqa: TID251 - until this entry point calls logsetup
 logger = logging.getLogger(__name__)
 
 
@@ -398,7 +398,7 @@ def main():
         logger.info("\nTournament interrupted by user")
         sys.exit(1)
     except Exception as e:
-        logger.error(f"Tournament failed: {e}", exc_info=True)
+        logger.exception("Tournament failed: %s", e)
         sys.exit(1)
 
 
