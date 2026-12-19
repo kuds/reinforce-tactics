@@ -211,11 +211,10 @@ class TestTheBuildSettings:
             ({"opponent": "medium"}, "bc_build.scenarios[0].opponent"),
             # Two maps of one file name.
             ({"map_file": "maps/2v2/beginner.csv"}, "bc_build.scenarios[0].map_file"),
-            ({"max_turns": 30}, "bc_build.scenarios[0].max_turns"),
         ],
     )
     def test_a_scenario_that_differs_is_a_difference(self, tmp_path, scenario, expected):
-        ref = _scenario(max_turns=20)
+        ref = _scenario()
         paths = _build_bc_group(tmp_path, [{}, {}], [[ref], [{**ref, **scenario}]])
         assert _check(paths)[0] == [f"s42 vs s1042: {expected}"]
         # What the collection gave is not a setting.

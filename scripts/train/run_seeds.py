@@ -119,7 +119,9 @@ from reinforcetactics.experiments import seed_runs as sr  # noqa: E402
 SUBCOMMANDS = ("launch", "status", "fetch")
 DEFAULT_KILL_TIMEOUT = 600.0
 # final_model.zip is fetched: without it a finished run reads as interrupted.
-FETCH_EXCLUDE = r"(?<!^final_model)\.zip$|(^|/)(traces|videos|tensorboard)/"
+# So is a --build-bc run's bc_warmstart.zip: the report recognises a warm start
+# the run built itself by finding it in the run directory.
+FETCH_EXCLUDE = r"(?<!^final_model)(?<!^bc_warmstart)\.zip$|(^|/)(traces|videos|tensorboard)/"
 FETCH_EXCLUDE_KEEP_ZIPS = r"(^|/)(traces|videos|tensorboard)/"
 
 # Seams for the tests: the command runner (gcloud, the submit script) and the
@@ -217,7 +219,11 @@ def build_parser() -> argparse.ArgumentParser:
     logsetup.add_log_level_argument(status)
     fetch = sub.add_parser("fetch", help="Vertex: download the group's runs from GCS into --root")
     _add_group_args(fetch)
-    fetch.add_argument("--include-checkpoints", action="store_true", help="Also download the .zip checkpoints")
+    fetch.add_argument(
+        "--include-checkpoints",
+        action="store_true",
+        help="Also download the .zip checkpoints (final_model.zip and bc_warmstart.zip always are)",
+    )
     logsetup.add_log_level_argument(fetch)
     return p
 
@@ -256,17 +262,23 @@ def _passthrough_sets(passthrough: Sequence[str]) -> dict[str, Any]:
 
 def _load_config(config: str, passthrough: Sequence[str]) -> tuple[Any, Any]:
     """``(the config, the config each seed actually runs: with the passthrough --set applied)``."""
+    import yaml
+
     from reinforcetactics.rl.config import apply_overrides, load_config
 
     try:
         sets = _passthrough_sets(passthrough)
     except ValueError as exc:
         raise UsageError(f"{exc} (in the train_bootstrap.py arguments)") from None
+    except yaml.YAMLError as exc:
+        detail = " ".join(str(exc).split())
+        raise UsageError(f"--set: a value is not YAML ({detail}) (in the train_bootstrap.py arguments)") from None
     try:
         cfg = load_config(config)
         return cfg, (apply_overrides(cfg, sets) if sets else cfg)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise UsageError(f"cannot load {config} with the given --set values: {exc}") from None
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
+        detail = " ".join(str(exc).split())
+        raise UsageError(f"cannot load {config} with the given --set values: {detail}") from None
 
 
 def _consumed(cfg: Any) -> dict[str, Any]:
@@ -292,17 +304,24 @@ def _differences_from_a_seeds_record(
     happened (review records-verify-m1). ``(None, [])`` when no seed has a
     record under ``root`` (a Vertex group not fetched, a group nothing
     started in); each trainer then decides for its own run directory.
+
+    The comparison runs in the repository root, where the children run and
+    the configs' relative map paths resolve, whatever the launcher's own
+    working directory.
     """
+    import contextlib
+
     from reinforcetactics.rl import bootstrap
 
     per_seed = {"seed"} | ({"warm_start_path"} if "--build-bc" in train_args else set())
     for seed in manifest.get("seeds") or []:
         record = (manifest.get("runs") or {}).get(str(seed)) or {}
-        run_dir = root / str(record.get("run_dir"))
+        run_dir = (root / str(record.get("run_dir"))).absolute()
         if not (run_dir / "resolved_config.yaml").is_file():
             continue
         try:
-            differences = bootstrap.resume_config_differences(effective, run_dir)
+            with contextlib.chdir(sr.REPO_ROOT):
+                differences = bootstrap.resume_config_differences(effective, run_dir)
         except Exception as exc:  # noqa: BLE001 - whatever stops the comparison is reported, on one line
             detail = " ".join(f"{type(exc).__name__}: {exc}".split())
             return int(seed), [f"seed {seed}'s resolved_config.yaml cannot be compared with this launch's config: {detail}"]

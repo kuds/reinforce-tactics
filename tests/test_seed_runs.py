@@ -737,16 +737,24 @@ class TestLocalScheduler:
         assert run_seeds.main(["--config", str(config), "--tag", "x", "--seeds", "0", "--", "--seed", "3"]) == 2
         assert run_seeds.main(["--config", str(config), "--tag", "x", "--seeds", "0", "--dry-run"]) == 0
 
-    @pytest.mark.parametrize("extra", [["--set", "foo"], ["--set=foo"], ["--set"], ["--set", "ppo.nosuch=1"]])
+    @pytest.mark.parametrize(
+        "extra", [["--set", "foo"], ["--set=foo"], ["--set"], ["--set", "ppo.nosuch=1"], ["--set", "ppo.gamma=[1"]]
+    )
     def test_a_set_item_every_trainer_would_refuse_is_a_usage_error(self, run_seeds, stub, tmp_path, capsys, extra):
-        """An item without '=' was skipped here, so the launch went ahead and every seed's trainer then failed on it."""
+        """An item without '=' was skipped here, so the launch went ahead and every seed's trainer then failed on it.
+
+        A value that is not YAML ended in a traceback (review r4rb-3).
+        """
         script, _ = stub
         config = _tiny_config(tmp_path / "tiny.yaml")
         root = tmp_path / "root"
         launch = ["--config", str(config), "--seeds", "0", "--tag", "x", "--root", str(root), "--train-script", str(script)]
         assert run_seeds.main([*launch, "--", *extra]) == 2
         (line,) = capsys.readouterr().err.strip().splitlines()
-        assert "--set expects KEY=VALUE" in line or "Unknown config key: 'ppo.nosuch'" in line
+        assert any(
+            text in line
+            for text in ("--set expects KEY=VALUE", "Unknown config key: 'ppo.nosuch'", "--set: a value is not YAML")
+        )
         assert not root.exists() and _calls(root, 0) == []
         assert run_seeds.main([*launch, "--dry-run", "--", "--set", "ppo.gamma=0.9"]) == 0
 
@@ -1108,6 +1116,24 @@ class TestAGroupTheBaseCommitLaunched:
         capsys.readouterr()
         assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9})), "--dry-run"]) == 0
         assert "no seed has a resolved_config.yaml here to compare" in capsys.readouterr().err
+
+    def test_it_continues_from_any_working_directory(self, run_seeds, stub, base_group, tmp_path, monkeypatch, capsys):
+        """Review r4rbv-m1: the record was compared in the launcher's directory, where the configs' map paths do not resolve.
+
+        The children run in the repository root, so the comparison does too.
+        A group launched with an absolute --config records it that way.
+        """
+        script, _ = stub
+        root, path = base_group
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["config"] = str(self.FIXTURE / "source.yaml")
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        assert run_seeds.main(["--group", self.GROUP, "--root", str(root), "--train-script", str(script), "--dry-run"]) == 0
+        err = capsys.readouterr().err
+        assert "compared with seed 5's resolved_config.yaml instead" in err and "cannot be compared" not in err
 
     def test_a_record_that_cannot_be_read_refuses_the_launch(self, run_seeds, stub, base_group, tmp_path, capsys):
         """Review records-verify-m1: a cut-short record was taken for no record at all.
@@ -1637,6 +1663,8 @@ class TestVertex:
         out = capsys.readouterr().out
         assert "completed" in out and out.count("submitted") == 1
         assert not re.search(run_seeds.FETCH_EXCLUDE, "final_model.zip")
+        assert not re.search(run_seeds.FETCH_EXCLUDE, "bc_warmstart.zip")
+        assert re.search(run_seeds.FETCH_EXCLUDE, "starter_simple/final_model.zip")
         assert re.search(run_seeds.FETCH_EXCLUDE, "starter_simple/best_model.zip")
         assert re.search(run_seeds.FETCH_EXCLUDE, "starter_simple/latest.zip")
 

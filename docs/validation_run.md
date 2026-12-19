@@ -376,9 +376,13 @@ A seed the manifest lists but that has no run records here (not started, or
 not fetched) is left out and named: the report's `runs` line reads "2 of 3
 expected", it gets a `missing_run` flag, and `--require-all-seeds` makes
 that exit 1.
-Vertex runs: `run_seeds.py fetch --group <group>` first (add
-`--include-checkpoints` for the zips). It exits 1, naming the seeds, when a
-submitted seed's download failed or brought no files.
+Vertex runs: `run_seeds.py fetch --group <group>` first. It brings each
+run's `final_model.zip` and, for `--build-bc`, its `bc_warmstart.zip`; add
+`--include-checkpoints` for the other zips. It exits 1, naming the seeds, when a
+submitted seed's download failed or brought no files. A `--build-bc` group
+fetched without its `bc_warmstart.zip` (by an older `fetch`) and written by
+the base commit with `--skip-plots` (no `charts/bc` record) fails the check on
+`warm_start_path`: fetch it again, or pass `--allow-mixed`.
 
 What to report, in this order:
 

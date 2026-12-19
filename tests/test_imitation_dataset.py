@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.experiments.run_summary import BC_SCENARIO_SETTINGS
 from reinforcetactics.rl import imitation
 from reinforcetactics.rl.imitation import (
     DROP_ENGINE_REFUSED,
@@ -483,6 +484,8 @@ def test_the_diagnostics_describe_the_dataset_and_the_held_out_metrics(both_seat
     assert sum(summary["heldout_rows_by_seat"].values()) == len(heldout)
     assert sum(summary["rows_by_action_type"]) == len(train)
     (scenario,) = scenarios["scenarios"]
+    # The replicate check compares these per scenario (run_summary); a key the writer does not write is never compared.
+    assert set(BC_SCENARIO_SETTINGS) <= set(scenario)
     assert scenario["unique_games"] == 4 and scenario["seat_games"] == {"1": 2, "2": 2}
     assert scenario["dropped_accepted"] == 0 and scenario["accepted_actions"] == len(both_seats)
     assert set(scenario["dropped"]) <= {DROP_ENGINE_REFUSED}

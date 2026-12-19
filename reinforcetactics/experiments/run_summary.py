@@ -100,8 +100,11 @@ BC_BUILD_SETTINGS = ("n_epochs", "batch_size", "learning_rate", "end_turn_weight
 # The build's two records under charts/bc that hold its bc_config.
 BC_BUILD_RECORDS = ("scenario_stats.json", "bc_training_stats.json")
 # Of each scenario in scenario_stats.json (not the --bc-scenarios path: the
-# file may be gone, or have been edited since).
-BC_SCENARIO_SETTINGS = ("name", "demonstrator", "opponent", "map_file", "n_episodes", "max_turns")
+# file may be gone, or have been edited since). Only what
+# imitation.save_bc_diagnostics records: a scenario's max_turns, enabled_units,
+# fog_of_war, demonstrator_player, weight and stochastic_tiebreak are not
+# recorded, so a build that differs only there is not seen.
+BC_SCENARIO_SETTINGS = ("name", "demonstrator", "opponent", "map_file", "n_episodes")
 # A legacy record (written before the eval-gate change) that does not set
 # these meant the historical values (see bootstrap.LEGACY_RECORD_DEFAULTS).
 LEGACY_EVAL_DEFAULTS = {"eval_deterministic": True, "eval_both_modes": False}

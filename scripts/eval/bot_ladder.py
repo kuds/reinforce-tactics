@@ -1451,8 +1451,25 @@ def model_identity(spec: OpponentSpec, boards: Sequence[Board]) -> dict[str, Any
 
 
 def model_identities(opponents: Sequence[OpponentSpec], boards: Sequence[Board]) -> dict[str, dict[str, Any]]:
-    """:func:`model_identity` of every checkpoint opponent, by label ({} for a ladder of scripted bots)."""
-    return {spec.label: model_identity(spec, boards) for spec in opponents if spec.name in ("model", "alphazero")}
+    """:func:`model_identity` of every checkpoint opponent, by label ({} for a ladder of scripted bots).
+
+    Two checkpoints with one label (two runs' ``best_model.zip`` under the
+    default ``model:best_model``) are refused: the ladder's tables could not
+    tell them apart, and ``meta.models`` and the workers' sha256 check would
+    cover only one of them (review r4-tet-1).
+    """
+    identities: dict[str, dict[str, Any]] = {}
+    for spec in opponents:
+        if spec.name not in ("model", "alphazero"):
+            continue
+        identity = model_identity(spec, boards)
+        if spec.label in identities:
+            raise ValueError(
+                f"two checkpoint opponents are both labelled {spec.label!r} ({identities[spec.label]['path']} and "
+                f"{identity['path']}): give each its own label, e.g. {spec.name}:<path>,label=<name>"
+            )
+        identities[spec.label] = identity
+    return identities
 
 
 def _stage_json(stage: StageRef | None) -> dict[str, Any] | None:

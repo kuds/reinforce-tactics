@@ -197,7 +197,8 @@ A `standings` entry looks like this:
   "bradley_terry_elo": 176.58,
   "bradley_terry_se": 117.46,
   "seat_stats": {"p1": {"wins": 3, "losses": 0, "draws": 0, "win_rate": 1.0}, "p2": {"wins": 2, "losses": 1, "draws": 0, "win_rate": 0.6667}},
-  "per_map_stats": {"beginner.csv": {"wins": 5, "losses": 1, "draws": 0}}
+  "per_map_stats": {"beginner.csv": {"wins": 5, "losses": 1, "draws": 0}},
+  "errors": 0
 }
 ```
 

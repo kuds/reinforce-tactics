@@ -352,6 +352,32 @@ def test_a_checkpoint_overwritten_after_it_was_hashed_is_not_played(ladder, tmp_
         )
 
 
+def test_two_checkpoints_with_one_label_are_refused(ladder, tmp_path, capsys):
+    """Review r4-tet-1: two runs' best_model.zip got one default label, and only one of them was hashed and pinned.
+
+    The other was played under no recorded hash, and the tables showed two
+    rows of the same name.
+    """
+    a = save_tiny_maskable_ppo(tmp_path / "a")
+    b = save_tiny_maskable_ppo(tmp_path / "b", max_actions_per_turn=5)
+    assert a.name == b.name
+    argv = ["--maps", BEGINNER_MAP, "--max-turns", "8", "--seeds", "1", "--workers", "1", "--quiet"]
+    out = tmp_path / "out"
+    assert ladder.main([*argv, "--opponents", f"model:{a}", f"model:{b}", "noop", "--out-dir", str(out)]) == 1
+    err = capsys.readouterr().err
+    assert f"two checkpoint opponents are both labelled 'model:{a.stem}'" in err and "label=<name>" in err
+    assert not out.exists()
+    # With a label each, both are hashed (and so pinned).
+    ladder._load_model_artifact.cache_clear()
+    labelled = [f"model:{a},label=a", f"model:{b},label=b", "noop"]
+    assert ladder.main([*argv, "--opponents", *labelled, "--out-dir", str(out)]) == 0
+    models = json.loads((out / "ladder.json").read_text(encoding="utf-8"))["meta"]["models"]
+    assert {label: m["sha256"] for label, m in models.items()} == {
+        "a": hashlib.sha256(a.read_bytes()).hexdigest(),
+        "b": hashlib.sha256(b.read_bytes()).hexdigest(),
+    }
+
+
 # Run in a fresh interpreter: this one has run torch ops, and a worker forked
 # from it can hang in OpenMP when it builds the policy (the CLI's parent never does).
 _POOL_DRIVER = """
