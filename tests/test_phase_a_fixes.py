@@ -102,8 +102,8 @@ class TestCloudStorageAndVertexSync:
         uploaded: list[str] = []
         uploader.upload_file = lambda local, remote: uploaded.append(remote) or f"gs://b/{remote}"  # type: ignore[method-assign]
 
-        count = uploader.upload_directory(str(tmp_path), remote_prefix="run1")
-        assert count == 2
+        result = uploader.upload_directory(str(tmp_path), remote_prefix="run1")
+        assert result.uploaded == 2 and result.complete
         assert sorted(uploaded) == ["run1/nested/config.json", "run1/stage_final.zip"]
 
     def test_seed_sync_manifest_skips_unchanged_restored_files(self, tmp_path):
@@ -154,13 +154,14 @@ class TestCloudStorageAndVertexSync:
 
         # Modifying the file (new size) triggers an upload on the next sync.
         ckpt.write_bytes(b"updated-weights-longer")
-        assert sync_directories(
+        synced = sync_directories(
             "gs://bucket/prefix",
             {"models": "models"},
             root=str(tmp_path),
             manifest=manifest,
             client=_FakeClient(),
-        ) == {"models": 1}
+        )
+        assert {name: result.uploaded for name, result in synced.items()} == {"models": 1}
         assert uploaded == ["prefix/models/stage1.zip"]
 
 

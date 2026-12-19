@@ -48,6 +48,12 @@ UNKNOWN = "unknown"
 NOTEBOOK_TERMINATION = {INTERRUPTED: ABORTED, PENDING: ABORTED}
 NOTEBOOK_STAGE_OUTCOME = {NOT_REACHED: "not_started"}
 
+# Present in a run directory while its behaviour-cloning warm start is being
+# built (train_bootstrap.py --build-bc, the bootstrap notebook): a run stopped
+# then has no warm_start_path in its resolved_config.yaml yet. Defined here,
+# where importing it costs no RL dependency.
+BC_PENDING_MARKER = "bc_warmstart.pending"
+
 _RUN_FILES = ("resolved_config.yaml", "run_manifest.json", "run_status.json")
 _STAGE_FILES = ("config.json", "eval_results.json", "eval_results.jsonl")
 _UNSET: Any = object()

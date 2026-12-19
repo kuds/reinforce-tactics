@@ -39,7 +39,11 @@ Launch rules:
 * Local: seeds that are pending or interrupted are queued (failed ones only
   with ``--retry-failed``), at most ``--parallel`` at a time; a seed whose
   trainer is still running (it holds its run dir's lock, e.g. an orphan of
-  a launcher that lost its terminal) is skipped and shown as running. With
+  a launcher that lost its terminal) is skipped and shown as running. One
+  launcher works on a group at a time: it holds a lock in the group's
+  directory until it returns, and a second one is refused (exit 2) rather
+  than starting the queued seeds twice. A child that cannot be started is a
+  failed session of its seed; the other seeds run on. With
   K > 1 each gets its own contiguous CPU set (``os.sched_setaffinity``) and
   ``--torch-threads`` of its size. ``--device`` reaches the trainer only
   when given (``--gpus`` implies ``cuda``); otherwise the config's
@@ -59,7 +63,9 @@ Launch rules:
   restores its run dir from there first. A seed whose job is still active,
   or whose run in GCS finished or stalled, is never resubmitted (reading
   run_status.json needs google-cloud-storage; without it name the seeds to
-  resubmit with ``--only-seeds``). A job that ended FAILED is resubmitted
+  resubmit with ``--only-seeds``). A seed whose job state (gcloud) or run
+  state (GCS) cannot be learned is not resubmitted either: the reason is
+  printed and the command exits 1. A job that ended FAILED is resubmitted
   only when its exit status was an interrupt (130 / 137 / 143: preempted,
   cancelled); any other failure (exit 1, a timeout) needs
   ``--retry-failed``, as a failed local seed does. Each job gets
@@ -71,8 +77,11 @@ Launch rules:
 
 Exit codes: 0 every seed completed; 3 some stalled (none failed or
 interrupted); 1 a seed failed or is not finished (pending, still running
-under another launcher, a submission failed); 129 / 130 / 143 interrupted;
-2 a usage error (a refused relaunch or seed overlap included).
+under another launcher, a submission failed), a Vertex seed's state could
+not be learned, or ``fetch`` could not download a run (``status --jobs``:
+a job's state could not be learned); 129 / 130 / 143 interrupted; 2 a usage
+error (a refused relaunch or seed overlap, a group another launcher is
+working on, CPU sets this machine lacks).
 
 Examples:
     python3 scripts/train/run_seeds.py --config configs/ppo/bootstrap.yaml --n-seeds 3 --tag val \\
@@ -520,12 +529,24 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             raise UsageError(f"--cpu-sets: {exc}") from None
         if len(cpu_sets) < parallel:
             raise UsageError(f"--cpu-sets gives {len(cpu_sets)} set(s) for --parallel {parallel}")
-        missing = sorted({c for cs in cpu_sets for c in cs} - set(sr.available_cpus()))
+        available = set(sr.available_cpus())
+        missing = sorted({c for cs in cpu_sets for c in cs} - available)
         if missing and "cpu_sets" in plan["launch_reused"]:
             raise UsageError(
                 f"the group's --cpu-sets {launch['cpu_sets']} name CPUs this machine lacks ({missing}); "
                 "pass --cpu-sets or --no-pin"
             )
+        # A set with no CPU of this machine cannot be pinned to at all (the
+        # child would fail to start); one that is partly here still works,
+        # the kernel leaves the absent CPUs out.
+        for i, cs in enumerate(cpu_sets[:parallel]):
+            if not available.intersection(cs):
+                raise UsageError(
+                    f"--cpu-sets set {i} ({sr.format_cpu_set(cs)}) names no CPU this process may use "
+                    f"({sr.format_cpu_set(sorted(available))})"
+                )
+        if missing:
+            print(f"  warning: --cpu-sets name CPUs this process may not use ({missing}); they are left out", file=sys.stderr)
     elif parallel > 1 and not launch["no_pin"]:
         try:
             cpu_sets = sr.split_cpus(sr.available_cpus(), parallel)
@@ -593,17 +614,17 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
 
     def on_start(spec: sr.ChildSpec, session: dict[str, Any]) -> None:
         session["git"] = git_short
-        record = runs[str(spec.seed)]
-        record["sessions"].append(session)
-        record["last_state"] = sr.RUNNING
-        sr.write_group(path, manifest)
-        _say(f"  started seed {spec.seed} (pid {session['pid']}); log: {session['log']}")
+        sr.record_session(path, manifest, spec.seed, session, sr.RUNNING)
+        if not session.get("error"):
+            _say(f"  started seed {spec.seed} (pid {session['pid']}); log: {session['log']}")
 
     def on_exit(spec: sr.ChildSpec, session: dict[str, Any]) -> None:
-        record = runs[str(spec.seed)]
-        record["last_state"] = sr.state_after_exit(spec.run_dir, int(session["exit_code"]))
-        sr.write_group(path, manifest)
-        _say(f"  seed {spec.seed} exited {session['exit_code']}: {record['last_state']}")
+        state = sr.state_after_exit(spec.run_dir, int(session["exit_code"]))
+        sr.record_session(path, manifest, spec.seed, session, state)
+        if session.get("error"):
+            _say(f"  seed {spec.seed} could not be started ({session['error']}): {state}; log: {session['log']}")
+        else:
+            _say(f"  seed {spec.seed} exited {session['exit_code']}: {state}")
 
     result = sr.run_local(
         queue,
@@ -614,6 +635,7 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         on_exit=on_exit,
         kill_timeout=args.kill_timeout,
     )
+    runs = manifest["runs"]  # record_session takes the other seeds' records from the file
     final = {s: sr.seed_state(root / runs[str(s)]["run_dir"], runs[str(s)]) for s in seeds}
     try:
         print(f"Group {plan['group']}:")
@@ -757,6 +779,7 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     runner = _runner()
     path = plan["manifest_path"]
     failed = False
+    unknown = False  # a seed whose job or run state could not be learned: not resubmitted, and not a success
     print(f"Group {group}: {len(plan['seeds'])} seed(s) on Vertex -> {output_uri}")
     if machine:
         print("  machine: " + " ".join(f"{k}={v}" for k, v in machine.items()))
@@ -769,24 +792,43 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         run = record["run_dir"]
         resource = record.get("job_resource")
         if resource:
-            state, message = sr.describe_job(resource, runner=runner)
+            job = sr.describe_job(resource, runner=runner)
+            state, message = job.state, job.message
+            if state is None:
+                unknown = True
+                print(f"  s{seed}: cannot tell the state of job {resource} ({job.problem}); not resubmitting")
+                continue
             if state not in sr.TERMINAL_JOB_STATES:
-                print(f"  s{seed}: job {resource} is {state or 'in an unknown state'}; not resubmitting")
+                print(f"  s{seed}: job {resource} is {state}; not resubmitting")
                 continue
             if only is None:
                 try:
                     run_state = _gcs_state(output_uri, run)
                 except ImportError:
+                    unknown = True
                     print(
                         f"  s{seed}: job {state}; cannot read its run_status.json without google-cloud-storage: "
                         "pass --only-seeds to resubmit it"
                     )
                     continue
-                if run_state in sr.DONE_STATES:
-                    record["last_state"] = run_state
-                    print(f"  s{seed}: {run_state} ({state}); nothing to resubmit")
+                except sr.GcsStateError as exc:
+                    unknown = True
+                    print(f"  s{seed}: job {state}; {exc}: not resubmitting (pass --only-seeds to resubmit it)")
                     continue
                 code = sr.job_exit_status(message)
+                if run_state in sr.DONE_STATES:
+                    record["last_state"] = run_state
+                    if code == sr.EXIT_UPLOAD_INCOMPLETE:
+                        # The run ended, and the job said its last upload did not all arrive.
+                        failed = True
+                        print(
+                            f"  s{seed}: {run_state}, but the job could not store all of its output (exit {code}): "
+                            f"{output_uri}/{run} is missing files; read its log "
+                            f"(gcloud ai custom-jobs stream-logs {resource})"
+                        )
+                    else:
+                        print(f"  s{seed}: {run_state} ({state}); nothing to resubmit")
+                    continue
                 interrupted = code in sr.INTERRUPT_CODES | sr.KILLED_CODES
                 if state == "JOB_STATE_FAILED" and not interrupted and not args.retry_failed:
                     # Exit 1 would fail again the same way, and a failure that
@@ -818,11 +860,11 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         proc = runner(argv, env={**os.environ, **env}, cwd=str(sr.REPO_ROOT), capture_output=True, text=True, check=False)
         output = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
         sys.stdout.write(output)
-        job = sr.parse_job_resource(output)
+        submitted = sr.parse_job_resource(output)
         session = {
             "submitted_at": sr.utc_now(),
             "job_name": env["JOB_NAME"],
-            "job_resource": job,
+            "job_resource": submitted,
             "exit_code": getattr(proc, "returncode", None),
             "cmd": argv,
             "git": sr.git_info().get("short"),
@@ -831,28 +873,53 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             "machine": machine,
         }
         record["sessions"].append(session)
-        if proc.returncode != 0 or not job:
+        if proc.returncode != 0 or not submitted:
             failed = True
             record["last_state"] = sr.FAILED
-            print(f"  s{seed}: submission failed (exit {proc.returncode}{', no job resource printed' if not job else ''})")
+            print(
+                f"  s{seed}: submission failed (exit {proc.returncode}{', no job resource printed' if not submitted else ''})"
+            )
         else:
-            record["job_resource"] = job
+            record["job_resource"] = submitted
             record["last_state"] = sr.SUBMITTED
         sr.write_group(path, manifest)
     if not args.dry_run:
         sr.write_group(path, manifest)
         print(f"  status: {Path(sys.argv[0]).name} status --group {group} --root {plan['root']} --jobs")
         print(f"  fetch:  {Path(sys.argv[0]).name} fetch --group {group} --root {plan['root']}")
-    return sr.EXIT_FAILED if failed else sr.EXIT_OK
+    return sr.EXIT_FAILED if failed or unknown else sr.EXIT_OK
+
+
+def _lock_group(root: Path, group: str) -> str:
+    """Take the group's launcher lock (the caller releases it); a group another launcher works on is refused."""
+    try:
+        sr.acquire_group_lock(root, group)
+    except sr.GroupLockedError as exc:
+        raise UsageError(str(exc)) from None
+    return group
 
 
 def cmd_launch(args: argparse.Namespace, passthrough: list[str]) -> int:
-    plan = _prepare_group(args, passthrough)
-    if plan["backend"] == "vertex":
-        if args.dry_run:
-            print(f"(dry run: {plan['manifest_path']} is not written)")
-        return _vertex(args, plan)
-    return _local(args, plan)
+    # One launcher per group (a dry run only looks): a second one would start
+    # the seeds the first has queued behind --parallel, or submit a Vertex
+    # seed's job twice, and write its own copy of the manifest over the first's.
+    root = Path(args.root)
+    locked: str | None = None
+    try:
+        if args.group and not args.dry_run and sr.group_manifest_path(root, args.group).is_file():
+            # Continuing: locked before the manifest is read, so it is the last launcher's final word.
+            locked = _lock_group(root, args.group)
+        plan = _prepare_group(args, passthrough)
+        if not args.dry_run and locked is None:
+            locked = _lock_group(root, plan["group"])
+        if plan["backend"] == "vertex":
+            if args.dry_run:
+                print(f"(dry run: {plan['manifest_path']} is not written)")
+            return _vertex(args, plan)
+        return _local(args, plan)
+    finally:
+        if locked is not None:
+            sr.release_group_lock(root, locked)
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +932,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     root = _root_of(path)
     rows = []
     problems: list[str] = []
+    unknown_jobs = False
     for seed in manifest["seeds"]:
         record = manifest["runs"][str(seed)]
         run_dir = root / record["run_dir"]
@@ -888,7 +956,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         ]
         if args.jobs:
             resource = record.get("job_resource")
-            row.append((sr.describe_job_state(resource, runner=_runner()) or "?") if resource else "—")
+            job = sr.describe_job(resource, runner=_runner()) if resource else None
+            if job is not None and job.state is None:
+                unknown_jobs = True
+                problems.append(f"  s{seed}: cannot tell the state of job {resource} ({job.problem})")
+            row.append("—" if job is None else job.state or "?")
         rows.append(row)
     header = ["seed", "state", "stage", "steps", "last gate WR", "cleared", "resumes", "sessions", "last exit", "steps/h"]
     if args.jobs:
@@ -899,11 +971,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     _print_table(header, rows)
     for line in problems:
         print(line)
-    return sr.EXIT_OK
+    # --jobs was asked for and could not be answered; a table full of "?" is not a success.
+    return sr.EXIT_FAILED if unknown_jobs else sr.EXIT_OK
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
-    from reinforcetactics.cloud.storage import download_tree
+    from reinforcetactics.cloud.storage import GCSUnavailableError, download_tree
 
     path, manifest = _resolve_manifest(args)
     vertex = manifest.get("vertex") or {}
@@ -913,12 +986,34 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     root = _root_of(path)
     exclude = re.compile(FETCH_EXCLUDE_KEEP_ZIPS if args.include_checkpoints else FETCH_EXCLUDE)
     total = 0
+    not_fetched: list[int] = []
     for seed in manifest["seeds"]:
-        run = manifest["runs"][str(seed)]["run_dir"]
-        count = download_tree(f"{output_uri}/{run}", root / run, exclude=exclude)
+        record = manifest["runs"][str(seed)]
+        run = record["run_dir"]
+        try:
+            count = download_tree(f"{output_uri}/{run}", root / run, exclude=exclude)
+        except (ValueError, GCSUnavailableError) as exc:
+            # Not a property of this seed: no seed can be fetched.
+            print(f"run_seeds.py: cannot fetch from {output_uri}: {exc}", file=sys.stderr)
+            return sr.EXIT_FAILED
+        except Exception as exc:  # google.api_core / auth / network errors, whatever the library raises
+            print(f"  s{seed}: download failed ({type(exc).__name__}: {exc})")
+            not_fetched.append(seed)
+            continue
         total += count
         print(f"  s{seed}: {count} file(s) -> {root / run}")
+        # A seed whose job was submitted has output to fetch (resolved_config.yaml
+        # within its first minute); none at all means the wrong bucket or prefix.
+        if count == 0 and record.get("job_resource"):
+            not_fetched.append(seed)
     print(f"Fetched {total} file(s)")
+    if not_fetched:
+        print(
+            f"run_seeds.py: nothing was fetched for seed(s) {not_fetched} under {output_uri} (a job that has "
+            "not written anything yet, a download that failed, or the wrong bucket)",
+            file=sys.stderr,
+        )
+        return sr.EXIT_FAILED
     return sr.EXIT_OK
 
 

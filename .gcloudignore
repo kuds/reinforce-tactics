@@ -25,7 +25,6 @@ __pycache__/
 # Docs and site (not needed to train)
 /docs-site/
 /docs/
-/assets/
 /images/
 
 # Local/training artifacts (regenerated at runtime, never baked into the image)
