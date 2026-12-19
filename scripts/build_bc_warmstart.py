@@ -4,12 +4,19 @@
 A command-line front for ``reinforcetactics.rl.imitation.build_bc_warmstart_for_config``,
 the builder that ``train_bootstrap.py --build-bc`` and ``notebooks/ppo_bootstrap.ipynb``
 use. Everything the checkpoint must agree on with the run that loads it comes
-from ``--curriculum-config``: the template env is the config's first stage
-(its map, ``env.enabled_units``, max_turns, action space, padding, fog of war,
-observation scales, engine overrides) and the model is built from
-``ppo.policy`` / ``ppo.policy_kwargs`` / ``ppo.turn_discounting``. The scenario
-maps must give the template env's grid; a mismatch is refused before any
-demonstration is collected.
+from ``--curriculum-config``: the template env is the env the curriculum
+trains its first stage in (``bootstrap.make_stage_env``) and the model is built
+from the config's ``ppo`` section.
+
+The demonstrations are made for that env. A scenario that names no
+``enabled_units`` or ``demonstrator_player`` takes the config's roster and the
+seats its ``env.agent_seat`` trains (both for ``random``). A scenario whose
+map grid, roster or fog setting would give observations or labels that are not
+the training env's is refused before any demonstration is collected.
+``--val-fraction`` of every scenario's episodes is held out; the loss and
+accuracy on them (per seat) are printed and written with the other statistics,
+beside each scenario's count of unique games and of actions that could not be
+recorded.
 
 The BC defaults are the builder's, which are also those of ``train_bootstrap.py --bc-*``.
 
@@ -82,6 +89,15 @@ def build_parser() -> argparse.ArgumentParser:
             f"10 to 1. '{AUTO_END_TURN_WEIGHT}' balances them exactly (n_non_end / n_end); 1.0 disables the weighting."
         ),
     )
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.1,
+        help=(
+            "Fraction of every scenario's episodes held out of training and measured after each epoch (default: 0.1; "
+            "0 trains on everything and reports no held-out metrics)."
+        ),
+    )
     logsetup.add_log_level_argument(parser)
     return parser
 
@@ -128,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         end_turn_weight=args.end_turn_weight,
         checkpoint_name=output.name,
+        val_fraction=args.val_fraction,
     )
     bc_config = {
         "curriculum_config": str(args.curriculum_config),
@@ -137,9 +154,11 @@ def main(argv: list[str] | None = None) -> int:
         "learning_rate": args.learning_rate,
         "seed": args.seed,
         "end_turn_weight": AUTO_END_TURN_WEIGHT if args.end_turn_weight is None else args.end_turn_weight,
+        "val_fraction": args.val_fraction,
     }
     saved = save_bc_diagnostics(dataset, stats, output.parent / "charts", bc_config=bc_config)
-
+    if saved["table"]:
+        print(saved["table"])
     print(f"BC checkpoint written in {time.time() - started:.1f}s: {checkpoint}")
     print(f"Statistics: {saved['charts_dir']}")
     print("Next step:")

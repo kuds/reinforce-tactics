@@ -1286,6 +1286,24 @@ have a specific shape we now understand:
 caps fast on diversified data. 8 epochs is fine; 16 mostly helps
 full_action_acc and at diminishing returns.
 
+Two things about these numbers changed after the paragraphs above were
+written:
+
+- For a `flat_discrete` config, `action_type_acc` used to be the
+  exact-match number under another name (the label is one table index,
+  and index equality was reported twice). It is now the accuracy of the
+  action *type* the predicted index decodes to, so flat runs from
+  before that change show `action_type_acc == full_action_acc` and are
+  not comparable with later ones.
+- The builder holds a tenth of every scenario's episodes out of training
+  (whole episodes, per scenario and seat, before the scenario weights
+  are applied) and reports `val_loss`, `val_accuracy_*` and
+  `val_end_turn_recall` for them after each epoch, overall and per
+  demonstrator seat. Read those rather than the training-set numbers:
+  the training rows of one episode are highly correlated.
+  `scenario_stats.json` also carries, per scenario, the number of unique
+  games and of engine-accepted actions that could not be recorded.
+
 ### What BC's value head doesn't learn
 
 `behavior_clone` updates the policy network (features extractor +

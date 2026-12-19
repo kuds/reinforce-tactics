@@ -67,7 +67,7 @@ def _scenarios(tmp_path: Path, map_file: str) -> Path:
     scenario = {
         "name": "tiny",
         "map_file": map_file,
-        "enabled_units": ["W", "M", "C", "A", "K"],
+        # No enabled_units, as in the shipped scenario files: the curriculum's roster is recorded.
         "demonstrator": "medium",
         "opponent": "random",
         "n_episodes": 2,
@@ -196,6 +196,37 @@ def test_the_bc_defaults_are_the_builders_and_train_bootstraps(script, monkeypat
     ]:
         assert getattr(args, flag) == builder[parameter], flag
         assert getattr(bootstrap_args, f"bc_{flag}") == builder[parameter], flag
+    # train_bootstrap.py has no flag for the held-out share: it takes the builder's.
+    assert args.val_fraction == builder["val_fraction"] == 0.1
+
+
+@pytest.mark.parametrize(("val_fraction", "held_out"), [(None, True), ("0", False)])
+def test_the_script_holds_episodes_out_and_records_what_it_measured(script, tmp_path, capsys, val_fraction, held_out):
+    config = _config(tmp_path, _stage("beginner", BEGINNER), action_space_type="flat_discrete", agent_seat="random")
+    output = tmp_path / "out" / "bc.zip"
+    # Two episodes per seat: a seat's only episode is never held out.
+    scenarios_path = _scenarios(tmp_path, BEGINNER)
+    raw = yaml.safe_load(scenarios_path.read_text(encoding="utf-8"))
+    raw["scenarios"][0]["n_episodes"] = 4
+    scenarios_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    argv = _argv(config, scenarios_path, output)
+    if val_fraction is not None:
+        argv += ["--val-fraction", val_fraction]
+
+    assert script.main(argv) == 0
+
+    charts = output.parent / "charts" / "bc"
+    recorded = json.loads((charts / "bc_training_stats.json").read_text(encoding="utf-8"))
+    scenarios = json.loads((charts / "scenario_stats.json").read_text(encoding="utf-8"))
+    assert recorded["bc_config"]["val_fraction"] == (0.1 if val_fraction is None else 0.0)
+    (epoch,) = recorded["epochs"]
+    # Both seats of the random-seat curriculum are in the data whether or not any of it is held out.
+    assert sorted(scenarios["dataset"]["rows_by_seat"]) == ["1", "2"]
+    assert (scenarios["dataset"]["heldout_rows"] > 0) is held_out
+    assert (epoch["val_loss"] is not None) is held_out
+    printed = capsys.readouterr().out
+    assert ("BC: held out" in printed) is held_out
+    assert "uniq" in printed and "lost" in printed  # the per-scenario table, with the unique-game and lost-action columns
 
 
 # ----------------------------------------------------------------------------- the library pieces the script relies on
