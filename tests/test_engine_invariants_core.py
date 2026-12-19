@@ -298,9 +298,25 @@ def _walk_off_hasted(game, unit, sorcerer, enemy):
     assert (unit.has_moved, unit.original_x, unit.original_y) == (False, 2, 1)
 
 
-@pytest.mark.parametrize("leave", [_walk_off, _walk_off_and_wait, _walk_off_hasted], ids=lambda f: f.__name__.lstrip("_"))
+def _walk_off_and_die_to_the_counter(game, unit, sorcerer, enemy):
+    """Engine calls only: the seizer dies off the structure, so nothing marks it as regenerating.
+
+    The reset used to look only at the current player's living units, so the
+    structure stayed damaged and never regenerated (review game-verify-1).
+    """
+    assert game.move_unit(unit, 2, 1)
+    unit.health = 1
+    assert game.attack(unit, enemy)["attacker_alive"] is False
+    assert unit not in game.units and not game.grid.get_tile(2, 1).is_capturable()
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [_walk_off, _walk_off_and_wait, _walk_off_hasted, _walk_off_and_die_to_the_counter],
+    ids=lambda f: f.__name__.lstrip("_"),
+)
 def test_a_half_seized_structure_is_restored_when_its_seizer_walks_off(leave):
-    """Whoever drives the engine: the reset used to be skipped after end_unit_turn or a haste refresh."""
+    """Whoever drives the engine: the reset used to be skipped after end_unit_turn, a haste refresh or the seizer's death."""
     game = _vacate_game()
     warrior = game.place_unit("W", *TOWER, 1)
     sorcerer = game.place_unit("S", 0, 1, 1)
@@ -316,6 +332,33 @@ def test_a_half_seized_structure_is_restored_when_its_seizer_walks_off(leave):
     game.end_turn()
 
     assert (tower.health, tower.player, tower.regenerating) == (TOWER_MAX_HEALTH, None, False)
+
+
+def test_strategy_game_env_restores_a_structure_whose_seizer_walked_off_and_died_to_the_counter():
+    """The same rule through the RL env's own action path (review game-verify-1)."""
+    from reinforcetactics.rl.gym_env import StrategyGameEnv
+
+    env = StrategyGameEnv(map_file=str(MAPS_DIR / "1v1" / "beginner.csv"), opponent="noop")
+    env.reset(seed=0)
+    gs = env.game_state
+    warrior = gs.place_unit("W", 2, 2, env.agent_player)  # on a neutral tower
+    gs.place_unit("W", 5, 0, env.agent_player)  # keeps the agent in the game
+    gs.place_unit("W", 0, 2, 2)
+    tower = gs.grid.get_tile(2, 2)
+    end_turn = np.array([5, 0, 0, 0, 0, 0])
+
+    assert env.step(np.array([3, 0, 2, 2, 2, 2]))[4]["valid_action"]  # seize
+    env.step(end_turn)
+    assert tower.health == TOWER_MAX_HEALTH - WARRIOR_HP
+    warrior.health = 1
+    assert env.step(np.array([1, 0, 2, 2, 1, 2]))[4]["valid_action"]  # move off
+    assert env.step(np.array([2, 0, 1, 2, 0, 2]))[4]["valid_action"]  # attack, killed by the counter
+    assert warrior not in gs.units and tower.health == TOWER_MAX_HEALTH - WARRIOR_HP
+    _, _, terminated, _, _ = env.step(end_turn)
+
+    assert not terminated
+    assert (tower.health, tower.player, tower.regenerating) == (TOWER_MAX_HEALTH, None, False)
+    env.close()
 
 
 def test_a_unit_stepping_onto_a_half_seized_structure_in_the_same_turn_keeps_its_damage():
