@@ -667,8 +667,7 @@ class AlphaZeroTrainer:
         self._should_stop: Callable[[], bool] | None = None
         # True after train() returned because should_stop() turned true.
         self.stopped_early = False
-        # Set by load_checkpoint(): the checkpoint, and whether its replay buffer came with it.
-        self.resumed_from: str | None = None
+        # Set by load_checkpoint(): whether the checkpoint's replay buffer came with it.
         self.replay_buffer_restored: bool | None = None
 
         # Training history: one entry per completed iteration in every list.
@@ -1279,7 +1278,6 @@ class AlphaZeroTrainer:
                 for group in groups:
                     group[name] = kwargs[name]
 
-        trainer.resumed_from = str(path)
         trainer._restore_replay_buffer(path, checkpoint)
 
         if not_recorded:

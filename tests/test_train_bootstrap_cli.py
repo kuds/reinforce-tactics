@@ -339,6 +339,17 @@ def _status(run: Path, status: str, final_model: bool = False) -> None:
         (run / "final_model.zip").write_bytes(b"zip")
 
 
+def _usage(train_bootstrap, argv: list[str], capsys) -> str:
+    """main(argv) ends with a usage error: exit 2 and one ``train_bootstrap.py: error:`` line on stderr."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as excinfo:
+        train_bootstrap.main(argv)
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("train_bootstrap.py: error: ") and len(err.splitlines()) == 1, err
+    return err
+
+
 class TestResumeIfExists:
     def test_decision_table(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, config = fake_curriculum
@@ -425,12 +436,12 @@ class TestResumeIfExists:
             os.close(fd)
         assert train_bootstrap.main(argv) == 0 and len(calls) == n + 1
 
-    def test_usage(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_usage(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         _, config = fake_curriculum
-        with pytest.raises(SystemExit, match="needs --output-dir"):
-            train_bootstrap.main(["--config", str(config), "--resume-if-exists", *_COMMON])
-        with pytest.raises(SystemExit, match="drop --resume"):
-            train_bootstrap.main(["--resume", str(tmp_path), "--output-dir", str(tmp_path), "--resume-if-exists", *_COMMON])
+        argv = ["--config", str(config), "--resume-if-exists", *_COMMON]
+        assert "needs --output-dir" in _usage(train_bootstrap, argv, capsys)
+        argv = ["--resume", str(tmp_path), "--output-dir", str(tmp_path), "--resume-if-exists", *_COMMON]
+        assert "drop --resume" in _usage(train_bootstrap, argv, capsys)
 
     def test_a_different_config_is_refused_unless_forced(self, train_bootstrap, fake_curriculum, tmp_path):
         calls, config = fake_curriculum
@@ -455,7 +466,7 @@ class TestResumeIfExists:
 
 
 class TestSeedAndCheckOnly:
-    def test_seed_is_set_seed(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_seed_is_set_seed(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, config = fake_curriculum
         assert (
             train_bootstrap.main(["--config", str(config), "--output-dir", str(tmp_path / "a"), "--seed", "1042", *_COMMON])
@@ -470,8 +481,8 @@ class TestSeedAndCheckOnly:
         assert calls[0]["cfg"].seed == calls[1]["cfg"].seed == 1042
         a = (tmp_path / "a" / "resolved_config.yaml").read_text()
         assert a == (tmp_path / "b" / "resolved_config.yaml").read_text() and "seed: 1042" in a
-        with pytest.raises(SystemExit, match="--seed and --set seed"):
-            train_bootstrap.main(["--config", str(config), "--seed", "1", "--set", "seed=2", *_COMMON])
+        argv = ["--config", str(config), "--seed", "1", "--set", "seed=2", *_COMMON]
+        assert "--seed and --set seed" in _usage(train_bootstrap, argv, capsys)
 
     def test_check_only_writes_nothing(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, config = fake_curriculum
@@ -488,7 +499,7 @@ class TestSeedAndCheckOnly:
         assert excinfo.value.code == 2
         assert "Unknown config key: 'curriculum.stages[s].bogus'" in capsys.readouterr().err
 
-    def test_set_syntax(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_set_syntax(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         """--set goes through cli_config.parse_set_items: YAML values, a YAML null unsets, a bare word is refused."""
         calls, config = fake_curriculum
         argv = ["--config", str(config), "--output-dir", str(tmp_path / "r"), *_COMMON]
@@ -496,8 +507,8 @@ class TestSeedAndCheckOnly:
         assert train_bootstrap.main([*argv, *sets]) == 0
         cfg = calls[0]["cfg"]
         assert (cfg.env.enabled_units, cfg.ppo.gamma, cfg.env.max_turns) == (["W", "M"], 0.97, None)
-        with pytest.raises(SystemExit, match=r"--set expects KEY=VALUE, got: 'ppo.gamma'"):
-            train_bootstrap.main([*argv, "--check-only", "--set", "ppo.gamma"])
+        err = _usage(train_bootstrap, [*argv, "--check-only", "--set", "ppo.gamma"], capsys)
+        assert "--set expects KEY=VALUE, got: 'ppo.gamma'" in err
 
     def test_the_record_keeps_the_device_as_given(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         """cfg-13: 'auto' was resolved into resolved_config.yaml, so a resume elsewhere kept the first machine's device."""
@@ -520,7 +531,7 @@ class TestSeedAndCheckOnly:
         assert recorded("set", "--set", "ppo.device=cpu") == "cpu"
         assert recorded("explicit_auto", "--device", "auto") == "auto"
 
-    def test_torch_threads(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_torch_threads(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         import torch
 
         config = str(fake_curriculum[1])
@@ -535,8 +546,8 @@ class TestSeedAndCheckOnly:
             assert torch.get_num_threads() == 1
         finally:
             torch.set_num_threads(before)
-        with pytest.raises(SystemExit, match="--torch-threads"):
-            train_bootstrap.main(["--config", config, "--torch-threads", "0", *_COMMON])
+        err = _usage(train_bootstrap, ["--config", config, "--torch-threads", "0", *_COMMON], capsys)
+        assert "--torch-threads must be >= 1, got 0" in err
 
 
 # ---------------------------------------------------------------------------
@@ -559,25 +570,29 @@ class TestRefusedBeforeAnyOutput:
             ("seed=4294967296", "seed must be at most"),
         ],
     )
-    def test_a_config_that_would_crash_at_run_start(self, train_bootstrap, fake_curriculum, tmp_path, override, message):
-        """cfg-6: --check-only said "Config OK", and the real run failed after its directory existed."""
+    def test_a_config_that_would_crash_at_run_start(
+        self, train_bootstrap, fake_curriculum, tmp_path, capsys, override, message
+    ):
+        """cfg-6: --check-only said "Config OK", and the real run failed after its directory existed.
+
+        A usage error naming the config, as for any value that does not validate (it was exit 1, records-2).
+        """
         calls, config = fake_curriculum
         out = tmp_path / "run"
         argv = ["--config", str(config), "--output-dir", str(out), "--set", override]
-        with pytest.raises(SystemExit, match=message):
-            train_bootstrap.main([*argv, "--check-only"])
-        with pytest.raises(SystemExit, match=message):
-            train_bootstrap.main([*argv, "--resume-if-exists", "--no-gcs"])
+        for extra in (["--check-only"], ["--resume-if-exists", "--no-gcs"]):
+            err = _usage(train_bootstrap, [*argv, *extra], capsys)
+            assert f"{config}: " in err and message in err
         assert not out.exists() and calls == []
 
-    def test_a_config_without_stages(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_a_config_without_stages(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, _ = fake_curriculum
         config = tmp_path / "flat.yaml"
         config.write_text("env: {n_envs: 1}\n", encoding="utf-8")
         out = tmp_path / "run"
         for extra in (["--check-only"], []):
-            with pytest.raises(SystemExit, match="curriculum.stages is empty"):
-                train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON, *extra])
+            argv = ["--config", str(config), "--output-dir", str(out), *_COMMON, *extra]
+            assert "curriculum.stages is empty" in _usage(train_bootstrap, argv, capsys)
         assert not out.exists() and calls == []
 
     def test_check_only_gives_the_real_answer_for_a_stalled_run(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
@@ -828,6 +843,67 @@ class TestConfigErrorsAreUsageErrors:
         broken.write_text("env: [1, 2\n  x: {", encoding="utf-8")
         assert str(broken) in self._refused(train_bootstrap, ["--config", str(broken), *_COMMON], capsys)
         assert calls == []
+
+
+class TestArgumentErrorsAreUsageErrors:
+    """records-2: the script's own argument checks exited 1 next to the usage errors' 2 (``--set foo`` 1, ``--set ppo.nosuch=1`` 2).
+
+    Every one is a usage error now, under --check-only as without it: exit 2,
+    one ``train_bootstrap.py: error:`` line and nothing written. So is a
+    config value the run-start checks refuse (an unknown device: it was 1
+    while an unknown policy was 2).
+    """
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--set", "foo"], "--set expects KEY=VALUE, got: 'foo'"),
+            (["--set", "=3"], "--set expects KEY=VALUE, got: '=3'"),
+            (["--set", "env.enabled_units=[W,"], "--set: a value is not YAML ("),
+            (["--seed", "3", "--set", "seed=4"], "--seed and --set seed=... both set the seed"),
+            (["--torch-threads", "0"], "--torch-threads must be >= 1, got 0"),
+            (["--force"], "--force only applies to --resume"),
+            (["--resume-if-exists"], "--resume-if-exists needs --output-dir"),
+            (["--resume-if-exists", "--resume", "{run}", "--output-dir", "{run}"], "drop --resume"),
+            (["--resume", "{run}", "--build-bc"], "--resume continues a run; it cannot be combined with --build-bc"),
+            (["--resume", "{run}", "--output-dir", "{other}"], "writes into that directory; drop --output-dir"),
+            (["--set", "ppo.device=tpu"], "ppo.device 'tpu' is not a torch device"),
+            (["--device", "tpu"], "ppo.device 'tpu' is not a torch device"),
+            (["--set", "ppo.policy=nope.Policy"], "ppo.policy 'nope.Policy' cannot be imported"),
+            (["--set", "seed=4294967296"], "seed must be at most 2**32 - 1"),
+        ],
+        ids=lambda value: " ".join(value) if isinstance(value, list) else None,
+    )
+    def test_is_exit_2_with_one_line_and_nothing_written(
+        self, train_bootstrap, fake_curriculum, tmp_path, capsys, argv, message
+    ):
+        calls, config = fake_curriculum
+        run, other = tmp_path / "run", tmp_path / "other"
+        argv = [a.format(run=run, other=other) for a in argv]
+        before = sorted(p.name for p in tmp_path.iterdir())
+        common = [a for a in _COMMON if a not in ("--device", "cpu")]  # the device is the config's (or the case's)
+        err = _usage(train_bootstrap, ["--config", str(config), *argv, "--check-only", *common], capsys)
+        assert message in err and "Traceback" not in err
+        assert sorted(p.name for p in tmp_path.iterdir()) == before and calls == []
+
+    def test_a_run_record_that_does_not_load_with_config(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """records-verify-m1: through --config (the launcher's command) a torn record was a yaml traceback, exit 1.
+
+        Through --resume without --config the same record was already the
+        one-line usage error; both name the record now.
+        """
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        record = out / "resolved_config.yaml"
+        record.write_text(record.read_text(encoding="utf-8")[:-40] + "\n  x: [", encoding="utf-8")  # cut short
+        before = _listing(out)
+        launcher = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        for argv in (launcher, ["--resume", str(out), *_COMMON], ["--resume", str(out), "--config", str(config), *_COMMON]):
+            for extra in (["--check-only"], []):
+                err = _usage(train_bootstrap, [*argv, *extra], capsys)
+                assert err.startswith(f"train_bootstrap.py: error: {record}: ") and "Traceback" not in err
+        assert _listing(out) == before and len(calls) == 1
 
 
 class TestStallMessageAndStageTable:

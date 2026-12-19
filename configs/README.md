@@ -96,7 +96,9 @@ Top-level sections: `env`, `ppo`, `feudal`, `self_play`, `alphazero`,
 every episode, not a new map per episode. The env factories draw it from the
 run seed (`masking.make_env_fn`), so all workers of a run share it and the
 same seed gives the same map; the seed is saved with the policy
-(`policy_env_settings["map_seed"]`).
+(`policy_env_settings["map_seed"]`; a feudal checkpoint's `training_state`),
+and a resumed self-play or feudal run keeps the generated map its checkpoint
+recorded, whatever its own seed.
 
 No training script reads every field. Each one reports the fields a config
 sets away from their defaults that the run ignores (for example

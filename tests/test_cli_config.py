@@ -83,7 +83,7 @@ class TestDefaults:
         assert resolved.args.gamma == defaults.ppo.gamma
         assert resolved.args.use_pool is defaults.self_play.use_opponent_pool
         assert resolved.config == defaults
-        assert (resolved.config_path, resolved.file_config, resolved.raw, resolved.ignored) == (None, None, None, ())
+        assert (resolved.config_path, resolved.raw, resolved.ignored) == (None, None, ())
 
     def test_an_empty_config_changes_nothing(self, tmp_path):
         """--config used to swap every argparse default for the dataclass one, even with an empty file."""
@@ -110,7 +110,8 @@ class TestDefaults:
         resolved = _resolve(["--config", config, "--total-timesteps", "2000", "--n-envs", "2"], base_defaults=BASE)
         assert (resolved.args.total_timesteps, resolved.args.n_envs, resolved.args.max_steps) == (2000, 2, 77)
         assert (resolved.config.total_timesteps, resolved.config.env.n_envs) == (2000, 2)
-        assert resolved.file_config.total_timesteps == 1000 and resolved.file_config.env.n_envs == TrainingConfig().env.n_envs
+        # What the trainers read about the file (given(), file_sets()) is the file alone: no base default, no flag.
+        assert resolved.raw == {"total_timesteps": 1000, "env": {"max_steps": 77}}
 
     def test_a_field_named_through_extends_counts_as_set_by_the_file(self, tmp_path):
         _file(tmp_path / "base.json", {"env": {"n_envs": 3}})
@@ -322,8 +323,8 @@ class TestValidateAs:
         config = _file(tmp_path / "c.json", {"algorithm": "self_play", "env": {"per_turn_potential": True}})
         with pytest.warns(IgnoredConfigFieldWarning, match="algorithm = 'self_play'"):
             resolved = _resolve(["--config", config], validate_as="alphazero", algorithms=("alphazero",))
+        # The report above named the label from the file alone; the run carries its own.
         assert resolved.ignored == ("algorithm", "env.per_turn_potential")
-        assert resolved.file_config is not None and resolved.file_config.algorithm == "self_play"
         assert resolved.config.algorithm == "alphazero"
 
     def test_an_unknown_label_in_the_file_is_still_an_error(self, tmp_path):

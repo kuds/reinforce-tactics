@@ -88,11 +88,16 @@ Exit codes (so a scheduler can tell the outcomes apart):
          that do not fit its first stage, say); a run directory that cannot
          be resumed or that a fresh start would overwrite
     2    usage error, an error message on stderr (no traceback) and nothing
-         written: bad arguments (argparse), a --config / --set value that
-         does not load or validate, a warm_start_path or --bc-scenarios
-         file that does not exist (or a scenario file that does not load),
-         or with --strict a config field the curriculum runner does not
-         read (never for the run's own record on --resume without --config)
+         written: bad arguments (argparse, a malformed --set, flags that
+         cannot be combined), a --config / --set value that does not load
+         or validate (the run-start checks of preflight_config included:
+         no stages, an unknown device, policy or extractor class), on a
+         resume a resolved_config.yaml that does not load, a
+         warm_start_path or --bc-scenarios file that does not exist (or a
+         scenario file that does not load, or names a bot that does not
+         exist or a count that is not a positive integer), or with --strict
+         a config field the curriculum runner does not read (never for the
+         run's own record on --resume without --config)
     3    the curriculum stalled: a stage used its budget (and its retries,
          curriculum.max_retries) without promoting. Partial artifacts are
          still post-processed and uploaded.
@@ -147,6 +152,18 @@ def _usage_error(message: str) -> NoReturn:
     """End with a usage error: the message on stderr, exit code 2, no traceback."""
     print(f"train_bootstrap.py: error: {message}", file=sys.stderr)
     raise SystemExit(EXIT_USAGE)
+
+
+def _config_error(path: Path, exc: BaseException) -> NoReturn:
+    """End with the usage error for a config (or run record) at ``path`` that does not load or validate."""
+    from yaml import YAMLError
+
+    # A KeyError is a --set key the config does not have; str() of one is its message in quotes.
+    message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+    if isinstance(exc, YAMLError):
+        # On one line: the parser's message spreads the place it stopped over several.
+        message = " ".join(message.split())
+    _usage_error(message if str(path) in message else f"{path}: {message}")
 
 
 def _built_bc_warm_start(run_dir: Path) -> str | None:
@@ -370,9 +387,9 @@ def _resume_if_exists(args) -> int | None:
     from reinforcetactics.experiments import run_state
 
     if args.resume:
-        raise SystemExit("--resume-if-exists decides by itself whether to resume; drop --resume")
+        _usage_error("--resume-if-exists decides by itself whether to resume; drop --resume")
     if not args.output_dir:
-        raise SystemExit("--resume-if-exists needs --output-dir (the run directory to start or continue)")
+        _usage_error("--resume-if-exists needs --output-dir (the run directory to start or continue)")
     output_dir = Path(args.output_dir)
     state = run_state.classify_run(output_dir)
     if state.kind == run_state.COMPLETED:
@@ -430,9 +447,11 @@ def _check_bc_scenarios(cfg, args) -> None:
     roster, fog setting or map grid did not fit the env the first stage
     trains in, failed the run (and every --resume-if-exists relaunch) with a
     traceback, while --check-only said "Config OK" (review bc-1). A file
-    that does not exist or load is a usage error (exit 2); scenarios that do
-    not fit are a config the run cannot start with (exit 1), in the
-    builder's words.
+    that does not exist or load is a usage error (exit 2), and so is one with
+    a value no episode can be played with (an unknown bot, a count that is
+    not a positive integer, a value of the wrong type); scenarios that do not
+    fit are a config the run cannot start with (exit 1), in the builder's
+    words.
     """
     from yaml import YAMLError
 
@@ -448,6 +467,9 @@ def _check_bc_scenarios(cfg, args) -> None:
         _usage_error(message if str(path) in message else f"--bc-scenarios {path}: {message}")
     try:
         check_bc_scenarios_for_config(cfg, scenarios, seed=args.bc_seed)
+    except TypeError as exc:
+        # A value of a type the loader does not check (enabled_units: 5, say).
+        _usage_error(f"--bc-scenarios {path}: {exc}")
     except (OSError, ValueError) as exc:
         raise SystemExit(f"--bc-scenarios {path}: {exc}") from None
 
@@ -750,9 +772,9 @@ def _main(argv: list[str] | None = None) -> int:
     logsetup.configure_logging(args.log_level, default="INFO")
     set_keys = [item.partition("=")[0].strip() for item in (args.set or [])]
     if args.seed is not None and "seed" in set_keys:
-        raise SystemExit("--seed and --set seed=... both set the seed; use one of them")
+        _usage_error("--seed and --set seed=... both set the seed; use one of them")
     if args.torch_threads is not None and args.torch_threads < 1:
-        raise SystemExit(f"--torch-threads must be >= 1, got {args.torch_threads}")
+        _usage_error(f"--torch-threads must be >= 1, got {args.torch_threads}")
     # The run dir's lock, before anything reads the directory. A directory
     # that does not exist yet is locked when it is created, below (so a run
     # refused before then writes nothing), still before anything is written
@@ -791,9 +813,9 @@ def _main(argv: list[str] | None = None) -> int:
     stale_bc_marker: Path | None = None
     if resume_dir is not None:
         if args.build_bc:
-            raise SystemExit("--resume continues a run; it cannot be combined with --build-bc")
+            _usage_error("--resume continues a run; it cannot be combined with --build-bc")
         if args.output_dir and Path(args.output_dir).resolve() != resume_dir.resolve():
-            raise SystemExit(f"--resume {resume_dir} writes into that directory; drop --output-dir {args.output_dir}")
+            _usage_error(f"--resume {resume_dir} writes into that directory; drop --output-dir {args.output_dir}")
         has_record = (resume_dir / "resolved_config.yaml").is_file()
         if not has_record and not (args.config and args.force):
             raise SystemExit(
@@ -818,7 +840,7 @@ def _main(argv: list[str] | None = None) -> int:
                 )
             print(f"  [warn] {resume_dir} never finished its --build-bc warm start; resuming without one (--force)")
     elif args.force:
-        raise SystemExit("--force only applies to --resume")
+        _usage_error("--force only applies to --resume")
     # The run's own record, read back: --resume without --config.
     from_record = not args.config and resume_dir is not None
     if args.config:
@@ -831,7 +853,9 @@ def _main(argv: list[str] | None = None) -> int:
         # Values are YAML scalars / lists; a YAML null unsets the field.
         set_overrides = parse_set_items(args.set)
     except ValueError as exc:
-        raise SystemExit(str(exc)) from None
+        _usage_error(str(exc))
+    except YAMLError as exc:
+        _usage_error(f"--set: a value is not YAML ({' '.join(str(exc).split())})")
     # A config that does not load or validate, with the overrides given, is
     # a usage error: one line and exit 2 before anything is written, not a
     # traceback.
@@ -872,10 +896,7 @@ def _main(argv: list[str] | None = None) -> int:
         # would crash when the run starts, and report the fields the curriculum
         # runner does not read (an error with --strict).
         cfg.validate(check_files=not args.build_bc and resume_dir is None)
-        try:
-            bootstrap.preflight_config(cfg)
-        except ValueError as exc:
-            raise SystemExit(f"{config_path}: {exc}") from None
+        bootstrap.preflight_config(cfg)
         if not from_record:
             # Not for the run's own record: it is a full dump, checked when the
             # run was created, and what it holds in the sections this runner
@@ -896,15 +917,20 @@ def _main(argv: list[str] | None = None) -> int:
         # --build-bc sets warm_start_path.
         cfg = bootstrap.resolve_config(cfg)
     except (KeyError, OSError, TypeError, ValueError, YAMLError) as exc:
-        # A KeyError is a --set key the config does not have; str() of one is its message in quotes.
-        message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
-        _usage_error(message if str(config_path) in message else f"{config_path}: {message}")
+        _config_error(config_path, exc)
 
     if resume_dir is not None:
         # Refuse to continue a run with a config that trains or measures
         # something else (a different curriculum, env, gate, ...) unless told to.
         try:
             differences = bootstrap.resume_config_differences(cfg, resume_dir) if has_record else []
+        except bootstrap.ResumeError as exc:
+            raise SystemExit(f"--resume {resume_dir}: {exc}") from None
+        except (KeyError, OSError, TypeError, ValueError, YAMLError) as exc:
+            # With --config, the first read of the run's record (cut short by a
+            # sync, say): what --resume without --config says about the same file.
+            _config_error(resume_dir / "resolved_config.yaml", exc)
+        try:
             fixed = bootstrap.fixed_resume_differences(differences)
             if fixed:
                 raise SystemExit(f"--resume {resume_dir}: {bootstrap.fixed_resume_message(fixed)}")

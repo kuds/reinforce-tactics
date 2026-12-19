@@ -28,6 +28,7 @@ factories, the GUI's model picker and the ladder.
 from __future__ import annotations
 
 import inspect
+import io
 import random
 from collections.abc import Mapping
 from pathlib import Path
@@ -257,13 +258,17 @@ def bot_family(bot_type: Any) -> str:
 _PRELOADED_ARGUMENT = {"alphazero": "preloaded_network", "feudal": "preloaded_feudal_ckpt", "sb3": "preloaded_model"}
 
 
-def load_model_file(model_path: Any) -> tuple[str, Any]:
+def load_model_file(model_path: Any, data: bytes | None = None) -> tuple[str, Any]:
     """Read the trained model saved at ``model_path`` onto the CPU, for :func:`build_model_bot` to play many times.
 
     Returns ``(kind, model)``: ``("alphazero", network)``, ``("feudal",
     checkpoint dict)`` or ``("sb3", model)``. A caller that plays one file
     in many games (the ladder keeps one per worker process) reads it once
     and hands the pair to each :func:`build_model_bot` call as ``preloaded``.
+
+    ``data``, if given, is the file's contents, already read: the model is
+    loaded from those bytes and the file is not opened (its suffix still
+    picks the format). The ladder loads the bytes it has hashed this way.
 
     Raises:
         ValueError: If a ``.pt`` file is neither a Feudal RL nor an
@@ -272,10 +277,11 @@ def load_model_file(model_path: Any) -> tuple[str, Any]:
         ImportError: If the model's framework is not installed.
     """
     path = Path(model_path)
+    source = path if data is None else io.BytesIO(data)
     if path.suffix == ".pt":
         from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
 
-        kind, ckpt = inspect_pt_checkpoint(path)
+        kind, ckpt = inspect_pt_checkpoint(source)
         if kind == "alphazero":
             from reinforcetactics.game.alphazero_bot import AlphaZeroBot
 
@@ -286,7 +292,7 @@ def load_model_file(model_path: Any) -> tuple[str, Any]:
         return kind, ckpt
     from reinforcetactics.rl.saved_policy import load_saved_policy
 
-    return "sb3", load_saved_policy(path, device="cpu")
+    return "sb3", load_saved_policy(source, device="cpu")
 
 
 def build_model_bot(

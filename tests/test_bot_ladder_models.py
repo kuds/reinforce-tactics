@@ -4,7 +4,8 @@
 * eval-r06: a stochastic model's games are reproducible from the ladder seed;
 * eval-v01: boards that differ from the checkpoint's training settings are
   recorded (and refused by a ``strict=true`` spec);
-* eval-v02: ``ladder.json`` records which checkpoint bytes were played.
+* eval-v02: ``ladder.json`` records which checkpoint bytes were played,
+  and a file overwritten after it was hashed is not played under that hash.
 
 The scripted-bot ladder is covered by ``test_bot_ladder.py``.
 """
@@ -13,6 +14,7 @@ import hashlib
 import importlib.util
 import json
 import random
+import subprocess
 import sys
 from pathlib import Path
 
@@ -101,7 +103,7 @@ def test_the_ladder_builds_its_model_bots_through_the_registry(ladder, ckpt, tmp
     """bot_registry.build_model_bot picks the class that plays a file; the ladder hands it the spec and the loaded model."""
     az = tmp_path / "az.pt"
     az.write_bytes(b"")
-    loaded = {str(az.resolve()): ("alphazero", "network"), str(Path(ckpt).resolve()): ("sb3", "policy")}
+    loaded = {str(az.resolve()): ("alphazero", "network", "sha-az"), str(Path(ckpt).resolve()): ("sb3", "policy", "sha-sb3")}
     calls = []
 
     def router(game_state, player, model_path, *, preloaded=None, **kwargs):
@@ -145,6 +147,7 @@ def test_a_ladder_model_bot_plays_the_model_its_worker_loaded(ladder, ckpt, trai
     game = ladder._new_game(trained_board, seed=0)
     first, second = (spec.build(game, 1, random.Random(seed)) for seed in (0, 1))
     assert type(first) is ModelBot and first.model is second.model
+    assert ladder._load_model_artifact(str(ckpt.resolve()))[2] == hashlib.sha256(ckpt.read_bytes()).hexdigest()
 
 
 # --------------------------------------------------------------------------
@@ -284,6 +287,107 @@ def test_ladder_json_records_the_checkpoint_and_a_rerender_keeps_it(ladder, tmp_
     rerendered = tmp_path / "rerendered"
     assert ladder.main(["--from-json", str(out / "ladder.json"), "--quiet", "--out-dir", str(rerendered)]) == 0
     assert json.loads((rerendered / "ladder.json").read_text(encoding="utf-8"))["meta"]["models"] == {"ppo": recorded}
+
+
+def test_load_model_file_reads_the_bytes_it_is_given_not_the_file(tmp_path):
+    """What the ladder hashes is what it loads: the bytes, read once (the file can be rewritten meanwhile)."""
+    from reinforcetactics.game.bot_registry import load_model_file
+    from reinforcetactics.rl.feudal_rl import FeudalRLAgent
+    from reinforcetactics.rl.gym_env import StrategyGameEnv
+
+    a = save_tiny_maskable_ppo(tmp_path / "a")
+    b = save_tiny_maskable_ppo(tmp_path / "b", max_actions_per_turn=5)
+    kind, from_b = load_model_file(a, data=b.read_bytes())
+    assert kind == "sb3" and from_b.action_space.policy_env_settings["max_actions_per_turn"] == 5
+    assert load_model_file(a)[1].action_space.policy_env_settings["max_actions_per_turn"] is None
+
+    env = StrategyGameEnv(map_file=BEGINNER_MAP, opponent="noop", max_steps=20)
+    agent = FeudalRLAgent(
+        observation_space=env.observation_space,
+        grid_width=env.grid_width,
+        grid_height=env.grid_height,
+        agent_player=1,
+        device="cpu",
+    )
+    env.close()
+    pt = tmp_path / "feudal.pt"
+    agent.save_checkpoint(str(pt))
+    data = pt.read_bytes()
+    pt.write_bytes(b"not a checkpoint")
+    kind, ckpt = load_model_file(pt, data=data)
+    assert kind == "feudal" and ckpt["hyperparams"]["grid_width"] == 6
+
+
+def test_a_checkpoint_overwritten_after_it_was_hashed_is_not_played(ladder, tmp_path, monkeypatch, capsys):
+    """meta.models named the file as it was hashed; the workers loaded it later, as a trainer had rewritten it."""
+    ckpt = save_tiny_maskable_ppo(tmp_path / "run")
+    hashed = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    newer = save_tiny_maskable_ppo(tmp_path / "newer", max_actions_per_turn=5).read_bytes()
+    played = hashlib.sha256(newer).hexdigest()
+    assert played != hashed
+    identities = ladder.model_identities
+
+    def then_overwrite(opponents, boards):
+        found = identities(opponents, boards)
+        ckpt.write_bytes(newer)  # a trainer writes a new best_model.zip after the ladder started
+        return found
+
+    monkeypatch.setattr(ladder, "model_identities", then_overwrite)
+    ladder._load_model_artifact.cache_clear()
+    out = tmp_path / "out"
+    argv = ["--maps", BEGINNER_MAP, "--max-turns", "8", "--seeds", "2", "--workers", "1", "--quiet"]
+    assert ladder.main([*argv, "--opponents", f"model:{ckpt},label=ppo", "noop", "--out-dir", str(out)]) == 1
+    assert "bot_ladder: 4 game(s) raised" in capsys.readouterr().err
+
+    data = json.loads((out / "ladder.json").read_text(encoding="utf-8"))
+    assert data["meta"]["models"]["ppo"]["sha256"] == hashed
+    [pairing] = data["boards"][0]["pairings"]
+    assert pairing["total"] == {"w": 0, "d": 0, "l": 0}
+    errors = data["errors"]
+    assert len(errors) == 4
+    for error in errors:
+        assert error["error"] == (
+            f"ValueError: {ckpt.resolve()} was overwritten after the ladder hashed it: meta.models records sha256 "
+            f"{hashed}, the file this worker loaded has sha256 {played}"
+        )
+
+
+# Run in a fresh interpreter: this one has run torch ops, and a worker forked
+# from it can hang in OpenMP when it builds the policy (the CLI's parent never does).
+_POOL_DRIVER = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("bot_ladder", sys.argv[1])
+ladder = importlib.util.module_from_spec(spec)
+sys.modules["bot_ladder"] = ladder
+spec.loader.exec_module(ladder)
+board = ladder.Board(sys.argv[3], 8, enabled_units=("W", "A"))
+opponents = [ladder.OpponentSpec.parse("model:" + sys.argv[2]), ladder.OpponentSpec.create("noop")]
+for pinned in json.loads(sys.argv[4]):
+    result = ladder.run_ladder([board], opponents, n_seeds=2, workers=2, chunk=1, pinned_sha256=pinned)
+    print(json.dumps([record.error for *_, record in result.errors]))
+"""
+
+
+def test_the_hash_a_ladder_pins_reaches_its_pool_workers(ckpt):
+    """Each worker process loads, hashes and checks the checkpoint itself."""
+    path = str(ckpt.resolve())
+    digest = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    pins = [{path: "0" * 64}, {path: digest}]
+    proc = subprocess.run(
+        [sys.executable, "-c", _POOL_DRIVER, str(SCRIPT), path, BEGINNER_MAP, json.dumps(pins)],
+        cwd=SCRIPT.parents[2],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    refused, played = (json.loads(line) for line in proc.stdout.splitlines())
+    message = (
+        f"ValueError: {path} was overwritten after the ladder hashed it: meta.models records sha256 {'0' * 64}, "
+        f"the file this worker loaded has sha256 {digest}"
+    )
+    assert refused == [message] * 4 and played == []
 
 
 def test_a_scripted_ladder_records_no_models(ladder, tmp_path):

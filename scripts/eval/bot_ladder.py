@@ -71,7 +71,10 @@ Model checkpoints
     metadata it carries, and how each board differs from the settings it
     was trained with (roster, turn clock, rules). Those differences are
     warnings; with ``strict=true`` the checkpoint refuses such a board and
-    its games there are errors.
+    its games there are errors. A worker loads a checkpoint from the bytes
+    it hashes: if the file no longer has the recorded sha256 (a trainer
+    rewrote ``best_model.zip`` after the ladder started), its games in that
+    worker are errors naming both hashes.
 
 Examples::
 
@@ -185,9 +188,16 @@ def _resolve_model_path(path_text: str) -> Path:
 
 
 @lru_cache(maxsize=16)
-def _load_model_artifact(resolved_path: str) -> tuple[str, Any]:
-    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process (``load_model_file``)."""
-    return load_model_file(resolved_path)
+def _load_model_artifact(resolved_path: str) -> tuple[str, Any, str]:
+    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process.
+
+    Returns ``(kind, model, sha256)`` (``load_model_file``). The file is read
+    once and the model is loaded from those bytes, so ``sha256`` is the hash
+    of what is played even if the file is overwritten meanwhile.
+    """
+    data = Path(resolved_path).read_bytes()
+    kind, model = load_model_file(resolved_path, data=data)
+    return kind, model, hashlib.sha256(data).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -325,12 +335,19 @@ class OpponentSpec:
             inner |= {kw.get("easy", "simple"), kw.get("hard", "medium")}
         return bool(inner & _SLOW_BOTS)
 
-    def build(self, game: GameState, player: int, rng: random.Random) -> Any:
+    def build(self, game: GameState, player: int, rng: random.Random, pinned_sha256: Mapping[str, str] | None = None) -> Any:
+        """The bot for ``player``. ``pinned_sha256``: see :func:`run_ladder`."""
         if self.name not in ("alphazero", "model"):
             return build_scripted(self.name, game, player=player, rng=rng, **self.kwargs)
         kw = self.kwargs
         resolved = str(_resolve_model_path(kw["path"]).resolve())
-        kind, artifact = _load_model_artifact(resolved)
+        kind, artifact, digest = _load_model_artifact(resolved)
+        expected = (pinned_sha256 or {}).get(resolved)
+        if expected is not None and digest != expected:
+            raise ValueError(
+                f"{resolved} was overwritten after the ladder hashed it: meta.models records sha256 {expected}, "
+                f"the file this worker loaded has sha256 {digest}"
+            )
         # Which class plays the file is bot_registry.build_model_bot's to
         # decide; what the spec says is put in the terms of that class.
         if self.name == "alphazero":
@@ -472,17 +489,27 @@ def _new_game(board: Board, seed: int) -> GameState:
     )
 
 
-def play_game(board: Board, a: OpponentSpec, b: OpponentSpec, seed: int, a_seat: int) -> GameRecord:
-    """Play one seeded game with ``a`` in seat ``a_seat`` and ``b`` in the other."""
+def play_game(
+    board: Board,
+    a: OpponentSpec,
+    b: OpponentSpec,
+    seed: int,
+    a_seat: int,
+    pinned_sha256: Mapping[str, str] | None = None,
+) -> GameRecord:
+    """Play one seeded game with ``a`` in seat ``a_seat`` and ``b`` in the other (``pinned_sha256``: :func:`run_ladder`)."""
     game = _new_game(board, seed)
     mirror = a == b
     seats = {a_seat: a, 3 - a_seat: b}
     forced = 0
     try:
         # Built inside the try: a checkpoint that does not fit the board (or
-        # refuses it, with strict=true) is an errored game, not a crash.
+        # refuses it, with strict=true), or is no longer the file the ladder
+        # hashed, is an errored game, not a crash.
         bots = {
-            seat: spec.build(game, seat, bot_rng(seed, spec, seats[3 - seat], mirror_seat=seat if mirror else None))
+            seat: spec.build(
+                game, seat, bot_rng(seed, spec, seats[3 - seat], mirror_seat=seat if mirror else None), pinned_sha256
+            )
             for seat, spec in seats.items()
         }
         # max_turns ends the game at the end of a full round; the bound is a
@@ -526,11 +553,11 @@ class Job:
         return self.board.max_turns * len(self.seeds) * (1 + 4 * slow)
 
 
-def run_job(job: Job) -> tuple[Job, list[GameRecord]]:
+def run_job(job: Job, pinned_sha256: Mapping[str, str] | None = None) -> tuple[Job, list[GameRecord]]:
     records = []
     for seed in job.seeds:
         for a_seat in (1, 2):
-            records.append(play_game(job.board, job.a, job.b, seed, a_seat))
+            records.append(play_game(job.board, job.a, job.b, seed, a_seat, pinned_sha256))
     return job, records
 
 
@@ -869,11 +896,18 @@ def run_ladder(
     chunk: int = DEFAULT_CHUNK,
     prior: float = 1.0,
     progress: Callable[[int, int, float], None] | None = None,
+    pinned_sha256: Mapping[str, str] | None = None,
 ) -> LadderResult:
     """Play every pairing of ``opponents`` on every board and rate the results.
 
     ``workers > 1`` plays the games in a process pool; the results are the
     same for any ``workers`` (each game is seeded on its own).
+
+    ``pinned_sha256`` maps a checkpoint's resolved path to the sha256 it
+    must have (``model_identity``'s ``path`` and ``sha256``). Each worker
+    hashes the bytes it loads a checkpoint from; when they differ (the file
+    was overwritten after it was hashed) every game of that checkpoint in
+    that worker is an error naming both hashes, not a result.
     """
     opponents = dedupe(opponents)
     if len(opponents) < 2 and not mirrors:
@@ -891,7 +925,7 @@ def run_ladder(
     done = 0
     if workers <= 1:
         for job in jobs:
-            collect(*run_job(job))
+            collect(*run_job(job, pinned_sha256))
             done += 1
             if progress:
                 progress(done, len(jobs), time.monotonic() - started)
@@ -899,7 +933,7 @@ def run_ladder(
         with ProcessPoolExecutor(
             max_workers=workers, initializer=logsetup.worker_init, initargs=(logsetup.worker_spec(),)
         ) as pool:
-            futures = [pool.submit(run_job, job) for job in jobs]
+            futures = [pool.submit(run_job, job, pinned_sha256) for job in jobs]
             for future in as_completed(futures):
                 collect(*future.result())
                 done += 1
@@ -1362,7 +1396,9 @@ def model_identity(spec: OpponentSpec, boards: Sequence[Board]) -> dict[str, Any
       settings the checkpoint was trained with
       (``model_bot.board_mismatches``; boards that match are left out).
 
-    Reads the checkpoint's metadata only; the policy is loaded by the workers.
+    Reads the checkpoint's metadata only; the policy is loaded by the
+    workers, which refuse a file whose sha256 is no longer this one
+    (``run_ladder``'s ``pinned_sha256``).
     """
     from reinforcetactics.game.model_bot import board_mismatches
     from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint, recorded_env_kwargs
@@ -1660,7 +1696,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             stages = stages_from_config(cfg, args.max_turns, args.default_max_turns) if cfg is not None else []
         else:
             boards, opponents, stages = resolve_inputs(args)
-            # Hashed here, before the workers start: the file may be overwritten during the run.
+            # Hashed here, before the workers start: the file may be overwritten during
+            # the run, so the workers play it only while it still has this hash.
             models = model_identities(opponents, boards)
             if models:
                 provenance["models"] = models
@@ -1690,6 +1727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chunk=args.chunk,
             prior=args.prior,
             progress=None if args.quiet else _progress,
+            pinned_sha256={identity["path"]: identity["sha256"] for identity in models.values()},
         )
     # Stages on a map the ladder did not play (left out by --maps) are not checked.
     played = {br.board.map_file for br in result.boards}

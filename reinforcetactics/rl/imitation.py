@@ -51,7 +51,13 @@ import numpy as np
 from reinforcetactics.core.game_state import GameState, derive_seed
 from reinforcetactics.core.setup import GameSetup, new_game
 from reinforcetactics.experiments.run_state import BC_PENDING_MARKER
-from reinforcetactics.game.bot_registry import STOCHASTIC_BOTS, build_scripted, canonical_name
+from reinforcetactics.game.bot_registry import (
+    STOCHASTIC_BOTS,
+    accepted_names,
+    build_scripted,
+    canonical_name,
+    is_scripted_name,
+)
 from reinforcetactics.rl.gym_env import (
     FLAT_ACTION_VERSION_LATEST,
     build_per_dim_masks,
@@ -1706,7 +1712,9 @@ def load_scenarios_from_yaml(path: str, *, defaults: dict[str, Any] | None = Non
             weight: <float>
             stochastic_tiebreak: <bool>
 
-    Unknown keys raise ``ValueError`` so typos surface immediately.
+    Unknown keys raise ``ValueError`` so typos surface immediately, and so do
+    values no episode can be played with (:func:`_check_scenario_values`):
+    the file is read before the first episode, which is where they failed.
 
     Args:
         defaults: Values for the keys an entry leaves out, instead of the
@@ -1740,8 +1748,30 @@ def load_scenarios_from_yaml(path: str, *, defaults: dict[str, Any] | None = Non
         unknown = set(entry) - valid_keys
         if unknown:
             raise ValueError(f"{path}: scenarios[{i}] has unknown keys: {sorted(unknown)}")
-        scenarios.append(DemonstrationScenario(**{**copy.deepcopy(defaults), **entry}))
+        scenario = DemonstrationScenario(**{**copy.deepcopy(defaults), **entry})
+        _check_scenario_values(scenario, f"{path}: scenarios[{i}]" + (f" ({scenario.name!r})" if scenario.name else ""))
+        scenarios.append(scenario)
     return scenarios
+
+
+def _check_scenario_values(scenario: DemonstrationScenario, where: str) -> None:
+    """Raise ``ValueError`` naming ``where`` and the field for a value no episode can be played with.
+
+    A bot name the registry does not know failed in the scenario's first
+    episode, after every earlier scenario had been played, and zero episodes
+    only once all of them had (no demonstrations); a count that is not an
+    integer failed inside the seat bookkeeping with a ``TypeError``. ``bool``
+    is not taken for an integer here.
+    """
+    for key in ("demonstrator", "opponent"):
+        name = getattr(scenario, key)
+        # The registry's lookup _make_bot resolves the name with, when the episode starts.
+        if not (isinstance(name, str) and is_scripted_name(name)):
+            raise ValueError(f"{where}: {key} {name!r} is not a scripted bot (known: {', '.join(accepted_names())})")
+    for key in ("n_episodes", "max_turns"):
+        value = getattr(scenario, key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{where}: {key} must be a positive integer, got {value!r}")
 
 
 # ---------------------------------------------------------------------------

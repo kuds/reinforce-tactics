@@ -37,11 +37,14 @@ run's notes, in an ``unreadable_artifact`` flag and on stderr. The report is
 still written from the records around it.
 
 Exit codes: 0 ok; 1 the replicate check failed (the runs' resolved configs
-differ beyond seed, device and logging, in what the curriculum runner reads:
-``run_summary.REPLICATE_UNREAD_SECTIONS`` are not compared; ``--allow-mixed``
-accepts it), an
-input was unreadable or not a run, or ``--require-all-seeds`` and a seed is
-missing (the report is still written); 2 no runs, or a usage error.
+differ in a field the curriculum runner reads, other than the seed and the
+device: ``run_summary.REPLICATE_IGNORED`` and
+``run_summary.REPLICATE_UNREAD_SECTIONS`` are not compared; or two warm
+starts that ``--build-bc`` built in the runs' own directories were built
+with different settings, as their ``charts/bc`` records say;
+``--allow-mixed`` accepts it), an input was unreadable or not a run, or
+``--require-all-seeds`` and a seed is missing (the report is still
+written); 2 no runs, or a usage error.
 
 Runs that share a seed (the legacy archive is all seed 42) are labelled
 ``s<seed>@<run id>``. With ``--group-manifest`` a run's active hours come

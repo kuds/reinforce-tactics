@@ -209,14 +209,30 @@ def _scanned_files() -> list[Path]:
 
 
 def _progress_bar_calls(source: str, path: Path) -> list[str]:
-    """``file:line`` of every call passing a literal ``progress_bar=True``."""
+    """``file:line`` of every call passing a literal ``progress_bar=True``, and of every ``--progress-bar`` option that defaults to True.
+
+    The option counts because the script forwards it to ``model.learn()``
+    (``train_self_play.py``: ``progress_bar=args.progress_bar``), so the bar is
+    on unless the user turns it off.
+    """
+
+    def is_true(node: ast.expr) -> bool:
+        return isinstance(node, ast.Constant) and node.value is True
+
+    def requests_a_bar(node: ast.Call) -> bool:
+        if any(kw.arg == "progress_bar" and is_true(kw.value) for kw in node.keywords):
+            return True
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and any(isinstance(arg, ast.Constant) and arg.value == "--progress-bar" for arg in node.args)
+            and any(kw.arg == "default" and is_true(kw.value) for kw in node.keywords)
+        )
+
     return [
         f"{path.relative_to(REPO_ROOT)}:{node.lineno}"
         for node in ast.walk(ast.parse(source, filename=str(path)))
-        if isinstance(node, ast.Call)
-        and any(
-            kw.arg == "progress_bar" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords
-        )
+        if isinstance(node, ast.Call) and requests_a_bar(node)
     ]
 
 
@@ -279,9 +295,9 @@ def test_every_third_party_import_is_declared(sources, declared_distributions):
 def test_progress_bar_dependencies_are_core(sources, core_dependencies):
     """SB3 needs tqdm and rich for progress_bar=True; they must ship with the base install.
 
-    Core rather than an extra: the examples pass ``progress_bar=True`` and
-    ``scripts/train/train_self_play.py --progress-bar`` asks for it, and the
-    training image installs only requirements.txt plus ``[cloud]``.
+    Core rather than an extra: ``scripts/train/train_self_play.py`` shows the
+    bar by default (``--progress-bar``), and the training image installs only
+    requirements.txt plus ``[cloud]``.
     """
     calls = [call for path, source in sources.items() for call in _progress_bar_calls(source, path)]
     if not calls:
@@ -369,3 +385,10 @@ def test_progress_bar_detector():
     path = REPO_ROOT / "reinforcetactics" / "synthetic.py"
     source = "model.learn(10, progress_bar=True)\nmodel.learn(10, progress_bar=False)\nmodel.learn(10, progress_bar=flag)\n"
     assert _progress_bar_calls(source, path) == ["reinforcetactics/synthetic.py:1"]
+    options = (
+        'parser.add_argument("--progress-bar", action="store_true")\n'
+        'parser.add_argument("--progress-bar", default=False)\n'
+        'parser.add_argument("--progress-bar", action=argparse.BooleanOptionalAction, default=True)\n'
+        'parser.add_argument("--other", default=True)\n'
+    )
+    assert _progress_bar_calls(options, path) == ["reinforcetactics/synthetic.py:3"]

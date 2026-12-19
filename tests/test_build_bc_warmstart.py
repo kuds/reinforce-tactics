@@ -136,6 +136,33 @@ def test_scenarios_on_another_grid_are_refused_before_any_episode(script, tmp_pa
     assert not output.exists()
 
 
+@pytest.mark.parametrize(
+    ("keys", "message"),
+    [
+        ({"demonstrator": "mediumm"}, r"scenarios\[0\] \('tiny'\): demonstrator 'mediumm' is not a scripted bot"),
+        ({"n_episodes": 0}, r"scenarios\[0\] \('tiny'\): n_episodes must be a positive integer, got 0"),
+    ],
+)
+def test_a_scenario_value_no_episode_can_be_played_with_is_refused_before_any_episode(
+    script, tmp_path, monkeypatch, keys, message
+):
+    """The builder reads the file through the loader train_bootstrap.py --build-bc checks (removal-verify-m1)."""
+    config = _config(tmp_path, _stage("beginner", BEGINNER), action_space_type="multi_discrete")
+    scenarios = _scenarios(tmp_path, BEGINNER)
+    data = yaml.safe_load(scenarios.read_text(encoding="utf-8"))
+    data["scenarios"][0].update(keys)
+    scenarios.write_text(yaml.safe_dump(data), encoding="utf-8")
+    output = tmp_path / "out" / "bc.zip"
+
+    def no_episode(*args, **kwargs):
+        raise AssertionError("an episode was played")
+
+    monkeypatch.setattr(imitation, "collect_demonstrations", no_episode)
+    with pytest.raises(ValueError, match=message):
+        script.main(_argv(config, scenarios, output))
+    assert not output.exists()
+
+
 def test_a_config_without_stages_is_refused(script, tmp_path, capsys):
     config = _config(tmp_path)
     assert script.main(_argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.zip")) == 1

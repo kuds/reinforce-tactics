@@ -293,8 +293,9 @@ In the first two hours check:
   a cancel); after exit 1, or a failure whose error names no exit status
   (a timeout, say), read its log and pass `--retry-failed`.
 - **Stalls are results.** Never resume or retry a stalled seed; report it.
-- **A failed seed (exit 1, or 2 for a config `train_bootstrap.py` refuses
-  at startup):** read `<run dir>/logs/train.*.log` (Vertex:
+- **A failed seed (exit 1, or 2 for a usage error: arguments, or a config,
+  `--set` value or scenario file `train_bootstrap.py` cannot load or
+  validate):** read `<run dir>/logs/train.*.log` (Vertex:
   `gcloud ai custom-jobs stream-logs <job>`), fix the cause, then re-run
   with `--retry-failed`.
 - **`--force`** (continuing a group with a different config, seeds, args,
@@ -311,6 +312,8 @@ In the first two hours check:
   refused on its digest: the launcher prints a note, compares the launch's
   config with a started seed's `resolved_config.yaml` instead, and records
   the digest in the current scheme (`history`: `config digest re-recorded`).
+  A record that is there but cannot be read (cut short) refuses the launch
+  like a difference (exit 2, `--force` to continue anyway).
 - A resumed seed is valid but not bit-reproducible (the RNG streams are not
   restored); the report flags resumed seeds.
 
@@ -356,11 +359,19 @@ folders; at least the CSV and the YAML) and pass that local path.
 It writes `report.md`, `runs.csv`, `per_seed_stage.csv`, `per_stage.csv`,
 `comparison.csv` and `summary.json` (with every metric's definition) to
 `<root>/_groups/<group>/report/`. It exits 1 when the runs' resolved configs
-differ beyond seed, device and logging (`--allow-mixed` to report anyway).
-The sections the curriculum runner does not read (`feudal`, `self_play`,
-`alphazero`) are not compared, so seeds recorded by different versions of
-the code are still one configuration; a difference in `env`, `ppo`,
-`curriculum` or `eval` is reported.
+differ beyond seed and device (`--allow-mixed` to report anyway).
+What the curriculum runner does not read is not compared, as the resume
+guard and the group's config digest do not compare it: the `feudal`,
+`self_play` and `alphazero` sections, `logging`, `total_timesteps`,
+`algorithm`, and `env.map_file` / `env.opponent` / `env.opponent_kwargs`
+(each stage sets its own). Seeds recorded by different versions of the code
+are still one configuration; a difference in any other field of `env`,
+`ppo`, `curriculum` or `eval` is reported. A warm start each seed built in
+its own run directory (`--build-bc`) is compared by the BC settings the
+build recorded under `charts/bc` (epochs, batch size, learning rate,
+end-turn weight, validation fraction, and each scenario's demonstrator,
+opponent, map and episodes; not the BC seed); a run that recorded none gets
+a note.
 A seed the manifest lists but that has no run records here (not started, or
 not fetched) is left out and named: the report's `runs` line reads "2 of 3
 expected", it gets a `missing_run` flag, and `--require-all-seeds` makes

@@ -911,11 +911,16 @@ def _signal_handlers_that_log(path: Path) -> set[str]:
         if not (isinstance(func.value, ast.Name) and func.value.id == "signal"):
             continue
         handler = call.args[1]
-        if not isinstance(handler, ast.Name):
+        # A function (on_term) or a bound method (self._handle_signal), found by its name among the file's functions.
+        if isinstance(handler, ast.Name):
+            name = handler.id
+        elif isinstance(handler, ast.Attribute):
+            name = handler.attr
+        else:
             continue
-        for definition in functions.get(handler.id, []):
+        for definition in functions.get(name, []):
             if any(_is_print(c) or _is_log_call(c) for c in _calls(definition)):
-                found.add(handler.id)
+                found.add(name)
     return found
 
 
@@ -930,6 +935,29 @@ def test_signal_handlers_neither_log_nor_print():
     )
     fixed = KNOWN_SIGNAL_HANDLERS_THAT_LOG - found
     assert not fixed, f"fixed, so remove from KNOWN_SIGNAL_HANDLERS_THAT_LOG: {sorted(fixed)}"
+
+
+def test_the_signal_handler_check_sees_bound_methods(tmp_path):
+    """The trainers' handler is RunContext._handle_signal, registered as ``self._handle_signal``: an attribute, not a name."""
+    source = tmp_path / "handlers.py"
+    source.write_text(
+        "import logging, signal\n"
+        "logger = logging.getLogger(__name__)\n"
+        "def on_term(signum, frame):\n"
+        "    logger.warning('received %s', signum)\n"
+        "class Context:\n"
+        "    def _handle_signal(self, signum, frame):\n"
+        "        print('stopping')\n"
+        "    def _quiet(self, signum, frame):\n"
+        "        self.stop = True\n"
+        "    def install(self):\n"
+        "        signal.signal(signal.SIGTERM, on_term)\n"
+        "        signal.signal(signal.SIGINT, self._handle_signal)\n"
+        "        signal.signal(signal.SIGHUP, self._quiet)\n"
+        "        signal.signal(signal.SIGUSR1, signal.SIG_DFL)\n",
+        encoding="utf-8",
+    )
+    assert _signal_handlers_that_log(source) == {"on_term", "_handle_signal"}
 
 
 # ----------------------------------------------------------------------------- script loggers

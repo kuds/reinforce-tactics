@@ -369,8 +369,8 @@ def test_paralyze_channel_is_normalised_by_duration(game):
 
     A fresh paralysis stores PARALYZE_DURATION + 1: the constant counts the
     victim's lost turns, the counter its turn starts until it is free
-    (constants.py). Normalised values are what they were when the constant
-    was 3.
+    (reinforcetactics/rules.py). Normalised values are what they were when
+    the constant was 3.
     """
     from reinforcetactics.core.unit import Unit
 

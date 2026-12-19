@@ -14,8 +14,9 @@ env:
   # Skirmish (8x8, 4 neutral buildings) at the curriculum's 120 turns: the
   # map where the deepest archived runs stopped, and one where the eval
   # opponent below (SimpleBot) is a real bar: MediumBot only ties it there
-  # (on beginner, even RandomBot out-rates it). A map is required: without
-  # one every env generates its own random 20x20 map.
+  # (on beginner, even RandomBot out-rates it). Pass a map: without one
+  # every env plays one generated 20x20 map, chosen by the seed (on a
+  # resume, by the checkpoint's recorded one), not a curated map.
   map_file: maps/1v1/skirmish.csv
   max_turns: 120
   # As bootstrap.yaml: a per-turn cap of 60 actions, and max_steps =

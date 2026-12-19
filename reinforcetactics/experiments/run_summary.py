@@ -63,8 +63,24 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 NON_TERMINAL = tuple(c for c in REWARD_COMPONENTS if c != "terminal")
-# Replicates may differ only here (and in what resume records as nonmaterial).
-REPLICATE_IGNORED = ("seed", "ppo.device", "logging", "total_timesteps", "algorithm")
+# Replicates may differ only here: the seed (what replicates vary), the device
+# (bootstrap.RESUME_NONMATERIAL_PATHS: a resume may change it too), and the
+# fields outside REPLICATE_UNREAD_SECTIONS that the curriculum runner does not
+# read (bootstrap.CONSUMED_CONFIG_FIELDS leaves them out, and so do the resume
+# guard and the seed group's digest): logging, the total_timesteps /
+# algorithm labels, and the env.map_file / env.opponent / env.opponent_kwargs
+# that each curriculum stage sets for itself. A path matches an entry equal to
+# it or under it.
+REPLICATE_IGNORED = (
+    "seed",
+    "ppo.device",
+    "logging",
+    "total_timesteps",
+    "algorithm",
+    "env.map_file",
+    "env.opponent",
+    "env.opponent_kwargs",
+)
 # Sections of the one config schema that the curriculum runner never reads:
 # bootstrap.CONSUMED_CONFIG_FIELDS names no field of them. Only
 # train_bootstrap.py writes a resolved_config.yaml, and that full dump still
@@ -73,9 +89,19 @@ REPLICATE_IGNORED = ("seed", "ppo.device", "logging", "total_timesteps", "algori
 # written before and after the change look like different configurations,
 # although the runs are the same. This module cannot import
 # reinforcetactics.rl to ask what is read; tests/test_cross_version_records.py
-# holds this tuple to CONSUMED_CONFIG_FIELDS. A difference in any section the
-# runner does read (env, ppo, curriculum, eval) is still reported.
+# holds this tuple and REPLICATE_IGNORED to CONSUMED_CONFIG_FIELDS, field by
+# field. A difference in any field the runner does read is still reported.
 REPLICATE_UNREAD_SECTIONS = ("feudal", "self_play", "alphazero")
+# What replicates' own --build-bc warm starts must share (the bc_config that
+# imitation.bc_config_record writes under charts/bc). Not its seed (run_seeds
+# gives each seed --bc-seed <seed>), nor its curriculum_config (the --config
+# path; what the run read of it is the resolved config).
+BC_BUILD_SETTINGS = ("n_epochs", "batch_size", "learning_rate", "end_turn_weight", "val_fraction")
+# The build's two records under charts/bc that hold its bc_config.
+BC_BUILD_RECORDS = ("scenario_stats.json", "bc_training_stats.json")
+# Of each scenario in scenario_stats.json (not the --bc-scenarios path: the
+# file may be gone, or have been edited since).
+BC_SCENARIO_SETTINGS = ("name", "demonstrator", "opponent", "map_file", "n_episodes", "max_turns")
 # A legacy record (written before the eval-gate change) that does not set
 # these meant the historical values (see bootstrap.LEGACY_RECORD_DEFAULTS).
 LEGACY_EVAL_DEFAULTS = {"eval_deterministic": True, "eval_both_modes": False}
@@ -1572,7 +1598,10 @@ def _own_warm_start(recorded: Any, run_dir: Path) -> str | None:
     directory as resolved from here (the test ``train_bootstrap.py`` makes),
     or, for a run directory read somewhere else than where it trained
     (restored from a bucket, copied), it goes through a directory of the run
-    directory's name to a file that is in the run directory.
+    directory's name to a file that is in the run directory. A copy fetched
+    without its checkpoints (``run_seeds.py fetch`` leaves out every ``.zip``
+    but ``final_model.zip``) has no such file; it still holds the build's
+    record under ``charts/bc/``, which is taken for it.
     """
     if not isinstance(recorded, str) or not recorded:
         return None
@@ -1582,9 +1611,12 @@ def _own_warm_start(recorded: Any, run_dir: Path) -> str | None:
     except (OSError, ValueError):
         parts = path.parts
         names = [i for i, part in enumerate(parts[:-1]) if part == run_dir.name]
-        if not names or not (run_dir / Path(*parts[names[-1] + 1 :])).is_file():
+        if not names:
             return None
         inside = Path(*parts[names[-1] + 1 :])
+        built_here = any((run_dir / "charts" / "bc" / name).is_file() for name in BC_BUILD_RECORDS)
+        if not (run_dir / inside).is_file() and not built_here:
+            return None
     return inside.as_posix() if inside.parts else None
 
 
@@ -1604,15 +1636,95 @@ def _replicate_config(record: RunRecord) -> tuple[dict[str, Any], bool]:
     return config, own is not None
 
 
-def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[str]]:
-    """``(differences, notes)``: where the runs' resolved configs differ beyond seed, device, logging and labels.
+def _map_path(path: Any) -> Any:
+    """A recorded map path from its last ``maps`` directory on (``maps/1v1/beginner.csv``), else its file name.
 
-    Retired keys (``retired_config.strip_retired``) and the sections the
-    curriculum runner does not read (:data:`REPLICATE_UNREAD_SECTIONS`) are
-    not compared, so the same config recorded by two versions of the code
-    is one configuration. A ``warm_start_path`` inside the run's own
-    directory (``--build-bc``) is compared by its path there; a warm start
-    from elsewhere is compared as recorded.
+    The absolute path differs between the machines a group ran on (a local
+    checkout, a Vertex image); two maps may share a file name.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+    parts = path.replace("\\", "/").split("/")
+    anchors = [i for i, part in enumerate(parts[:-1]) if part == "maps"]
+    return "/".join(parts[anchors[-1] :]) if anchors else parts[-1]
+
+
+def _bc_build(run_dir: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    """``(settings, problems)``: what the warm start ``train_bootstrap.py --build-bc`` built in ``run_dir`` was built with.
+
+    The build's settings are CLI arguments, not config fields: they are in
+    the ``bc_config`` of ``charts/bc/scenario_stats.json`` and
+    ``bc_training_stats.json`` (:data:`BC_BUILD_SETTINGS`), and the
+    scenarios' content in ``scenario_stats.json`` (:data:`BC_SCENARIO_SETTINGS`,
+    a map by :func:`_map_path`). None when neither file holds a ``bc_config``
+    with content: run directories written before the build recorded it hold
+    an empty one, or (``--skip-plots``) no file. ``problems`` names a file
+    that could not be read.
+    """
+    issues: list[ReadIssue] = []
+    stats_name, training_name = BC_BUILD_RECORDS
+    stats = read_json(run_dir / "charts" / "bc" / stats_name, on_error="record", expect=dict, issues=issues)
+    training = read_json(run_dir / "charts" / "bc" / training_name, on_error="record", expect=dict, issues=issues)
+    problems = [_issue_text(issue, run_dir) for issue in issues]
+    recorded = [d["bc_config"] for d in (stats, training) if d and isinstance(d.get("bc_config"), Mapping) and d["bc_config"]]
+    if not recorded:
+        return None, problems
+    settings: dict[str, Any] = {key: recorded[0].get(key) for key in BC_BUILD_SETTINGS}
+    scenarios = (stats or {}).get("scenarios")
+    if isinstance(scenarios, list):
+        settings["scenarios"] = [
+            {key: _map_path(s[key]) if key == "map_file" else s[key] for key in BC_SCENARIO_SETTINGS if key in s}
+            for s in scenarios
+            if isinstance(s, Mapping)
+        ]
+    return settings, problems
+
+
+def _bc_build_differences(resolved: Sequence[RunRecord], own: Sequence[bool]) -> tuple[list[str], list[str]]:
+    """``(differences, notes)`` between the BC builds of the runs whose warm start is their own (review removal-1)."""
+    builds: list[tuple[str, dict[str, Any]]] = []
+    unrecorded: list[str] = []
+    notes: list[str] = []
+    for record, is_own in zip(resolved, own, strict=True):
+        if not is_own:
+            continue
+        settings, problems = _bc_build(Path(record.path))
+        notes += [f"{record.label}: {problem}" for problem in problems]
+        if settings is None:
+            unrecorded.append(record.label)
+        else:
+            builds.append((record.label, settings))
+    if unrecorded:
+        notes.append(
+            f"BC build settings of {', '.join(unrecorded)} not recorded (no bc_config in charts/bc/scenario_stats.json "
+            "or bc_training_stats.json); not compared"
+        )
+    diffs: list[str] = []
+    if builds:
+        ref_label, ref = builds[0]
+        for label, other in builds[1:]:
+            # The scenarios of a build whose scenario_stats.json is gone are not a difference, but are not compared.
+            for key in sorted(set(ref) ^ set(other)):
+                note = f"bc_build.{key} of {ref_label if key not in ref else label} not recorded; not compared"
+                if note not in notes:
+                    notes.append(note)
+            shared = sorted(set(ref) & set(other))
+            for path in diff_paths({k: ref[k] for k in shared}, {k: other[k] for k in shared}):
+                diffs.append(f"{ref_label} vs {label}: bc_build.{path}")
+    return diffs, notes
+
+
+def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[str]]:
+    """``(differences, notes)``: where the runs' configs differ beyond seed, device and what the runner does not read.
+
+    Retired keys (``retired_config.strip_retired``), :data:`REPLICATE_IGNORED`
+    and the sections the curriculum runner does not read
+    (:data:`REPLICATE_UNREAD_SECTIONS`) are not compared, so the same config
+    recorded by two versions of the code is one configuration. A
+    ``warm_start_path`` inside the run's own directory (``--build-bc``) is
+    compared by its path there and by the settings the BC build recorded
+    (``bc_build.*``, :func:`_bc_build`; a run that recorded none gets a note);
+    a warm start from elsewhere is compared as recorded.
     """
     notes: list[str] = []
     resolved = [r for r in runs if r.config_source == "resolved_config.yaml" and r.config is not None]
@@ -1628,7 +1740,7 @@ def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[st
     if own:
         notes.append(
             f"warm_start_path of {', '.join(own)}: a warm start in the run's own directory (built there by "
-            "--build-bc), compared by its path in that directory"
+            "--build-bc), compared by its path in that directory and by the BC build settings it recorded"
         )
     ref_config = compared[0][0]
     for other, (other_config, _) in zip(resolved[1:], compared[1:], strict=True):
@@ -1639,7 +1751,8 @@ def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[st
             ):
                 continue
             diffs.append(f"{ref.label} vs {other.label}: {path}")
-    return diffs, notes
+    bc_diffs, bc_notes = _bc_build_differences(resolved, [is_own for _, is_own in compared])
+    return diffs + bc_diffs, notes + bc_notes
 
 
 def _stage_union(orders: Iterable[Sequence[str]]) -> list[str]:
@@ -2869,11 +2982,11 @@ def build_summary(
     summaries = [run_metrics(r, confidence=confidence, sessions=(sessions or {}).get(r.run_id)) for r in ordered]
     diffs, notes = replicate_differences(ordered)
     if diffs:
-        verdict = f"FAILED: {len(diffs)} difference(s) beyond seed/device/logging" + (
+        verdict = f"FAILED: {len(diffs)} difference(s) beyond seed, device and what the curriculum runner does not read" + (
             " (allowed by --allow-mixed)" if allow_mixed else ""
         )
     elif len([r for r in ordered if r.config_source == "resolved_config.yaml"]) >= 2:
-        verdict = "ok: the runs' resolved configs differ only in seed, device, logging and labels"
+        verdict = "ok: the runs' resolved configs differ only in seed, device and what the curriculum runner does not read"
     else:
         verdict = "not checked (fewer than two resolved configs)"
     if group_id is None:

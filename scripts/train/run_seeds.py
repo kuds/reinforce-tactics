@@ -31,8 +31,9 @@ Launch rules:
   scheduling options given again replace the stored ones. The config is
   compared on its digest over what train_bootstrap.py reads
   (``seed_runs.CONFIG_DIGEST_SCHEME``); a group whose manifest predates the
-  scheme is compared with a started seed's ``resolved_config.yaml`` instead,
-  and its digest is re-recorded.
+  scheme is compared with a started seed's ``resolved_config.yaml`` instead
+  (a record that cannot be read refuses the launch like a difference), and
+  its digest is re-recorded.
 * Re-running a launch command without ``--group`` would start a new group
   from step 0, so it is refused while an unfinished group with the same tag
   and config exists under ``--root`` (the message names it); ``--new-group``
@@ -235,23 +236,22 @@ def parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
 
 
 def _passthrough_sets(passthrough: Sequence[str]) -> dict[str, Any]:
-    """The ``--set KEY=VALUE`` overrides among the passthrough args, parsed as train_bootstrap.py does."""
-    import yaml
+    """The ``--set KEY=VALUE`` overrides among the passthrough args, parsed as train_bootstrap.py does.
+
+    Raises:
+        ValueError: An item without ``=`` (or a ``--set`` with nothing after
+            it), which every seed's trainer would refuse.
+    """
+    from reinforcetactics.rl.cli_config import parse_set_items
 
     items: list[str] = []
     args = list(passthrough)
     for i, arg in enumerate(args):
-        if arg == "--set" and i + 1 < len(args):
-            items.append(args[i + 1])
+        if arg == "--set":
+            items.append(args[i + 1] if i + 1 < len(args) else "")
         elif arg.startswith("--set="):
             items.append(arg.split("=", 1)[1])
-    overrides: dict[str, Any] = {}
-    for item in items:
-        key, sep, raw = item.partition("=")
-        if sep:
-            value = yaml.safe_load(raw)
-            overrides[key.strip()] = "null" if value is None else value
-    return overrides
+    return parse_set_items(items)
 
 
 def _load_config(config: str, passthrough: Sequence[str]) -> tuple[Any, Any]:
@@ -259,8 +259,11 @@ def _load_config(config: str, passthrough: Sequence[str]) -> tuple[Any, Any]:
     from reinforcetactics.rl.config import apply_overrides, load_config
 
     try:
-        cfg = load_config(config)
         sets = _passthrough_sets(passthrough)
+    except ValueError as exc:
+        raise UsageError(f"{exc} (in the train_bootstrap.py arguments)") from None
+    try:
+        cfg = load_config(config)
         return cfg, (apply_overrides(cfg, sets) if sets else cfg)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise UsageError(f"cannot load {config} with the given --set values: {exc}") from None
@@ -276,15 +279,19 @@ def _consumed(cfg: Any) -> dict[str, Any]:
 def _differences_from_a_seeds_record(
     root: Path, manifest: dict[str, Any], effective: Any, train_args: Sequence[str]
 ) -> tuple[int | None, list[str]]:
-    """``(seed, where this launch's config differs from that seed's recorded config)``, for a group without a comparable digest.
+    """``(seed, problems)``: this launch's config against a started seed's record, for a group without a comparable digest.
 
     A seed that has started holds the group's config in its run directory's
-    ``resolved_config.yaml``, and the comparison is the one its trainer makes
-    when it resumes (``bootstrap.resume_config_differences``), without what
-    the launcher sets per seed. ``(None, [])`` when no seed has a record
-    under ``root`` that can be read (a Vertex group not fetched, a group
-    nothing started in); each trainer then decides for its own run
-    directory.
+    ``resolved_config.yaml`` (the first such seed is the one compared), and
+    the comparison is the one its trainer makes when it resumes
+    (``bootstrap.resume_config_differences``), without what the launcher
+    sets per seed. ``problems`` says where the two differ or, when the record
+    is there but cannot be compared (cut short, a value this code refuses),
+    names the seed and the error: the launch is then refused like a
+    difference, not taken as the group's on a comparison that never
+    happened (review records-verify-m1). ``(None, [])`` when no seed has a
+    record under ``root`` (a Vertex group not fetched, a group nothing
+    started in); each trainer then decides for its own run directory.
     """
     from reinforcetactics.rl import bootstrap
 
@@ -296,9 +303,14 @@ def _differences_from_a_seeds_record(
             continue
         try:
             differences = bootstrap.resume_config_differences(effective, run_dir)
-        except Exception:  # noqa: BLE001 - an unreadable record is that seed's trainer's to report
-            continue
-        return int(seed), [d for d in differences if d not in per_seed]
+        except Exception as exc:  # noqa: BLE001 - whatever stops the comparison is reported, on one line
+            detail = " ".join(f"{type(exc).__name__}: {exc}".split())
+            return int(seed), [f"seed {seed}'s resolved_config.yaml cannot be compared with this launch's config: {detail}"]
+        differences = [d for d in differences if d not in per_seed]
+        if not differences:
+            return int(seed), []
+        shown = ", ".join(differences[:8]) + (", ..." if len(differences) > 8 else "")
+        return int(seed), [f"the config differs from seed {seed}'s resolved_config.yaml at {shown}"]
     return None, []
 
 
@@ -506,10 +518,8 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
         unversioned = sr.digest_scheme(manifest) < sr.CONFIG_DIGEST_SCHEME
         compared_seed: int | None = None
         if unversioned:
-            compared_seed, differences = _differences_from_a_seeds_record(root, manifest, effective, train_args)
-            if differences:
-                shown = ", ".join(differences[:8]) + (", ..." if len(differences) > 8 else "")
-                problems.insert(0, f"the config differs from seed {compared_seed}'s resolved_config.yaml at {shown}")
+            compared_seed, record_problems = _differences_from_a_seeds_record(root, manifest, effective, train_args)
+            problems[:0] = record_problems
         if problems:
             for line in problems:
                 print(f"  differs from the group: {line}", file=sys.stderr)

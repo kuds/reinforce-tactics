@@ -40,10 +40,11 @@ dependencies = [
     # scripts/train/train_bootstrap.py run writes them, so the base install
     # must be able to (--skip-plots runs without it).
     "matplotlib",
-    # SB3's model.learn(progress_bar=True) (the training scripts and the
-    # examples) raises ImportError at the start of
-    # training unless both are installed. stable-baselines3 lists them only in
-    # its [extra], and scripts/eval_agent.py imports tqdm directly.
+    # SB3's model.learn(progress_bar=True) imports both and raises ImportError
+    # at the start of training without them: scripts/train/train_self_play.py
+    # asks for it by default (--progress-bar), notebooks/ppo_training.ipynb
+    # passes it and run_curriculum (reinforcetactics/rl/bootstrap.py) can
+    # forward it. stable-baselines3 lists them only in its [extra].
     "tqdm",
     "rich",
 ]

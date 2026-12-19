@@ -293,11 +293,12 @@ def test_train_bootstrap_check_only_opens_no_log_file(train_bootstrap, tmp_path,
     assert logsetup.current_log_file() is None
 
 
-def test_train_bootstrap_refused_run_opens_no_log_file(train_bootstrap, tmp_path, files):
+def test_train_bootstrap_refused_run_opens_no_log_file(train_bootstrap, tmp_path, files, capsys):
     output_dir = tmp_path / "theirs"
     output_dir.mkdir()
-    with pytest.raises(SystemExit, match="both set the seed"):
+    with pytest.raises(SystemExit) as excinfo:
         train_bootstrap.main([*_bootstrap_argv(output_dir), "--seed", "1", "--set", "seed=2"])
+    assert excinfo.value.code == 2 and "both set the seed" in capsys.readouterr().err
     assert list(output_dir.iterdir()) == []
     assert logsetup.current_log_file() is None
 

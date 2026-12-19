@@ -222,7 +222,11 @@ def resume_settings(
 
 
 def _worker_env(resource: Any) -> Any:
-    """The env under ``resource``'s wrappers that keeps worker processes (a ``SubprocVecEnv``), or None."""
+    """The env under ``resource``'s wrappers that keeps worker processes (a ``SubprocVecEnv``), or None.
+
+    Duck-typed (nothing is imported): a ``SubprocVecEnv`` keeps its workers
+    in ``processes``, and its wrappers keep it in ``venv``.
+    """
     seen: set[int] = set()
     while resource is not None and id(resource) not in seen:
         seen.add(id(resource))
@@ -235,16 +239,6 @@ def _worker_env(resource: Any) -> Any:
     return None
 
 
-def worker_processes(resource: Any) -> list[Any]:
-    """The worker processes of a vectorized env, found under its wrappers; ``[]`` for an in-process one.
-
-    Duck-typed (nothing is imported): a ``SubprocVecEnv`` keeps its workers
-    in ``processes``, and its wrappers keep it in ``venv``.
-    """
-    env = _worker_env(resource)
-    return [] if env is None else list(env.__dict__["processes"])
-
-
 def close_resource(resource: Any, what: str, *, forced: bool = False) -> None:
     """Close an env (or anything with ``close()``) at the end of a run; a failure is logged, not raised.
 
@@ -253,10 +247,11 @@ def close_resource(resource: Any, what: str, *, forced: bool = False) -> None:
     already read it waits for good: after an exception raised in the middle
     of ``step_wait`` -- from a signal handler (a second stop signal, Ctrl-C)
     or by a worker that died. So its worker processes are terminated instead
-    (killed after :data:`WORKER_EXIT_TIMEOUT`) and ``close()`` is not
-    called when ``forced`` (the run is being cut off where it stood), when a
-    KeyboardInterrupt or SystemExit is unwinding through the caller, or when
-    the env is ``waiting``. Anything else is closed as usual.
+    (killed after :data:`WORKER_EXIT_TIMEOUT`, then waited on as long
+    again) and ``close()`` is not called when ``forced`` (the run is being
+    cut off where it stood), when a KeyboardInterrupt or SystemExit is
+    unwinding through the caller, or when the env is ``waiting``. Anything
+    else is closed as usual.
     """
     env = _worker_env(resource)
     cut_off = forced or isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit))
@@ -270,9 +265,14 @@ def close_resource(resource: Any, what: str, *, forced: bool = False) -> None:
         deadline = time.monotonic() + WORKER_EXIT_TIMEOUT
         for process in workers:
             process.join(max(0.0, deadline - time.monotonic()))
-        for process in workers:
-            if process.is_alive():
-                process.kill()
+        killed = [process for process in workers if process.is_alive()]
+        for process in killed:
+            process.kill()
+        # A killed worker reads as alive until its exit is collected (through
+        # the forkserver, for a forkserver child): wait for that too.
+        deadline = time.monotonic() + WORKER_EXIT_TIMEOUT
+        for process in killed:
+            process.join(max(0.0, deadline - time.monotonic()))
     except Exception:
         # Workers a terminal's Ctrl-C already ended, say: the run's own outcome matters more.
         logger.warning("could not close %s", what, exc_info=True)
@@ -343,6 +343,8 @@ class RunContext:
         # Set when the context has exited: the forced-exit limit no longer applies.
         self._closed = threading.Event()
         self._finished = False
+        # Set when the context exits: a signal cut the run off where it stood (after finish() too).
+        self._cut_off = False
         self._fields: dict[str, Any] = {}
         self._provenance: dict[str, Any] | None = None
         self._previous_handlers: dict[int, Any] = {}
@@ -366,13 +368,19 @@ class RunContext:
 
     @property
     def exit_code(self) -> int:
-        """The process exit code for how the run ended: 0, ``128 + signal`` (interrupted) or 1 (failed)."""
+        """The process exit code for how the run ended: 0, ``128 + signal`` (interrupted) or 1 (failed).
+
+        A run that was cut off by a signal after :meth:`finish` (a second
+        one while its envs closed) is ``completed`` and still ``128 +
+        signal``: the ``SystemExit`` the handler raised ends the process
+        with that code.
+        """
         if self.status is None:
             raise RuntimeError("the run has not ended: exit_code is set when the context exits")
+        if self.status == INTERRUPTED or (self.status == COMPLETED and self._cut_off):
+            return 128 + int(self.signum if self.signum is not None else signal.SIGINT)
         if self.status == COMPLETED:
             return EXIT_OK
-        if self.status == INTERRUPTED:
-            return 128 + int(self.signum if self.signum is not None else signal.SIGINT)
         return EXIT_FAILED
 
     # ---------------------------------------------------------------- records
@@ -419,9 +427,11 @@ class RunContext:
         """The trainer reached the end of its work: record ``fields`` and settle the status as ``completed``.
 
         A stop signal that arrives after this no longer makes the run
-        ``interrupted``. A trainer that stopped early for
-        :attr:`stop_requested` calls :meth:`record` instead and leaves the
-        context.
+        ``interrupted``. One that cuts the run off (a second one, while the
+        envs close) leaves it ``completed``, with ``forced: true`` and the
+        exit code ``128 + signal`` the process ends with. A trainer that
+        stopped early for :attr:`stop_requested` calls :meth:`record`
+        instead and leaves the context.
         """
         self.record(**fields)
         self._finished = True
@@ -492,6 +502,9 @@ class RunContext:
         else:
             self.status = FAILED
             error = exc
+        if forced and self._finished:
+            self.status = COMPLETED  # the work was done and saved: only the cleanup after it was cut off
+        self._cut_off = forced
         payload: dict[str, Any] = {
             "status": self.status,
             "written_at": utc_now(),
@@ -501,7 +514,7 @@ class RunContext:
         }
         if self.signum is not None:
             payload["signal"] = {"number": int(self.signum), "name": signal.Signals(self.signum).name}
-        if self.status == INTERRUPTED:
+        if self.status == INTERRUPTED or forced:
             # True: the run was cut off where it stood, not at the trainer's safe point.
             payload["forced"] = forced
         if error is not None:

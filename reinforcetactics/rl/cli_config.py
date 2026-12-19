@@ -57,7 +57,6 @@ class ResolvedCli:
         config: The config the run uses: base defaults, the file and the
             flags, validated.
         config_path: ``--config``, or None.
-        file_config: The ``--config`` file alone, as loaded (None without one).
         raw: The file's raw tree with ``extends`` resolved (None without one).
         ignored: The fields the file sets that this run does not read
             (reported as a warning; an error with ``--strict``).
@@ -68,7 +67,6 @@ class ResolvedCli:
     args: argparse.Namespace
     config: TrainingConfig
     config_path: str | None
-    file_config: TrainingConfig | None
     raw: Mapping[str, Any] | None
     ignored: tuple[str, ...]
     explicit: frozenset[str]
@@ -332,7 +330,6 @@ def resolve_cli_config(
         args=args,
         config=effective,
         config_path=config_path,
-        file_config=file_cfg,
         raw=raw,
         ignored=tuple(ignored),
         explicit=explicit,

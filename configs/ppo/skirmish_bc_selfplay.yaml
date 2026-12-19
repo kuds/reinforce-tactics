@@ -24,8 +24,8 @@
 # archive removed after commit 8d9b90e; accepted as simplifications):
 #   * action_space_type: multi_discrete (BC infra requirement).
 #   * Single map_file = maps/1v1/skirmish.csv (single-map track).
-#   * No engine_overrides -- BC and PPO share whatever constants.py
-#     ships on this branch.
+#   * No engine_overrides -- BC and PPO share whatever rules.py
+#     (constants.py before the rules/UI split) ships on this branch.
 # =================================================================
 #
 # Placeholder -- update to the path printed by build_bc_warmstart.py

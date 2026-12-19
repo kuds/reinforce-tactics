@@ -11,8 +11,9 @@ seed: 0
 
 env:
   # Map / opponent selection.
-  # null = one random 20x20 map per env, generated once at construction from the env's
-  # map_seed (not a new map per episode); set to e.g. maps/1v1/beginner.csv to pin.
+  # null = one random 20x20 map, generated from the run seed and shared by every env
+  # (not a new map per episode); a --resume keeps the map its checkpoint recorded.
+  # Set to e.g. maps/1v1/beginner.csv to train on a curated map.
   map_file: null
   opponent: bot
   opponent_kwargs: null       # e.g. {max_actions: 10} for RandomBot, {easy: simple, hard: medium, p_hard: 0.5} for MixedBot
@@ -31,8 +32,8 @@ env:
   fog_of_war: false
   enabled_units: null         # null = all unit types; list of codes (e.g. ["W", "A"]) to restrict
   # Sparse engine overrides — first-class balance sweeps without editing
-  # constants.py. Same shape as configs/ppo/bootstrap.yaml: starting_gold,
-  # *_income scalars, and unit_data: {CODE: {field: delta, ...}}.
+  # reinforcetactics/rules.py. Same shape as configs/ppo/bootstrap.yaml:
+  # starting_gold, *_income scalars, and unit_data: {CODE: {field: delta, ...}}.
   # Example (commented):
   # engine_overrides:
   #   starting_gold: 250

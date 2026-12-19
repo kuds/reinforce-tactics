@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import shutil
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -143,6 +144,29 @@ class TestPlan:
         }
         # Planning writes nothing (train_bootstrap.py --check-only plans too).
         assert (tmp_path / bootstrap.MANIFEST_NAME).read_bytes() == before
+
+    def test_a_rollback_to_the_attempts_start_leaves_its_entry_block_open(self, tmp_path):
+        """e2e-1: the attempt's starting zip precedes the entry eval in its own block, which must run again.
+
+        Capping the block at the zip's step (here 0) marked block 0 done, so the
+        entry eval at step 5 was dropped and never measured again.
+        """
+        cfg, _ = _in_progress_run(tmp_path, zip_step=0)
+        rows = [_row(5, 0.5), *(_row(ts, 0.5) for ts in range(10, 70, 10))]
+        (tmp_path / "b" / "eval_results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        plan = _plan_resume(cfg, tmp_path)
+        assert plan.kept_rows == []
+        assert plan.stage_state is not None and plan.stage_state["last_eval_block"] == -1
+        assert plan.rollback is not None and plan.rollback["evals_dropped"] == 7
+
+    def test_a_rollback_leaves_an_eval_the_zip_did_not_go_through_open(self, tmp_path):
+        """An eval that was still pending at the zip's step (no row at 40) is measured again, not skipped."""
+        cfg, _ = _in_progress_run(tmp_path, zip_step=40)
+        rows = [_row(ts, 0.5) for ts in (10, 20, 30, 50, 60)]
+        (tmp_path / "b" / "eval_results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        plan = _plan_resume(cfg, tmp_path)
+        assert [r["timesteps"] for r in plan.kept_rows] == [10, 20, 30]
+        assert plan.stage_state is not None and plan.stage_state["last_eval_block"] == 3
 
     def test_a_zip_from_before_the_attempt_began_is_refused(self, tmp_path):
         """The attempt's own checkpoint is gone: neither its rows nor its weights can be resumed honestly."""
@@ -294,6 +318,52 @@ class TestRunner:
             "evals_dropped": 2,
         }
         assert "records step 60 of stage 'b', but its latest.zip holds step 40" in caplog.text
+
+    def test_a_rollback_to_stage_start_measures_the_entry_eval_again(self, tmp_path, monkeypatch, caplog):
+        """e2e-1: the stage's first eval falls in the block its starting checkpoint is in.
+
+        The model steps 5 at a time against eval_freq 10, so the stage's entry
+        eval runs at step 5, after stage_start.zip (and the attempt's first
+        latest.zip) were saved at step 0. Rolled back to that zip, the resume
+        marked block 0 done and the stage never had an entry eval again.
+        """
+        monkeypatch.setattr("reinforcetactics.rl.callbacks.evaluate_model", _fake_evaluate)
+        cfg = _cfg(_stage("b"))
+        envs = {"train_env_factory": lambda s, c: _Env(), "eval_env_factory": lambda s, c: _Env()}
+
+        def first(vec_env, cfg_arg, output_dir):
+            model = _ZipModel({"b": [[0.5] * 8]}, ["b"], zips={}, step=5)
+            model.interrupt_at = ("b", 0, 6)  # killed at step 30, after the evals at 5, 10, 20 and 30
+            return model
+
+        with pytest.raises(KeyboardInterrupt):
+            run_curriculum(cfg, tmp_path, model_factory=first, **envs)
+        rows = [json.loads(line) for line in (tmp_path / "b" / "eval_results.jsonl").read_text().splitlines()]
+        assert [r["timesteps"] for r in rows] == [5, 10, 20, 30]
+        assert checkpoint_timesteps(tmp_path / "b" / "stage_start.zip") == 0
+        shutil.copyfile(tmp_path / "b" / "stage_start.zip", tmp_path / "b" / "latest.zip")
+
+        def loader(path, vec_env, cfg_arg, output_dir):
+            model = _ZipModel({"b": [[0.95] * 8]}, ["b"], zips={}, step=5)
+            model.num_timesteps = checkpoint_timesteps(path)
+            return model
+
+        with caplog.at_level(logging.WARNING, logger="reinforcetactics.rl.bootstrap"):
+            result = run_curriculum(
+                cfg,
+                tmp_path,
+                model_factory=lambda *a: pytest.fail("resume must load"),
+                model_loader=loader,
+                resume=True,
+                **envs,
+            )
+        assert "latest.zip holds step 0: resuming from the checkpoint without the 4 eval(s)" in caplog.text
+        # Block 0's eval runs again, at the checkpoint's step, as a resume from
+        # that checkpoint without a rollback replays it; then 10 and 20 promote.
+        timeline = [ts for ts, _ in _timeline(result)]
+        assert timeline == [0, 10, 20]
+        rows = [json.loads(line) for line in (tmp_path / "b" / "eval_results.jsonl").read_text().splitlines()]
+        assert [r["timesteps"] for r in rows] == timeline and _promoted_at(tmp_path) == 20
 
     def test_the_rollback_is_on_disk_before_training_resumes(self, tmp_path, monkeypatch):
         """A kill before the resumed session's first checkpoint does not leave the manifest ahead again."""

@@ -543,6 +543,64 @@ class TestGeneratedMap:
     def test_a_map_file_needs_no_map_seed(self, script, tmp_path):
         assert "map_seed" not in script.build_env_kwargs(_args(script, tmp_path, "--seed", "7"))
 
+    @staticmethod
+    def _map_notes(args) -> list[tuple[int, str]]:
+        return [(level, message) for level, message in args._resume_notes if "map" in message]
+
+    def test_a_resume_keeps_the_generated_map_its_checkpoint_trained_on(self, script, tmp_path, monkeypatch):
+        """A resume without the run's --seed trained on the new seed's map, without a word; self-play kept its map."""
+        saved: dict[str, Any] = {}
+
+        def save_checkpoint(agent, path, training_state=None):
+            # A 20x20 map's networks make a checkpoint of some 170 MB: keep only what a resume reads.
+            saved[Path(path).name] = training_state
+            torch.save({"training_state": training_state}, path)
+
+        monkeypatch.setattr(FeudalRLAgent, "save_checkpoint", save_checkpoint)
+        no_map = [a for a in TINY if a not in ("--map-file", MAP)]
+        args = script.parse_args([*no_map, "--seed", "7", "--log-dir", str(tmp_path / "first")])
+        final = script.run_feudal_rl(args, argv=["train_feudal_rl.py"]).run_dir / "final_model.pt"
+        assert saved["final_model.pt"]["map_seed"] == 7
+
+        resumed = script.parse_args([*no_map, "--resume", str(final), "--log-dir", str(tmp_path / "logs")])
+        assert resumed.seed == 0 and script.build_env_kwargs(resumed)["map_seed"] == 7
+        assert script._run_record(resumed)["env_kwargs"]["map_seed"] == 7
+        ((level, message),) = self._map_notes(resumed)
+        assert level == logging.WARNING
+        assert f"map_seed 7, recorded in {final}), not the one this run's seed 0 would generate" in message
+
+        again = script.parse_args([*no_map, "--seed", "7", "--resume", str(final), "--log-dir", str(tmp_path / "logs")])
+        assert script.build_env_kwargs(again)["map_seed"] == 7 and self._map_notes(again) == []
+
+        # A map file wins, from the command line or from the --config file.
+        config = tmp_path / "feudal.yaml"
+        config.write_text(f"env:\n  map_file: {MAP}\n", encoding="utf-8")
+        for on_a_map in (
+            _args(script, tmp_path, "--resume", str(final)),
+            script.parse_args([*no_map, "--config", str(config), "--resume", str(final), "--log-dir", str(tmp_path)]),
+        ):
+            assert "map_seed" not in script.build_env_kwargs(on_a_map) and self._map_notes(on_a_map) == []
+
+    def test_a_checkpoint_without_a_recorded_map_seed(self, script, tmp_path):
+        """One saved before map seeds were recorded: its run's config.json says, else the run seed's map, with a note."""
+        no_map = [a for a in TINY if a not in ("--map-file", MAP)]
+        state = script._make_training_state(32, 0.0, 0.0, 32, 0)  # as the trainer of the base commit saved it
+        loose = tmp_path / "final_model.pt"
+        torch.save({"training_state": state}, loose)
+        args = script.parse_args([*no_map, "--seed", "3", "--resume", str(loose), "--log-dir", str(tmp_path / "logs")])
+        assert script.build_env_kwargs(args)["map_seed"] == 3
+        ((level, message),) = self._map_notes(args)
+        assert level == logging.INFO and "does not record a generated map" in message
+
+        run_dir = tmp_path / "feudal_rl_20261219T193324Z_s5"
+        (run_dir / "checkpoints").mkdir(parents=True)
+        (run_dir / "config.json").write_text(json.dumps({"seed": 5, "env_kwargs": {"map_seed": 5}}), encoding="utf-8")
+        checkpoint = run_dir / "checkpoints" / "feudal_32.pt"
+        torch.save({"training_state": state}, checkpoint)
+        assert script.recorded_map_seed(checkpoint) == (5, str(run_dir / "config.json"))
+        args = script.parse_args([*no_map, "--resume", str(checkpoint), "--log-dir", str(tmp_path / "logs")])
+        assert script.build_env_kwargs(args)["map_seed"] == 5
+
 
 # What the trainer of the base commit (8d9b90e) recorded in config.json: a
 # bare vars(args), at the reward scales that were then the defaults.

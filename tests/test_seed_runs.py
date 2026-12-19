@@ -737,6 +737,19 @@ class TestLocalScheduler:
         assert run_seeds.main(["--config", str(config), "--tag", "x", "--seeds", "0", "--", "--seed", "3"]) == 2
         assert run_seeds.main(["--config", str(config), "--tag", "x", "--seeds", "0", "--dry-run"]) == 0
 
+    @pytest.mark.parametrize("extra", [["--set", "foo"], ["--set=foo"], ["--set"], ["--set", "ppo.nosuch=1"]])
+    def test_a_set_item_every_trainer_would_refuse_is_a_usage_error(self, run_seeds, stub, tmp_path, capsys, extra):
+        """An item without '=' was skipped here, so the launch went ahead and every seed's trainer then failed on it."""
+        script, _ = stub
+        config = _tiny_config(tmp_path / "tiny.yaml")
+        root = tmp_path / "root"
+        launch = ["--config", str(config), "--seeds", "0", "--tag", "x", "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*launch, "--", *extra]) == 2
+        (line,) = capsys.readouterr().err.strip().splitlines()
+        assert "--set expects KEY=VALUE" in line or "Unknown config key: 'ppo.nosuch'" in line
+        assert not root.exists() and _calls(root, 0) == []
+        assert run_seeds.main([*launch, "--dry-run", "--", "--set", "ppo.gamma=0.9"]) == 0
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
     @pytest.mark.parametrize(
         "sent, action, expected_child, expected_launcher",
@@ -1095,6 +1108,38 @@ class TestAGroupTheBaseCommitLaunched:
         capsys.readouterr()
         assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9})), "--dry-run"]) == 0
         assert "no seed has a resolved_config.yaml here to compare" in capsys.readouterr().err
+
+    def test_a_record_that_cannot_be_read_refuses_the_launch(self, run_seeds, stub, base_group, tmp_path, capsys):
+        """Review records-verify-m1: a cut-short record was taken for no record at all.
+
+        The launch was then accepted on a changed setting the runner reads,
+        with a note that no seed had a record, and the changed config's
+        digest was recorded as the group's.
+        """
+        script, set_plan = stub
+        root, path = base_group
+        record = root / f"{self.GROUP}_s5" / "resolved_config.yaml"
+        record.write_bytes(record.read_bytes()[:1500])
+        before = path.read_bytes()
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        changed = str(self._changed_config(tmp_path, ppo={"learning_rate": 0.0005}))
+        assert run_seeds.main([*argv, "--config", changed]) == 2
+        err = capsys.readouterr().err
+        assert (
+            "differs from the group: seed 5's resolved_config.yaml cannot be compared with this launch's config: "
+            "ScannerError: while scanning a simple key" in err
+        )
+        assert "no seed has a resolved_config.yaml" not in err
+        assert path.read_bytes() == before and _calls(root, 5) == [] and _calls(root, 1005) == []
+        # The group's own config is not compared either: refused the same way.
+        assert run_seeds.main([*argv, "--dry-run"]) == 2
+        # --force continues, as a forced relaunch that names the reason, not a digest re-recorded after a check.
+        set_plan({5: ["complete"], 1005: ["complete"]})
+        assert run_seeds.main([*argv, "--config", changed, "--force"]) == 0
+        manifest = sr.read_group(path)
+        (event,) = manifest["history"]
+        assert event["event"] == "forced relaunch" and "cannot be compared" in event["differences"][0]
+        assert manifest["config"] == changed and manifest["config_digest_scheme"] == sr.CONFIG_DIGEST_SCHEME
 
     def test_once_re_recorded_a_changed_config_is_refused_again(self, run_seeds, stub, base_group, tmp_path, capsys):
         script, set_plan = stub

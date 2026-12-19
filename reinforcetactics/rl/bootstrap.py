@@ -1624,7 +1624,16 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
                 }
                 latest_ts = held
                 if last_block is not None:
-                    last_block = min(int(last_block), held // eval_freq)
+                    # The last eval block the zip's weights went through: the
+                    # highest one of this attempt's rows at or before its step.
+                    # Not the zip's own block: an attempt's starting checkpoint
+                    # precedes its entry eval, which ran later in that block and
+                    # is measured again only if the block is left open (e2e-1).
+                    cap = min(int(last_block), held // eval_freq)
+                    held_blocks = [
+                        int(r.get("timesteps", 0)) // eval_freq for r in this_attempt if int(r.get("timesteps", 0)) <= held
+                    ]
+                    last_block = max((b for b in held_blocks if b <= cap), default=-1)
 
             def committed(row: dict[str, Any]) -> bool:
                 # An eval is part of the checkpoint when it ran at or before

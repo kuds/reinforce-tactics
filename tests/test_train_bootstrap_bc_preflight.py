@@ -197,6 +197,38 @@ class TestBuildBcPreflight:
         assert str(not_a_mapping) in err and "expected a mapping" in err
         assert not out.exists() and curriculum == []
 
+    @pytest.mark.parametrize(
+        ("keys", "message"),
+        [
+            ({"demonstrator": "mediumm"}, "scenarios[0] ('tiny'): demonstrator 'mediumm' is not a scripted bot"),
+            ({"opponent": "randomm"}, "scenarios[0] ('tiny'): opponent 'randomm' is not a scripted bot"),
+            ({"n_episodes": 0}, "scenarios[0] ('tiny'): n_episodes must be a positive integer, got 0"),
+            ({"n_episodes": "abc"}, "scenarios[0] ('tiny'): n_episodes must be a positive integer, got 'abc'"),
+            ({"max_turns": "four"}, "scenarios[0] ('tiny'): max_turns must be a positive integer, got 'four'"),
+            # A type the loader does not check, which the env check trips over.
+            ({"enabled_units": 5}, "'int' object is not iterable"),
+        ],
+        ids=["demonstrator", "opponent", "no_episodes", "episodes_not_a_number", "max_turns_not_a_number", "wrong_type"],
+    )
+    def test_a_scenario_value_no_episode_can_be_played_with_is_a_usage_error(
+        self, train_bootstrap, curriculum, tmp_path, monkeypatch, capsys, keys, message
+    ):
+        """removal-verify-m1: --check-only said "Config OK" (or ended in a TypeError traceback); the run then failed.
+
+        The real run wrote the run directory, its record and the pending
+        --build-bc marker first, and failed in the first episode (an unknown
+        bot) or after all of them (no demonstrations).
+        """
+        monkeypatch.setattr(imitation, "collect_demonstrations", _no_episode)
+        config = _write(tmp_path / "c.yaml", _config_data())
+        scenarios = _scenario_file(tmp_path / "bad.yaml", **keys)
+        out = tmp_path / "run"
+        argv = ["--config", str(config), "--output-dir", str(out), "--build-bc", "--bc-scenarios", str(scenarios), *_COMMON]
+        for extra in (["--check-only"], [], ["--resume-if-exists"]):
+            err = _usage(train_bootstrap, [*argv, *extra], capsys)
+            assert f"{scenarios}: " in err and message in err
+        assert not out.exists() and curriculum == []
+
     def test_a_relaunch_refuses_the_bad_file_and_rebuilds_once_it_is_fixed(
         self, train_bootstrap, curriculum, tmp_path, monkeypatch, capsys
     ):

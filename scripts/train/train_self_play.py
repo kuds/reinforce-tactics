@@ -471,8 +471,9 @@ def setting_warnings(args) -> list[str]:
     warnings = []
     if not args.map_file:
         warnings.append(
-            "No --map-file: every env plays generated random 20x20 maps instead of one fixed map. "
-            "Pass a map (configs/self_play/self_play.yaml uses maps/1v1/skirmish.csv)"
+            "No --map-file: every env plays one generated 20x20 map, chosen by --seed (on a --resume-from, by the "
+            "seed its checkpoint recorded), not a curated map. Pass a map with --map-file "
+            "(configs/self_play/self_play.yaml uses maps/1v1/skirmish.csv)"
         )
     if args.max_turns is None:
         warnings.append(

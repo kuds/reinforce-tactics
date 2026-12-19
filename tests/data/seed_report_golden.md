@@ -10,7 +10,7 @@ Generated 2026-09-21T14:13:20+00:00 by scripts/eval/summarize_seeds.py (schema 1
 | config | resolved_config.yaml (digest —) |
 | git | abc1234 |
 | gate | stochastic policy; both modes recorded: yes; criterion point; eval_freq 100; n_eval_episodes 10; seats [1]; n_eval_envs 1 |
-| replicate check | ok: the runs' resolved configs differ only in seed, device, logging and labels |
+| replicate check | ok: the runs' resolved configs differ only in seed, device and what the curriculum runner does not read |
 | numbers | the final (promoting) eval of each stage, 'at gate' (gate-selected, biased upward near the threshold); rates with two-sided 95% intervals: Wilson on the pooled counts |
 
 ## 1. Per-seed outcome

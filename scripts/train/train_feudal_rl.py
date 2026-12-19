@@ -22,7 +22,8 @@ checkpoint brings its own count, so resuming trains the steps that are left
 reward settings it was trained with (:data:`REWARD_SETTINGS`, from its
 ``training_state`` or its run's ``config.json``): they replace the defaults
 and the ``--config`` file's values, and only a flag on the command line
-changes them.
+changes them. Without a map file it also brings the generated map it
+trained on (:func:`follow_resume_map_seed`), whatever ``--seed`` is.
 
 Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
 (:mod:`reinforcetactics.experiments.run_context`), holding:
@@ -108,14 +109,18 @@ def build_env_kwargs(args) -> dict[str, Any]:
     env's potential-based shaping ``gamma * Phi(s') - Phi(s)`` is only
     policy-invariant for the discount the learner uses.
 
-    Without a map file, ``map_seed`` (the run seed) names the one generated
-    map all of the run's envs play, the eval env included; left to
-    themselves they would each generate another. A ``--resume`` with the
-    seed of the run it continues gets that run's map. With a map file there
-    is no ``map_seed`` (the keys stay the config's).
+    Without a map file, ``map_seed`` names the one generated map all of the
+    run's envs play, the eval env included; left to themselves they would
+    each generate another. It is the run seed, or on a ``--resume`` the map
+    the checkpoint trained on when it records one
+    (:func:`follow_resume_map_seed`). With a map file there is no
+    ``map_seed`` (the keys stay the config's).
     """
     cfg = args._cfg
-    generated_map = {"map_seed": cfg.seed} if cfg.env.map_file is None else {}
+    generated_map: dict[str, Any] = {}
+    if cfg.env.map_file is None:
+        recorded = getattr(args, "_resume_map_seed", None)
+        generated_map["map_seed"] = cfg.seed if recorded is None else recorded
     return cfg.env.to_env_kwargs(gamma=cfg.ppo.gamma, exclude=_ENV_FIELDS_NOT_FORWARDED, **generated_map)
 
 
@@ -165,13 +170,15 @@ def _make_training_state(
     last_ckpt_step,
     last_snapshot_step=0,
     reward_settings: dict[str, float] | None = None,
+    map_seed: int | None = None,
 ):
     """Pack the resumeable counters/best-metric state into a checkpoint dict.
 
     Including ``last_snapshot_step`` lets self-play resume cleanly: the
     snapshot cadence picks up where it left off rather than firing
     immediately on the first post-resume update. ``reward_settings`` (the
-    run's :data:`REWARD_SETTINGS`) is what a ``--resume`` keeps.
+    run's :data:`REWARD_SETTINGS`) and ``map_seed`` (its generated map's,
+    None on a map file) are what a ``--resume`` keeps.
     """
     state: dict[str, Any] = {
         "total_timesteps": int(total_timesteps),
@@ -183,6 +190,8 @@ def _make_training_state(
     }
     if reward_settings is not None:
         state["reward_settings"] = {key: float(value) for key, value in reward_settings.items()}
+    if map_seed is not None:
+        state["map_seed"] = int(map_seed)
     return state
 
 
@@ -263,6 +272,74 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
     if kept:
         args._cfg = apply_overrides(args._cfg, {_ARG_TO_CONFIG_PATH[key]: value for key, value in kept.items()})
     args._resume_reward_settings = {"source": source, **recorded}
+
+
+def recorded_map_seed(checkpoint: str | Path) -> tuple[int, str] | None:
+    """The seed of the generated map a feudal checkpoint trained on, and the file it was read from; None if unrecorded.
+
+    A checkpoint this trainer saves carries it in its ``training_state``
+    when its run had no map file. An older one (or a self-play snapshot) is
+    read through the ``env_kwargs`` its run's ``config.json`` recorded. A
+    run on a map file records none, and neither did the trainer of the base
+    commit, whose envs each drew a map of their own.
+    """
+    import torch
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True).get("training_state") or {}
+    seed = state.get("map_seed")
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        return seed, str(checkpoint)
+    found = checkpoint_run_record(checkpoint)
+    if found is not None:
+        record, path = found
+        env_kwargs = record.get("env_kwargs")
+        seed = env_kwargs.get("map_seed") if isinstance(env_kwargs, dict) else None
+        if isinstance(seed, int) and not isinstance(seed, bool):
+            return seed, str(path)
+    return None
+
+
+def follow_resume_map_seed(args: argparse.Namespace) -> None:
+    """Continue a ``--resume`` without a map file on the generated map its checkpoint trained on.
+
+    The map is part of what the policy learned, as for self-play: the
+    recorded seed wins over the run seed (``--seed`` still seeds training),
+    with a warning when they differ. A map file (``--map-file`` or the
+    ``--config`` file's ``env.map_file``) wins over both; a checkpoint
+    that records no map keeps the run seed's, with a note. Called after
+    :func:`follow_resume_reward_settings`: sets ``args._resume_map_seed``
+    (what :func:`build_env_kwargs` reads) and adds to
+    ``args._resume_notes``. A file that does not load changes nothing: the
+    reward settings' note has said so.
+    """
+    args._resume_map_seed = None
+    if args._cfg.env.map_file is not None:
+        return
+    try:
+        found = recorded_map_seed(args.resume)
+    except Exception:  # torch.load's errors for a file that is not a checkpoint have no common base
+        return
+    seed = args._cfg.seed
+    if found is None:
+        args._resume_notes.append(
+            (
+                logging.INFO,
+                f"--resume: {args.resume} does not record a generated map (a run on a map file, or one from "
+                f"before map seeds were recorded): the envs play the map seed {seed} generates",
+            )
+        )
+        return
+    recorded, source = found
+    args._resume_map_seed = recorded
+    if recorded != seed:
+        args._resume_notes.append(
+            (
+                logging.WARNING,
+                f"--resume: the envs play the generated map the checkpoint trained on (map_seed {recorded}, "
+                f"recorded in {source}), not the one this run's seed {seed} would generate; pass --map-file to "
+                "train on a map file instead",
+            )
+        )
 
 
 class SnapshotPool:
@@ -559,6 +636,7 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             last_ckpt_step,
             last_snapshot_step,
             reward_settings={key: getattr(args, key) for key in REWARD_SETTINGS},
+            map_seed=env_kwargs.get("map_seed"),
         )
 
     def stop_requested() -> bool:
@@ -860,7 +938,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--map-file",
         type=str,
-        help="Path to map CSV. None = one random 20x20 map drawn from --seed. "
+        help="Path to map CSV. None = one random 20x20 map drawn from --seed (with --resume: the map the "
+        "checkpoint trained on). "
         "YAML ``env.map_file`` is the more flexible knob.",
     )
     parser.add_argument(
@@ -981,7 +1060,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     fail on the first env step, after the run directory existed).
 
     With ``--resume`` the reward settings are the checkpoint's
-    (:func:`follow_resume_reward_settings`) unless a flag names them.
+    (:func:`follow_resume_reward_settings`) unless a flag names them, and
+    without a map file so is the generated map (:func:`follow_resume_map_seed`).
     """
     parser = build_parser()
 
@@ -1031,6 +1111,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args._ignored_config_fields = resolved.ignored
     if args.resume:
         follow_resume_reward_settings(args, resolved)
+        follow_resume_map_seed(args)
     return args
 
 

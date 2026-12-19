@@ -699,7 +699,7 @@ class TestResumeCli:
         assert not list(run.glob("resolved_config.before_resume_*.yaml"))
         assert {p: p.read_bytes() for p in before} == before
 
-    def test_refuses_a_different_config_unless_forced(self, train_bootstrap, monkeypatch, tmp_path):
+    def test_refuses_a_different_config_unless_forced(self, train_bootstrap, monkeypatch, tmp_path, capsys):
         calls: list[dict[str, Any]] = []
 
         def fake_run(cfg, output_dir, **kwargs):
@@ -730,8 +730,9 @@ class TestResumeCli:
 
         with pytest.raises(SystemExit, match="resolved_config"):
             train_bootstrap.main(["--resume", str(tmp_path / "missing"), *common])
-        with pytest.raises(SystemExit, match="--force only applies"):
+        with pytest.raises(SystemExit) as excinfo:  # a usage error (exit 2, the message on stderr)
             train_bootstrap.main(["--config", str(config), "--force", *common])
+        assert excinfo.value.code == 2 and "--force only applies" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

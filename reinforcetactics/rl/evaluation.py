@@ -60,7 +60,7 @@ from uuid import uuid4
 import numpy as np
 
 from reinforcetactics import logsetup
-from reinforcetactics.experiments.artifacts import END_REASONS, REWARD_COMPONENTS
+from reinforcetactics.experiments.artifacts import CAPTURE_TYPES, END_REASONS, REWARD_COMPONENTS
 from reinforcetactics.experiments.stats import wilson_bounds, z_one_sided
 
 logger = logging.getLogger(__name__)
@@ -133,12 +133,6 @@ ALL_COMBAT_STAT_KEYS = (*COMBAT_STAT_KEYS, *COUNTER_COMBAT_STAT_KEYS, *HEALING_S
 
 # Support / ability action counters surfaced via ``info["episode_stats"]``.
 ABILITY_STAT_KEYS = ("moves", "heals", "cures", "paralyzes", "hastes", "defence_buffs", "attack_buffs")
-
-# Structure types tracked under ``info["episode_stats"]["captures_by_type"]``.
-# Populated by ``StrategyGameEnv._execute_action`` whenever a seize action
-# captures a tile; aggregated here so eval_results.json shows per-structure
-# capture counts (towers vs buildings vs HQ) rather than only the total.
-CAPTURE_STRUCTURE_TYPES = ("tower", "building", "hq")
 
 
 # ---------------------------------------------------------------------------
@@ -774,7 +768,7 @@ def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, An
     n = len(records)
     seat_end_reasons = {reason: 0 for reason in END_REASONS}
     seat_units = {ut: 0 for ut in UNIT_TYPE_LETTERS}
-    seat_captures = {k: 0 for k in CAPTURE_STRUCTURE_TYPES}
+    seat_captures = {k: 0 for k in CAPTURE_TYPES}
     seat_combat = {k: 0.0 for k in _SEAT_COMBAT_KEYS}
     for rec in records:
         reason = rec.get("end_reason")
@@ -784,7 +778,7 @@ def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         for ut, count in (ep_stats.get("units_built") or {}).items():
             if ut in seat_units:
                 seat_units[ut] += int(count)
-        for key in CAPTURE_STRUCTURE_TYPES:
+        for key in CAPTURE_TYPES:
             val = (ep_stats.get("captures_by_type") or {}).get(key)
             if val is not None:
                 seat_captures[key] += int(val)
@@ -827,7 +821,7 @@ def _aggregate(
     units_built = {ut: 0 for ut in UNIT_TYPE_LETTERS}
     combat_stats = {k: 0.0 for k in ALL_COMBAT_STAT_KEYS}
     ability_stats = {k: 0 for k in ABILITY_STAT_KEYS}
-    captures_by_type = {k: 0 for k in CAPTURE_STRUCTURE_TYPES}
+    captures_by_type = {k: 0 for k in CAPTURE_TYPES}
     seize_available_steps_total = 0
     steps_total = 0
     max_legal_actions = 0
@@ -894,7 +888,7 @@ def _aggregate(
             if val is not None:
                 ability_stats[key] += int(val)
         ep_captures_by_type = episode_stats.get("captures_by_type") or {}
-        for key in CAPTURE_STRUCTURE_TYPES:
+        for key in CAPTURE_TYPES:
             val = ep_captures_by_type.get(key)
             if val is not None:
                 captures_by_type[key] += int(val)

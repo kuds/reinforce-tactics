@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from io import BufferedIOBase
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from gymnasium import spaces
 
@@ -24,18 +24,21 @@ logger = logging.getLogger(__name__)
 MATCH_SETTINGS = ("map_file", "opponent", "max_steps", "max_turns", "agent_seat")
 
 
-def inspect_pt_checkpoint(path_or_ckpt: str | Path | dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def inspect_pt_checkpoint(path_or_ckpt: str | Path | BinaryIO | dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Identify a PyTorch ``.pt`` checkpoint as ``'feudal'``, ``'alphazero'``, or ``'unknown'``.
 
-    Returns ``(kind, loaded_dict)`` so callers do not have to run ``torch.load``
-    a second time. Uses ``weights_only=True``.
+    ``path_or_ckpt`` is the file, its contents as an open binary stream, or
+    the dict ``torch.load`` already read from it. Returns ``(kind,
+    loaded_dict)`` so callers do not have to run ``torch.load`` a second
+    time. Uses ``weights_only=True``.
     """
     if isinstance(path_or_ckpt, dict):
         ckpt = path_or_ckpt
     else:
         import torch
 
-        ckpt = torch.load(str(path_or_ckpt), map_location="cpu", weights_only=True)
+        source = str(path_or_ckpt) if isinstance(path_or_ckpt, (str, Path)) else path_or_ckpt
+        ckpt = torch.load(source, map_location="cpu", weights_only=True)
 
     if not isinstance(ckpt, dict):
         return "unknown", {}

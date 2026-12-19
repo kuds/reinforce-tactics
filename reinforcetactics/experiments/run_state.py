@@ -54,7 +54,6 @@ NOTEBOOK_STAGE_OUTCOME = {NOT_REACHED: "not_started"}
 # where importing it costs no RL dependency.
 BC_PENDING_MARKER = "bc_warmstart.pending"
 
-_RUN_FILES = ("resolved_config.yaml", "run_manifest.json", "run_status.json")
 _STAGE_FILES = ("config.json", "eval_results.json", "eval_results.jsonl")
 _UNSET: Any = object()
 
@@ -94,7 +93,6 @@ class RunState:
 
     kind: str
     report_status: str
-    raw_status: str | None
     reason: str
     evidence: RunEvidence
     problems: tuple[str, ...] = ()
@@ -147,21 +145,21 @@ def classify(evidence: RunEvidence) -> RunState:
 
     if raw == STATUS_COMPLETED:
         if evidence.has_final_model:
-            return RunState(COMPLETED, COMPLETED, raw, "run_status.json: completed_curriculum", evidence, tuple(problems))
+            return RunState(COMPLETED, COMPLETED, "run_status.json: completed_curriculum", evidence, tuple(problems))
         problems.append(
             "run_status.json says completed_curriculum but final_model.zip is not here "
             "(not fetched, or lost: --resume-if-exists rebuilds it)"
         )
         reason = "run_status.json: completed_curriculum, without final_model.zip"
         kind = INTERRUPTED if evidence.has_resolved_config else PENDING
-        return RunState(kind, COMPLETED, raw, reason, evidence, tuple(problems))
+        return RunState(kind, COMPLETED, reason, evidence, tuple(problems))
     if raw == STATUS_STALLED:
-        return RunState(STALLED, STALLED, raw, "run_status.json: curriculum_stalled", evidence, tuple(problems))
+        return RunState(STALLED, STALLED, "run_status.json: curriculum_stalled", evidence, tuple(problems))
 
     kind = INTERRUPTED if evidence.has_resolved_config else PENDING
     if raw is not None:
         problems.append(f"run_status.json has a status this code does not know: {raw!r}")
-        return RunState(kind, raw, raw, f"run_status.json: unknown status {raw!r}", evidence, tuple(problems))
+        return RunState(kind, raw, f"run_status.json: unknown status {raw!r}", evidence, tuple(problems))
     no_status = "run_status.json is unreadable" if evidence.status_problem else "no run_status.json"
     if evidence.has_resolved_config or evidence.has_manifest:
         records = " and ".join(
@@ -172,12 +170,12 @@ def classify(evidence: RunEvidence) -> RunState:
             )
             if present
         )
-        return RunState(kind, INTERRUPTED, raw, f"{no_status}, but {records}: the run did not end", evidence, tuple(problems))
+        return RunState(kind, INTERRUPTED, f"{no_status}, but {records}: the run did not end", evidence, tuple(problems))
     if evidence.has_output or evidence.status_problem:
         # The legacy archive: no status, manifest or resolved config was written then, only stage output.
         reason = f"{no_status}, no run_manifest.json and no resolved_config.yaml"
-        return RunState(kind, ABORTED, raw, reason, evidence, tuple(problems))
-    return RunState(kind, PENDING, raw, "no run records", evidence, tuple(problems))
+        return RunState(kind, ABORTED, reason, evidence, tuple(problems))
+    return RunState(kind, PENDING, "no run records", evidence, tuple(problems))
 
 
 def classify_run(run_dir: str | Path, *, issues: list[ReadIssue] | None = None) -> RunState:

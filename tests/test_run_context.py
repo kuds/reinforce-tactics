@@ -282,6 +282,34 @@ class TestStopSignals:
         assert (run.status, run.exit_code) == ("completed", 0)
         assert _status(tmp_path)["status"] == "completed"
 
+    def test_a_second_signal_after_finish_cuts_off_a_completed_run(self, tmp_path, signal_handlers):
+        """It used to say interrupted next to the final model; the record keeps the exit code the process ends with."""
+        seen: dict = {}
+        run = _context(tmp_path)
+        with pytest.raises(SystemExit) as exit_info, run:
+            run.finish(model="final_model.zip")
+            try:
+                signal.raise_signal(signal.SIGINT)
+                signal.raise_signal(signal.SIGTERM)  # while the trainer's finally closes its envs
+            finally:
+                seen["status"] = _status(tmp_path)  # written by the handler, before anything unwinds
+
+        assert exit_info.value.code == 143
+        assert (run.status, run.exit_code) == ("completed", 143)
+        for status in (seen["status"], _status(tmp_path)):
+            assert (status["status"], status["forced"], status["exit_code"]) == ("completed", True, 143)
+            assert status["signal"] == {"number": 15, "name": "SIGTERM"} and status["model"] == "final_model.zip"
+
+    def test_exit_mode_after_finish_is_completed_and_forced(self, tmp_path, signal_handlers):
+        run = _context(tmp_path, on_signal="exit")
+        with pytest.raises(SystemExit) as exit_info, run:
+            run.finish()
+            signal.raise_signal(signal.SIGTERM)
+        assert exit_info.value.code == 143
+        assert (run.status, run.exit_code) == ("completed", 143)
+        status = _status(tmp_path)
+        assert (status["status"], status["forced"], status["exit_code"]) == ("completed", True, 143)
+
     def test_exit_mode_raises_on_the_first_signal(self, tmp_path, signal_handlers):
         """The curriculum runner's style: SystemExit unwinds the trainer's own finally blocks."""
         run = _context(tmp_path, on_signal="exit")
@@ -440,7 +468,8 @@ class TestForcedExit:
 
         assert not env.venv.closed
         assert workers[0].calls == ["terminate", "join"]
-        assert workers[1].calls == ["terminate", "join", "kill"]  # one that ignores SIGTERM is killed
+        # One that ignores SIGTERM is killed, and waited on: until then it still reads as alive.
+        assert workers[1].calls == ["terminate", "join", "kill", "join"]
 
     def test_close_is_an_ordinary_close_otherwise(self, tmp_path, signal_handlers, caplog):
         workers = [_Worker()]
@@ -493,14 +522,14 @@ class TestForcedExit:
                 self.closed = True
 
         env = Env()
-        assert run_context.worker_processes(env) == []
         run_context.close_resource(env, "the eval env", forced=True)
         assert env.closed
 
-    def test_worker_processes_are_found_under_wrappers(self):
+    def test_the_workers_are_found_under_every_wrapper(self):
         workers = [_Worker(), _Worker()]
-        assert run_context.worker_processes(_Wrapper(_Wrapper(_SubprocEnv(workers)))) == workers
-        assert run_context.worker_processes(None) == []
+        env = _Wrapper(_Wrapper(_SubprocEnv(workers)))
+        run_context.close_resource(env, "the training envs", forced=True)
+        assert not env.venv.venv.closed and all(w.calls == ["terminate", "join"] for w in workers)
 
     def test_a_signal_while_the_record_is_written_changes_nothing(self, tmp_path, signal_handlers, monkeypatch):
         """Two signals inside __exit__ used to raise SystemExit out of the status write: a finished run with no record."""

@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from reinforcetactics.experiments.run_context import close_resource, worker_processes
+from reinforcetactics.experiments.run_context import WORKER_EXIT_TIMEOUT, close_resource
 
 pytest.importorskip("stable_baselines3")
 
@@ -29,8 +29,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MAP = "maps/1v1/beginner.csv"
 
 
-def _env_fns(delays: list[float]):
-    """Env constructors whose step takes ``delays[i]`` seconds (local classes: pickled by value for the workers)."""
+def _env_fns(delays: list[float], *, ignore_sigterm: bool = False):
+    """Env constructors whose step takes ``delays[i]`` seconds (local classes: pickled by value for the workers).
+
+    With ``ignore_sigterm`` each worker ignores SIGTERM from the moment its env is built.
+    """
     import gymnasium as gym
 
     class SleepyEnv(gym.Env):
@@ -39,6 +42,8 @@ def _env_fns(delays: list[float]):
 
         def __init__(self, delay: float) -> None:
             self.delay = delay
+            if ignore_sigterm:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
         def reset(self, *, seed=None, options=None):
             return np.zeros(1, np.float32), {}
@@ -48,6 +53,14 @@ def _env_fns(delays: list[float]):
             return np.zeros(1, np.float32), 0.0, False, False, {}
 
     return [lambda delay=delay: SleepyEnv(delay) for delay in delays]
+
+
+def _ended(processes, within: float = 5.0) -> bool:
+    """Whether every process has ended within ``within`` seconds (a forkserver child is reaped a moment after it dies)."""
+    deadline = time.monotonic() + within
+    while any(p.is_alive() for p in processes) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not any(p.is_alive() for p in processes)
 
 
 @pytest.fixture
@@ -69,7 +82,7 @@ def cut_off_mid_step():
         with pytest.raises(SystemExit):
             monitored.step(np.zeros(2, dtype=int))
         assert vec_env.waiting  # close() would now read both pipes again, and the first has nothing left
-        yield monitored
+        yield monitored, processes
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
@@ -79,30 +92,50 @@ def cut_off_mid_step():
 
 
 def test_a_forced_close_ends_the_workers_of_an_env_cut_off_mid_step(cut_off_mid_step):
-    workers = worker_processes(cut_off_mid_step)
+    env, workers = cut_off_mid_step
     assert len(workers) == 2 and all(p.is_alive() for p in workers)
 
     started = time.monotonic()
-    close_resource(cut_off_mid_step, "the training envs", forced=True)
+    close_resource(env, "the training envs", forced=True)
 
     assert time.monotonic() - started < 5.0
-    assert not any(p.is_alive() for p in workers)
+    assert _ended(workers)
+
+
+def test_workers_that_ignore_sigterm_are_killed_and_reaped_before_close_returns():
+    """They used to be killed and left: still alive when close_resource() returned, reaped by the forkserver later."""
+    from stable_baselines3.common.vec_env import SubprocVecEnv
+
+    vec_env = SubprocVecEnv(_env_fns([0.0, 0.0], ignore_sigterm=True))
+    workers = list(vec_env.processes)
+    try:
+        vec_env.reset()  # the envs are built: from here the workers ignore SIGTERM
+        started = time.monotonic()
+        close_resource(vec_env, "the training envs", forced=True)
+
+        assert time.monotonic() - started < 3 * WORKER_EXIT_TIMEOUT
+        assert [p.is_alive() for p in workers] == [False, False]
+        assert [p.exitcode for p in workers] == [-signal.SIGKILL, -signal.SIGKILL]  # SIGTERM did not end them
+    finally:
+        for process in workers:
+            if process.is_alive():
+                process.kill()
 
 
 def test_the_curriculum_runner_ends_them_too_while_an_interrupt_unwinds(cut_off_mid_step):
     """train_bootstrap.py turns the first SIGTERM into SystemExit; run_curriculum closes its envs in a finally."""
     from reinforcetactics.rl import bootstrap
 
-    workers = worker_processes(cut_off_mid_step)
+    env, workers = cut_off_mid_step
     started = time.monotonic()
     with pytest.raises(SystemExit):
         try:
             raise SystemExit(143)
         finally:
-            bootstrap._close_stage_env(cut_off_mid_step, "starter")
+            bootstrap._close_stage_env(env, "starter")
 
     assert time.monotonic() - started < 5.0
-    assert not any(p.is_alive() for p in workers)
+    assert _ended(workers)
 
 
 def test_the_curriculum_runner_closes_a_finished_stages_envs_as_before():

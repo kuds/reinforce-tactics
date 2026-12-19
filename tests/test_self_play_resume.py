@@ -546,7 +546,8 @@ class TestSelfPlayDefaults:
     def test_a_run_on_random_maps_or_without_a_turn_limit_is_warned_about(self, train_script):
         bare = train_script.setting_warnings(train_script.parse_args([]))
         assert len(bare) == 2
-        assert "No --map-file" in bare[0] and "random 20x20 maps" in bare[0]
+        assert "No --map-file: every env plays one generated 20x20 map, chosen by --seed" in bare[0]
+        assert "not a curated map. Pass a map with --map-file" in bare[0]
         assert "No --max-turns" in bare[1] and "--max-steps (200 agent steps)" in bare[1]
         assert train_script.setting_warnings(train_script.parse_args(["--map-file", MAP, "--max-turns", "60"])) == []
 

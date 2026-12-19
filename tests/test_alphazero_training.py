@@ -411,18 +411,20 @@ class TestSettings:
 
 
 class TestResume:
-    def test_a_resumed_run_has_the_buffer_and_the_run_length_settings(self, tmp_path):
+    def test_a_resumed_run_has_the_buffer_and_the_run_length_settings(self, tmp_path, caplog):
         """The buffer was not saved at all, and the script reset the three run-length settings to its own defaults."""
         first = _trainer(tmp_path, num_iterations=2, games_per_iteration=2, epochs_per_iteration=3)
         first.train()
         assert len(first.replay_buffer) == 24
 
-        resumed = AlphaZeroTrainer.load_checkpoint(tmp_path / FINAL_CHECKPOINT, num_iterations=3)
+        with caplog.at_level(logging.INFO, logger="reinforcetactics.rl.alphazero_trainer"):
+            resumed = AlphaZeroTrainer.load_checkpoint(tmp_path / FINAL_CHECKPOINT, num_iterations=3)
 
         assert resumed.start_iteration == 2
         assert (resumed.games_per_iteration, resumed.epochs_per_iteration, resumed.num_iterations) == (2, 3, 3)
         assert resumed.checkpoint_dir == tmp_path
-        assert resumed.replay_buffer_restored is True and resumed.resumed_from == str(tmp_path / FINAL_CHECKPOINT)
+        assert resumed.replay_buffer_restored is True
+        assert f"Loaded checkpoint from iteration 2: {tmp_path / FINAL_CHECKPOINT} (replay buffer: 24 examples)" in caplog.text
         assert len(resumed.replay_buffer) == 24
         assert all(
             _examples_equal(a, b) for a, b in zip(resumed.replay_buffer.buffer, first.replay_buffer.buffer, strict=True)

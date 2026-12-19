@@ -243,7 +243,7 @@ def test_structure_health_override_applied():
     hq, twr, bld = _find(gs, "h")[0], _find(gs, "t")[0], _find(gs, "b")[0]
     assert (hq.health, hq.max_health) == (30, 30)
     assert (twr.health, twr.max_health) == (20, 20)
-    # absent key keeps the constants.py default
+    # absent key keeps the rules.py default
     assert bld.max_health == C.BUILDING_MAX_HEALTH
 
 
@@ -313,7 +313,7 @@ def test_create_unit_blocked_at_cap():
 
 def test_engine_overrides_survive_reset():
     # reset() must re-thread engine_overrides; otherwise the cap (and every
-    # other override) silently reverts to constants.py defaults.
+    # other override) silently reverts to rules.py defaults.
     ov = {"max_units_per_player": 7, "headquarters_income": 120, "damage_model": "hp_scaled"}
     gs = GameState(_map(), num_players=2, engine_overrides=ov)
     gs.reset(_map())
