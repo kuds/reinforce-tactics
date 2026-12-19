@@ -175,6 +175,36 @@ def test_sigterm_handler_does_not_write_through_sys_stdout(train_bootstrap, monk
     assert excinfo.value.code == 143
 
 
+@pytest.mark.parametrize("outcome", ["completed", "preempted", "check_only"])
+def test_main_gives_the_callers_sigterm_handler_back(run_main, train_bootstrap, outcome):
+    """An in-process caller (a notebook, a pytest worker) gets its own SIGTERM handler back.
+
+    main() ignores SIGTERM for the final upload. That used to outlast the call,
+    and every child process the caller started afterwards inherited the ignore,
+    so a scheduler test that terminated its children could hang.
+    """
+    run, _, output_dir = run_main
+
+    def callers_handler(signum, frame):
+        raise _SigtermNotHandled
+
+    signal.signal(signal.SIGTERM, callers_handler)  # sigterm_guard (via run_main) restores the original
+    if outcome == "completed":
+        assert run(lambda cfg, output_dir: {"history": [], "final_model_path": None}) == 0
+    elif outcome == "preempted":
+
+        def preempted(cfg, output_dir):
+            signal.raise_signal(signal.SIGTERM)
+            pytest.fail("SIGTERM did not interrupt training")
+
+        with pytest.raises(SystemExit) as excinfo:
+            run(preempted)
+        assert excinfo.value.code == 143
+    else:
+        assert train_bootstrap.main([*_argv(output_dir), "--check-only"]) == 0
+    assert signal.getsignal(signal.SIGTERM) is callers_handler
+
+
 # The child replaces the curriculum with a stand-in that writes a file and then
 # waits to be terminated, and replaces upload_tree (called by the real
 # _maybe_upload) with one that records what it would have uploaded.

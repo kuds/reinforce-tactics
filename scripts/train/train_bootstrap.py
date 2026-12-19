@@ -627,7 +627,14 @@ def _lock_run_dir(run_dir: Path) -> int | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """The CLI (see the module docstring); the run dir's lock is held until it returns."""
+    """The CLI (see the module docstring); the run dir's lock is held until it returns.
+
+    ``_main`` installs its own SIGTERM handling (raise, then ignore during the
+    final upload). The caller's handler is put back on return, so an in-process
+    caller (a notebook, a test) is not left ignoring SIGTERM, a disposition
+    every child process it starts afterwards would inherit.
+    """
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
         return _main(argv)
     finally:
@@ -635,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
 
         while _LOCKED_DIRS:
             release_run_lock(_LOCKED_DIRS.pop())
+        signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
 
 
 def _main(argv: list[str] | None = None) -> int:
