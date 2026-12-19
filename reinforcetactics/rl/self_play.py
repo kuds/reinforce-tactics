@@ -41,6 +41,7 @@ Usage:
 import copy
 import logging
 import random
+import shutil
 from collections import deque
 from collections.abc import Mapping
 from functools import partial
@@ -50,6 +51,7 @@ from typing import Any, cast
 import gymnasium as gym
 import numpy as np
 
+from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
 from reinforcetactics.rl.gym_env import (
     StrategyGameEnv,
     build_flat_actions,
@@ -349,52 +351,68 @@ class OpponentPool:
         return {int(meta.get("timestep", idx)): float(meta.get("win_rate", 0.5)) for idx, meta in enumerate(self.metadata)}
 
     @staticmethod
-    def _opponent_file_sort_key(path: Path) -> tuple[int, int, str]:
-        """Sort ``opponent_<timestep>.zip`` numerically by timestep instead of lexicographically."""
-        parts = path.stem.split("_", 1)
-        if len(parts) == 2:
-            try:
-                return (0, int(parts[1]), path.name)
-            except ValueError:
-                pass
-        return (1, 0, path.name)
+    def _snapshot_timestep(path: Path) -> int | None:
+        """The timestep in an ``opponent_<timestep>.zip`` name; None for any other name."""
+        prefix, _, timestep = path.stem.partition("_")
+        return int(timestep) if prefix == "opponent" and timestep.isdecimal() else None
 
-    def load_from_disk(self, model_class: Any) -> int:
+    def load_from_disk(self, source_dir: str | Path | None = None, *, max_timestep: int | None = None) -> int:
         """
-        Load all saved opponents from disk.
+        Fill the pool from the ``opponent_<timestep>.zip`` snapshots :meth:`add_model` saved.
+
+        The snapshots enter oldest first, as they were added, and only the
+        newest ``max_size`` are read: the members the pool held when the
+        last of them was saved. Their weights come straight from each
+        archive's ``policy`` entry, so no model is built and no random
+        number is drawn. The per-opponent win rates were never saved: each
+        entry starts at the neutral 0.5 again.
 
         Args:
-            model_class: SB3 model class (e.g., PPO, MaskablePPO)
+            source_dir: Directory to read (default: this pool's ``save_dir``).
+                When it is another run's pool directory, each snapshot read
+                is also copied into ``save_dir``, so this run's directory
+                holds its whole pool and can itself be resumed from.
+            max_timestep: Skip snapshots saved after this timestep (the step
+                count of the checkpoint a run resumes from: an earlier
+                checkpoint of that run never played the later ones).
 
         Returns:
-            Number of models loaded
+            Number of opponents loaded.
+
+        Raises:
+            RuntimeError: A snapshot could not be read. A pool that is
+                silently missing members is not the pool that was saved.
         """
-        if not self.save_dir or not self.save_dir.exists():
+        source = Path(source_dir) if source_dir is not None else self.save_dir
+        if source is None or not source.is_dir():
             return 0
 
-        loaded = 0
-        for path in sorted(self.save_dir.glob("opponent_*.zip"), key=self._opponent_file_sort_key):
-            try:
-                model = model_class.load(str(path))
-                params = self._copy_model_params(model)
-                timestep = int(path.stem.split("_")[1])
-                self.models.append(params)
-                self.metadata.append(
-                    {
-                        "timestep": timestep,
-                        "win_rate": 0.5,
-                        "games": 0,
-                        "wins": 0,
-                        "index": len(self.models) - 1,
-                    }
-                )
-                loaded += 1
-            except Exception as exc:
-                logger.warning("Failed to load opponent %s: %s", path, exc)
+        from stable_baselines3.common.save_util import load_from_zip_file
 
-        self._update_selection_weights()
-        logger.info("Loaded %d opponents from %s", loaded, self.save_dir)
-        return loaded
+        snapshots = sorted(
+            (timestep, path)
+            for path in source.glob("opponent_*.zip")
+            if (timestep := self._snapshot_timestep(path)) is not None and (max_timestep is None or timestep <= max_timestep)
+        )
+        snapshots = snapshots[max(0, len(snapshots) - self.max_size) :]
+        copy_to = self.save_dir if self.save_dir is not None and self.save_dir.resolve() != source.resolve() else None
+        for timestep, path in snapshots:
+            try:
+                _, archive, _ = load_from_zip_file(path, device="cpu", load_data=False)
+                params = {name: value.detach().cpu().numpy().copy() for name, value in archive["policy"].items()}
+            except Exception as exc:
+                raise RuntimeError(f"could not load the opponent snapshot {path}: {exc}") from exc
+            if copy_to is not None:
+                partial = copy_to / f"{path.name}{PARTIAL_SUFFIX}"
+                try:
+                    shutil.copyfile(path, partial)
+                    partial.replace(copy_to / path.name)
+                finally:
+                    partial.unlink(missing_ok=True)
+            self.add_params(params, timestep=timestep, win_rate=0.5)
+
+        logger.info("Loaded %d opponents from %s", len(snapshots), source)
+        return len(snapshots)
 
     @property
     def size(self) -> int:
@@ -622,8 +640,12 @@ class SelfPlayEnv(gym.Wrapper):
 
         Returns:
             True if the opponent now plays a pool member, False if the pool
-            is empty, no opponent architecture is known yet (no snapshot has
-            been installed), or the sampled weights could not be loaded.
+            is empty or no opponent architecture is known yet (no snapshot
+            has been installed).
+
+        Raises:
+            RuntimeError: The sampled weights do not load into the opponent
+                policy.
         """
         if self.opponent_pool is None or self.opponent_pool.size == 0:
             return False
@@ -700,12 +722,13 @@ class SelfPlayEnv(gym.Wrapper):
         try:
             _load_numpy_state_dict(self._opponent_policy, params)
         except Exception as exc:
-            logger.warning("Could not load %s opponent parameters (%s); keeping the latest snapshot", source, exc)
-            if self._latest_params is not None and self._opponent_params is not self._latest_params:
-                _load_numpy_state_dict(self._opponent_policy, self._latest_params)
-                self._opponent_params = self._latest_params
-                self._opponent_source = "latest"
-            return False
+            # Not a fallback to the latest snapshot: the pool would keep
+            # offering these weights, and the run would quietly train
+            # against fewer opponents than it records.
+            raise RuntimeError(
+                f"the {source} opponent's parameters do not load into the opponent policy "
+                f"({type(self._opponent_policy).__name__}): {exc}"
+            ) from exc
         self._opponent_params = params
         self._opponent_source = source
         return True
@@ -736,7 +759,9 @@ class SelfPlayEnv(gym.Wrapper):
         Called from ``StrategyGameEnv.reset`` after ``np_random`` has been
         seeded and before player 1's opening turn, so the per-episode
         opponent draw is reproducible and in place for the opponent's first
-        move.
+        move. An error here (a snapshot that cannot be built, pool weights
+        that do not load) leaves the env through ``reset``: an episode with
+        no opponent is not self-play.
         """
         self._opponent_acted = False
         self._select_episode_opponent()
@@ -816,8 +841,10 @@ class SelfPlayEnv(gym.Wrapper):
             raw = self._predict_opponent(policy, obs, mask if accepts_masks else None)
             return np.asarray(raw).reshape(-1)
         except Exception as exc:
-            logger.warning("Error getting opponent action: %s", exc)
-            return self._get_random_valid_action(player)
+            # Playing a random move instead would turn self-play into
+            # training against RandomBot, with a warning per action as the
+            # only sign.
+            raise RuntimeError(f"the self-play opponent (seat {player}) could not choose an action: {exc}") from exc
 
     def _predict_opponent(self, policy: Any, obs: dict[str, np.ndarray], action_masks: np.ndarray | None) -> Any:
         kwargs: dict[str, Any] = {"deterministic": self.opponent_deterministic}
@@ -1067,7 +1094,7 @@ def _make_callback_class():
             env: SelfPlayEnv | Any = None,
             update_freq: int = 10000,
             add_to_pool_freq: int = 50000,
-            min_win_rate_for_pool: float = 0.55,
+            min_win_rate_for_pool: float = 0.0,
             verbose: int = 1,
             *,
             envs: list[SelfPlayEnv] | None = None,
@@ -1088,7 +1115,10 @@ def _make_callback_class():
                 add_to_pool_freq: How often (in calls) to consider adding
                     the model to the opponent pool
                 min_win_rate_for_pool: Minimum win rate, over the games
-                    finished since the previous pool check, to add to pool
+                    finished since the previous pool check, to add to pool.
+                    The default 0.0 admits every snapshot: until the pool
+                    holds one, every game is against a near copy of the
+                    agent, whose win rate cannot be expected above 0.5.
                 verbose: Verbosity level
                 envs: Explicit list of in-process ``SelfPlayEnv`` instances
                     (skips discovery).

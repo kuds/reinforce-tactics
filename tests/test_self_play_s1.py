@@ -484,7 +484,7 @@ class TestOpponentPoolRoundTrip:
         assert (tmp_path / "opponent_7.zip").exists()
 
         reloaded = OpponentPool(max_size=3, save_dir=str(tmp_path))
-        assert reloaded.load_from_disk(MaskablePPO) == 1
+        assert reloaded.load_from_disk() == 1
         assert reloaded.metadata[0]["timestep"] == 7
         assert params_checksum(reloaded.models[0]) == pytest.approx(params_checksum(params))
 
@@ -765,10 +765,11 @@ class TestTrainSelfPlayRun:
 
         status = _json(run_dir / "run_status.json")
         assert status["status"] == "completed" and status["exit_code"] == 0
-        assert (status["start_num_timesteps"], status["total_timesteps"], status["requested_total_timesteps"]) == (0, 64, 64)
+        assert (status["start_num_timesteps"], status["total_timesteps"]) == (0, 64)
+        assert (status["trained_timesteps"], status["requested_timesteps"]) == (64, 64)
         assert status["model"] == "final_model.zip"
         stats = _json(run_dir / "final_stats.json")
-        assert (stats["status"], stats["total_timesteps"]) == ("completed", 64)
+        assert (stats["status"], stats["total_timesteps"], stats["trained_timesteps"]) == ("completed", 64, 64)
         assert not (run_dir / "interrupted_model.zip").exists()
         assert not list(run_dir.rglob("*.partial"))
 
@@ -822,10 +823,10 @@ class TestTrainSelfPlayRun:
         (run_dir,) = tmp_path.iterdir()
         status = _json(run_dir / "run_status.json")
         assert status["status"] == "failed" and status["error"]["type"] == "RuntimeError"
-        assert (status["start_num_timesteps"], status["total_timesteps"]) == (0, 0)
+        assert (status["start_num_timesteps"], status["total_timesteps"], status["trained_timesteps"]) == (0, 0, 0)
         assert not list(run_dir.glob("*_model.zip")) and not list(run_dir.glob("*_stats.json"))
 
-    def test_sigterm_saves_the_model_and_exits_143(self, train_script, tmp_path, monkeypatch, stop_signals):
+    def test_sigterm_saves_the_model_and_exits_143(self, train_script, tmp_path, monkeypatch, stop_signals, caplog):
         """SIGTERM used to kill the run: exit 143 with only config.json and a tensorboard file left."""
         import signal
 
@@ -836,20 +837,20 @@ class TestTrainSelfPlayRun:
                 return super()._on_step()
 
         monkeypatch.setattr(train_script, "StopTrainingCallback", TermAtStep40)
-        code = train_script.main([*TINY_RUN, "--total-timesteps", "100000", "--log-dir", str(tmp_path)])
+        with caplog.at_level("WARNING"):
+            code = train_script.main([*TINY_RUN, "--total-timesteps", "100000", "--log-dir", str(tmp_path)])
 
         assert code == 143
         (run_dir,) = tmp_path.iterdir()
         status = _json(run_dir / "run_status.json")
         assert (status["status"], status["exit_code"]) == ("interrupted", 143)
         assert status["signal"] == {"number": 15, "name": "SIGTERM"} and status["forced"] is False
-        assert (status["model"], status["total_timesteps"], status["requested_total_timesteps"]) == (
-            "interrupted_model.zip",
-            40,
-            100000,
-        )
+        assert (status["model"], status["total_timesteps"]) == ("interrupted_model.zip", 40)
+        assert (status["trained_timesteps"], status["requested_timesteps"]) == (40, 100000)
         assert MaskablePPO.load(run_dir / "interrupted_model.zip", device="cpu").num_timesteps == 40
         assert _json(run_dir / "interrupted_stats.json")["status"] == "interrupted"
+        # The budget is this run's own, so the message gives the steps it had left.
+        assert f"--resume-from {run_dir / 'interrupted_model.zip'} --total-timesteps 99960" in caplog.text
         # Nothing that says "finished".
         assert not (run_dir / "final_model.zip").exists() and not (run_dir / "final_stats.json").exists()
 
@@ -884,58 +885,78 @@ class TestTrainSelfPlayRun:
         assert _json(run_dir / "run_status.json")["status"] == "failed"
         assert not (run_dir / "interrupted_model.zip").exists()
 
-    def test_resume_trains_to_the_total_not_by_it(self, train_script, finished_run, tmp_path):
-        """--total-timesteps was added to the checkpoint's steps (64 + 128 = 192) and final_stats recorded 128.
+    def test_resume_trains_the_budget_on_top_of_the_checkpoint(self, train_script, finished_run, tmp_path):
+        """--total-timesteps is additional steps: 32 more on a checkpoint that already has 64, twice the budget.
 
-        The other trainers train to their budget, so repeating an
-        interrupted run's command finished a feudal or bootstrap run but
-        doubled a self-play one.
+        The bootstrap to self-play hand-off resumes a checkpoint that
+        carries the curriculum's whole step count with the config's own
+        total_timesteps. Reading the budget as the total to reach refused
+        that run (or cut it short); the counter and schedules still continue.
         """
         checkpoint = finished_run.run_dir / "final_model.zip"
+        assert MaskablePPO.load(checkpoint, device="cpu").num_timesteps == 64
         args = train_script.parse_args(
-            [*TINY_RUN, "--resume-from", str(checkpoint), "--total-timesteps", "128", "--log-dir", str(tmp_path)]
+            [*TINY_RUN, "--resume-from", str(checkpoint), "--total-timesteps", "32", "--log-dir", str(tmp_path)]
         )
         run = train_script.run_self_play(args)
 
-        assert MaskablePPO.load(run.run_dir / "final_model.zip", device="cpu").num_timesteps == 128
+        assert MaskablePPO.load(run.run_dir / "final_model.zip", device="cpu").num_timesteps == 96
         stats = _json(run.run_dir / "final_stats.json")
-        assert (stats["start_num_timesteps"], stats["total_timesteps"], stats["requested_total_timesteps"]) == (64, 128, 128)
+        assert (stats["start_num_timesteps"], stats["total_timesteps"]) == (64, 96)
+        assert (stats["trained_timesteps"], stats["requested_timesteps"]) == (32, 32)
         status = _json(run.run_dir / "run_status.json")
-        assert (status["status"], status["start_num_timesteps"], status["total_timesteps"]) == ("completed", 64, 128)
+        assert (status["status"], status["start_num_timesteps"], status["total_timesteps"]) == ("completed", 64, 96)
+        assert (status["trained_timesteps"], status["requested_timesteps"]) == (32, 32)
         record = _json(run.run_dir / "config.json")
         assert record["resume"] == {"from": str(checkpoint), "start_num_timesteps": 64, "opponent_pool": None}
         assert record["provenance"]["trainer"] == "train_self_play.py" and "requested_ppo" in record
         assert run.run_dir.parent == tmp_path  # a run directory of its own, not the checkpoint's
 
-    def test_a_resumed_pool_is_recorded_as_starting_empty(self, train_script, finished_run, tmp_path, caplog):
-        checkpoint = finished_run.run_dir / "final_model.zip"
+    def test_help_says_the_resume_budget_is_additional(self, train_script, capsys):
+        with pytest.raises(SystemExit):
+            train_script.parse_args(["--help"])
+        text = " ".join(capsys.readouterr().out.split())
+        assert "With --resume-from they are ADDITIONAL steps" in text
+        assert "trains --total-timesteps more steps in a new run directory" in text
+
+    def test_an_interrupted_run_finishes_with_the_steps_it_had_left(self, train_script, tmp_path, monkeypatch, stop_signals):
+        """Stop at 40 of 96, then resume with the 56 the stop message names: the model ends at the first run's 96."""
+        import signal
+
+        class TermAtStep40(train_script.StopTrainingCallback):
+            def _on_step(self) -> bool:
+                if self.num_timesteps == 40:
+                    signal.raise_signal(signal.SIGTERM)
+                return super()._on_step()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(train_script, "StopTrainingCallback", TermAtStep40)
+            args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "96", "--log-dir", str(tmp_path / "a")])
+            first = train_script.run_self_play(args)
+        status = _json(first.run_dir / "run_status.json")
+        assert (first.exit_code, status["trained_timesteps"], status["requested_timesteps"]) == (143, 40, 96)
+
+        left = status["requested_timesteps"] - status["trained_timesteps"]
         args = train_script.parse_args(
-            [*TINY_RUN, "--resume-from", str(checkpoint), "--total-timesteps", "96", "--use-opponent-pool",
+            [*TINY_RUN, "--resume-from", str(first.run_dir / "interrupted_model.zip"), "--total-timesteps", str(left),
+             "--log-dir", str(tmp_path / "b")]
+        )  # fmt: skip
+        second = train_script.run_self_play(args)
+        assert (second.status, second.exit_code) == ("completed", 0)
+        # 40 + 56, rounded up to the rollout boundary (n_steps 32): 40 + 64.
+        assert MaskablePPO.load(second.run_dir / "final_model.zip", device="cpu").num_timesteps == 104
+        assert _json(second.run_dir / "final_stats.json")["start_num_timesteps"] == 40
+
+    def test_a_resume_with_no_pool_to_restore_starts_it_empty_and_says_so(self, train_script, finished_run, tmp_path, caplog):
+        checkpoint = finished_run.run_dir / "final_model.zip"  # a run without a pool: no opponent_pool/ next to it
+        args = train_script.parse_args(
+            [*TINY_RUN, "--resume-from", str(checkpoint), "--total-timesteps", "32", "--use-opponent-pool",
              "--log-dir", str(tmp_path)]
         )  # fmt: skip
         with caplog.at_level("WARNING"):
             run = train_script.run_self_play(args)
         assert _json(run.run_dir / "config.json")["resume"]["opponent_pool"] == "fresh"
-        assert "opponent pool of the run this checkpoint comes from is not restored" in caplog.text
-
-    def test_a_total_the_checkpoint_already_has_is_a_usage_error(self, train_script, finished_run, tmp_path, capsys):
-        checkpoint = str(finished_run.run_dir / "final_model.zip")
-        argv = [*TINY_RUN, "--resume-from", checkpoint, "--log-dir", str(tmp_path / "logs")]
-        with pytest.raises(SystemExit) as exit_info:
-            train_script.parse_args([*argv, "--total-timesteps", "64"])
-        assert exit_info.value.code == 2
-        error = capsys.readouterr().err
-        assert "--total-timesteps 64 is the total the model trains to" in error
-        assert "already has 64 timesteps" in error and "--total-timesteps 64 + N" in error
-        assert not (tmp_path / "logs").exists()
-
-        # Arguments changed after parsing are caught when the checkpoint is loaded.
-        args = train_script.parse_args([*argv, "--total-timesteps", "65"])
-        args.total_timesteps = 10
-        with pytest.raises(ValueError, match="already has 64 timesteps"):
-            train_script.train_self_play(args)
-        (run_dir,) = (tmp_path / "logs").iterdir()
-        assert _json(run_dir / "run_status.json")["error"]["type"] == "ValueError"
+        assert "No opponent pool to restore" in caplog.text and "The pool starts empty" in caplog.text
 
     def test_env_kwargs_are_the_configs_mapping(self, train_script):
         """One mapping (EnvConfig.to_env_kwargs) instead of a hand-written dict a new field had to be added to."""

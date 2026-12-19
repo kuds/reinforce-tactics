@@ -3,9 +3,9 @@
 # The env, reward and policy settings match configs/ppo/bootstrap.yaml, so
 # the run trains the same MDP the curriculum does and a bootstrap
 # checkpoint can continue here (--resume-from; the observation padding and
-# the flat_discrete head match; total_timesteps then counts the
-# checkpoint's own steps, so pass --total-timesteps above them). Rationale
-# for the pool settings: docs/validation_run_config.md.
+# the flat_discrete head match; total_timesteps is then trained on top of
+# the checkpoint's own steps). Rationale for the pool settings:
+# docs/validation_run_config.md.
 algorithm: self_play
 total_timesteps: 5000000
 seed: 0
