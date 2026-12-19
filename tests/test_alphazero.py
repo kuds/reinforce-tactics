@@ -248,7 +248,7 @@ class TestMCTS:
         assert info is not None and info["key"] in ALL_ACTION_KEYS
 
     def test_mcts_greedy_vs_stochastic(self, small_network, game_state):
-        """Greedy (temp=0) always picks the highest-visit action."""
+        """Greedy (temp=0) picks the most-visited edge; its policy index need not be argmax(probs)."""
         w = game_state.grid.width
         h = game_state.grid.height
 
@@ -261,7 +261,40 @@ class TestMCTS:
         )
 
         action, probs, _info = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
-        assert action == int(np.argmax(probs))
+        root = mcts._last_root
+        chosen = root.children[mcts._last_action_key]
+        assert chosen.visit_count == max(child.visit_count for child in root.children.values())
+        assert chosen.action == action and probs[action] > 0
+
+    def test_mcts_greedy_takes_the_most_visited_edge_not_the_most_visited_index(self, small_network, game_state):
+        """Two 30-visit edges that share a policy index used to outvote the one 40-visit edge."""
+        w = game_state.grid.width
+        h = game_state.grid.height
+        mcts = MCTS(network=small_network, grid_width=w, grid_height=h, num_simulations=1, device="cpu")
+
+        shared_index, other_index = 8 * w * h + 5, 9 * w * h + 7
+        root = MCTSNode(game_state=game_state)
+        edges = {
+            ("move", 0, 0, 5, 0): (shared_index, 30),
+            ("move", 1, 1, 5, 0): (shared_index, 30),
+            ("end_turn",): (other_index, 40),
+        }
+        for key, (flat_index, visits) in edges.items():
+            child = MCTSNode(game_state=None, parent=root, action=flat_index, action_key=key)
+            child.visit_count = visits
+            child._action_info = {"key": "end_turn", "action": {}}
+            root.children[key] = child
+        probs = np.zeros(RICH_NUM_ACTION_PLANES * w * h, dtype=np.float32)
+        probs[shared_index], probs[other_index] = 0.6, 0.4
+
+        def searched(_game_state, add_noise=True):
+            mcts._last_root = root
+            return probs, 0.0
+
+        mcts.search = searched
+        action, _probs, _info = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
+        assert mcts._last_action_key == ("end_turn",)
+        assert action == other_index != int(np.argmax(probs))
 
     def test_mcts_get_action_info(self, small_network, game_state):
         """get_action_info resolves flat indices to structured actions."""

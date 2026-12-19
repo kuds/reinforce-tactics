@@ -64,14 +64,22 @@ tracked here:
 - Tile variant auto-discovery for visual terrain variety
 - Sprite sheet splitting utility and unified `sprites_path` with auto-discovery
 
-### AlphaZero Implementation ✅
+### AlphaZero Implementation 🟡 (experimental: the pipeline runs, no trained agent yet)
 - Full AlphaZero with MCTS (`alphazero_net.py`, `alphazero_trainer.py`, `mcts.py`)
 - Dual-head CNN: residual blocks with policy head and value head
 - MCTS with PUCT selection, Dirichlet noise, neural evaluation, action masking
 - Self-play data generation, replay buffer, LR scheduling, checkpointing
 - Game-compatible `AlphaZeroBot` for tournament play
-- 22 comprehensive tests in `test_alphazero.py`
-- Training script: `scripts/train/train_alphazero.py`
+- Tests: `test_alphazero.py`, `test_alphazero_training.py` (arena gate, stop and resume,
+  replay buffer file, seeding), `test_mcts_tactics.py` (forced lines),
+  `test_train_alphazero_cli.py`
+- Training script: `scripts/train/train_alphazero.py`: a directory per run, `--resume` with
+  the checkpoint's settings and replay buffer, SIGTERM saves a resumable checkpoint, `--seed`
+  reproduces a run
+- Not shown yet: that it learns. A new network's self-play games are cut at
+  `max_game_steps` and are worth 0 to both players unless
+  `alphazero.truncation_value: material` is set; the arena's default (`gate_mode: promote`)
+  no longer throws training away when every arena game is a draw
 
 ### Feudal RL (Hierarchical) Implementation ✅
 - Manager-Worker PPO with variable-step GAE and intrinsic rewards

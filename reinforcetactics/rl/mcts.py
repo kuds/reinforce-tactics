@@ -784,12 +784,15 @@ class MCTS:
         ``resolved_action_info`` points directly to the exact collision-free
         edge chosen by MCTS (exact unit type on ``create_unit``, ``cure`` vs
         ``heal``, and exact source unit), resolved against the live
-        ``game_state``. ``flat_action`` alone cannot say which unit acts.
+        ``game_state``. ``flat_action`` is that edge's policy index: it alone
+        cannot say which unit acts, and it need not be
+        ``argmax(action_probs)``, which sums the visits of every edge on an
+        index.
 
         Args:
             game_state: Current GameState.
-            temperature: >0 samples in proportion to visit counts (sharpened
-                by ``1 / temperature``); 0 is greedy (argmax).
+            temperature: >0 samples an edge in proportion to visit counts
+                (sharpened by ``1 / temperature``); 0 takes the most-visited edge.
             add_noise: Whether to add Dirichlet noise at root.
         """
         action_probs, _ = self.search(game_state, add_noise=add_noise)
@@ -805,15 +808,11 @@ class MCTS:
         chosen_child: MCTSNode
 
         if temperature == 0:
-            # Pick the flat index with the highest total visit probability so
-            # ``flat_action == int(np.argmax(action_probs))`` always holds, then
-            # select the highest-visit collision-free edge within that index.
-            best_flat = int(np.argmax(action_probs))
-            matching = [(k, c) for k, c in children_items if c.action == best_flat]
-            if matching:
-                chosen_key, chosen_child = max(matching, key=lambda item: (item[1].visit_count, item[1].prior))
-            else:
-                chosen_key, chosen_child = max(children_items, key=lambda item: (item[1].visit_count, item[1].prior))
+            # The most-visited edge (ties: the higher prior). Not the policy
+            # index with the most visits: several edges can share an index
+            # (two units that can reach one cell), and their summed visits
+            # could outvote the single best edge.
+            chosen_key, chosen_child = max(children_items, key=lambda item: (item[1].visit_count, item[1].prior))
         else:
             visits = np.array([c.visit_count for _k, c in children_items], dtype=np.float64)
             if visits.sum() <= 0:
