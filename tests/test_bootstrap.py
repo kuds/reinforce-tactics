@@ -14,8 +14,8 @@ import yaml
 from reinforcetactics.rl.bootstrap import (
     CurriculumStalled,
     _resolve_dotted,
-    _resolve_policy_kwargs,
     _write_results_csv,
+    resolve_policy_kwargs,
     run_curriculum,
 )
 from reinforcetactics.rl.callbacks import (
@@ -703,7 +703,7 @@ class TestCurriculumLoading:
         # As loaded, the value is still a string (YAML can't carry classes).
         assert isinstance(kwargs.get("features_extractor_class"), str)
         # After resolution, it's the actual extractor class.
-        resolved = _resolve_policy_kwargs(kwargs)
+        resolved = resolve_policy_kwargs(kwargs)
         assert resolved is not None
         assert resolved["features_extractor_class"] is SpatialFeatureExtractor
 
@@ -712,11 +712,11 @@ class TestCurriculumLoading:
             _resolve_dotted("SpatialFeatureExtractor")
 
     def test_resolve_policy_kwargs_none_passes_through(self):
-        assert _resolve_policy_kwargs(None) is None
-        assert _resolve_policy_kwargs({}) == {}
+        assert resolve_policy_kwargs(None) is None
+        assert resolve_policy_kwargs({}) == {}
 
     def test_resolve_policy_kwargs_preserves_non_class_keys(self):
-        resolved = _resolve_policy_kwargs({"net_arch": [64, 64]})
+        resolved = resolve_policy_kwargs({"net_arch": [64, 64]})
         assert resolved == {"net_arch": [64, 64]}
 
     def test_shipped_config_loads(self):

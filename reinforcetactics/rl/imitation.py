@@ -71,11 +71,6 @@ NUM_UNIT_TYPES = 8
 END_TURN_ACTION_IDX = 5
 
 
-# Ordered list of per-dimension sizes for the MaskablePPO MultiDiscrete head.
-def _per_dim_sizes(width: int, height: int) -> tuple[int, ...]:
-    return (NUM_ACTION_TYPES, NUM_UNIT_TYPES, width, height, width, height)
-
-
 # Bot factory registry. Each entry returns a constructed bot bound to the
 # given (game_state, player). Demonstrators (recorded) and opponents
 # (not recorded) both flow through this registry.
@@ -172,10 +167,6 @@ class EpisodeOutcome:
     @property
     def demonstrator_lost(self) -> bool:
         return self.winner is not None and self.winner != self.demonstrator_player
-
-    @property
-    def is_draw(self) -> bool:
-        return self.winner is None
 
 
 @dataclass
@@ -1224,6 +1215,7 @@ def collect_demonstrations_multi(
     gold_scale: float = GOLD_SCALE,
     turn_scale: float = TURN_SCALE,
     unit_count_scale: float = UNIT_COUNT_SCALE,
+    expected_grid: tuple[int, int] | None = None,
 ) -> DemonstrationDataset:
     """Round-robin collect demonstrations across multiple scenarios.
 
@@ -1249,6 +1241,9 @@ def collect_demonstrations_multi(
         fog_of_war: Optional override applied to every scenario when not ``None``.
         engine_overrides: Optional sparse engine-constant overlay.
         gold_scale / turn_scale / unit_count_scale: Observation tanh divisors.
+        expected_grid: ``(height, width)`` of the observations the policy
+            being cloned into accepts. When given, scenarios that would
+            yield another grid are rejected before any episode is played.
 
     Returns:
         A single ``DemonstrationDataset`` ready to pass to ``behavior_clone``.
@@ -1267,6 +1262,7 @@ def collect_demonstrations_multi(
                     f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
                     f"grid ({h}, {w}) exceeding pad_to_size=({pad_h}, {pad_w})."
                 )
+        demo_grid = (pad_h, pad_w)
     else:
         ref_dims = _grid_dims_from_map(scenarios[0].map_file)
         for i, sc in enumerate(scenarios[1:], start=1):
@@ -1277,6 +1273,13 @@ def collect_demonstrations_multi(
                     f"grid {dims} but scenario 0 has {ref_dims}. All scenarios "
                     f"must share the same map dimensions."
                 )
+        demo_grid = (ref_dims[1], ref_dims[0])
+    if expected_grid is not None and demo_grid != (int(expected_grid[0]), int(expected_grid[1])):
+        raise ValueError(
+            f"The scenarios yield {demo_grid[0]}x{demo_grid[1]} observations (height x width), but the policy is built "
+            f"for a {expected_grid[0]}x{expected_grid[1]} grid. Use scenarios recorded on maps of the env's size, or a "
+            "flat_discrete env whose pad_to_size covers them."
+        )
 
     rng = np.random.default_rng(seed)
     parts: list[DemonstrationDataset] = []
@@ -1653,6 +1656,15 @@ def behavior_clone(
 # ---------------------------------------------------------------------------
 
 
+def _observation_grid(env: Any) -> tuple[int, int] | None:
+    """``(height, width)`` of ``env``'s ``grid`` observation, or ``None`` for an env without one."""
+    spaces = getattr(getattr(env, "observation_space", None), "spaces", None)
+    grid = spaces.get("grid") if spaces else None
+    if grid is None:
+        return None
+    return int(grid.shape[0]), int(grid.shape[1])
+
+
 def make_warm_started_model(
     env: Any,
     n_episodes: int = 50,
@@ -1770,6 +1782,7 @@ def make_warm_started_model(
             gold_scale=resolved_gold_scale,
             turn_scale=resolved_turn_scale,
             unit_count_scale=resolved_unit_scale,
+            expected_grid=_observation_grid(env),
         )
         logger.info("Collected %d demonstrations across %d scenarios", len(dataset), len(scenarios))
     else:
@@ -1938,15 +1951,18 @@ def build_bc_warmstart_for_config(
     seed: int = 42,
     end_turn_weight: float | None = 30.0,
     write_pending_marker: bool = False,
+    checkpoint_name: str = "bc_warmstart.zip",
 ) -> tuple[Any, DemonstrationDataset, list[BCStats], Any]:
     """Build a BC warm-start checkpoint matching ``cfg`` and set ``cfg.warm_start_path``.
 
-    Shared by :mod:`scripts.train.train_bootstrap` and ``notebooks/ppo_bootstrap.ipynb``.
+    Shared by :mod:`scripts.train.train_bootstrap`, ``scripts/build_bc_warmstart.py``
+    and ``notebooks/ppo_bootstrap.ipynb``.
     Supports both ``multi_discrete`` and ``flat_discrete`` (including
     ``SpatialPointerPolicy`` and ``TurnDiscountedMaskablePPO``), resolves
     ``pad_to_size`` / ``flat_action_version`` / ``include_action_descriptors`` /
     observation scales from ``cfg``, closes the temporary template env cleanly,
-    and saves ``bc_warmstart.zip`` atomically.
+    and saves ``output_dir / checkpoint_name`` atomically. Scenarios whose maps
+    do not give the template env's grid are rejected before any episode is played.
 
     When ``write_pending_marker=True``, writes ``output_dir / BC_PENDING_MARKER``
     before building (the caller unlinks it once ``resolved_config.yaml`` records
@@ -2015,7 +2031,7 @@ def build_bc_warmstart_for_config(
     finally:
         template_env.close()
 
-    checkpoint = out_dir / "bc_warmstart.zip"
+    checkpoint = out_dir / checkpoint_name
     save_model_atomically(bc_model, checkpoint)
     if cfg.warm_start_path and str(cfg.warm_start_path) != str(checkpoint):
         print(f"BC: NOTE -- overriding configured warm_start_path {cfg.warm_start_path!r} with fresh BC build")

@@ -1,30 +1,27 @@
 #!/usr/bin/env python3
-"""Build a BC warm-start checkpoint for the curriculum bootstrap.
+"""Build a behaviour-cloning warm-start checkpoint for a curriculum config.
 
-Pipeline:
-  1. Collect demonstrations from scripted bot rollouts on beginner.csv with
-     the production [W,M,C,A,K] roster (see configs/imitation/
-     bc_beginner_warmstart.yaml for the scenario mix).
-  2. Behavior-clone a fresh MaskablePPO policy on those demonstrations
-     (masked cross-entropy on (obs, action, per-dim mask) tuples). Value
-     head is left untouched -- PPO will fit it during curriculum.
-  3. Save the resulting MaskablePPO checkpoint to disk.
+A command-line front for ``reinforcetactics.rl.imitation.build_bc_warmstart_for_config``,
+the builder that ``train_bootstrap.py --build-bc`` and ``notebooks/ppo_bootstrap.ipynb``
+use. Everything the checkpoint must agree on with the run that loads it comes
+from ``--curriculum-config``: the template env is the config's first stage
+(its map, ``env.enabled_units``, max_turns, action space, padding, fog of war,
+observation scales, engine overrides) and the model is built from
+``ppo.policy`` / ``ppo.policy_kwargs`` / ``ppo.turn_discounting``. The scenario
+maps must give the template env's grid; a mismatch is refused before any
+demonstration is collected.
 
-The output checkpoint is what ``warm_start_path`` in
-``v33_production_bc_warmstart.yaml`` loads at curriculum start. Exact
-space match is required (curriculum env must use the same observation /
-action shapes as the template env this script builds), which the v33
-config is set up to provide:
-  * action_space_type: multi_discrete (BC infra requirement)
-  * enabled_units: [W, M, C, A, K]
-  * map_file: maps/1v1/beginner.csv (v33's first stage map; size 6x6)
-  * NO pad_to_size (v33 is a beginner-only truncated curriculum so all
-    stages share 6x6 dims; multi-size BC needs pad_to_size threaded
-    through collect_demonstrations -- deferred until BC is validated)
+The BC defaults are the builder's, which are also those of ``train_bootstrap.py --bc-*``.
 
 Usage:
-    python scripts/build_bc_warmstart.py
-    python scripts/build_bc_warmstart.py --epochs 10 --output models/bc_v33.zip
+    python scripts/build_bc_warmstart.py \\
+        --curriculum-config configs/ppo/skirmish_bc_selfplay.yaml \\
+        --scenarios configs/imitation/bc_skirmish_warmstart.yaml
+    python scripts/train/train_bootstrap.py --config configs/ppo/skirmish_bc_selfplay.yaml \\
+        --set warm_start_path=benchmarks/bc/<timestamp>/bc_warmstart.zip
+
+``train_bootstrap.py --config <config> --build-bc --bc-scenarios <scenarios>``
+does both steps in one run directory.
 """
 
 from __future__ import annotations
@@ -33,205 +30,120 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 from reinforcetactics import logsetup
 
+AUTO_END_TURN_WEIGHT = "auto"
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+
+def _end_turn_weight(text: str) -> float | None:
+    """``--end-turn-weight``: a float, or ``auto`` (``None`` for the builder: n_non_end / n_end)."""
+    if text.strip().lower() == AUTO_END_TURN_WEIGHT:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number or '{AUTO_END_TURN_WEIGHT}', got {text!r}") from None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--curriculum-config",
+        required=True,
+        help="Curriculum YAML the checkpoint will be loaded into. Its first stage and env/ppo sections define the model.",
     )
     parser.add_argument(
         "--scenarios",
-        default="configs/imitation/bc_beginner_warmstart.yaml",
-        help="YAML describing the demonstration scenario mix.",
-    )
-    parser.add_argument(
-        "--curriculum-config",
-        default="configs/ppo/bootstrap_sweep/v33_production_bc_warmstart.yaml",
+        required=True,
         help=(
-            "Curriculum YAML the BC checkpoint will be loaded into. The "
-            "script reads ppo.policy_kwargs from this config so the BC "
-            "model is built with the same features extractor and net_arch "
-            "as the downstream curriculum -- otherwise set_parameters "
-            "(exact_match=True) fails with a state_dict mismatch."
+            "YAML describing the demonstration scenario mix (configs/imitation/). Its maps must match the config's "
+            "first-stage grid (or fit a flat_discrete config's padding)."
         ),
     )
     parser.add_argument(
         "--output",
         default=None,
         help=(
-            "Where to write the BC checkpoint. Defaults to "
-            "benchmarks/bc/<timestamp>/bc_warmstart.zip -- the timestamp lets "
-            "multiple BC builds coexist for comparison."
+            "Checkpoint path, ending in .zip (default: benchmarks/bc/<timestamp>/bc_warmstart.zip). The scenario and "
+            "per-epoch statistics are written next to it, under charts/bc/."
         ),
     )
-    parser.add_argument("--epochs", type=int, default=8, help="BC training epochs.")
-    parser.add_argument("--batch-size", type=int, default=128, help="BC minibatch size.")
-    parser.add_argument("--learning-rate", type=float, default=3e-4, help="BC Adam LR.")
-    parser.add_argument("--seed", type=int, default=42, help="Seed for demo collection.")
-    parser.add_argument(
-        "--map-file",
-        default="maps/1v1/beginner.csv",
-        help="Map for the template env (must match scenarios + v33's stages).",
-    )
-    parser.add_argument(
-        "--enabled-units",
-        nargs="+",
-        default=["W", "M", "C", "A", "K"],
-        help="Roster for the template env (must match scenarios + v33).",
-    )
-    parser.add_argument(
-        "--max-turns",
-        type=int,
-        default=75,
-        help="max_turns on the template env (matches v33's beginner stages).",
-    )
+    parser.add_argument("--epochs", type=int, default=60, help="BC training epochs (default: 60).")
+    parser.add_argument("--batch-size", type=int, default=128, help="BC minibatch size (default: 128).")
+    parser.add_argument("--learning-rate", type=float, default=3e-4, help="BC Adam learning rate (default: 3e-4).")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for demonstration collection (default: 42).")
     parser.add_argument(
         "--end-turn-weight",
-        type=float,
-        default=None,
+        type=_end_turn_weight,
+        default=30.0,
         help=(
-            "Per-sample loss weight for end_turn demonstrations during BC. "
-            "Default (unset) auto-balances to n_non_end/n_end so the "
-            "aggregate end_turn gradient matches all other action_types "
-            "combined -- corrects the ~10:1 demo imbalance that produces "
-            "the never-end-turn attractor at eval time. Pass 1.0 to "
-            "disable; pass a larger float (e.g. 20.0) to over-emphasise."
+            "Loss weight of the end_turn demonstrations (default: 30.0), which the other action types outnumber about "
+            f"10 to 1. '{AUTO_END_TURN_WEIGHT}' balances them exactly (n_non_end / n_end); 1.0 disables the weighting."
         ),
     )
     logsetup.add_log_level_argument(parser)
-    return parser.parse_args()
+    return parser
 
 
-def _resolve_output_path(arg: str | None) -> Path:
-    if arg:
-        return Path(arg)
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    return Path("benchmarks") / "bc" / ts / "bc_warmstart.zip"
-
-
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
+    for what, value in (("curriculum config", args.curriculum_config), ("scenarios file", args.scenarios)):
+        if not Path(value).is_file():
+            print(f"Error: {what} not found: {value}", file=sys.stderr)
+            return 1
+    output = (
+        Path(args.output) if args.output else Path("benchmarks") / "bc" / time.strftime("%Y%m%d_%H%M%S") / "bc_warmstart.zip"
+    )
+    if output.suffix != ".zip":
+        print(f"Error: --output must end in .zip, got {output}", file=sys.stderr)
+        return 1
+
     try:
-        from sb3_contrib import MaskablePPO  # noqa: F401  (import-time check)
-    except ImportError:
-        print("Error: sb3-contrib is required. Install with: pip install sb3-contrib", file=sys.stderr)
+        from reinforcetactics.rl.config import load_config
+        from reinforcetactics.rl.imitation import build_bc_warmstart_for_config, save_bc_diagnostics
+    except ImportError as exc:
+        print(f"Error: the RL dependencies are required (pip install sb3-contrib): {exc}", file=sys.stderr)
         return 1
 
-    from reinforcetactics.rl import (
-        load_scenarios_from_yaml,
-        make_maskable_env,
-        make_warm_started_model,
-    )
-    from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs, resolve_config
-    from reinforcetactics.rl.config import load_config
-
-    output_path = _resolve_output_path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    scenarios_path = Path(args.scenarios)
-    if not scenarios_path.is_file():
-        print(f"Error: scenarios file not found: {scenarios_path}", file=sys.stderr)
-        return 1
-    scenarios = load_scenarios_from_yaml(str(scenarios_path))
-
-    # Pull policy / env contract from the curriculum config the BC checkpoint
-    # will feed into. The downstream load uses set_parameters(exact_match=True),
-    # so the BC MaskablePPO must be built with the same policy class, features
-    # extractor, action space, padding, FOW, and scales as the curriculum.
-    curriculum_config_path = Path(args.curriculum_config)
-    if not curriculum_config_path.is_file():
-        print(f"Error: curriculum config not found: {curriculum_config_path}", file=sys.stderr)
-        return 1
-    curriculum_cfg = resolve_config(load_config(str(curriculum_config_path)))
-    policy_kwargs = _resolve_policy_kwargs(curriculum_cfg.ppo.policy_kwargs)
-    env_cfg = curriculum_cfg.env
-
-    template_env = make_maskable_env(
-        map_file=args.map_file,
-        opponent="medium",  # arbitrary -- template env never trains, only provides shapes
-        action_space_type=env_cfg.action_space_type,
-        max_flat_actions=env_cfg.max_flat_actions,
-        flat_action_version=env_cfg.flat_action_version,
-        pad_to_size=env_cfg.pad_to_size,
-        enabled_units=args.enabled_units,
-        max_turns=args.max_turns,
-        fog_of_war=env_cfg.fog_of_war,
-        engine_overrides=env_cfg.engine_overrides,
-        gold_scale=env_cfg.gold_scale,
-        turn_scale=env_cfg.turn_scale,
-        unit_count_scale=env_cfg.unit_count_scale,
-        include_action_descriptors=env_cfg.include_action_descriptors,
-    )
-
-    print("=" * 64)
-    print("BC WARM-START BUILD")
-    print("=" * 64)
-    print(f"  scenarios: {scenarios_path} ({len(scenarios)} entries)")
-    total_eps = sum(int(s.n_episodes * s.weight) for s in scenarios)
-    print(f"  total weighted episodes: ~{total_eps}")
-    print(
-        f"  template env: map={args.map_file} units={args.enabled_units} "
-        f"max_turns={args.max_turns} action_space={env_cfg.action_space_type} "
-        f"pad_to={env_cfg.pad_to_size} fow={env_cfg.fog_of_war} "
-        f"descriptors={env_cfg.include_action_descriptors}"
-    )
-    print(f"  curriculum config (policy source): {curriculum_config_path} (policy={curriculum_cfg.ppo.policy})")
-    if policy_kwargs:
-        fe_class = policy_kwargs.get("features_extractor_class")
-        fe_name = getattr(fe_class, "__name__", str(fe_class)) if fe_class else "(default)"
-        print(f"    features_extractor: {fe_name}")
-        print(f"    net_arch: {policy_kwargs.get('net_arch')}")
-    print(f"  BC: {args.epochs} epochs, batch={args.batch_size}, lr={args.learning_rate}, device={curriculum_cfg.ppo.device}")
-    if args.end_turn_weight is None:
-        print("  end_turn_weight: auto (n_non_end / n_end)")
-    else:
-        print(f"  end_turn_weight: {args.end_turn_weight}")
-    print(f"  output: {output_path}")
-    print("=" * 64)
-
-    ppo_kwargs: dict[str, Any] = {"verbose": 0, "device": curriculum_cfg.ppo.device}
-    if policy_kwargs:
-        ppo_kwargs["policy_kwargs"] = policy_kwargs
-
-    t0 = time.time()
-    try:
-        model, dataset, bc_stats = make_warm_started_model(
-            env=template_env,
-            n_epochs=args.epochs,
-            batch_size=args.batch_size,
-            learning_rate=args.learning_rate,
-            seed=args.seed,
-            ppo_kwargs=ppo_kwargs,
-            scenarios=scenarios,
-            end_turn_weight=args.end_turn_weight,
-            policy=curriculum_cfg.ppo.policy,
-            turn_discounting=curriculum_cfg.ppo.turn_discounting,
+    cfg = load_config(args.curriculum_config)
+    if not cfg.curriculum.stages:
+        print(
+            f"Error: {args.curriculum_config} has no curriculum stages; the template env is its first stage.", file=sys.stderr
         )
-    finally:
-        template_env.close()
-    elapsed = time.time() - t0
+        return 1
+    first = cfg.curriculum.stages[0]
+    print(f"BC warm-start for {args.curriculum_config}: template env = stage '{first.name}' on {first.map_file}")
 
-    print("\n--- BC summary ---")
-    print(f"  demonstrations collected: {len(dataset):,}")
-    print(f"  wall time: {elapsed:.1f}s")
-    if bc_stats:
-        final = bc_stats[-1]
-        print(f"  final loss: {final.loss:.4f}")
-        print(f"  action_type accuracy: {final.accuracy_action_type:.3f}")
-        print(f"  full-action accuracy: {final.accuracy_full:.3f}")
-    print()
+    started = time.time()
+    _model, dataset, stats, checkpoint = build_bc_warmstart_for_config(
+        cfg,
+        output.parent,
+        scenarios_path=args.scenarios,
+        n_epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        seed=args.seed,
+        end_turn_weight=args.end_turn_weight,
+        checkpoint_name=output.name,
+    )
+    bc_config = {
+        "curriculum_config": str(args.curriculum_config),
+        "scenarios": str(args.scenarios),
+        "n_epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "learning_rate": args.learning_rate,
+        "seed": args.seed,
+        "end_turn_weight": AUTO_END_TURN_WEIGHT if args.end_turn_weight is None else args.end_turn_weight,
+    }
+    saved = save_bc_diagnostics(dataset, stats, output.parent / "charts", bc_config=bc_config)
 
-    model.save(str(output_path))
-    print(f"BC checkpoint written: {output_path}")
-    print()
-    print("Next step: set this path in your curriculum's warm_start_path and run:")
-    print(f"  warm_start_path: {output_path}")
+    print(f"BC checkpoint written in {time.time() - started:.1f}s: {checkpoint}")
+    print(f"Statistics: {saved['charts_dir']}")
+    print("Next step:")
+    print(f"  python scripts/train/train_bootstrap.py --config {args.curriculum_config} --set warm_start_path={checkpoint}")
     return 0
 
 

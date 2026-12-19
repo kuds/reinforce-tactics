@@ -1,4 +1,8 @@
-# Behavior-cloning warm-start scenarios for v33_production_bc_warmstart.
+# Behavior-cloning warm-start scenarios on the 6x6 maps (starter, beginner).
+# Written for v33_production_bc_warmstart, a config of the sweep archive that
+# was removed after commit 8d9b90e; "v33" below is that config. Use it with a
+# curriculum whose first stage is 6x6, or a flat_discrete one whose padding
+# covers 6x6 (scripts/build_bc_warmstart.py refuses any other pairing).
 #
 # Tailored to the curriculum wall: a strong policy on beginner.csv with the
 # proven [W, M, C, A, K] roster, ready to slot into the production curriculum

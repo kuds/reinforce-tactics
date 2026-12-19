@@ -6,11 +6,13 @@
 #
 # Two roles:
 #
-#  1. ``scripts/build_bc_warmstart.py`` reads ppo.policy_kwargs from
-#     this file so the BC checkpoint is built with the same features
-#     extractor / net_arch as the downstream model. Without this the
-#     BC ckpt has SB3 defaults and set_parameters(exact_match=True)
-#     fails on state_dict mismatch.
+#  1. ``scripts/build_bc_warmstart.py --curriculum-config <this file>
+#     --scenarios configs/imitation/bc_skirmish_warmstart.yaml`` builds
+#     the BC checkpoint from this file: the template env is the first
+#     stage below (map, roster, max_turns, action space) and the model
+#     uses ppo.policy_kwargs, so set_parameters(exact_match=True) accepts
+#     it. ``train_bootstrap.py --build-bc --bc-scenarios ...`` does the
+#     same and then trains.
 #
 #  2. The post-BC PPO fine-tune (vs AdvancedBot, or vs self-play
 #     once wired in) loads this config: warm_start_path points at
@@ -18,7 +20,8 @@
 #     stage. Self-play replaces the curriculum opponent in a
 #     follow-up config once BC vs AdvancedBot is validated.
 #
-# Constraints (mirror v33, accepted as simplifications):
+# Constraints (mirror v33_production_bc_warmstart, a config of the sweep
+# archive removed after commit 8d9b90e; accepted as simplifications):
 #   * action_space_type: multi_discrete (BC infra requirement).
 #   * Single map_file = maps/1v1/skirmish.csv (single-map track).
 #   * No engine_overrides -- BC and PPO share whatever constants.py
@@ -51,8 +54,8 @@ env:
   reward_config:
     # Reward shape lifted from v33 -- same scaling rationale (value
     # head capacity, potential-shaping bias, capture differentiation).
-    # All comments in v33_production_bc_warmstart.yaml explaining
-    # individual magnitudes apply unchanged here.
+    # The comments explaining individual magnitudes are in
+    # `git show 8d9b90e:configs/ppo/bootstrap_sweep/v33_production_bc_warmstart.yaml`.
     win_by_hq_capture: 50.0
     win_by_elimination: 50.0
     win: 50.0

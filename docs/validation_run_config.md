@@ -90,7 +90,9 @@ the per-stage eval yet (runbook §8).
 
 ## 2. Reward and env back-port (review `rltrain-14` / `prior-4`)
 
-The rule is **parity with v52a** (`configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml`).
+The rule is **parity with v52a** (`v52a_maxturn_scaled_draw.yaml`, in the
+sweep archive that was removed after commit `8d9b90e`:
+`git show 8d9b90e:configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml`).
 v52a and v50 are the deepest archived runs: 20 of 33 stages, stopping at
 `skirmish_random_15`. The run re-baselines the fixed code, so it should
 change as little as possible beyond the fixes themselves.
