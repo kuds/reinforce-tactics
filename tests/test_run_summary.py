@@ -812,7 +812,12 @@ class TestValueTarget:
     @staticmethod
     def _stage_rows(start: int, target: str | None) -> list[dict]:
         rows = _rows(start, [(8, 1, 1), (9, 1, 0)])
-        health = {"mean_norm_entropy": 0.4, "greedy_disagreement_rate": 0.1, "value_mae": 3.0, "value_bias": -1.0}
+        health: dict[str, float | str] = {
+            "mean_norm_entropy": 0.4,
+            "greedy_disagreement_rate": 0.1,
+            "value_mae": 3.0,
+            "value_bias": -1.0,
+        }
         if target is not None:
             health["value_target"] = target
         rows[-1]["policy_health"] = health

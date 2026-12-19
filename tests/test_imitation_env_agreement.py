@@ -24,6 +24,7 @@ import logging
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -61,7 +62,7 @@ def _one_torch_thread():
 
 def _config(**changes) -> dict:
     """A flat_discrete curriculum with every unit, as configs/ppo/bootstrap.yaml is."""
-    data = {
+    data: dict[str, Any] = {
         "seed": 1,
         "env": {"action_space_type": "flat_discrete", "max_flat_actions": 128, "max_turns": 12, "agent_seat": "random"},
         "ppo": {"device": "cpu", "n_steps": 16, "batch_size": 16},

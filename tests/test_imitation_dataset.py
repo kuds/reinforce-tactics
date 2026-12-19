@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -360,11 +361,8 @@ def _model(dataset_kind: str):
     from reinforcetactics.rl import make_maskable_env
 
     torch.set_num_threads(1)
-    env = make_maskable_env(
-        map_file=BEGINNER,
-        opponent="noop",
-        **({"action_space_type": "flat_discrete", "max_flat_actions": 128} if dataset_kind == "flat" else {}),
-    )
+    space: dict[str, Any] = {"action_space_type": "flat_discrete", "max_flat_actions": 128} if dataset_kind == "flat" else {}
+    env = make_maskable_env(map_file=BEGINNER, opponent="noop", **space)
     return env, MaskablePPO("MultiInputPolicy", env, n_steps=16, batch_size=16, seed=0, verbose=0, device="cpu")
 
 

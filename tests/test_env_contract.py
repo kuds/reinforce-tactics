@@ -183,7 +183,7 @@ def play_episode(env_kwargs: dict[str, Any], seed: int, *, raw_every: int = 0) -
         before = _game_snapshot(base)
         obs, reward, terminated, truncated, info = env.step(action)
         steps += 1
-        total += reward
+        total += float(reward)
         breakdown = info["reward_breakdown"]
 
         assert info["valid_action"] is expect_valid, f"step {steps}: {chosen} valid={info['valid_action']}: {where}"
@@ -382,8 +382,9 @@ class TestWinTerminal:
 
 
 def _trajectory_digest(env_kwargs: dict[str, Any], seed: int, n_steps: int = 150) -> str:
-    env = make_maskable_env(seed=seed, **env_kwargs)
+    env: Any = make_maskable_env(seed=seed, **env_kwargs)
     base = env.unwrapped
+    assert isinstance(base, StrategyGameEnv)
     rng = np.random.default_rng(seed)
     digest = hashlib.sha256()
 

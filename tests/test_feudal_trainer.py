@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -76,8 +77,15 @@ def _agent(env, seed: int = 0) -> FeudalRLAgent:
     return agent
 
 
-UPDATE = {"n_epochs": 2, "batch_size": 32, "clip_range": 0.2, "ent_coef": 0.01, "vf_coef": 0.5, "max_grad_norm": 0.5}
-ROLLOUT = {"gamma": 0.99, "gae_lambda": 0.95}
+UPDATE: dict[str, Any] = {
+    "n_epochs": 2,
+    "batch_size": 32,
+    "clip_range": 0.2,
+    "ent_coef": 0.01,
+    "vf_coef": 0.5,
+    "max_grad_norm": 0.5,
+}
+ROLLOUT: dict[str, Any] = {"gamma": 0.99, "gae_lambda": 0.95}
 
 # A run small enough for a test: two updates of 16 steps, one evaluation episode.
 TINY = [

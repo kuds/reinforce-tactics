@@ -68,6 +68,7 @@ def _add_unit(game: GameState, x: int, y: int, player: int) -> Unit:
 def _search(game: GameState, simulations: int, batch: int) -> tuple[MCTS, dict]:
     mcts = MCTS(_zero_net(), SIZE, SIZE, num_simulations=simulations, eval_batch_size=batch, reuse_tree=True, seed=0)
     _flat, _probs, info = mcts.select_action_with_info(game, temperature=0, add_noise=False)
+    assert info is not None
     return mcts, info
 
 

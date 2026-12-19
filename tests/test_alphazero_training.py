@@ -3,6 +3,7 @@
 import dataclasses
 import inspect
 import logging
+from typing import Any
 
 import numpy as np
 import pytest
@@ -40,7 +41,7 @@ def _one_torch_thread():
 
 
 def _trainer(checkpoint_dir, **overrides) -> AlphaZeroTrainer:
-    settings = dict(
+    settings: dict[str, Any] = dict(
         map_file=BEGINNER_MAP,
         num_res_blocks=1,
         channels=8,
