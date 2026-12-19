@@ -257,17 +257,23 @@ class FeudalConfig:
     """Feudal RL specific parameters."""
 
     manager_horizon: int = 10
+    # The worker's per-step reward is
+    #   intrinsic_reward_scale * intrinsic + worker_reward_alpha * reward_scale * extrinsic
+    # (a weighted sum, not a mix: alpha weighs the env reward only; 0 trains
+    # the worker on the goal reward alone). The manager's reward is
+    # reward_scale * extrinsic.
     worker_reward_alpha: float = 0.5
     manager_lr_scale: float = 1.0
     worker_lr_scale: float = 1.0
-    # Multiplier on extrinsic reward inside collect_rollout. Default 1.0 keeps
-    # behavior unchanged; set << 1 (e.g. 0.001 against ±5000 terminals) to
-    # keep value-target magnitudes in a sane range.
-    reward_scale: float = 1.0
-    # Multiplier on worker intrinsic goal-shaping reward inside collect_rollout.
-    # Keeps intrinsic shaping balanced with scaled extrinsic rewards when
-    # reward_scale << 1 (default 1.0 preserves legacy unscaled intrinsic rewards).
-    intrinsic_reward_scale: float = 1.0
+    # Multiplier on the env (extrinsic) reward inside collect_rollout. The env
+    # pays +/-1000 at the end of a game; unscaled, the value losses reach
+    # 1e4 and both policies collapse to one action within two updates.
+    # 0.001 puts a win or loss at +/-1.
+    reward_scale: float = 0.001
+    # Multiplier on the worker's goal (intrinsic) reward inside
+    # collect_rollout, which is paid every step and runs from -10 to about
+    # +15 unscaled. 0.1 keeps it the same order as the scaled env reward.
+    intrinsic_reward_scale: float = 0.1
 
 
 @dataclass

@@ -3,7 +3,9 @@ Feudal Reinforcement Learning Architecture
 Manager-Worker hierarchy for strategy games
 """
 
+import numbers
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from reinforcetactics.rl.config import FeudalConfig
 from reinforcetactics.rl.extractors import SpatialFeatureExtractor
 from reinforcetactics.rl.gym_env import StructuredActionMasks
 from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE_TYPE_ORDER
@@ -20,6 +23,27 @@ from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE
 # Visibility is included when present (fog_of_war=True); other keys
 # (action_mask, action_descriptors, etc.) are excluded.
 _OBS_KEYS = ("grid", "units", "global_features", "visibility")
+
+# The reward weights a rollout uses unless told otherwise: the config's, so
+# the trainer script, the notebook and a bare ``collect_rollout`` call agree.
+_DEFAULTS = FeudalConfig()
+
+# What a checkpoint records about the env its agent was trained in. A later
+# player of the checkpoint (``ModelBot``) has only a game state, and needs
+# these to build the observations and the turn budget the agent learned on.
+ENV_SETTING_KEYS = ("gold_scale", "turn_scale", "unit_count_scale", "max_actions_per_turn")
+
+
+def env_settings_of(env) -> dict[str, float | int]:
+    """The :data:`ENV_SETTING_KEYS` of ``env`` (through its wrappers) that it sets to a number."""
+    base = getattr(env, "unwrapped", env)
+    settings: dict[str, float | int] = {}
+    for key in ENV_SETTING_KEYS:
+        value = getattr(base, key, None)
+        if isinstance(value, numbers.Real) and not isinstance(value, bool):
+            # Plain numbers: a checkpoint is read back with weights_only=True.
+            settings[key] = int(value) if isinstance(value, numbers.Integral) else float(value)
+    return settings
 
 
 class StructuredMaskProvider:
@@ -585,6 +609,11 @@ class FeudalRolloutBuffer:
 
     def reset(self):
         """Clear all stored data."""
+        # True when the collector was stopped before its n_steps: the buffer
+        # is not finalized and must not be trained on.
+        self.partial = False
+        # Steps of this rollout the env rejected (``info["valid_action"]`` False).
+        self.invalid_actions = 0
         # Worker storage (one per env step)
         self.w_obs_grid = []
         self.w_obs_units = []
@@ -640,6 +669,12 @@ class FeudalRolloutBuffer:
         reached_goal: bool | None = None,
     ):
         """Add a single worker step to the buffer.
+
+        The stored reward is ``intrinsic_reward + worker_reward_alpha *
+        extrinsic_reward`` (both as passed, i.e. already scaled by the
+        collector): a weighted sum, not a mix. ``worker_reward_alpha`` weighs
+        the env reward only, so 0 trains on the goal reward alone and 1 adds
+        the whole env reward to it.
 
         ``masks`` holds the four conditional masks (``atype``, ``src``,
         ``unit_type``, ``target``) that were applied at sample time. Stored
@@ -850,6 +885,7 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
     merged.end_reasons = []
     merged.reward_breakdown = {}
     for b in buffers:
+        merged.invalid_actions += int(getattr(b, "invalid_actions", 0))
         merged.end_reasons.extend(getattr(b, "end_reasons", []))
         for k, v in getattr(b, "reward_breakdown", {}).items():
             merged.reward_breakdown[k] = merged.reward_breakdown.get(k, 0.0) + float(v)
@@ -903,6 +939,7 @@ class _EnvRolloutState:
     manager_open: bool = False
     manager_steps: int = 0
     manager_reward: float = 0.0
+    invalid_actions: int = 0
     end_reasons: list[str] = field(default_factory=list)
     reward_breakdown: dict[str, float] = field(default_factory=dict)
 
@@ -948,6 +985,9 @@ class FeudalRLAgent:
         self.current_goal: torch.Tensor | None = None
         self.goal_step_counter = 0
         self.manager_horizon = 10  # Update goal every N steps
+        # The :data:`ENV_SETTING_KEYS` of the env this agent trains in, saved
+        # with every checkpoint. The collectors set it from their env.
+        self.env_settings: dict[str, float | int] = {}
 
     def select_action(
         self,
@@ -1074,9 +1114,10 @@ class FeudalRLAgent:
         n_steps: int,
         gamma: float,
         gae_lambda: float,
-        worker_reward_alpha: float = 0.5,
-        reward_scale: float = 1.0,
-        intrinsic_reward_scale: float = 1.0,
+        worker_reward_alpha: float = _DEFAULTS.worker_reward_alpha,
+        reward_scale: float = _DEFAULTS.reward_scale,
+        intrinsic_reward_scale: float = _DEFAULTS.intrinsic_reward_scale,
+        should_stop: Callable[[], bool] | None = None,
     ) -> FeudalRolloutBuffer:
         """
         Collect n_steps of experience using the feudal hierarchy.
@@ -1086,12 +1127,22 @@ class FeudalRLAgent:
         each step are stashed in the buffer so ``update()`` re-applies the
         same masking — keeping PPO's importance-sampling ratio well-defined.
 
-        End reasons and reward breakdowns from ``info`` are accumulated on
-        the returned buffer (``buf.end_reasons``, ``buf.reward_breakdown``)
-        so the training loop can surface diagnostics that mirror the
-        PPO notebook's eval cards.
+        The worker is trained on ``intrinsic_reward_scale * intrinsic +
+        worker_reward_alpha * reward_scale * extrinsic`` and the manager on
+        ``reward_scale * extrinsic``; the defaults are ``FeudalConfig``'s.
+
+        End reasons, reward breakdowns and the number of rejected actions
+        from ``info`` are accumulated on the returned buffer
+        (``buf.end_reasons``, ``buf.reward_breakdown``,
+        ``buf.invalid_actions``) so the training loop can surface diagnostics
+        that mirror the PPO notebook's eval cards.
+
+        ``should_stop`` is asked before every step. Once it returns True the
+        rollout ends there: the buffer comes back with ``partial = True``,
+        not finalized, and must not be passed to :meth:`update`.
         """
         _require_structured_masks(env)
+        self.env_settings = env_settings_of(env)
         buf = FeudalRolloutBuffer()
         # Auto-initialize the rolling obs on first call so callers don't have
         # to remember to set ``agent._last_obs`` after every env.reset().
@@ -1113,6 +1164,9 @@ class FeudalRLAgent:
         self.worker.eval()
 
         for _ in range(n_steps):
+            if should_stop is not None and should_stop():
+                buf.partial = True
+                break
             obs_tensor = self._obs_to_tensor(state.obs)
             with torch.no_grad():
                 features = self.feature_extractor(obs_tensor)
@@ -1141,10 +1195,12 @@ class FeudalRLAgent:
         self.current_goal = state.goal
         self.goal_step_counter = state.goal_counter
 
-        buf.finalize()
-        buf.compute_advantages(last_w_value, last_m_value, gamma, gae_lambda)
+        if not buf.partial:
+            buf.finalize()
+            buf.compute_advantages(last_w_value, last_m_value, gamma, gae_lambda)
         buf.end_reasons = state.end_reasons
         buf.reward_breakdown = state.reward_breakdown
+        buf.invalid_actions = state.invalid_actions
 
         self.feature_extractor.train()
         self.manager.train()
@@ -1206,10 +1262,9 @@ class FeudalRLAgent:
         action_np = action.cpu().numpy()[0]
         next_obs, ext_reward, terminated, truncated, info = env.step(action_np)
         done = terminated or truncated
-        # Scale extrinsic rewards before they enter the buffer. Default
-        # 1.0 leaves behavior unchanged; setting reward_scale << 1 keeps
-        # value-function targets in a numerically sane range when the
-        # env's terminal magnitude (e.g. ±5000) would otherwise dwarf
+        # Scale extrinsic rewards before they enter the buffer: reward_scale
+        # << 1 keeps value-function targets in a numerically sane range
+        # when the env's terminal magnitude (+/-1000) would otherwise dwarf
         # the value head's MSE budget.
         if reward_scale != 1.0:
             ext_reward = float(ext_reward) * reward_scale
@@ -1217,6 +1272,8 @@ class FeudalRLAgent:
         # Surface info diagnostics so the training loop can show them.
         for k, v in info.get("reward_breakdown", {}).items():
             state.reward_breakdown[k] = state.reward_breakdown.get(k, 0.0) + float(v)
+        if info.get("valid_action") is False:
+            state.invalid_actions += 1
 
         # Compute intrinsic reward (with previous obs for combat/capture progress)
         assert state.goal is not None
@@ -1303,9 +1360,10 @@ class FeudalRLAgent:
         n_steps: int,
         gamma: float,
         gae_lambda: float,
-        worker_reward_alpha: float = 0.5,
-        reward_scale: float = 1.0,
-        intrinsic_reward_scale: float = 1.0,
+        worker_reward_alpha: float = _DEFAULTS.worker_reward_alpha,
+        reward_scale: float = _DEFAULTS.reward_scale,
+        intrinsic_reward_scale: float = _DEFAULTS.intrinsic_reward_scale,
+        should_stop: Callable[[], bool] | None = None,
     ) -> FeudalRolloutBuffer:
         """Vectorized variant of :meth:`collect_rollout` over N envs.
 
@@ -1320,6 +1378,10 @@ class FeudalRLAgent:
         scalar ``current_goal`` / ``goal_step_counter`` / ``_last_obs``
         attributes are not touched (the per-env path uses per-env lists),
         so a vec rollout doesn't disturb subsequent ``select_action`` calls.
+
+        ``should_stop`` is asked before every vector step, as in
+        :meth:`collect_rollout`; a stopped rollout returns an empty buffer
+        with ``partial = True``.
         """
         n_envs = len(envs)
         if n_envs == 0:
@@ -1327,6 +1389,7 @@ class FeudalRLAgent:
 
         for e in envs:
             _require_structured_masks(e)
+        self.env_settings = env_settings_of(envs[0])
 
         # Per-env persistent state across rollouts.
         if not hasattr(self, "_last_obs_vec") or len(getattr(self, "_last_obs_vec", []) or []) != n_envs:
@@ -1357,7 +1420,11 @@ class FeudalRLAgent:
         self.manager.eval()
         self.worker.eval()
 
+        stopped = False
         for _ in range(n_steps):
+            if should_stop is not None and should_stop():
+                stopped = True
+                break
             # Batch obs across envs for one feature-extractor forward pass.
             with torch.no_grad():
                 features = _batched_features()
@@ -1390,14 +1457,18 @@ class FeudalRLAgent:
         self._vec_goals = [s.goal for s in states]
         self._vec_goal_counters = [s.goal_counter for s in states]
 
-        # Per-env finalize + GAE; then concatenate into the merged buffer.
-        for buf, state, (last_w, last_m) in zip(bufs, states, last_values):
-            buf.finalize()
-            buf.compute_advantages(last_w, last_m, gamma, gae_lambda)
-            buf.end_reasons = state.end_reasons
-            buf.reward_breakdown = state.reward_breakdown
-
-        merged = merge_finalized_buffers(bufs)
+        if stopped:
+            merged = FeudalRolloutBuffer()
+            merged.partial = True
+        else:
+            # Per-env finalize + GAE; then concatenate into the merged buffer.
+            for buf, state, (last_w, last_m) in zip(bufs, states, last_values):
+                buf.finalize()
+                buf.compute_advantages(last_w, last_m, gamma, gae_lambda)
+                buf.end_reasons = state.end_reasons
+                buf.reward_breakdown = state.reward_breakdown
+                buf.invalid_actions = state.invalid_actions
+            merged = merge_finalized_buffers(bufs)
 
         self.feature_extractor.train()
         self.manager.train()
@@ -1414,6 +1485,7 @@ class FeudalRLAgent:
         ent_coef: float,
         vf_coef: float,
         max_grad_norm: float,
+        should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, float]:
         """
         Run PPO update for both manager and worker.
@@ -1423,8 +1495,14 @@ class FeudalRLAgent:
         keeping both policies' initial PPO ratios exact (``ratio == 1`` at
         step 0) with zero encoder drift.
 
+        ``should_stop`` is asked before every minibatch; once it returns True
+        the remaining minibatches are skipped (the weights keep the steps
+        already taken) and the metrics average over the ones that ran.
+
         Returns dict of loss metrics.
         """
+        if getattr(buf, "partial", False):
+            raise ValueError("update() got a partial rollout buffer (its collector was stopped early); discard it")
         import torch.nn.functional as F  # pylint: disable=import-outside-toplevel
 
         worker_params = list(self.feature_extractor.parameters()) + list(self.worker.parameters())
@@ -1491,6 +1569,8 @@ class FeudalRLAgent:
             for _epoch in range(n_epochs):
                 m_indices = np.random.permutation(n_manager)
                 for start in range(0, n_manager, m_batch_size):
+                    if should_stop is not None and should_stop():
+                        break
                     idx = m_indices[start : start + m_batch_size]
                     features = m_all_features[idx]
                     b_goals = m_goals_t[idx]
@@ -1525,6 +1605,8 @@ class FeudalRLAgent:
         for _epoch in range(n_epochs):
             w_indices = np.random.permutation(n_worker)
             for start in range(0, n_worker, w_batch_size):
+                if should_stop is not None and should_stop():
+                    break
                 idx = w_indices[start : start + w_batch_size]
                 b_obs = self._batch_obs_to_tensor(
                     buf.w_obs_grid[idx],
@@ -1594,7 +1676,9 @@ class FeudalRLAgent:
         ``hyperparams`` carries the constructor settings + ``manager_horizon``
         so a loader can reconstruct the agent in the same shape (grid size,
         manager horizon, fog_of_war) without the caller having to remember
-        what the checkpoint was trained with.
+        what the checkpoint was trained with, and :attr:`env_settings` (the
+        training env's observation scales and per-turn action budget), which
+        ``ModelBot`` reads to play the checkpoint as it was trained.
         """
         from reinforcetactics.cloud.storage import PARTIAL_SUFFIX  # pylint: disable=import-outside-toplevel
 
@@ -1612,6 +1696,7 @@ class FeudalRLAgent:
                 "agent_player": self.agent_player,
                 "manager_horizon": self.manager_horizon,
                 "fog_of_war": bool(getattr(self.feature_extractor, "has_visibility", False)),
+                **self.env_settings,
             },
         }
         if training_state is not None:
@@ -1668,56 +1753,96 @@ class FeudalRLAgent:
             self.manager_horizon = int(hp["manager_horizon"])
         if restore_agent_player and "agent_player" in hp:
             self.agent_player = int(hp["agent_player"])
+        # Kept so that saving again without a rollout in between does not drop them.
+        self.env_settings = {key: hp[key] for key in ENV_SETTING_KEYS if hp.get(key) is not None}
         return checkpoint.get("training_state")
 
-    def evaluate(self, env, n_episodes: int = 10) -> dict[str, float]:
+    def has_finite_weights(self) -> bool:
+        """Whether every parameter of the feature extractor, manager and worker is finite (no NaN or inf)."""
+        modules = (self.feature_extractor, self.manager, self.worker)
+        return all(bool(torch.isfinite(p).all()) for module in modules for p in module.parameters())
+
+    def evaluate(self, env, n_episodes: int = 10, should_stop: Callable[[], bool] | None = None) -> dict[str, float]:
         """
-        Evaluate the agent over n_episodes.
+        Evaluate the agent over n_episodes, greedily (the manager's and the worker's argmax).
 
         The env must provide ``structured_action_masks()`` (``TypeError``
-        otherwise). Returns dict with mean_reward, std_reward, win_rate.
+        otherwise). Returns ``mean_reward``, ``std_reward`` and ``win_rate``
+        over the episodes played, their number (``episodes``), their
+        ``mean_length`` in steps and ``invalid_action_rate``: the fraction of
+        steps the env rejected. A policy stuck on one rejected action shows
+        there as a rate near 1 with every episode ``max_steps`` long.
+
+        The agent's own goal state (the goal and horizon counter of the
+        rollout :meth:`collect_rollout` is in the middle of) and each
+        network's train/eval mode are put back afterwards.
+
+        ``should_stop`` is asked before every step; once it returns True the
+        evaluation ends and the result covers the finished episodes only
+        (``episodes`` < ``n_episodes``; the means are 0.0 when there is none).
         """
         _require_structured_masks(env)
-        self.feature_extractor.eval()
-        self.manager.eval()
-        self.worker.eval()
+        modules = (self.feature_extractor, self.manager, self.worker)
+        was_training = [module.training for module in modules]
+        rollout_goal, rollout_goal_counter = self.current_goal, self.goal_step_counter
+        for module in modules:
+            module.eval()
 
         rewards = []
+        lengths = []
         wins = 0
+        invalid = 0
+        stopped = False
 
-        for _ in range(n_episodes):
-            obs, _ = env.reset()
-            self.reset_goal()
-            ep_reward = 0.0
-            done = False
-            # Initialize so the post-loop ``info.get("winner")`` lookup is
-            # well-defined even if the episode terminates with zero steps
-            # (env reset returning ``done=True`` is unusual but possible).
-            info: dict = {}
+        try:
+            for _ in range(n_episodes):
+                obs, _ = env.reset()
+                self.reset_goal()
+                ep_reward = 0.0
+                ep_length = 0
+                ep_invalid = 0
+                done = False
+                # Initialize so the post-loop ``info.get("winner")`` lookup is
+                # well-defined even if the episode terminates with zero steps
+                # (env reset returning ``done=True`` is unusual but possible).
+                info: dict = {}
 
-            while not done:
-                action, _ = self.select_action(obs, deterministic=True, structured_masks=env.structured_action_masks())
-                obs, reward, terminated, truncated, info = env.step(action)
-                ep_reward += reward
-                done = terminated or truncated
+                while not done:
+                    if should_stop is not None and should_stop():
+                        stopped = True
+                        break
+                    action, _ = self.select_action(obs, deterministic=True, structured_masks=env.structured_action_masks())
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    ep_reward += reward
+                    ep_length += 1
+                    ep_invalid += info.get("valid_action") is False
+                    done = terminated or truncated
+                if stopped:
+                    break
 
-            rewards.append(ep_reward)
-            # The env's seat for this episode: with agent_seat="random" it is
-            # drawn per reset, so the agent's construction-time seat is not
-            # necessarily the one it just played.
-            seat = getattr(getattr(env, "unwrapped", env), "agent_player", self.agent_player)
-            if info.get("winner") == seat:
-                wins += 1
+                rewards.append(ep_reward)
+                lengths.append(ep_length)
+                invalid += ep_invalid
+                # The env's seat for this episode: with agent_seat="random" it is
+                # drawn per reset, so the agent's construction-time seat is not
+                # necessarily the one it just played.
+                seat = getattr(getattr(env, "unwrapped", env), "agent_player", self.agent_player)
+                if info.get("winner") == seat:
+                    wins += 1
+        finally:
+            self.current_goal, self.goal_step_counter = rollout_goal, rollout_goal_counter
+            for module, training in zip(modules, was_training):
+                module.train(training)
 
-        self.feature_extractor.train()
-        self.manager.train()
-        self.worker.train()
-
-        rewards_arr = np.array(rewards)
+        episodes = len(rewards)
+        rewards_arr = np.array(rewards) if rewards else np.zeros(1)
         return {
             "mean_reward": float(rewards_arr.mean()),
             "std_reward": float(rewards_arr.std()),
-            "win_rate": wins / max(n_episodes, 1),
+            "win_rate": wins / max(episodes, 1),
+            "episodes": float(episodes),
+            "mean_length": float(np.mean(lengths)) if lengths else 0.0,
+            "invalid_action_rate": invalid / max(sum(lengths), 1),
         }
 
 

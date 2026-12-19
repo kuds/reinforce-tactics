@@ -89,17 +89,15 @@ beyond that).
 | &nbsp;&nbsp;each seed it submits to Vertex | `--log-level` / `RT_LOG_LEVEL` of the submission, else `INFO` | The trainer's file as above, tagged `.<run>-s<seed>`, synced with the run |
 | `scripts/cloud/vertex_train.py` (no options: `RT_LOG_LEVEL` only) | `INFO` | `./logs/vertex_train.<UTC>[.<run>-s<seed>].p<pid>.log`, synced with `logs/` |
 | `scripts/train/train_self_play.py` | `INFO` | `<--log-dir>/{self_play,mixed_training}_<UTC>_s<seed>/logs/train.<UTC>[...].p<pid>.log` (the run directory is `RunContext`'s; see below) |
-| `scripts/train/train_feudal_rl.py` | `INFO` | `<--log-dir>/feudal_rl_<ts>/logs/train.<UTC>[...].p<pid>.log` |
-| `scripts/train/train_alphazero.py` | `INFO` | `<--checkpoint-dir>/logs/train.<UTC>[...].p<pid>.log` (shared by runs until it gets a run directory) |
+| `scripts/train/train_feudal_rl.py` | `INFO` | `<--log-dir>/feudal_rl_<UTC>_s<seed>/logs/train.<UTC>[...].p<pid>.log` (the run directory is `RunContext`'s; see below) |
+| `scripts/train/train_alphazero.py` | `INFO` | `<--checkpoint-dir>/alphazero_<UTC>[_s<seed>]/logs/train.<UTC>[...].p<pid>.log` (the run directory is `RunContext`'s; `--output-dir` names it exactly, and `--resume` continues in the checkpoint's own) |
 | `scripts/tournament.py` | `INFO` | `<--output-dir>/logs/tournament.<UTC>.p<pid>.log` |
 | `docker/tournament/run_tournament.py` | `INFO` | `<output.results_dir>/logs/tournament.<UTC>.p<pid>.log` (`output/results/logs/` on the host) |
 | `python main.py --mode play` | `INFO`; console `WARNING` | `logs/play.<UTC>.p<pid>.log`, relative to the working directory unless `settings.json` sets `paths.logs` |
-| `python main.py --mode train` | `INFO` | None |
 | `python main.py --mode evaluate` / `stats` | `WARNING` | None |
 | `scripts/eval/bot_ladder.py`, `difficulty_report.py`, `evaluate_checkpoint.py`, `round_robin_report.py`, `summarize_seeds.py`, `scripts/eval_agent.py` | `WARNING` | None |
 | `scripts/build_bc_warmstart.py` | `INFO` | None |
 | `benchmarks/ppo_advanced_bridge/reproduce.py` | `ERROR` | None |
-| `examples/train_with_action_masking.py`, `examples/train_with_bc_warmstart.py` | `INFO` | None |
 | `examples/llm_bot_demo.py` (no options: `RT_LOG_LEVEL` only) | `INFO` | None |
 | Notebooks (`logsetup.notebook(...)`) | the level passed in the notebook | None |
 
@@ -146,8 +144,8 @@ Rendered in this order; a key is shown only when it is set (`pid` always is).
 | Key | Set by | Value |
 |---|---|---|
 | `pid` | every record | process id |
-| `run` | `train_bootstrap.py`, `train_self_play.py`, `train_feudal_rl.py`; a parent's `RT_LOG_CONTEXT` wins | the run directory's name |
-| `seed` | the same, and `train_alphazero.py` (`--seed`) | the run's seed |
+| `run` | `train_bootstrap.py`, `train_self_play.py`, `train_feudal_rl.py`, `train_alphazero.py`; a parent's `RT_LOG_CONTEXT` wins | the run directory's name |
+| `seed` | the same | the run's seed |
 | `job` | Vertex jobs submitted by `run_seeds.py` (else `CLOUD_ML_JOB_ID`) | the job's display name |
 | `stage`, `stage_index` | `run_curriculum`, at the start of each stage | stage name, 0-based position |
 | `attempt` | `run_curriculum` | 0, then +1 per stall retry; not passed to workers, which outlive attempts |
@@ -292,7 +290,7 @@ def main():
 
 A trainer that owns a run directory gets the last three lines from
 `reinforcetactics.experiments.run_context.RunContext` instead (as
-`train_self_play.py` does): entering the context takes the run lock, sets
+`train_self_play.py` and `train_feudal_rl.py` do): entering the context takes the run lock, sets
 `run` and `seed` the same way and opens `<run dir>/logs/train.*.log`. It is
 the one library module besides `reinforcetactics/cli/main.py` that may call
 `set_context()` and `add_log_file()`. Its signal handler writes its one line

@@ -17,7 +17,9 @@ Configs are grouped by algorithm:
 | `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
 | `alphazero/alphazero.yaml` | AlphaZero | MCTS + policy/value network |
-| `imitation/bc_scenarios.yaml` | Behavior cloning | Demonstration scenario mix for BC warm-start |
+| `imitation/bc_beginner_warmstart.yaml` | Behavior cloning | Demonstration scenarios on the 6x6 maps; the default of `train_bootstrap.py --build-bc` |
+| `imitation/bc_skirmish_warmstart.yaml` | Behavior cloning | Demonstration scenarios on Skirmish (8x8), for `ppo/skirmish_bc_selfplay.yaml` |
+| `imitation/bc_scenarios.yaml` | Behavior cloning | Ability-focused scenarios on Crossroads (15x15) with restricted rosters; multi_discrete configs only |
 
 The sweep archive `ppo/bootstrap_sweep/` (59 per-experiment variants, v02 to
 v52b) was removed. The files had stopped reproducing the runs they were named
@@ -47,7 +49,10 @@ MaskablePPO is trained by `train_bootstrap.py` (a curriculum of one or more
 stages) and `train_self_play.py`; `train_feudal_rl.py` trains the feudal
 agent only. The unmasked PPO baseline (`ppo/ppo_baseline.yaml`,
 `train_feudal_rl.py --mode flat`) was removed: without masks it spent its
-evaluation episodes on invalid actions.
+evaluation episodes on invalid actions. `main.py --mode train` (unmasked
+PPO/A2C/DQN from flags, with no config, seed or run directory) was removed
+too. The starter command above is what the training image and
+`scripts/cloud/submit_vertex_job.sh` run when no command is given.
 
 Load programmatically:
 
@@ -75,6 +80,19 @@ Top-level sections: `env`, `ppo`, `feudal`, `self_play`, `alphazero`,
   (RandomBot's `max_actions` is an integer >= 1).
 - `env.enabled_units` is `null` (all units) or a non-empty list of unit codes,
   and `env.engine_overrides` is resolved the way every game will resolve it.
+- `env.per_turn_potential` and `ppo.turn_discounting` must be set together
+  (both `true` or both `false`) unless every potential weight (`income_diff`,
+  `unit_diff`, `structure_control`, `seize_progress_potential`) is 0 in
+  `env.reward_config` and in every stage's `reward_config`: the shaping is
+  only policy-invariant when the env pays it on the boundary the learner
+  discounts on. An error for the PPO, self-play and mixed trainers; a warning
+  for `feudal` and `alphazero`, which read neither.
+
+`env.map_file: null` means one random 20x20 map, generated once and kept for
+every episode, not a new map per episode. The env factories draw it from the
+run seed (`masking.make_env_fn`), so all workers of a run share it and the
+same seed gives the same map; the seed is saved with the policy
+(`policy_env_settings["map_seed"]`).
 
 No training script reads every field. Each one reports the fields a config
 sets away from their defaults that the run ignores (for example
@@ -84,8 +102,9 @@ sets away from their defaults that the run ignores (for example
 and as an error with `--strict`. The report follows the run's mode:
 `train_self_play.py` reads `env.opponent` / `self_play.bot_ratio` only in
 mixed mode, and `train_feudal_rl.py` reads `self_play.*` only with
-`--opponent self` (its self-play flags without `--opponent self`, and a
-`--resume` path that does not exist, are usage errors). `run_curriculum` (the notebook path) warns too. Every
+`--opponent self` (its self-play flags without `--opponent self`, a
+`--resume` path that does not exist, and an `env.action_space_type` other than
+`multi_discrete` are usage errors). `run_curriculum` (the notebook path) warns too. Every
 config here runs under `--strict`.
 
 Command-line flags that override a config value are validated like the

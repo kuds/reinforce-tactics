@@ -283,7 +283,8 @@ class TestPhaseC2FeudalRL:
         obs, _ = env.reset()
         agent._last_obs = obs
         agent.reset_goal()
-        buf1 = agent.collect_rollout(env, n_steps=2, gamma=0.5, gae_lambda=0.95)
+        # reward_scale=1.0: the sums below are in the env's own reward units.
+        buf1 = agent.collect_rollout(env, n_steps=2, gamma=0.5, gae_lambda=0.95, reward_scale=1.0)
         assert agent.goal_step_counter == 2
         assert len(buf1.m_rewards) == 1
         assert buf1.m_segment_lengths[0] == 2
@@ -292,7 +293,7 @@ class TestPhaseC2FeudalRL:
 
         # Second rollout starts mid-goal (2 prefix steps before opening new segment at step 2).
         # Collect 6 steps -> 2 prefix steps (not owned by any segment in buf2) + 4 steps in new segment.
-        buf2 = agent.collect_rollout(env, n_steps=6, gamma=0.5, gae_lambda=0.95)
+        buf2 = agent.collect_rollout(env, n_steps=6, gamma=0.5, gae_lambda=0.95, reward_scale=1.0)
         assert len(buf2.m_rewards) == 1
         assert buf2.m_segment_lengths[0] == 4
         # Discounted sum for 4 steps with r=1.0, gamma=0.5: 1 + 0.5 + 0.25 + 0.125 = 1.875
@@ -688,7 +689,8 @@ class TestPhaseC2AlphaZero:
         assert score == pytest.approx(0.525)
         assert trainer.last_eval_stats == {"wins": 1, "losses": 0, "draws": 19, "score": pytest.approx(0.525)}
 
-        # Now verify candidate rejection restores BOTH network weights AND optimizer state.
+        # Now verify that with gate_mode="revert" (no longer the default) candidate rejection restores
+        # BOTH network weights AND optimizer state.
         # Run 5 fast iterations where evaluation always rejects (score=0.0).
         trainer2 = AlphaZeroTrainer(
             map_file=BEGINNER_MAP,
@@ -702,6 +704,7 @@ class TestPhaseC2AlphaZero:
             max_game_steps=3,
             eval_games=2,
             eval_win_threshold=0.9,
+            gate_mode="revert",
             checkpoint_dir=str(tmp_path / "rej"),
             seed=1,
         )
@@ -736,26 +739,18 @@ class TestPhaseC2AlphaZero:
             seed=7,
         )
         trainer1.train()
-        ckpt = ckpt_dir / "alphazero_iter_0001.pt"
+        # The run's last iteration is saved once, as the final checkpoint (it used to be written a second
+        # time as alphazero_iter_0001.pt).
+        ckpt = ckpt_dir / "alphazero_final.pt"
         assert ckpt.is_file()
-        assert not (ckpt_dir / "alphazero_iter_0001.pt.partial").exists()
+        assert not list(ckpt_dir.glob("*.partial")) and not (ckpt_dir / "alphazero_iter_0001.pt").exists()
 
-        args = script.parse_args(
-            [
-                "--resume",
-                str(ckpt),
-                "--iterations",
-                "2",
-                "--games-per-iter",
-                "1",
-                "--epochs-per-iter",
-                "1",
-                "--checkpoint-dir",
-                str(ckpt_dir),
-            ]
-        )
-        resumed = script.build_trainer(args)
+        # Only the iteration total is given again: everything else is the checkpoint's.
+        args = script.parse_args(["--resume", str(ckpt), "--iterations", "2"])
+        resumed = script.build_trainer(args, script.run_directory(args))
         assert resumed.start_iteration == 1
+        assert (resumed.num_iterations, resumed.games_per_iteration, resumed.epochs_per_iteration) == (2, 1, 1)
+        assert resumed.checkpoint_dir == ckpt_dir
         assert resumed.map_file == BEGINNER_MAP
         assert resumed.enabled_units == ["W", "A"]
         assert resumed.lr == pytest.approx(5e-4)

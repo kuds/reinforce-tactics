@@ -158,17 +158,14 @@ ALLOWED_IGNORES = {
 }
 
 # ---- shrink-only. Lower a count when you fix some; delete the entry at zero; never raise or add one.
-KNOWN_SIGNAL_HANDLERS_THAT_LOG = {
-    ("reinforcetactics/rl/alphazero_trainer.py", "_request_stop"),
-    ("scripts/train/train_feudal_rl.py", "_request_stop"),
-}
+KNOWN_SIGNAL_HANDLERS_THAT_LOG: set[tuple[str, str]] = set()
 # print() and pprint() calls in library code (T20 per-file-ignores), converted per area.
 KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/app/action_executor.py": 9,
     "reinforcetactics/app/bot_factory.py": 4,
     "reinforcetactics/app/game_loop.py": 42,
     "reinforcetactics/app/input_handler.py": 18,
-    "reinforcetactics/cli/commands.py": 34,
+    "reinforcetactics/cli/commands.py": 23,
     "reinforcetactics/cli/main.py": 1,
     "reinforcetactics/rl/bootstrap.py": 29,
     "reinforcetactics/rl/callbacks.py": 6,

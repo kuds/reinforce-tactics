@@ -408,7 +408,8 @@ class TestOtherEntryPoints:
         config = _write_yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "feudal": {"manager_horizon": 3}})
         assert script.parse_args(["--config", str(config), "--strict"]).manager_horizon == 3
         # A curriculum config is train_bootstrap.py's: this script would train the feudal agent and ignore the stages.
-        other = _write_yaml(tmp_path / "c.yaml", {"algorithm": "self_play", **MINIMAL_BOOTSTRAP})
+        env = {**MINIMAL_BOOTSTRAP["env"], "action_space_type": "multi_discrete"}
+        other = _write_yaml(tmp_path / "c.yaml", {"algorithm": "self_play", **MINIMAL_BOOTSTRAP, "env": env})
         with pytest.warns(
             IgnoredConfigFieldWarning, match=r"(?s)train_feudal_rl.py does not read.*algorithm.*train_bootstrap.py"
         ):

@@ -9,6 +9,7 @@ import re
 import sys
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -260,9 +261,12 @@ class TestSelfPlayDefaultsHaveOneSource:
 
         args = self_play_script.parse_args([])
         assert (args.total_timesteps, args.n_envs, args.eval_opponent) == (5_000_000, 8, "bot")
+        # flat_discrete: the multi_discrete default left the opponent executing mostly rejected actions.
+        assert args.action_space_type == "flat_discrete"
         assert self_play_script.BASE_DEFAULTS == {
             "total_timesteps": 5_000_000,
             "env.n_envs": 8,
+            "env.action_space_type": "flat_discrete",
             "self_play.eval_opponent": "bot",
         }
         dataclass_defaults = config_field_values(TrainingConfig())
@@ -566,7 +570,7 @@ class TestFeudalShapingGamma:
         config = _yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "env": {"map_file": MAP}, "ppo": {"gamma": 0.997}})
         args = feudal_script.parse_args(["--config", config, "--strict"])
         assert feudal_script._make_strategy_env(args).gamma == 0.997
-        assert feudal_script._env_kwargs_from_cfg(args._cfg.env, args)["gamma"] == 0.997
+        assert feudal_script.build_env_kwargs(args)["gamma"] == 0.997
 
     def test_the_flag_reaches_the_env_too(self, feudal_script):
         args = feudal_script.parse_args(["--gamma", "0.95", "--map-file", MAP])
@@ -625,14 +629,16 @@ class TestFeudalRunRecord:
     def test_main_records_the_device_it_resolved(self, feudal_script, monkeypatch, tmp_path):
         seen = {}
 
-        def no_training(args):
+        def no_training(args, *, argv=None):
             seen.update(feudal_script._run_record(args))
-            return tmp_path
+            return SimpleNamespace(status="completed", exit_code=0, run_dir=tmp_path)
 
-        monkeypatch.setattr(feudal_script, "train_feudal_rl", no_training)
-        feudal_script.main(["--map-file", MAP, "--log-level", "WARNING"])
+        monkeypatch.setattr(feudal_script, "run_feudal_rl", no_training)
+        assert feudal_script.main(["--map-file", MAP, "--log-level", "WARNING"]) == 0
         assert seen["device"] in ("cpu", "cuda")
         assert seen["config"]["ppo"]["device"] == seen["device"]
+        # What was asked for, next to what it resolved to, and the thread count torch runs with.
+        assert seen["device_requested"] == "auto" and seen["torch_threads_in_effect"] >= 1
 
 
 class TestFeudalUnreadFlags:
