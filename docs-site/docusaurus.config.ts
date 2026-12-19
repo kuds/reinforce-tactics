@@ -6,7 +6,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 
 const config: Config = {
   title: 'Reinforce Tactics',
-  tagline: 'Evaluate LLMs and train RL agents on strategic reasoning. Benchmark GPT-4, Claude, and Gemini.',
+  tagline: 'Train and benchmark RL agents on turn-based tactical strategy.',
   favicon: 'img/favicon.ico',
 
   // SEO metadata
@@ -15,7 +15,7 @@ const config: Config = {
       tagName: 'meta',
       attributes: {
         name: 'keywords',
-        content: 'LLM evaluation, LLM benchmark, GPT-4 evaluation, Claude benchmark, Gemini testing, reinforcement learning, AI benchmark, strategic reasoning, tactical AI, game AI, Gymnasium environment',
+        content: 'reinforcement learning, AI benchmark, strategic reasoning, tactical AI, game AI, Gymnasium environment',
       },
     },
     {
@@ -129,15 +129,15 @@ gtag('consent', 'default', {
     metadata: [
       {
         name: 'description',
-        content: 'Evaluate GPT-4, Claude, Gemini and other LLMs on strategic reasoning. Open-source turn-based strategy environment for AI research, reinforcement learning, and model benchmarking.',
+        content: 'Open-source turn-based strategy environment for AI research, reinforcement learning, and model benchmarking.',
       },
       {
         property: 'og:description',
-        content: 'Evaluate GPT-4, Claude, Gemini and other LLMs on strategic reasoning. Open-source turn-based strategy environment for AI research and model benchmarking.',
+        content: 'Open-source turn-based strategy environment for AI research and model benchmarking.',
       },
       {
         name: 'twitter:description',
-        content: 'Evaluate GPT-4, Claude, Gemini and other LLMs on strategic reasoning. Open-source RL environment for AI research.',
+        content: 'Open-source turn-based strategy RL environment for AI research.',
       },
     ],
     colorMode: {

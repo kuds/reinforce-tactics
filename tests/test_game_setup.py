@@ -225,7 +225,7 @@ def test_new_game_is_the_game_state_constructor_plus_the_map_reference():
         engine_overrides=OVERRIDES,
         seed=11,
     )
-    assert game.map_file_used == BEGINNER  # saves, replays and LLM prompts name the map
+    assert game.map_file_used == BEGINNER  # saves and replays name the map
     direct.map_file_used = BEGINNER
     assert _state(game) == _state(direct)
     assert game.get_legal_actions(1) == direct.get_legal_actions(1)
@@ -375,7 +375,7 @@ def _play_tiny_tournament(tmp_path, monkeypatch, **config_kwargs):
 
 
 def test_a_tournament_game_knows_its_map_and_turn_limit(tmp_path, monkeypatch):
-    """LLM prompts read ``map_file_used``; tournament games used to leave it None."""
+    """Saves and replays read ``map_file_used``; tournament games used to leave it None."""
     map_path = str(REPO_ROOT / BEGINNER)
     games, _results = _play_tiny_tournament(
         tmp_path, monkeypatch, maps=[{"path": map_path, "max_turns": 2}], enabled_units=["W", "A"], rng_seed=5

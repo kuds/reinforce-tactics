@@ -15,7 +15,7 @@ complete RL education platform. Each phase builds on the previous one.
 | **Phase 1** | Fix Foundations & Quick Wins | **75%** — 3 of 4 items complete |
 | **Phase 2** | Educational Scaffolding | **0%** — 0 of 4 items complete |
 | **Phase 3** | RL Depth & Model Zoo | **~25%** — 0 of 7 items complete, 2 partial (3.2 is 4 of 6 sub-tasks done) |
-| **Phase 4** | LLM & Benchmark Polish | **12%** — 0 of 4 items complete, 2 partial |
+| **Phase 4** | Benchmark Polish | **12%** — 0 of 2 items complete, 1 partial (the two LLM items were dropped when LLM bot support was removed) |
 | **Phase 5** | Platform Expansion | **10%** — 0 of 5 items complete, 2 partial |
 
 ---
@@ -38,12 +38,12 @@ present in the latest `tournament_results/` directory.
 
 | | Status | Notes |
 |---|---|---|
-| **LLM bots** (Claude, ChatGPT, Gemini) | ✅ in `bot_tournament.ipynb`, `llm_bot_tournament.ipynb` | Already on the ladder; `Gemini 3.0 Flash` placed 2nd, others below `MediumBot` |
+| **LLM bots** (Claude, ChatGPT, Gemini) | ❌ removed | LLM bot support was removed; their 0.1.x results stay in `tournament_results/` and on the docs site's Bot Tournaments page |
 | **Scripted bots** (Random/Noop/Simple/Medium/Advanced) | ✅ done | `AdvancedBot` is currently top of the tournament |
 
 ### Top-level gaps (cross-cutting)
 
-1. **None of the three trainers have a checkpoint on the tournament ladder.** The ladder shows AdvancedBot beats LLMs, but says nothing about PPO/Feudal/AlphaZero vs. AdvancedBot — the actual point of the project.
+1. **None of the three trainers have a checkpoint on the tournament ladder.** The ladder ranks the scripted bots, but says nothing about PPO/Feudal/AlphaZero vs. AdvancedBot — the actual point of the project.
 2. **AlphaZero is the least-validated trainer:** no training notebook, no checkpoint, and the flat policy head will need the same AR-head retrofit as feudal got before it can scale beyond small maps.
 3. **The AR head only lives inside feudal.** Standalone PPO and AlphaZero variants of Phase 3.2 are still open.
 
@@ -98,7 +98,7 @@ tracked here:
 
 ### Critical Bug Fix Round 2 ✅
 - Dead attacker state mutation: guard `can_move`/`can_attack` with `attacker_alive` check
-- ClaudeBot `max_tokens` crash: Anthropic API requires `max_tokens`; defaults to 4096 when None
+- ClaudeBot `max_tokens` crash: Anthropic API requires `max_tokens`; defaults to 4096 when None (LLM bots since removed)
 - Bare exception catch in `_execute_action`: `TypeError`/`AttributeError` now re-raised instead of silenced
 - Mountain vision bonus: `calculate_vision_radius()` now wired into `PlayerVisibility.update()` (mountain +1 range works)
 - Self-play `swap_players` fix: `agent_player` attribute added to `StrategyGameEnv`; `_execute_action`, `_get_obs`, `_compute_potential`, and `step()` use it instead of hardcoded player 1; `SelfPlayEnv` propagates `agent_player` to base env on reset
@@ -110,12 +110,12 @@ tracked here:
 
 ### Tournament Improvements ✅
 - `enabled_units` config to restrict unit types per tournament
-- `ClaudeBot` JSON serialization support (`to_dict()` / `from_dict()`)
-- Token tracking in `LLMBot` (`total_input_tokens`, `total_output_tokens`, `get_token_usage()`)
+- `ClaudeBot` JSON serialization support (`to_dict()` / `from_dict()`) (LLM bots since removed)
+- Token tracking in `LLMBot` (`total_input_tokens`, `total_output_tokens`, `get_token_usage()`) (LLM bots since removed)
 
 ### Package & Infrastructure ✅
 - `pyproject.toml` for pip install support (version 0.2.0)
-- Dependency split: headless base, `[gui]`, `[llm]`, `[dev]`, `[all]` extras
+- Dependency split: headless base, `[gui]`, `[cloud]`, `[dev]`, `[all]` extras (an `[llm]` extra was removed with LLM bot support)
 - Fog of War: every HQ known from the start, buildings/towers hidden until scouted and remembered as last seen, ambushes by hidden enemies (see README)
 - 2v2 FoW perspective support
 - Documentation site sync with current codebase
@@ -200,7 +200,6 @@ Add these pages to `docs-site/docs/`:
   5. Self-play training
   6. AlphaZero deep-dive
   7. Feudal RL (hierarchical)
-  8. LLM bots and RL-vs-LLM comparison
 - Each step links to the relevant doc page, example script, and expected results.
 
 ### 2.4 Expand Example Scripts ⬚
@@ -376,11 +375,11 @@ each have at least one trained checkpoint on the tournament ladder beating `Adva
 
 ---
 
-## Phase 4: LLM & Benchmark Polish (4–8 weeks)
+## Phase 4: Benchmark Polish (4–8 weeks)
 
-Formalize the RL-vs-LLM comparison that makes this project unique.
+Formalize the benchmark that compares trained agents with the scripted bots.
 
-### 4.1 RL vs. LLM Benchmark Suite ⬚
+### 4.1 RL Benchmark Suite ⬚
 **Priority:** Medium-High — unique value proposition.
 - Define a standardized benchmark: fixed maps, fixed starting conditions, N games per
   matchup.
@@ -389,32 +388,22 @@ Formalize the RL-vs-LLM comparison that makes this project unique.
 - Automate: `python -m reinforcetactics.benchmark run` produces a JSON results file.
 - Publish results on docs site as "Tactical Reasoning Leaderboard."
 
-### 4.2 Local LLM Support (Ollama) ⬚
-**Priority:** Medium — removes cost barrier for experimentation.
-- Add `OllamaBot` subclass of `LLMBot` that talks to a local Ollama server.
-- Support models like Llama 3, Mistral, etc.
-- Great for students who can't afford API costs.
+### 4.2 Local LLM Support (Ollama) — dropped
+Dropped: LLM bot support was removed from the project.
 
-### 4.3 LLM Cost Tracking 🟡
-**Priority:** Low-Medium
-- Track tokens (input + output) and estimated cost per game.
-- Log to the conversation JSON files that already exist.
-- Add a summary command: `python main.py --mode stats --llm-costs`
-
-> **Note:** Token tracking is partially implemented — `LLMBot` already tracks
-> `total_input_tokens` and `total_output_tokens` with a `get_token_usage()` method.
-> What remains is dollar-cost estimation per model and the CLI summary command.
+### 4.3 LLM Cost Tracking — dropped
+Dropped: LLM bot support was removed from the project.
 
 ### 4.4 Tournament CI Automation 🟡
 **Priority:** Low-Medium
 - GitHub Actions workflow that runs a tournament on each release.
-- Publishes updated ELO ratings and RL-vs-LLM results to the docs site.
+- Publishes updated ELO ratings to the docs site.
 
 > **Note:** CI infrastructure exists (deploy-docusaurus.yml, python-package.yml,
 > pylint.yml) but no tournament-specific automation is in place yet.
 
-**Milestone:** At the end of Phase 4, "How does GPT-5 compare to a 1M-step PPO agent
-at tactical reasoning?" has a quantified, reproducible answer.
+**Milestone:** At the end of Phase 4, "How does a 1M-step PPO agent compare to
+`AdvancedBot` at tactical reasoning?" has a quantified, reproducible answer.
 
 ---
 
@@ -480,7 +469,7 @@ Bigger efforts that grow the project's reach and research utility.
 Week  1-2   ████ Phase 1: Fix Foundations        [██████████████░░░░░░] 75%
 Week  3-6   ████████ Phase 2: Educational         [░░░░░░░░░░░░░░░░░░░░]  0%
 Week  7-12  ████████████ Phase 3: RL Depth         [█████░░░░░░░░░░░░░░░] 25%
-Week 13-20  ████████████████ Phase 4: LLM Polish   [██░░░░░░░░░░░░░░░░░░] 12%
+Week 13-20  ████████████████ Phase 4: Benchmarks   [██░░░░░░░░░░░░░░░░░░] 12%
 Week 21+    ████████████████████ Phase 5: Platform  [██░░░░░░░░░░░░░░░░░░] 10%
 ```
 
@@ -495,7 +484,7 @@ Based on current progress, the highest-impact work to tackle next:
 
 1. **Get trained checkpoints onto the tournament ladder** (covers Phase 3.1 for PPO and
    Feudal, plus an AlphaZero training notebook as an extension). Right now the ladder
-   shows `AdvancedBot` and LLMs but says nothing about whether any of the three trainers
+   ranks `AdvancedBot` and the other scripted bots but says nothing about whether any of the three trainers
    actually beats `AdvancedBot` — which is the project's headline question.
 
 2. **Phase 3.7 — Validate the AR worker (A/B vs. legacy feudal)**. Settles whether the

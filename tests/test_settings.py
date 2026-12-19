@@ -21,7 +21,6 @@ class TestSettingsBasics:
             assert s.settings == Settings.DEFAULT_SETTINGS
             assert s.settings is not Settings.DEFAULT_SETTINGS
             assert s.get("language") == "english"
-            assert s.get_api_key("openai") == ""
             assert s.get_enabled_units() == ["W", "M", "C", "A", "K", "R", "S", "B"]
             assert os.listdir(tmpdir) == []  # reading never writes
 
@@ -128,58 +127,43 @@ class TestSettingsLanguage:
             assert s.get_language() == "korean"
 
 
-class TestSettingsAPIKeys:
-    """Tests for API key management."""
+class TestRetiredSettings:
+    """Keys an older settings.json holds that nothing reads any more."""
 
-    def test_get_api_key_default(self):
-        """get_api_key returns empty string by default."""
+    OLD_KEYS = {"openai": "sk-old-openai", "anthropic": "sk-ant-old", "google": "AIza-old"}
+
+    def _write_old_file(self, path):
+        with open(path, "w") as f:
+            json.dump({"language": "french", "llm_api_keys": self.OLD_KEYS}, f)
+
+    def test_an_old_file_with_llm_api_keys_loads_without_them(self):
+        """The file loads, its other values apply, and the keys are not offered."""
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "settings.json")
+            self._write_old_file(path)
             s = Settings(settings_file=path)
-            assert s.get_api_key("openai") == ""
+            assert s.get("language") == "french"
+            assert "llm_api_keys" not in s.settings
+            assert s.get("llm_api_keys") is None
+            assert not hasattr(s, "get_api_key") and not hasattr(s, "set_api_key")
 
-    def test_set_and_get_api_key(self):
-        """set_api_key stores and retrieves API key."""
+    def test_the_next_save_drops_the_old_keys_from_the_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "settings.json")
+            self._write_old_file(path)
             s = Settings(settings_file=path)
-            s.set_api_key("openai", "sk-test-123")
-            assert s.get_api_key("openai") == "sk-test-123"
+            with open(path) as f:
+                assert "llm_api_keys" in json.load(f)  # loading alone writes nothing
 
-    def test_get_api_key_creates_dict_if_missing(self):
-        """get_api_key creates llm_api_keys dict if not present."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            del s.settings["llm_api_keys"]
-            assert s.get_api_key("anthropic") == ""
-            assert "llm_api_keys" in s.settings
-
-    def test_set_api_key_creates_dict_if_missing(self):
-        """set_api_key creates llm_api_keys dict if not present."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            del s.settings["llm_api_keys"]
-            s.set_api_key("google", "goog-key")
-            assert s.get_api_key("google") == "goog-key"
-
-    def test_settings_file_restricted_permissions_on_posix(self):
-        """settings.json is created and tightened to 0o600 on POSIX."""
-        if os.name != "posix":
-            return
-        import stat
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            s.set_api_key("openai", "sk-first")  # the first setter creates the file
-            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-
-            # Simulate a pre-existing world-readable settings.json and verify save() tightens it.
-            os.chmod(path, 0o644)
-            s.set_api_key("openai", "sk-test-secret")
-            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+            s.set("game.confirm_end_turn", True)
+            with open(path) as f:
+                text = f.read()
+            saved = json.loads(text)
+            assert "llm_api_keys" not in saved
+            assert not any(value in text for value in self.OLD_KEYS.values())
+            assert saved["language"] == "french"
+            assert saved["game"]["confirm_end_turn"] is True
+            assert Settings(settings_file=path).settings == s.settings
 
 
 class TestSettingsUnits:
@@ -356,10 +340,10 @@ class TestHeadlessCallersLeaveNoFiles:
         assert settings_module._settings_instance is None  # a headless mode never loads the settings
 
     def test_reading_the_global_settings_creates_no_file(self, tmp_path, monkeypatch):
-        from reinforcetactics.tournament.bots import discover_llm_bots
         from reinforcetactics.utils.language import get_language
+        from reinforcetactics.utils.settings import get_settings
 
         self._fresh_cwd(tmp_path, monkeypatch)
-        assert discover_llm_bots(test_keys=False) == []  # reads the three API keys
+        assert get_settings().get_enabled_units() == ["W", "M", "C", "A", "K", "R", "S", "B"]
         assert get_language().get_current_language() == "english"
         assert os.listdir(tmp_path) == []

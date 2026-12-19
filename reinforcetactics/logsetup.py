@@ -90,23 +90,20 @@ RESERVED_KEYS = (
 # WARNING, so the caps only matter when a host lowers root (a notebook's
 # basicConfig(level=INFO), pytest --log-level). Add a noisy dependency with a reason.
 _NOISY = (
-    "httpx",  # one INFO line per HTTP request (LLM bots)
+    "httpx",  # one INFO line per HTTP request
     "httpcore",  # connection-level DEBUG
     "urllib3",  # connection pool DEBUG (google-cloud-storage, requests)
     "PIL",  # plugin import DEBUG flood
     "matplotlib",  # font_manager DEBUG flood
     "google",  # google-cloud-storage, google-auth
-    "google_genai",  # Gemini SDK
-    "openai",  # SDK request logging
-    "anthropic",  # SDK request logging
     "imageio",  # ffmpeg plugin chatter
     "asyncio",  # debug-mode slow-callback warnings
 )
-# Loggers that can write request bodies, headers or prompts at DEBUG.
-_SDK = ("httpx", "httpcore", "openai", "anthropic", "google_genai")
+# Loggers that can write request bodies or headers at DEBUG.
+_SDK = ("httpx", "httpcore")
 
 _SECRET_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_\-])sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,}"  # OpenAI / Anthropic keys
+    r"(?<![A-Za-z0-9_\-])sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,}"  # "sk-" provider secret keys
     r"|(?<![A-Za-z0-9_\-])AIza[0-9A-Za-z_\-]{30,}"  # Google API keys
     r"|(?i:bearer)\s+[A-Za-z0-9._~+/\-]{16,}=*"  # Authorization headers
 )
@@ -559,7 +556,7 @@ def _configure(
             log,
             logging.WARNING,
             ("sdk debug", tuple(sdk_debug)),
-            "%s at DEBUG can write request bodies, headers and prompts to the log",
+            "%s at DEBUG can write request bodies and headers to the log",
             ", ".join(sdk_debug),
         )
     if log.isEnabledFor(logging.DEBUG):
@@ -569,11 +566,9 @@ def _configure(
 
 
 def _sdk_debug_sources(levels: dict[str, int]) -> list[str]:
-    """SDK and HTTP loggers at DEBUG: from the SPEC, set directly, or asked for through the SDKs' own env vars."""
+    """HTTP client loggers at DEBUG: from the SPEC or set directly."""
     found = {n for n, v in levels.items() if n.split(".")[0] in _SDK and v <= logging.DEBUG}
     found |= {n for n in _SDK if logging.NOTSET < logging.getLogger(n).level <= logging.DEBUG}
-    # The SDKs read these when they are imported, which is often after configure_logging.
-    found |= {f"{var}=debug" for var in ("OPENAI_LOG", "ANTHROPIC_LOG") if os.environ.get(var, "").lower() == "debug"}
     return sorted(found)
 
 

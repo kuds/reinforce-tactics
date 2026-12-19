@@ -752,7 +752,7 @@ def start_new_game(
         # Create renderer (resizable viewport with camera panning & zoom for large maps)
         renderer = Renderer(game, frame_board=True, resizable=True)
         bot_notices = []
-        bots = create_bots_from_config(game, game.player_configs, settings, notices=bot_notices)
+        bots = create_bots_from_config(game, game.player_configs, notices=bot_notices)
 
         return _launch_session(game, renderer, bots, bot_notices, num_players=num_players)
 
@@ -813,9 +813,8 @@ def load_saved_game(save_data=None):
             return result if result else "quit"
 
         # Create bots
-        settings = get_settings()
         bot_notices = []
-        bots = create_bots_from_config(game, game.player_configs, settings, notices=bot_notices)
+        bots = create_bots_from_config(game, game.player_configs, notices=bot_notices)
 
         print(f"\n✅ Game loaded! Turn {game.turn_number}, Player {game.current_player}'s turn")
         print("\nControls:")

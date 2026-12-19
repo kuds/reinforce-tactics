@@ -9,7 +9,7 @@
 ![](images/rt_demo.gif)
 <!-- ![](images/reinforce_tactics_logo.svg) -->
 
-A turn-based strategy game built with Pygame and Gymnasium for reinforcement learning research. Train RL agents, play against AI opponents (rule-based or LLM-powered), and experiment with tactical decision-making.
+A turn-based strategy game built with Pygame and Gymnasium for reinforcement learning research. Train RL agents, play against AI opponents (rule-based or trained models), and experiment with tactical decision-making.
 
 > **Requires Python 3.11–3.13** (3.10 support was dropped in July 2026 ahead of its October 2026 EOL.)
 
@@ -17,7 +17,7 @@ A turn-based strategy game built with Pygame and Gymnasium for reinforcement lea
 
 - **Tactical Gameplay**: 8 unit types (Warrior, Mage, Cleric, Archer, Knight, Rogue, Sorcerer, Barbarian) with unique abilities
 - **Gymnasium Integration**: Standard RL environment with observation/action spaces and reward shaping
-- **AI opponents** include Beginner, Medium, Advanced and Master scripted difficulties, plus GPT, Claude and Gemini. [Difficulty tiers and matchup results](docs/scripted_difficulty.md)
+- **AI opponents** include Beginner, Medium, Advanced and Master scripted difficulties, plus bots that play your trained models. [Difficulty tiers and matchup results](docs/scripted_difficulty.md)
 - **Training Algorithms**: a MaskablePPO curriculum (Stable-Baselines3 / sb3-contrib), AlphaZero with MCTS, and Feudal RL (hierarchical manager-worker)
 - **Action Masking**: MaskablePPO and legal-action masking across all bot types
 - **Self-Play**: Train agents against copies of themselves with safe weight swapping
@@ -45,10 +45,7 @@ pip install -e .
 # Install with GUI support
 pip install -e ".[gui]"
 
-# Install with LLM bot support
-pip install -e ".[llm]"
-
-# Install everything (GUI + LLM + dev tools)
+# Install everything (GUI + cloud + dev tools)
 pip install -e ".[all]"
 ```
 
@@ -59,7 +56,6 @@ pip install -e ".[all]"
 |-------|----------|
 | *(base)* | gymnasium, stable-baselines3, sb3-contrib, numpy, torch, tensorboard, pandas, PyYAML, matplotlib, tqdm, rich |
 | `[gui]` | pygame-ce, opencv-python, Pillow, imageio, imageio-ffmpeg |
-| `[llm]` | openai, anthropic, google-genai |
 | `[cloud]` | google-cloud-storage |
 | `[dev]` | pytest, pytest-cov, pre-commit, ruff, mypy, pip-audit |
 | `[all]` | All of the above |
@@ -128,22 +124,6 @@ action = env.action_space.sample()
 obs, reward, terminated, truncated, info = env.step(action)
 ```
 
-### Play Against LLM Bots
-
-```python
-from reinforcetactics.core.game_state import GameState
-from reinforcetactics.game.llm_bot import OpenAIBot, ClaudeBot, GeminiBot
-from reinforcetactics.utils.file_io import FileIO
-
-map_data = FileIO.load_map("maps/1v1/test_map.csv")
-game = GameState(map_data, num_players=2)
-
-# Requires API key in environment (OPENAI_API_KEY, ANTHROPIC_API_KEY, or GOOGLE_API_KEY)
-bot = ClaudeBot(game, player=2, model="claude-sonnet-4-5-20250929")
-```
-
-See the `examples/` directory for the LLM bot demo.
-
 ## Game Rules
 
 | Unit | Cost | Move | HP | Special |
@@ -202,7 +182,7 @@ reinforce-tactics/
 │   ├── app/                   # Game loop, input handler, action executor, bot factory
 │   ├── cli/                   # CLI command implementations (play/evaluate/stats)
 │   ├── core/                  # Game state, units, grid, visibility
-│   ├── game/                  # Mechanics, bots (rule-based, LLM, model, AlphaZero)
+│   ├── game/                  # Mechanics, bots (rule-based, model, AlphaZero)
 │   ├── rl/                    # Gymnasium env, AlphaZero, Feudal RL, MCTS, self-play
 │   ├── tournament/            # Tournament runner, ELO ratings, scheduling
 │   ├── ui/                    # Pygame renderer, menus, map editor, sprites and colours (assets.py)
@@ -213,7 +193,7 @@ reinforce-tactics/
 ├── maps/                      # CSV map files (1v1, 1v1v1, 2v2)
 ├── configs/                   # YAML configs for training scripts
 ├── tests/                     # Test suite
-├── examples/                  # Example scripts and demos
+├── examples/                  # Pointers to the maintained entry points
 ├── notebooks/                 # Jupyter notebooks (PPO training, tournaments)
 ├── docker/                    # Docker configs for tournaments
 ├── assets/                    # Sprite sheets
@@ -274,8 +254,8 @@ selection, IAM, and troubleshooting.
 Docs are split by audience:
 
 - **Users** — [reinforcetactics.com](https://reinforcetactics.com) (sourced from
-  [`docs-site/`](docs-site/)): game rules, RL environment API, LLM bot
-  configuration, tournament results, map creation guide.
+  [`docs-site/`](docs-site/)): game rules, RL environment API, tournament
+  results, map creation guide.
 - **Contributors** — [`docs/`](docs/) (see [`docs/README.md`](docs/README.md) for
   an index): roadmap, internal code reviews, and developer-facing guides.
 

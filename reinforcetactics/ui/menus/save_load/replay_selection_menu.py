@@ -88,8 +88,9 @@ class ReplaySelectionMenu(ListDetailMenu):
         opens, so one replay the menu can't parse used to crash Watch Replay
         (and the app) on every visit; such a file now gets minimal
         "Unknown" metadata instead. A JSON object with neither ``game_info``
-        nor ``actions`` is something else the name filter let through (an
-        LLM conversation log, ``llm_logs/game_*.json``) and is left out.
+        nor ``actions`` is something else the name filter let through (a
+        conversation log the removed LLM bots wrote, as in the archived
+        ``tournament_results/0.1.1/llm_logs/game_*.json``) and is left out.
         """
         try:
             with open(filepath, encoding="utf-8") as f:

@@ -163,7 +163,7 @@ KNOWN_SIGNAL_HANDLERS_THAT_LOG: set[tuple[str, str]] = set()
 KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/app/action_executor.py": 9,
     "reinforcetactics/app/game_loop.py": 41,
-    "reinforcetactics/app/input_handler.py": 18,
+    "reinforcetactics/app/input_handler.py": 15,
     "reinforcetactics/cli/commands.py": 23,
     "reinforcetactics/cli/main.py": 1,
     "reinforcetactics/rl/bootstrap.py": 29,
@@ -176,7 +176,6 @@ KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/ui/menus/map_editor/map_editor.py": 4,
     "reinforcetactics/ui/menus/map_editor/map_editor_menu.py": 1,
     "reinforcetactics/ui/menus/save_load/load_game_menu.py": 2,
-    "reinforcetactics/ui/menus/settings/api_keys_menu.py": 1,
     "reinforcetactics/utils/dependency_checker.py": 2,
     "reinforcetactics/utils/file_io.py": 7,
     "reinforcetactics/utils/language.py": 2,
@@ -186,7 +185,7 @@ KNOWN_LIBRARY_PRINTS = {
 # f-string log calls (G004 per-file-ignores), converted to %-style in the tournament step.
 KNOWN_FSTRING_LOG_CALLS = {
     "docker/tournament/run_tournament.py": 17,
-    "reinforcetactics/tournament/bots.py": 12,
+    "reinforcetactics/tournament/bots.py": 9,
     "reinforcetactics/tournament/results.py": 6,
     "reinforcetactics/tournament/runner.py": 18,
     "scripts/tournament.py": 5,
@@ -1188,7 +1187,7 @@ def test_notebook_code_cells_parse():
 
 # A clone or an install: pip, pip3, python -m pip or uv pip, with any flags before install.
 _SETUP_COMMAND = re.compile(r"\bgit\s+clone\b|\bpip3?(?:\s+-\S+)*\s+install\b")
-# %env OPENAI_API_KEY=... (and %set_env).
+# %env WANDB_API_KEY=... (and %set_env).
 _KEY_MAGIC = re.compile(r"\s*%(?:set_)?env\s.*_API_KEY")
 _SHELL_CALLS = {"system", "run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput"}
 # Cell magics whose every line is a shell command.

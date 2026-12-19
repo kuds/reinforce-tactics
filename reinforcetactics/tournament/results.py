@@ -121,7 +121,7 @@ class GameResult:
         map_name: Name of the map
         replay_path: Path to replay file (if saved)
         error: Error message if the game failed (a bot couldn't be built or
-            raised, e.g. an LLMBotError). Such a game has no result:
+            raised, e.g. a model bot whose file is missing). Such a game has no result:
             TournamentResults counts it under ``errors``, not as a draw.
         end_reason: Engine end reason (e.g. ``hq_capture``, ``elimination``,
             ``max_turns_draw``), when recorded.
@@ -336,7 +336,7 @@ class TournamentResults:
             self.maps_used.append(map_name)
 
         # An errored game (a bot that couldn't be built, or raised mid-game,
-        # e.g. an LLM bot with a bad key or a dead API) has no result. The
+        # e.g. a model bot whose file is missing) has no result. The
         # runner reports it as winner 0, which would otherwise score it as a
         # draw: a misconfigured bot would collect draws and Elo instead of
         # showing up as broken. It is counted separately and changes neither

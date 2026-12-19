@@ -144,58 +144,6 @@ class TestTournamentSystem:
         assert config.maps[0].path == "maps/1v1/beginner.csv"
         assert config.games_per_side == 2
 
-    def test_tournament_runner_with_logging_parameters(self):
-        """Test TournamentRunner initialization with logging parameters."""
-        # Test with log_conversations=True and default log dir
-        config1 = TournamentConfig(
-            maps=[MapConfig(path="maps/1v1/beginner.csv", max_turns=500)],
-            output_dir="/tmp/test_tournament",
-            games_per_side=2,
-            log_conversations=True,
-        )
-        _runner1 = TournamentRunner(config1)
-
-        assert config1.log_conversations is True
-        assert config1.conversation_log_dir == "/tmp/test_tournament/llm_conversations"
-
-        # Test with custom log dir
-        config2 = TournamentConfig(
-            maps=[MapConfig(path="maps/1v1/beginner.csv", max_turns=500)],
-            output_dir="/tmp/test_tournament",
-            games_per_side=2,
-            log_conversations=True,
-            conversation_log_dir="/tmp/custom_logs",
-        )
-        _ = TournamentRunner(config2)
-
-        assert config2.log_conversations is True
-        assert config2.conversation_log_dir == "/tmp/custom_logs"
-
-        # Test with logging disabled
-        config3 = TournamentConfig(
-            maps=[MapConfig(path="maps/1v1/beginner.csv", max_turns=500)],
-            output_dir="/tmp/test_tournament",
-            games_per_side=2,
-            log_conversations=False,
-        )
-        _ = TournamentRunner(config3)
-
-        assert config3.log_conversations is False
-
-    def test_bot_descriptor_llm_bot(self):
-        """Test BotDescriptor for LLM bots."""
-        desc = BotDescriptor(
-            name="TestLLM",
-            bot_type=BotType.LLM,
-            provider="openai",
-            model="gpt-4",
-        )
-
-        assert desc.name == "TestLLM"
-        assert desc.bot_type == BotType.LLM
-        assert desc.provider == "openai"
-        assert desc.model == "gpt-4"
-
     def test_tournament_runner_discover_bots(self):
         """Test bot discovery functions."""
         from reinforcetactics.tournament.bots import discover_builtin_bots
@@ -317,18 +265,16 @@ class TestBotFactory:
     def test_bot_factory_create_bot_with_model_path(self):
         """Test that create_bot handles ModelBot with model_path."""
         from reinforcetactics.app.bot_factory import create_bot
-        from reinforcetactics.utils.settings import get_settings
 
         map_data = FileIO.generate_random_map(10, 10, num_players=2)
         game_state = GameState(map_data, num_players=2)
-        settings = get_settings()
 
         # Mock ModelBot to avoid loading actual model
         with patch("reinforcetactics.game.model_bot.ModelBot") as mock_modelbot:
             mock_instance = MagicMock()
             mock_modelbot.return_value = mock_instance
 
-            bot = create_bot(game_state, 2, "ModelBot", settings, model_path="/path/to/model.zip")
+            bot = create_bot(game_state, 2, "ModelBot", model_path="/path/to/model.zip")
 
             # Should have called ModelBot constructor with correct args
             mock_modelbot.assert_called_once_with(game_state, player=2, model_path="/path/to/model.zip")
@@ -337,26 +283,22 @@ class TestBotFactory:
     def test_bot_factory_modelbot_without_path_raises_error(self):
         """Test that creating ModelBot without model_path raises ValueError."""
         from reinforcetactics.app.bot_factory import create_bot
-        from reinforcetactics.utils.settings import get_settings
 
         map_data = FileIO.generate_random_map(10, 10, num_players=2)
         game_state = GameState(map_data, num_players=2)
-        settings = get_settings()
 
         # Should raise ValueError when model_path is missing
         with pytest.raises(ValueError) as excinfo:
-            create_bot(game_state, 2, "ModelBot", settings, model_path=None)
+            create_bot(game_state, 2, "ModelBot", model_path=None)
 
         assert "model_path is required" in str(excinfo.value)
 
     def test_bot_factory_create_bots_from_config_with_modelbot(self):
         """Test that create_bots_from_config handles ModelBot configs."""
         from reinforcetactics.app.bot_factory import create_bots_from_config
-        from reinforcetactics.utils.settings import get_settings
 
         map_data = FileIO.generate_random_map(10, 10, num_players=2)
         game_state = GameState(map_data, num_players=2)
-        settings = get_settings()
 
         player_configs = [
             {"type": "human", "bot_type": None, "model_path": None},
@@ -368,7 +310,7 @@ class TestBotFactory:
             mock_instance = MagicMock()
             mock_modelbot.return_value = mock_instance
 
-            bots = create_bots_from_config(game_state, player_configs, settings)
+            bots = create_bots_from_config(game_state, player_configs)
 
             # Should have created bot for player 2 only
             assert len(bots) == 1

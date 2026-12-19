@@ -20,8 +20,7 @@ def _isolate_logging_setup():
     """Keep logsetup state and RT_LOG_* variables from leaking between tests.
 
     No log files unless a test asks for them (subprocesses inherit
-    RT_LOG_FILES=0 too), and no SDK debug switch (OPENAI_LOG, ANTHROPIC_LOG)
-    from the developer's shell. Afterwards logsetup.reset() undoes handlers, levels,
+    RT_LOG_FILES=0 too). Afterwards logsetup.reset() undoes handlers, levels,
     hooks and context, and the RT_LOG_* variables are restored exactly, even if
     the test set one through os.environ (a notebook cell exporting
     RT_LOG_LEVEL) rather than monkeypatch. A reset() that misses something
@@ -29,7 +28,7 @@ def _isolate_logging_setup():
     """
 
     def isolated(key: str) -> bool:
-        return key.startswith("RT_LOG_") or key in {"OPENAI_LOG", "ANTHROPIC_LOG"}
+        return key.startswith("RT_LOG_")
 
     saved = {k: v for k, v in os.environ.items() if isolated(k)}
     for key in saved:

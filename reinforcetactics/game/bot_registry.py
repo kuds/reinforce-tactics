@@ -6,7 +6,7 @@ short name (``"simple"``), PascalCase class name (``"SimpleBot"``), or
 tournament ``BotType`` enum member — to the scripted bot class, for
 deciding which kind of bot any identifier names (:func:`bot_family`), and
 for classifying any bot type into the standardized player type
-(``'bot'`` / ``'llm'`` / ``'rl'``) used in replays and player configs.
+(``'bot'`` / ``'rl'``) used in replays and player configs.
 
 Before this module existed the name→class dispatch was hand-written in
 five places (``MixedBot._build_inner``, ``app/bot_factory``,
@@ -19,10 +19,8 @@ Adding a scripted bot now means adding it to :data:`SCRIPTED_BOTS`
 The GUI factory (``app/bot_factory``) and the tournament factory
 (``tournament/bots``) both resolve names here, so they accept the same
 ones and an unknown name is an error in both. What stays with them is
-only what differs by context: an LLM bot's keyword arguments (where the
-API key comes from, retry limits, conversation logging), for which this
-module resolves the class (:func:`resolve_llm`), and what is passed on to
-a trained model's bot. Which class plays a model file is decided here
+only what differs by context: what is passed on to a trained model's
+bot. Which class plays a model file is decided here
 (:func:`build_model_bot`): it was decided four times before, in the two
 factories, the GUI's model picker and the ladder.
 """
@@ -62,7 +60,7 @@ DIFFICULTY_BOTS: dict[str, type] = {
     "difficulty_master": MasterDifficultyBot,
 }
 
-# Canonical short name → class for every scripted (non-LLM, non-RL) bot.
+# Canonical short name → class for every scripted (non-RL) bot.
 SCRIPTED_BOTS: dict[str, type] = {
     "simple": SimpleBot,
     "medium": MediumBot,
@@ -98,12 +96,6 @@ _ALIASES.update({cls.__name__.lower(): name for name, cls in SCRIPTED_BOTS.items
 # from ``kwargs`` (see :func:`build_scripted`); never valid as extra kwargs.
 _SUPPLIED_ARGS = frozenset({"game_state", "player", "rng"})
 
-# LLM provider → the name of its bot class in ``reinforcetactics.game.llm_bot``.
-LLM_PROVIDERS: dict[str, str] = {"openai": "OpenAIBot", "anthropic": "ClaudeBot", "google": "GeminiBot"}
-_LLM_PROVIDER_OF = {cls_name.lower(): provider for provider, cls_name in LLM_PROVIDERS.items()} | {
-    provider: provider for provider in LLM_PROVIDERS
-}
-_LLM_TYPES = frozenset({*(name.lower() for name in LLM_PROVIDERS.values()), "llm"})
 _MODEL_TYPES = frozenset({"modelbot", "model"})
 _ALPHAZERO_TYPES = frozenset({"alphazerobot", "alphazero"})
 # AlphaZeroBot plays a trained network too (through MCTS), so like ModelBot
@@ -234,104 +226,126 @@ def build_scripted(
 
 
 def bot_family(bot_type: Any) -> str:
-    """Which kind of bot an identifier names: ``'scripted'``, ``'llm'``, ``'model'`` or ``'alphazero'``.
+    """Which kind of bot an identifier names: ``'scripted'``, ``'model'`` or ``'alphazero'``.
 
     Accepts everything :func:`canonical_name` does for the scripted bots,
-    ``'llm'`` and the LLM providers and class names (``'anthropic'``,
-    ``'ClaudeBot'``), ``'model'`` / ``'ModelBot'`` and ``'alphazero'`` /
-    ``'AlphaZeroBot'``, in any case. The GUI and tournament factories both
-    dispatch on this, so a name is known to both or to neither.
+    ``'model'`` / ``'ModelBot'`` and ``'alphazero'`` / ``'AlphaZeroBot'``,
+    in any case. The GUI and tournament factories both dispatch on this, so
+    a name is known to both or to neither.
 
     Raises:
-        ValueError: If the identifier names no bot. (The GUI factory used
-            to play such a seat as SimpleBot, with a line on stdout.)
+        ValueError: If the identifier names no bot, such as the LLM bots
+            (``'llm'``, ``'ClaudeBot'``), which were removed. (The GUI factory
+            used to play such a seat as SimpleBot, with a line on stdout.)
     """
     key = _key_of(bot_type)
     if _ALIASES.get(key, key) in SCRIPTED_BOTS:
         return "scripted"
-    if key in _LLM_TYPES or key in LLM_PROVIDERS:
-        return "llm"
     if key in _MODEL_TYPES:
         return "model"
     if key in _ALPHAZERO_TYPES:
         return "alphazero"
     raw = getattr(bot_type, "value", bot_type)
     raise ValueError(
-        f"Unknown bot type: {raw} (accepted: {', '.join(accepted_names())}, llm, model, alphazero, "
-        "or a bot class name such as SimpleBot or ClaudeBot)"
+        f"Unknown bot type: {raw} (accepted: {', '.join(accepted_names())}, model, alphazero, "
+        "or a bot class name such as SimpleBot or ModelBot)"
     )
 
 
-def llm_provider(bot_type: Any) -> str | None:
-    """The provider an LLM identifier names (``'ClaudeBot'`` → ``'anthropic'``), None if it names none (``'llm'``)."""
-    return _LLM_PROVIDER_OF.get(_key_of(bot_type))
+# The kinds of model :func:`load_model_file` reads, and the argument of the
+# bot class that takes each one already loaded.
+_PRELOADED_ARGUMENT = {"alphazero": "preloaded_network", "feudal": "preloaded_feudal_ckpt", "sb3": "preloaded_model"}
 
 
-def resolve_llm(bot_type: Any) -> tuple[str, type]:
-    """``(provider, bot class)`` for an LLM bot named by provider or by class name.
+def load_model_file(model_path: Any) -> tuple[str, Any]:
+    """Read the trained model saved at ``model_path`` onto the CPU, for :func:`build_model_bot` to play many times.
 
-    Only the class is resolved here; its keyword arguments (API key, retry
-    limits, conversation logging) are the caller's.
-
-    Raises:
-        ValueError: If the identifier names no LLM provider.
-        ImportError: If the LLM bots' dependencies are not installed.
-    """
-    provider = llm_provider(bot_type)
-    if provider is None:
-        raw = getattr(bot_type, "value", bot_type)
-        raise ValueError(f"Unknown LLM provider: {raw} (known: {', '.join(LLM_PROVIDERS)})")
-    from reinforcetactics.game import llm_bot
-
-    return provider, getattr(llm_bot, LLM_PROVIDERS[provider])
-
-
-def build_model_bot(game_state: Any, player: int, model_path: Any, **kwargs: Any) -> Any:
-    """Construct the bot that plays the trained model saved at ``model_path``.
-
-    The one place that decides which class loads a model file: a
-    Stable-Baselines3 ``.zip`` and a Feudal RL ``.pt`` are played by
-    ``ModelBot``, an AlphaZero ``.pt`` by ``AlphaZeroBot``. A ``.pt`` is
-    told apart by its payload (``saved_policy.inspect_pt_checkpoint``),
-    which is handed to the bot so the file is read once. ``kwargs`` go to
-    the class that is built.
+    Returns ``(kind, model)``: ``("alphazero", network)``, ``("feudal",
+    checkpoint dict)`` or ``("sb3", model)``. A caller that plays one file
+    in many games (the ladder keeps one per worker process) reads it once
+    and hands the pair to each :func:`build_model_bot` call as ``preloaded``.
 
     Raises:
-        ValueError: If ``model_path`` is empty, or a ``.pt`` file is neither
-            a Feudal RL nor an AlphaZero checkpoint.
+        ValueError: If a ``.pt`` file is neither a Feudal RL nor an
+            AlphaZero checkpoint.
         FileNotFoundError: If there is no file at ``model_path``.
         ImportError: If the model's framework is not installed.
     """
-    if not model_path:
-        raise ValueError("model_path is required for a model bot")
     path = Path(model_path)
-    if path.suffix == ".pt" and path.is_file():
+    if path.suffix == ".pt":
         from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
 
         kind, ckpt = inspect_pt_checkpoint(path)
         if kind == "alphazero":
             from reinforcetactics.game.alphazero_bot import AlphaZeroBot
 
-            return AlphaZeroBot(game_state, player=player, model_path=str(model_path), preloaded_ckpt=ckpt, **kwargs)
+            network, _ = AlphaZeroBot.load_network_from_checkpoint(ckpt, device="cpu")
+            return kind, network
         if kind != "feudal":
             raise ValueError(f"Unrecognized .pt checkpoint format: {model_path}")
-        kwargs = {"preloaded_feudal_ckpt": ckpt, **kwargs}
+        return kind, ckpt
+    from reinforcetactics.rl.saved_policy import load_saved_policy
+
+    return "sb3", load_saved_policy(path, device="cpu")
+
+
+def build_model_bot(
+    game_state: Any, player: int, model_path: Any, *, preloaded: tuple[str, Any] | None = None, **kwargs: Any
+) -> Any:
+    """Construct the bot that plays the trained model saved at ``model_path``.
+
+    The one place that decides which class loads a model file: a
+    Stable-Baselines3 ``.zip`` and a Feudal RL ``.pt`` are played by
+    ``ModelBot``, an AlphaZero ``.pt`` by ``AlphaZeroBot``. A ``.pt`` is
+    told apart by its payload (``saved_policy.inspect_pt_checkpoint``),
+    which is handed to the bot so the file is read once. ``preloaded`` is
+    what :func:`load_model_file` read from ``model_path``; with it the file
+    is not read at all. ``kwargs`` go to the class that is built.
+
+    Raises:
+        ValueError: If ``model_path`` is empty, a ``.pt`` file is neither
+            a Feudal RL nor an AlphaZero checkpoint, or ``preloaded`` names
+            a kind :func:`load_model_file` does not return.
+        FileNotFoundError: If there is no file at ``model_path``.
+        ImportError: If the model's framework is not installed.
+    """
+    if not model_path:
+        raise ValueError("model_path is required for a model bot")
+    path = Path(model_path)
+    kind: str | None = None
+    if preloaded is not None:
+        kind, model = preloaded
+        if kind not in _PRELOADED_ARGUMENT:
+            raise ValueError(
+                f"Unknown preloaded model kind {kind!r} (load_model_file returns {', '.join(_PRELOADED_ARGUMENT)})"
+            )
+        kwargs = {_PRELOADED_ARGUMENT[kind]: model, **kwargs}
+    elif path.suffix == ".pt" and path.is_file():
+        from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
+
+        kind, ckpt = inspect_pt_checkpoint(path)
+        if kind not in ("alphazero", "feudal"):
+            raise ValueError(f"Unrecognized .pt checkpoint format: {model_path}")
+        kwargs = {("preloaded_ckpt" if kind == "alphazero" else "preloaded_feudal_ckpt"): ckpt, **kwargs}
+    if kind == "alphazero":
+        from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+
+        return AlphaZeroBot(game_state, player=player, model_path=str(model_path), **kwargs)
     from reinforcetactics.game.model_bot import ModelBot
 
     return ModelBot(game_state, player=player, model_path=str(model_path), **kwargs)
 
 
 def player_type(bot_type: Any) -> str:
-    """Standardized player type for replays/configs: ``'llm'``, ``'rl'``, or ``'bot'``.
+    """Standardized player type for replays/configs: ``'rl'`` or ``'bot'``.
 
-    Accepts class names ("OpenAIBot"), short names, tournament ``BotType``
-    members, and already-resolved type strings ("llm"/"rl"). Anything
+    Accepts class names ("ModelBot"), short names, tournament ``BotType``
+    members, and the already-resolved type string "rl". Anything
     unrecognized classifies as ``'bot'`` — matching the historic fallback
-    in every one of the three classifiers this replaces.
+    in every one of the three classifiers this replaces. (Replays recorded
+    before the LLM bots were removed may still name the type ``'llm'``.)
     """
     key = _key_of(bot_type)
-    if key in _LLM_TYPES:
-        return "llm"
     if key in _RL_TYPES:
         return "rl"
     return "bot"

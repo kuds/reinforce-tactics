@@ -108,18 +108,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         # Get language instance
         self.lang = get_language()
 
-        # Check which LLM providers have API keys configured (settings.json or env vars)
-        import os
-
-        from reinforcetactics.utils.settings import get_settings
-
-        settings = get_settings()
-        self.available_llm_bots = {
-            "OpenAIBot": bool(settings.get_api_key("openai") or os.getenv("OPENAI_API_KEY")),
-            "ClaudeBot": bool(settings.get_api_key("anthropic") or os.getenv("ANTHROPIC_API_KEY")),
-            "GeminiBot": bool(settings.get_api_key("google") or os.getenv("GOOGLE_API_KEY")),
-        }
-
         # Check if stable-baselines3 is available for ModelBot
         self.modelbot_available = self._check_modelbot_available()
 
@@ -337,7 +325,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                         config["model_path"] = None
                         self.model_validation.pop(player_idx, None)
                 else:
-                    # Unknown bot type (e.g. an LLM whose key was removed).
+                    # A bot type the cycle does not offer: start over at the default.
                     config["bot_type"] = DEFAULT_DIFFICULTY
             self.status_message = None
 
@@ -387,10 +375,9 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
     def _available_bot_types(self) -> list[str]:
         """Bot types the player can cycle through, in display order."""
-        # All built-in bots are always available; LLM bots need an API key
-        # and ModelBot needs stable-baselines3.
+        # All built-in bots are always available; ModelBot needs
+        # stable-baselines3 or PyTorch.
         bot_types = list(DIFFICULTY_BOTS)
-        bot_types.extend(name for name, available in self.available_llm_bots.items() if available)
         if self.modelbot_available:
             bot_types.append("ModelBot")
         return bot_types
@@ -563,9 +550,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                     "SimpleBot": "Simple Bot",
                     "MediumBot": "Medium Bot",
                     "AdvancedBot": "Advanced Bot",
-                    "OpenAIBot": "OpenAI (GPT)",
-                    "ClaudeBot": "Claude",
-                    "GeminiBot": "Gemini",
                     "ModelBot": "Custom Model",
                 }
                 diff_text = (
@@ -573,10 +557,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                     if bot_type in DIFFICULTY_BOTS
                     else bot_display_names.get(bot_type, bot_type)
                 )
-
-                # Add indicator if bot is unavailable (no API key)
-                if bot_type in self.available_llm_bots and not self.available_llm_bots[bot_type]:
-                    diff_text += " (No API Key)"
 
                 diff_rect = self._draw_button(diff_x, y_pos, diff_text, "difficulty_select", i, disabled=False)
 

@@ -3,7 +3,7 @@
 #
 # With no .gcloudignore, gcloud ignores what the root .gitignore ignores. Once
 # this file exists gcloud reads it instead, so the directive below pulls the
-# root .gitignore back in: settings.json (LLM API keys) at any depth, .env
+# root .gitignore back in: settings.json (local preferences) at any depth, .env
 # files, the underscore-prefixed agent scratch files and local run outputs stay
 # out of the upload as they did before. gcloud does not read nested
 # .gitignore files such as docker/tournament/.gitignore, hence the rules after
@@ -39,8 +39,8 @@ __pycache__/
 /benchmarks/
 /docker/tournament/output/
 
-# Secrets (API key .env files, GCP credential JSON, the settings menu's
-# settings.json). Repeated from .gitignore so the upload stays clean even if
+# Secrets (.env files, GCP credential JSON, the game's settings.json).
+# Repeated from .gitignore so the upload stays clean even if
 # that file changes.
 .env
 .env.*

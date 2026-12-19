@@ -34,9 +34,8 @@ RT_LOG_LEVEL=WARNING python scripts/tournament.py --test                        
 ```
 
 `--log-level` made some abbreviations ambiguous, so spell these options in
-full: `--log-dir` (`train_self_play.py`, `train_feudal_rl.py`) and
-`--log-conversations` (`scripts/tournament.py`), whose `--log`, `--lo` and
-`--l` argparse now rejects, and `--lr` (`train_alphazero.py`) and
+full: `--log-dir` (`train_self_play.py`, `train_feudal_rl.py`), whose
+`--log`, `--lo` and `--l` argparse now rejects, and `--lr` (`train_alphazero.py`) and
 `--learning-rate` (`build_bc_warmstart.py`), whose `--l` it
 rejects. Scripts that record their
 arguments now record `log_level` too (`config.json` of `train_self_play.py` and
@@ -44,11 +43,10 @@ arguments now record `log_level` too (`config.json` of `train_self_play.py` and
 logged configuration leaves it out.
 
 Third-party loggers that are still unset (`httpx`, `httpcore`, `urllib3`, `PIL`,
-`matplotlib`, `google`, `google_genai`, `openai`, `anthropic`, `imageio`,
-`asyncio`) are capped at `WARNING`; a SPEC entry such as `httpx=INFO` overrides
-the cap. Setting an SDK or HTTP logger to `DEBUG` (by SPEC, by a direct
-`setLevel`, or with `OPENAI_LOG=debug` / `ANTHROPIC_LOG=debug`) logs one
-`WARNING`, because at `DEBUG` they can write request bodies, headers and prompts.
+`matplotlib`, `google`, `imageio`, `asyncio`) are capped at `WARNING`; a SPEC
+entry such as `httpx=INFO` overrides the cap. Setting an HTTP client logger
+(`httpx`, `httpcore`) to `DEBUG` (by SPEC or by a direct `setLevel`) logs one
+`WARNING`, because at `DEBUG` they can write request bodies and headers.
 
 Other environment variables:
 
@@ -98,7 +96,6 @@ beyond that).
 | `scripts/eval/bot_ladder.py`, `difficulty_report.py`, `evaluate_checkpoint.py`, `round_robin_report.py`, `summarize_seeds.py`, `scripts/eval_agent.py` | `WARNING` | None |
 | `scripts/build_bc_warmstart.py` | `INFO` | None |
 | `benchmarks/ppo_advanced_bridge/reproduce.py` | `ERROR` | None |
-| `examples/llm_bot_demo.py` (no options: `RT_LOG_LEVEL` only) | `INFO` | None |
 | Notebooks (`logsetup.notebook(...)`) | the level passed in the notebook | None |
 
 A level applies to the console and the file alike, except where a console level
@@ -230,7 +227,7 @@ exempt.
 ```python
 from reinforcetactics import logsetup
 
-logsetup.notebook("INFO")  # or a SPEC: "INFO,reinforcetactics.game.llm_bot=DEBUG"
+logsetup.notebook("INFO")  # or a SPEC: "INFO,reinforcetactics.tournament=DEBUG"
 ```
 
 - A level passed to `notebook()` wins over `RT_LOG_LEVEL`. Call `notebook()`

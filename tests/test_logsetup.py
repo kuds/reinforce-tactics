@@ -65,14 +65,12 @@ def _run(
     cwd: Path | None = None,
     as_file: Path | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run ``code`` on this interpreter with RT_LOG_*, OPENAI_LOG and ANTHROPIC_LOG cleared.
+    """Run ``code`` on this interpreter with RT_LOG_* cleared.
 
     Pass ``as_file`` when child processes must import ``__main__`` (spawn and
     forkserver cannot re-import a ``-c`` script).
     """
-    child_env = {
-        k: v for k, v in os.environ.items() if not k.startswith("RT_LOG_") and k not in {"OPENAI_LOG", "ANTHROPIC_LOG"}
-    }
+    child_env = {k: v for k, v in os.environ.items() if not k.startswith("RT_LOG_")}
     child_env.update(env or {})
     child_env["PYTHONPATH"] = str(ROOT) + os.pathsep + child_env.get("PYTHONPATH", "")
     if as_file is not None:
@@ -233,20 +231,19 @@ def test_noisy_third_party_loggers_are_capped_only_when_unset():
         logging.getLogger("urllib3").setLevel(logging.NOTSET)
 
 
-def test_sdk_debug_is_flagged(caplog, monkeypatch):
-    logsetup.configure_logging("INFO,anthropic=DEBUG")
-    assert "anthropic at DEBUG can write request bodies" in caplog.text
+def test_http_client_debug_is_flagged(caplog):
+    logsetup.configure_logging("INFO,httpcore=DEBUG")
+    assert "httpcore at DEBUG can write request bodies" in caplog.text
     logsetup.reset()
     caplog.clear()
-    # Set directly (as an SDK does when it is imported), or asked for through the SDK's env var.
-    monkeypatch.setenv("OPENAI_LOG", "debug")
+    # Set directly (as a library may do when it is imported).
     logging.getLogger("httpx").setLevel(logging.DEBUG)
     try:
         logsetup.configure_logging("INFO")
         logsetup.configure_logging("INFO")
     finally:
         logging.getLogger("httpx").setLevel(logging.NOTSET)
-    assert caplog.text.count("OPENAI_LOG=debug, httpx at DEBUG can write") == 1  # once, not per configure
+    assert caplog.text.count("httpx at DEBUG can write") == 1  # once, not per configure
 
 
 def test_every_api_key_variable_is_a_secret(monkeypatch):
@@ -581,7 +578,7 @@ def test_redaction_masks_key_shaped_tokens(secret):
 
 
 def test_registered_secrets_are_redacted(tmp_path, files, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "plainvalue-123456")
+    monkeypatch.setenv("SOMEPROVIDER_API_KEY", "plainvalue-123456")
     logsetup.configure_logging()
     logsetup.register_secret("hunter2hunter2")
     path = logsetup.add_log_file(tmp_path, "train")
@@ -906,7 +903,7 @@ def test_spawn_worker_uses_the_spec_format_redacts_env_keys_and_drops_attempt(tm
         from reinforcetactics import logsetup
 
         def work():
-            logging.getLogger("reinforcetactics.game.llm_bot").warning("using key %s", os.environ["SOMEPROVIDER_API_KEY"])
+            logging.getLogger("reinforcetactics.tournament.runner").warning("using key %s", os.environ["SOMEPROVIDER_API_KEY"])
 
         if __name__ == "__main__":
             logsetup.configure_logging("INFO")
@@ -1283,12 +1280,6 @@ def test_explain_and_the_notice_cope_with_no_stderr(monkeypatch):
     monkeypatch.setattr(sys, "stderr", None)  # pythonw, a windowless service
     logsetup.configure_logging()
     logsetup.notebook()  # pytest's handlers are on root, so this takes the notice path
-
-
-def test_anthropic_log_debug_is_flagged(monkeypatch, caplog):
-    monkeypatch.setenv("ANTHROPIC_LOG", "debug")
-    logsetup.configure_logging()
-    assert "ANTHROPIC_LOG=debug at DEBUG can write" in caplog.text
 
 
 def test_explain_prints_the_setup():

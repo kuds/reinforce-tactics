@@ -3,7 +3,7 @@
 ``GameState``'s action methods used to trust their callers: they applied an
 out-of-turn, out-of-range, already-spent or wrong-side action and recorded
 it, so every caller that did not pre-filter against ``get_legal_actions``
-(multi_discrete policies, LLM bots, the rule bots' knight charge, the GUI)
+(multi_discrete policies, the rule bots' knight charge, the GUI)
 could break the rules (core-2, rlenv-2, aibots-1, rulebots-2). And a
 defender that could not reach its attacker still countered for 1 phantom
 damage (core-3, prior-11).
@@ -198,7 +198,7 @@ class TestUnitActionLegality:
         assert _snapshot(gs) == before
 
     def test_repeated_seize_cannot_take_hq_in_one_turn(self):
-        """The LLM repro: one Warrior SEIZE-spamming a 50-HP HQ (aibots-1)."""
+        """The aibots-1 repro: one Warrior SEIZE-spamming a 50-HP HQ."""
         gs = _game()
         seizer = gs.place_unit("W", 9, 9, 1)  # on player 2's HQ
         hq = gs.grid.get_tile(9, 9)

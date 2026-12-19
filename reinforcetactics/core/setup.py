@@ -212,6 +212,6 @@ def new_game(setup: GameSetup, *, validate: bool = True) -> GameState:
         teams=None if setup.teams is None else dict(setup.teams),
     )
     if setup.map_file:
-        # Saves, replays and LLM prompts name the map the game was started on.
+        # Saves and replays name the map the game was started on.
         game.map_file_used = str(setup.map_file)
     return game

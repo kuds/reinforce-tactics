@@ -5,8 +5,7 @@ Provides:
   * ``BaseBot`` -- abstract base class all bot implementations conform to.
     A bot owns a reference to a ``GameState`` and a player number, and must
     implement ``take_turn()``. Concrete bots include the scripted hierarchy
-    in :mod:`reinforcetactics.game.bot`, plus the model-driven and
-    LLM-driven bots.
+    in :mod:`reinforcetactics.game.bot`, plus the model-driven bots.
 
   * ``BotUnitMixin`` -- helper methods for bots that need to reason about
     enabled unit types, distances, heal-providing tiles, capture progress,
@@ -57,11 +56,9 @@ class BaseBot(ABC):
 
       * ``take_turn()`` must terminate. It must call
         ``game_state.end_turn()`` (or return without acting once
-        ``game_state.game_over`` is True), unless it raises because the bot
-        can't play at all: an LLM bot raises ``LLMBotError`` when its API
-        is unreachable or misconfigured, leaving the turn un-ended for the
-        caller. The tournament runner then records an errored game; the
-        GUI hands the seat to SimpleBot.
+        ``game_state.game_over`` is True), unless it raises. The tournament
+        runner then records an errored game; the GUI logs the error and
+        ends the turn for it.
       * ``self.game_state`` and ``self.bot_player`` must be set before
         ``take_turn()`` runs. ``BaseBot.__init__`` handles this; subclasses
         that override ``__init__`` should either call ``super().__init__``

@@ -159,7 +159,6 @@ ENTRY_POINTS = [
     ),
     ("benchmarks/ppo_advanced_bridge/reproduce.py", ["eval", "--checkpoint", "c.zip", "--out", "o"], "ERROR", False),
     ("benchmarks/ppo_advanced_bridge/reproduce.py", ["ablate", "--checkpoint", "c.zip", "--out", "o"], "ERROR", False),
-    ("examples/llm_bot_demo.py", None, "INFO", False),
 ]
 _ROWS_PER_SCRIPT = collections.Counter(script for script, *_ in ENTRY_POINTS)
 ENTRY_POINT_IDS = [
@@ -654,7 +653,7 @@ def test_tournament_script_refusing_a_missing_map_opens_no_log_file(tournament_s
 
 def test_tournament_script_logs_into_its_output_dir(tournament_script, monkeypatch, tmp_path, files):
     out = tmp_path / "out"
-    argv = ["tournament.py", "--maps", STARTER, "--output-dir", str(out), "--test", "--no-llm", "--no-models"]
+    argv = ["tournament.py", "--maps", STARTER, "--output-dir", str(out), "--test", "--no-models"]
     monkeypatch.setattr(sys, "argv", argv)
     tournament_script.main()
 
@@ -679,7 +678,7 @@ def test_tournament_script_with_a_config_the_runner_refuses_opens_no_log_file(
 
     monkeypatch.setattr(tournament_script, "TournamentRunner", TournamentRunner)  # the real one validates in run()
     out = tmp_path / "out"
-    argv = ["tournament.py", "--maps", STARTER, "--output-dir", str(out), "--test", "--no-llm", "--no-models"]
+    argv = ["tournament.py", "--maps", STARTER, "--output-dir", str(out), "--test", "--no-models"]
     monkeypatch.setattr(sys, "argv", [*argv, "--games-per-side", "0"])
     with pytest.raises(SystemExit) as exited:
         tournament_script.main()

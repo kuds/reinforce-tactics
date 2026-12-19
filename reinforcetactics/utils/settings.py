@@ -10,6 +10,12 @@ import os
 class Settings:
     """Manages game settings with persistence."""
 
+    # Top-level keys older settings files may hold that nothing reads any
+    # more. They are dropped when the file is loaded, so the next save
+    # leaves them out: ``llm_api_keys`` held the provider keys of the
+    # removed LLM bots.
+    RETIRED_KEYS = frozenset({"llm_api_keys"})
+
     DEFAULT_SETTINGS = {
         "language": "english",
         "video": {"fullscreen": False, "fps": 60},
@@ -30,7 +36,6 @@ class Settings:
             "disable_animations": False,
             "disable_unit_sprites": False,
         },
-        "llm_api_keys": {"openai": "", "anthropic": "", "google": ""},
         "game": {
             # All 8 unit types enabled by default
             "enabled_units": ["W", "M", "C", "A", "K", "R", "S", "B"],
@@ -64,8 +69,9 @@ class Settings:
         return copy.deepcopy(self.DEFAULT_SETTINGS)
 
     def _merge_with_defaults(self, loaded):
-        """Merge loaded settings with defaults to ensure all keys exist."""
+        """Merge loaded settings with defaults to ensure all keys exist (retired keys are dropped)."""
         result = copy.deepcopy(self.DEFAULT_SETTINGS)
+        loaded = {key: value for key, value in loaded.items() if key not in self.RETIRED_KEYS}
 
         # Files saved before the bundled art became the default carry the old
         # ``use_tile_sprites: false`` default. With no sprites path set it had
@@ -95,19 +101,8 @@ class Settings:
             self.settings = settings
 
         try:
-            # Restrict to owner read/write (0o600) on POSIX because
-            # settings.json may contain plaintext LLM API keys.
-            if os.name == "posix":
-                fd = os.open(self.settings_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    try:
-                        os.fchmod(f.fileno(), 0o600)
-                    except OSError:
-                        pass
-                    json.dump(self.settings, f, indent=2)
-            else:
-                with open(self.settings_file, "w", encoding="utf-8") as f:
-                    json.dump(self.settings, f, indent=2)
+            with open(self.settings_file, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, indent=2)
             print(f"✅ Settings saved to {self.settings_file}")
             return True
         except Exception as e:
@@ -187,33 +182,6 @@ class Settings:
                 return base
 
         return ""
-
-    def get_api_key(self, provider):
-        """
-        Get API key for a specific LLM provider.
-
-        Args:
-            provider: Provider name ('openai', 'anthropic', 'google')
-
-        Returns:
-            API key string or empty string if not set
-        """
-        if "llm_api_keys" not in self.settings:
-            self.settings["llm_api_keys"] = {}
-        return self.settings["llm_api_keys"].get(provider, "")
-
-    def set_api_key(self, provider, api_key):
-        """
-        Set API key for a specific LLM provider.
-
-        Args:
-            provider: Provider name ('openai', 'anthropic', 'google')
-            api_key: API key string
-        """
-        if "llm_api_keys" not in self.settings:
-            self.settings["llm_api_keys"] = {}
-        self.settings["llm_api_keys"][provider] = api_key
-        self.save()
 
     def get_enabled_units(self):
         """

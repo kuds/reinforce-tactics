@@ -5,7 +5,6 @@ Round-robin tournament script for Reinforce Tactics bots.
 
 Runs tournaments between all configured bots, including:
 - Built-in SimpleBot, MediumBot, AdvancedBot, MasterBot (plus the GUI levels with --include-difficulty-tiers)
-- LLM bots (if API keys configured and working)
 - Trained model bots (from models/ directory)
 
 Each matchup consists of multiple games with sides swapped to account
@@ -68,17 +67,12 @@ def main():
     parser.add_argument(
         "--test", action="store_true", help="Test mode: add duplicate SimpleBots for testing the tournament system"
     )
-    parser.add_argument("--log-conversations", action="store_true", help="Enable LLM conversation logging to JSON files")
-    parser.add_argument(
-        "--conversation-log-dir", help="Directory for conversation logs (default: output_dir/llm_conversations/)"
-    )
     parser.add_argument("--concurrent", type=int, default=1, help="Number of concurrent games (default: 1, sequential)")
     parser.add_argument(
         "--include-difficulty-tiers",
         action="store_true",
         help="Add the Beginner through Master game levels to the comparison roster",
     )
-    parser.add_argument("--no-llm", action="store_true", help="Skip LLM bot discovery")
     parser.add_argument("--no-models", action="store_true", help="Skip trained model bot discovery")
     parser.add_argument("--rng-seed", type=int, default=None, help="Optional RNG seed for reproducible games and random maps")
     logsetup.add_log_level_argument(parser)
@@ -119,22 +113,17 @@ def main():
         max_turns=args.max_turns,
         output_dir=args.output_dir,
         save_replays=True,
-        log_conversations=args.log_conversations,
-        conversation_log_dir=args.conversation_log_dir,
         concurrent_games=args.concurrent,
         rng_seed=args.rng_seed,
     )
 
     # Discover bots
     models_dir = None if args.no_models else args.models_dir
-    include_llm = not args.no_llm
     include_models = not args.no_models
 
     bots = discover_all_bots(
         models_dir=models_dir,
-        test_keys=True,
         test_models=True,
-        include_llm=include_llm,
         include_models=include_models,
         include_difficulty_tiers=args.include_difficulty_tiers,
     )
@@ -147,7 +136,7 @@ def main():
     if len(bots) < 2:
         logger.error(
             "Need at least 2 bots for a tournament. "
-            "Only built-in bots were found. Add LLM API keys or model files, "
+            "Only built-in bots were found. Add model files, "
             "or use --test to add duplicate SimpleBots for testing."
         )
         sys.exit(1)

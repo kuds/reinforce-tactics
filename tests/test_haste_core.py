@@ -1,7 +1,7 @@
 """Haste is an engine rule: one extra full action, the same on every path (review core-8).
 
 The extra action used to be granted only by ``end_unit_turn``, which the GUI
-and the rule bots call after an action and the RL env, MCTS and LLM bots never
+and the rule bots call after an action and the RL env and MCTS never
 do. So a hasted unit acted twice for a bot, once for an RL agent, and three
 times in the GUI when it was hasted after acting. Now the engine grants it as
 the hasted unit's action is spent (``GameState._consume_action``).
@@ -49,7 +49,7 @@ class TestEnginePath:
         assert game.move_unit(warrior, 4, 4)
         assert game.attack(warrior, enemy)["damage"] > 0
         # The extra action: a fresh move and a fresh attack, without any
-        # end_unit_turn from the caller (the RL env / MCTS / LLM path).
+        # end_unit_turn from the caller (the RL env / MCTS path).
         assert warrior.can_move and warrior.can_attack and not warrior.is_hasted
         assert game.move_unit(warrior, 5, 3)
         assert game.attack(warrior, enemy)["damage"] > 0

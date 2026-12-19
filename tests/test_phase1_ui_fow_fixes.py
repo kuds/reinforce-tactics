@@ -21,7 +21,6 @@ from reinforcetactics.rules import MIN_MAP_SIZE
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus.base import Menu
 from reinforcetactics.ui.menus.game_setup.map_selection_menu import MapSelectionMenu
-from reinforcetactics.ui.menus.game_setup.player_config_menu import PlayerConfigMenu
 from reinforcetactics.ui.menus.in_game.confirmation_dialog import ConfirmationDialog
 from reinforcetactics.ui.menus.in_game.game_over_menu import GameOverMenu
 from reinforcetactics.ui.menus.in_game.pause_menu import PauseMenu
@@ -276,7 +275,7 @@ class TestFogOfWarFixes:
             {"type": "human", "name": "Human"},
             {"type": "computer", "bot_type": "SimpleBot"},
             {"type": "computer", "bot_type": "MediumBot"},
-            {"type": "llm", "name": "ClaudeBot"},
+            {"type": "llm", "name": "ClaudeBot"},  # a seat from before the LLM bots were removed
         ]
         enemy = game.place_unit("W", 10, 10, player=4)
         game.fog.update()
@@ -498,11 +497,11 @@ class TestMenuAndDialogNavigation:
 
 
 # ---------------------------------------------------------------------------
-# 3. Bot Turn Flow, Video Export, LLM Env Vars, and CJK Fonts
+# 3. Bot Turn Flow, Video Export, and CJK Fonts
 # ---------------------------------------------------------------------------
 
 
-class TestBotFlowVideoLlmAndFonts:
+class TestBotFlowVideoAndFonts:
     def test_end_turn_debounce_before_bot_turn_hook_and_stale_event_drain(self, headless_env):
         game = GameState(_open_map(8, num_players=2), num_players=2)
         renderer = Renderer(game, pixel_art=False)
@@ -550,15 +549,6 @@ class TestBotFlowVideoLlmAndFonts:
             assert "SDL_VIDEODRIVER" not in os.environ
         finally:
             pygame.quit()
-
-    def test_player_config_detects_llm_keys_from_environment(self, headless_env, monkeypatch):
-        screen, _ = headless_env
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "ant-test")
-        monkeypatch.setenv("GOOGLE_API_KEY", "goog-test")
-
-        menu = PlayerConfigMenu(screen, game_mode="1v1", selected_map="random")
-        assert menu.available_llm_bots == {"OpenAIBot": True, "ClaudeBot": True, "GeminiBot": True}
 
     def test_cjk_font_ordering_helpers_and_locale_refresh(self, headless_env):
         candidates = fonts_module.CJK_FONT_CANDIDATES

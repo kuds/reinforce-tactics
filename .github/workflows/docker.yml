@@ -7,7 +7,12 @@
 # had nothing to check them.
 #
 # The training image pulls PyTorch with its CUDA wheels (several GB), so this
-# runs only when something an image is built from changes, not on every push.
+# does not run on every push. Both images COPY the whole tree, so the filter
+# below is what the images run and the smoke steps read: the image
+# definitions and dependency lists, the package, the Vertex wrapper
+# (scripts/cloud/), train_bootstrap.py with configs/ppo/ and the maps it
+# checks. A change to docs, notebooks or tests alone does not run it; for
+# anything else the filter misses, run it by hand (workflow_dispatch).
 
 name: Docker images
 
@@ -19,6 +24,11 @@ on:
       - '.dockerignore'
       - 'requirements.txt'
       - 'pyproject.toml'
+      - 'reinforcetactics/**'
+      - 'scripts/cloud/**'
+      - 'scripts/train/train_bootstrap.py'
+      - 'configs/ppo/**'
+      - 'maps/**'
       - '.github/workflows/docker.yml'
   pull_request:
     branches: [ "main" ]
@@ -28,6 +38,11 @@ on:
       - '.dockerignore'
       - 'requirements.txt'
       - 'pyproject.toml'
+      - 'reinforcetactics/**'
+      - 'scripts/cloud/**'
+      - 'scripts/train/train_bootstrap.py'
+      - 'configs/ppo/**'
+      - 'maps/**'
       - '.github/workflows/docker.yml'
   workflow_dispatch:
 
@@ -75,4 +90,4 @@ jobs:
       - name: The packages import
         run: >
           docker run --rm --entrypoint python3 rt-tournament:ci
-          -c "import reinforcetactics, torch, google.cloud.storage, openai, anthropic"
+          -c "import reinforcetactics, torch, google.cloud.storage"

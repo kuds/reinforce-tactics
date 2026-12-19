@@ -20,14 +20,14 @@ replays/
 videos/
 tournament_results/
 benchmarks/
-# Tournament results, LLM conversation logs and replays (mounted at runtime).
+# Tournament results and replays (mounted at runtime).
 docker/tournament/output/
 
 # Secrets. Both images build with the repo root as context and `COPY . .`
 # (the tournament image via docker-compose's `context: ../..`), so a secret
 # not excluded here lands in a layer that gets pushed to a registry.
-# docker/tournament/README.md has users put their OpenAI/Anthropic/Google API
-# keys in docker/tournament/.env. `**/` also matches the context root.
+# docker compose reads a deployment's settings, secrets included, from
+# docker/tournament/.env. `**/` also matches the context root.
 **/.env
 **/.env.*
 # The one template, named exactly: a `**` exception could match inside any
@@ -39,8 +39,9 @@ docker/tournament/output/
 # The name the Cloud Console gives a downloaded service-account key:
 # <project-id>-<first 12 hex digits of the key id>.json.
 **/*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json
-# Settings() writes settings.json, with the LLM API keys from the settings
-# menu, to whatever directory the game or a tournament was started from.
+# Settings() writes settings.json, a player's local preferences (files from
+# before the LLM bots were removed may still hold their API keys), to
+# whatever directory the game or a tournament was started from.
 **/settings.json
 
 # Agent scratch files at the root (Drive crawls, decoded payloads, notes); the

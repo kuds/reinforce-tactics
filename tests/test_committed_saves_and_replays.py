@@ -126,7 +126,7 @@ class TestCommittedSaves:
         monkeypatch.chdir(tmp_path)  # nothing is read from the working directory
         game = GameState.from_dict(json.loads(path.read_text()))
 
-        bots = create_bots_from_config(game, game.player_configs, settings=None)
+        bots = create_bots_from_config(game, game.player_configs)
 
         assert [config["type"] for config in game.player_configs] == ["human", "computer"]
         assert {player: type(bot).__name__ for player, bot in bots.items()} == {2: "SimpleBot"}
@@ -259,6 +259,46 @@ class TestCommittedReplays:
         assert shown["winner"] == winner
         assert shown["result"] == (f"P{winner} Wins" if winner else "Draw")
         assert shown["initial_map"] == game_info["initial_map"]
+
+
+class TestAReplayWithAnLLMSeat:
+    """Replays recorded before the LLM bots were removed name an 'llm' seat; they still load and play back."""
+
+    LLM_SEAT = {"player_no": 2, "type": "llm", "name": "claude-3-5-sonnet", "temperature": 0.5, "max_tokens": 8000}
+
+    @pytest.fixture
+    def replay_path(self, headless_gui):
+        replay = json.loads((REPO_ROOT / "tests/data/replays/tournament_runner_shared_game_info.json").read_text())
+        replay["game_info"]["player_configs"][1] = dict(self.LLM_SEAT)
+        replay["game_info"]["bot2"] = "ClaudeBot"
+        replays_dir = headless_gui / "replays"
+        replays_dir.mkdir()
+        path = replays_dir / "replay_llm_seat.json"
+        path.write_text(json.dumps(replay))
+        return path
+
+    def test_the_replay_viewer_plays_it_back_to_its_recorded_outcome(self, replay_path, caplog):
+        replay = FileIO.load_replay(str(replay_path))
+        game_info = replay["game_info"]
+        assert game_info["player_configs"][1] == self.LLM_SEAT
+
+        player = ReplayPlayer(replay, FileIO.load_replay_map(game_info))
+        with caplog.at_level(logging.WARNING, logger="reinforcetactics.utils.replay_actions"):
+            while player.current_action_index < len(player.actions):
+                player.step_forward()
+
+        assert not caplog.records
+        assert _played_outcome(player.game_state) == _recorded_outcome(game_info)
+        _assert_structures_match(player.game_state, game_info)
+
+    def test_the_replay_list_names_the_model(self, replay_path, headless_gui):
+        from reinforcetactics.ui.menus.save_load.replay_selection_menu import ReplaySelectionMenu
+
+        menu = ReplaySelectionMenu(pygame.display.set_mode((900, 700)), replays_dir=str(replay_path.parent))
+
+        assert menu.replay_files == [str(replay_path)]
+        shown = menu.replay_metadata[str(replay_path)]
+        assert (shown["player2"], shown["result"], shown["total_turns"]) == ("claude-3-5-sonnet", "P1 Wins", 8)
 
 
 # ---------------------------------------------------------------------------

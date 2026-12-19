@@ -72,9 +72,9 @@ def normalize_enabled_units(enabled_units) -> list[str]:
     return list(dict.fromkeys(units))
 
 
-# Unit costs and stats. ``name`` is the display name bots and LLM prompts
-# use; sprite files and colours are ``ui.assets.UNIT_ASSETS``, keyed by the
-# same codes. engine_overrides["unit_data"] can change any of these fields
+# Unit costs and stats. ``name`` is the unit's display name; sprite files
+# and colours are ``ui.assets.UNIT_ASSETS``, keyed by the same codes.
+# engine_overrides["unit_data"] can change any of these fields
 # per game (EngineConfig.from_overrides in core/engine_config.py).
 UNIT_DATA = {
     "W": {

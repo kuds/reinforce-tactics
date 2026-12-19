@@ -40,8 +40,6 @@ from reinforcetactics.game.bot_registry import (
     accepted_names,
     bot_family,
     build_model_bot,
-    llm_provider,
-    resolve_llm,
 )
 from reinforcetactics.game.difficulty import (
     AdvancedDifficultyBot,
@@ -49,7 +47,6 @@ from reinforcetactics.game.difficulty import (
     MasterDifficultyBot,
     MediumDifficultyBot,
 )
-from reinforcetactics.game.llm_bot import ClaudeBot, GeminiBot, OpenAIBot
 from reinforcetactics.rl.gym_env import StrategyGameEnv
 from reinforcetactics.tournament import bots as tournament_bots
 from reinforcetactics.tournament.bots import BotDescriptor, BotType, create_bot_instance
@@ -74,7 +71,9 @@ CLASS_OF = {
     "difficulty_advanced": AdvancedDifficultyBot,
     "difficulty_master": MasterDifficultyBot,
 }
-UNKNOWN_NAMES = ["typo_bot", "masterr", "self", "rl", "", None]
+# The LLM bots (by type, provider and class name) were removed: their names are unknown now.
+REMOVED_LLM_NAMES = ["llm", "ClaudeBot", "OpenAIBot", "GeminiBot", "anthropic", "openai", "google"]
+UNKNOWN_NAMES = ["typo_bot", "masterr", "self", "rl", "", None, *REMOVED_LLM_NAMES]
 
 
 @pytest.fixture
@@ -96,7 +95,7 @@ def test_the_table_covers_every_accepted_name():
 @pytest.mark.parametrize("name", sorted(CLASS_OF))
 class TestEveryAcceptedNameBuildsEverywhere:
     def test_in_the_gui_factory(self, game, name):
-        bot = create_bot(game, 2, name, settings=None)
+        bot = create_bot(game, 2, name)
         assert type(bot) is CLASS_OF[name]
         assert bot.game_state is game and bot.bot_player == 2
 
@@ -122,7 +121,7 @@ class TestEveryAcceptedNameBuildsEverywhere:
 
     def test_by_class_name_too(self, game, name):
         class_name = CLASS_OF[name].__name__
-        assert type(create_bot(game, 2, class_name, settings=None)) is CLASS_OF[name]
+        assert type(create_bot(game, 2, class_name)) is CLASS_OF[name]
         descriptor = BotDescriptor(name="Guest", bot_type=class_name.upper())
         assert type(create_bot_instance(descriptor, game, player=1)) is CLASS_OF[name]
 
@@ -130,7 +129,7 @@ class TestEveryAcceptedNameBuildsEverywhere:
 def test_every_scripted_bot_has_a_tournament_type():
     """A bot added to the registry without a ``BotType`` member could not enter a tournament."""
     assert set(tournament_bots.SCRIPTED_TOURNAMENT_TYPES) == set(SCRIPTED_BOTS)
-    assert {kind.value for kind in BotType} == set(SCRIPTED_BOTS) | {"llm", "model", "alphazero"}
+    assert {kind.value for kind in BotType} == set(SCRIPTED_BOTS) | {"model", "alphazero"}
 
 
 @pytest.mark.parametrize(
@@ -140,11 +139,6 @@ def test_every_scripted_bot_has_a_tournament_type():
         ("BOT", "scripted"),
         ("MasterBot", "scripted"),
         (BotType.DIFFICULTY_MEDIUM, "scripted"),
-        ("llm", "llm"),
-        ("anthropic", "llm"),
-        ("ClaudeBot", "llm"),
-        ("openaibot", "llm"),
-        (BotType.LLM, "llm"),
         ("model", "model"),
         ("ModelBot", "model"),
         (BotType.MODEL, "model"),
@@ -158,35 +152,14 @@ def test_bot_family(name, family):
     assert BotType.parse(name).value == (bot_registry.canonical_name(name) if family == "scripted" else family)
 
 
-@pytest.mark.parametrize(
-    "name,provider,cls",
-    [
-        ("openai", "openai", OpenAIBot),
-        ("OpenAIBot", "openai", OpenAIBot),
-        ("anthropic", "anthropic", ClaudeBot),
-        ("claudebot", "anthropic", ClaudeBot),
-        ("google", "google", GeminiBot),
-        ("GeminiBot", "google", GeminiBot),
-    ],
-)
-def test_llm_bots_resolve_by_provider_or_class_name(name, provider, cls):
-    assert llm_provider(name) == provider
-    assert resolve_llm(name) == (provider, cls)
-
-
-def test_llm_without_a_provider_is_an_error():
-    assert llm_provider("llm") is None
-    for name in ("llm", "mistral", None):
-        with pytest.raises(ValueError, match="Unknown LLM provider"):
-            resolve_llm(name)
-
-
-def test_a_tournament_llm_named_by_class_gets_its_provider():
-    assert BotDescriptor(name="C", bot_type="ClaudeBot").provider == "anthropic"
-    assert BotDescriptor(name="C", bot_type="llm").provider is None
-    assert BotDescriptor(name="C", bot_type="ClaudeBot", provider="google").provider == "google"
-    (parsed,) = parse_bots_from_config({"bots": [{"name": "G", "type": "GeminiBot", "model": "gemini-2.5-flash"}]})
-    assert (parsed.bot_type, parsed.provider, parsed.model) == (BotType.LLM, "google", "gemini-2.5-flash")
+@pytest.mark.parametrize("name", REMOVED_LLM_NAMES)
+def test_a_removed_llm_bot_is_refused_in_one_line_that_names_it(name):
+    """A config or a save that still asks for an LLM bot gets the unknown-type error, not a KeyError or ImportError."""
+    with pytest.raises(ValueError) as refused:
+        bot_family(name)
+    message = str(refused.value)
+    assert message.startswith(f"Unknown bot type: {name} (accepted: ") and "\n" not in message
+    assert "llm" not in message.removeprefix(f"Unknown bot type: {name}").lower()
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +176,7 @@ class TestAnUnknownNameIsAnError:
     def test_in_the_gui_factory(self, game, name, capsys):
         """It used to come back as a SimpleBot."""
         with pytest.raises(ValueError, match="Unknown bot type"):
-            create_bot(game, 2, name, settings=None)
+            create_bot(game, 2, name)
         assert capsys.readouterr().out == ""
 
     def test_a_gui_seat_falls_back_to_simplebot_and_says_so(self, game, name, caplog):
@@ -212,7 +185,7 @@ class TestAnUnknownNameIsAnError:
         notices: list[str] = []
 
         with caplog.at_level(logging.WARNING, logger="reinforcetactics.app.bot_factory"):
-            bots = create_bots_from_config(game, configs, settings=None, notices=notices)
+            bots = create_bots_from_config(game, configs, notices=notices)
 
         assert type(bots[2]) is SimpleBot
         assert configs[1]["player_name"] == "SimpleBot" and configs[1]["player_type"] == "bot"
@@ -251,12 +224,10 @@ def test_the_docker_runner_refuses_an_unknown_type_and_takes_the_registry_names(
     assert set(schema["properties"]["bots"]["items"]["properties"]["type"]["enum"]) == {kind.value for kind in BotType}
 
 
-def test_a_gui_llm_or_model_seat_needs_what_it_names(game):
-    with pytest.raises(ValueError, match="Unknown LLM provider"):
-        create_bot(game, 2, "llm", settings=None)
+def test_a_gui_model_seat_needs_what_it_names(game):
     for name in ("ModelBot", "model", "AlphaZeroBot", "alphazero"):
         with pytest.raises(ValueError, match="model_path is required"):
-            create_bot(game, 2, name, settings=None)
+            create_bot(game, 2, name)
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +356,33 @@ class TestBuildModelBot:
         with pytest.raises(ValueError, match="model_path is required"):
             build_model_bot("game", 2, path)
 
+    @pytest.mark.parametrize(
+        ("kind", "argument", "is_alphazero"),
+        [
+            ("alphazero", "preloaded_network", True),
+            ("feudal", "preloaded_feudal_ckpt", False),
+            ("sb3", "preloaded_model", False),
+        ],
+    )
+    def test_a_preloaded_model_goes_to_the_class_of_its_kind_without_reading_the_file(
+        self, model_classes, monkeypatch, tmp_path, kind, argument, is_alphazero
+    ):
+        """The ladder loads a file once per worker and builds a bot from it for every game."""
+        from reinforcetactics.rl import saved_policy
+
+        model, alphazero = model_classes
+        monkeypatch.setattr(saved_policy, "inspect_pt_checkpoint", lambda path: pytest.fail("read the file again"))
+        path = tmp_path / "moved.pt"  # no file: nothing may read it
+
+        bot = build_model_bot("game", 2, str(path), preloaded=(kind, "loaded"), strict=True)
+
+        assert type(bot) is (alphazero if is_alphazero else model)
+        assert bot.kwargs == {"player": 2, "model_path": str(path), argument: "loaded", "strict": True}
+
+    def test_a_preloaded_kind_load_model_file_does_not_return_is_refused(self, model_classes, tmp_path):
+        with pytest.raises(ValueError, match="Unknown preloaded model kind 'unknown'"):
+            build_model_bot("game", 2, str(tmp_path / "net.pt"), preloaded=("unknown", object()))
+
     def test_the_gui_the_tournament_and_the_model_picker_all_use_it(self, game, monkeypatch, tmp_path):
         """Each used to carry its own copy of the .pt routing."""
         from reinforcetactics.ui.menus.game_setup.player_config_menu import PlayerConfigMenu
@@ -401,7 +399,7 @@ class TestBuildModelBot:
         path = tmp_path / "agent.pt"
         path.write_text("x")
 
-        create_bot(game, 2, "ModelBot", settings=None, model_path=str(path))
+        create_bot(game, 2, "ModelBot", model_path=str(path))
         create_bot_instance(
             BotDescriptor(name="M", bot_type="model", model_path=str(path), extra_kwargs={"deterministic": False}),
             game,
@@ -418,6 +416,35 @@ class TestBuildModelBot:
     def test_a_tournament_model_bot_needs_a_path(self, game):
         with pytest.raises(ValueError, match="Model bot M requires model_path"):
             create_bot_instance(BotDescriptor(name="M", bot_type="model"), game, player=1)
+
+
+class TestLoadModelFile:
+    @pytest.fixture
+    def loaders(self, model_classes, monkeypatch):
+        """The network builder and the SB3 loader, stubbed to say what they were given."""
+        from reinforcetactics.rl import saved_policy
+
+        _, alphazero = model_classes
+        monkeypatch.setattr(
+            alphazero,
+            "load_network_from_checkpoint",
+            staticmethod(lambda ckpt, device: (("network", ckpt, device), {})),
+            raising=False,
+        )
+        monkeypatch.setattr(saved_policy, "load_saved_policy", lambda path, device: ("sb3 model", Path(path), device))
+
+    def test_each_kind_is_read_onto_the_cpu(self, loaders, tmp_path):
+        for name, text in (("net.pt", "alphazero"), ("agent.pt", "feudal")):
+            (tmp_path / name).write_text(text)
+        ckpt = {"from": str(tmp_path / "net.pt")}
+        assert bot_registry.load_model_file(tmp_path / "net.pt") == ("alphazero", ("network", ckpt, "cpu"))
+        assert bot_registry.load_model_file(str(tmp_path / "agent.pt")) == ("feudal", {"from": str(tmp_path / "agent.pt")})
+        assert bot_registry.load_model_file(tmp_path / "policy.zip") == ("sb3", ("sb3 model", tmp_path / "policy.zip", "cpu"))
+
+    def test_any_other_pt_is_refused(self, loaders, tmp_path):
+        (tmp_path / "weights.pt").write_text("unknown")
+        with pytest.raises(ValueError, match="Unrecognized .pt checkpoint format"):
+            bot_registry.load_model_file(tmp_path / "weights.pt")
 
 
 # ---------------------------------------------------------------------------

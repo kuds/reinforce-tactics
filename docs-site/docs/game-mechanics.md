@@ -176,7 +176,7 @@ Structures provide income and serve as strategic objectives. They can be capture
 #### Haste
 - Sorcerers can grant Haste to their own units within range 1-2. A paralyzed unit or a teammate's unit can't be hasted: neither could act on your turn.
 - A hasted unit gets **one extra full action** this turn. When it spends its action by attacking, using an ability or seizing (or choosing Wait in the GUI), it is refreshed and may move and act once more. A unit that has already acted when it is hasted is refreshed at once.
-- The engine applies this rule itself, so it plays the same for human players, scripted and LLM bots, RL agents and MCTS. The RL action space has no Wait, so there a hasted unit's first action ends only when it acts.
+- The engine applies this rule itself, so it plays the same for human players, scripted bots, RL agents and MCTS. The RL action space has no Wait, so there a hasted unit's first action ends only when it acts.
 - After using Haste, the Sorcerer has a **2 turn cooldown** (`HASTE_COOLDOWN = 2`)
 
 #### Defence Buff
@@ -247,7 +247,7 @@ Fog of war is optional and off by default. When it is on, each player sees only 
 - Unexplored tiles appear black in the game window. Enemy units appear only while in sight. Hold the right mouse button on a visible unit to highlight the enemies within its attack range that you can see.
 - **Every HQ's location and owner are known from the start** of the game; out of sight, an HQ shows its owner as last seen unless the optional `hq_always_visible` rule is on (see Optional Rules)
 - Other buildings and towers are unknown until scouted
-- Once a structure leaves sight, its owner and HP are remembered **as last seen**. The game window draws its remembered owner and only shows the HP bar while it is in sight. Scripted bots, RL observations and LLM prompts use the same structure memory.
+- Once a structure leaves sight, its owner and HP are remembered **as last seen**. The game window draws its remembered owner and only shows the HP bar while it is in sight. Scripted bots and RL observations use the same structure memory.
 - During a bot's turn the board keeps the last human player's view and hides the bot's gold. If that human has been eliminated, another surviving human's view is used. Once only bots remain, the board follows the bot taking its turn.
 
 ### Ambushes

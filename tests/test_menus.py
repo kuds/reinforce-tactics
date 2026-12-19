@@ -454,7 +454,6 @@ class TestPlayerConfigMenu:
 
         menu = PlayerConfigMenu()
         menu.lang = Language("french")
-        menu.available_llm_bots = {}
         menu.modelbot_available = False
         expected = [
             ("difficulty_beginner", "Débutant"),

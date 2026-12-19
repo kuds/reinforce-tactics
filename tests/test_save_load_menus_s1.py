@@ -160,10 +160,10 @@ class TestReplaySelectionMenu:
         _draw_every_row_and_detail(menu, menu.replay_files)
 
     def test_an_llm_conversation_log_is_not_listed_as_a_replay(self, screen, tmp_path):
-        """Tournament LLM logs are named game_*.json and sit under ./tournament_results, which the picker scans.
+        """The removed LLM bots' logs are named game_*.json and sit under ./tournament_results, which the picker scans.
 
         One was listed with "Unknown" metadata and failed when selected; the
-        archive in tournament_results/0.1.1 holds such a log.
+        archive in tournament_results/0.1.1 still holds such logs.
         """
         replay_path = _random_map_replay(tmp_path / "replays")
         logs = tmp_path / "tournament_results" / "0.1.1" / "llm_logs"

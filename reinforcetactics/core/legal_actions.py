@@ -2,12 +2,12 @@
 
 Each rule is written once and used twice: ``enumerate_legal_actions`` lists
 what a player may do with it (``GameState.get_legal_actions``, which the RL
-action masks, the bots, MCTS and the LLM prompts read), and ``GameState``'s
+action masks, the bots and MCTS read), and ``GameState``'s
 action methods reject anything else with it, through the validators
 ``is_legal`` asks too (``_may_create``, ``_move_steps``, ``_may_target``,
 ``_may_seize``). The action methods used to trust their callers, so any
 caller that did not pre-filter against the legal list (multi_discrete
-policies, LLM bots, the rule bots' knight charge, the GUI) could spawn units
+policies, the rule bots' knight charge, the GUI) could spawn units
 anywhere, attack across the map, act out of turn or seize an HQ several
 times in one turn (review core-2). One definition per rule is what keeps the
 mask and the engine agreeing: an offered action the engine rejects traps a

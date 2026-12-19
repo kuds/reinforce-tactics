@@ -546,7 +546,7 @@ class GameState:
     # Fog of war (the code is in core/fog.py)
     # ------------------------------------------------------------------
     # ``self.fog`` owns the visibility maps and the fog-of-war rules; these
-    # keep the names the renderer, the observation builder, the LLM bot,
+    # keep the names the renderer, the observation builder, the bots,
     # the gym env, the tests and the notebooks have always called.
 
     @property
@@ -813,7 +813,7 @@ class GameState:
         may move again (a fresh move, so a Knight's charge distance restarts
         here) and act again. Before this lived here, only callers that ran
         ``end_unit_turn`` after an action (the GUI, the rule bots) granted
-        the extra action; the RL env, MCTS and LLM bots never did.
+        the extra action; the RL env and MCTS never did.
 
         ``haste_refreshed`` marks the refreshed unit until it moves or acts
         again, so ``end_unit_turn`` called right after the action (as the
@@ -959,7 +959,7 @@ class GameState:
         from_x, from_y = unit.x, unit.y
 
         # The move rule (see _move_steps). Its actor gate (_may_act) rejects,
-        # among other things, duplicate moves -- bot/RL/LLM call sites don't
+        # among other things, duplicate moves -- bot/RL call sites don't
         # all gate on ``unit.can_move`` before calling, and
         # ``get_reachable_positions`` ignores it, so a unit could otherwise
         # move more than once per turn -- and stale references: a unit can
@@ -973,7 +973,7 @@ class GameState:
 
         # FOW: Snapshot pre-move enemy visibility so the unit cannot attack
         # enemies it discovers by moving (the UI's input_handler captures this
-        # at unit-selection time; for RL/LLM/bot code paths that drive
+        # at unit-selection time; for RL/bot code paths that drive
         # move_unit directly it is captured lazily here), and remember what
         # the mover's side saw, so a cancel_move can take back what the move
         # revealed (review core-9).
@@ -1322,7 +1322,7 @@ class GameState:
         structure its player does not own) changes and records nothing and
         returns a result without ``damage``. Checking ``can_attack`` here is
         what stops one unit from seizing several times a turn -- repeated
-        SEIZEs from an LLM took a 50-HP HQ in one turn (review aibots-1).
+        SEIZEs from one bot took a 50-HP HQ in one turn (review aibots-1).
         """
         tile = self.grid.get_tile(unit.x, unit.y)
         if not self._may_seize(unit):
@@ -1729,7 +1729,7 @@ class GameState:
     # Actions by name
     # ------------------------------------------------------------------
     # The entry point for code that picks actions the way get_legal_actions
-    # lists them (bots, MCTS, the gym env, the LLM bots, the GUI): a kind
+    # lists them (bots, MCTS, the gym env, the GUI): a kind
     # (a get_legal_actions key, see ``core.actions.ACTION_KINDS``) and a
     # payload (one of that key's entries). Each of them used to keep its own
     # table from that shape to an action method, and from the method's
@@ -2086,8 +2086,7 @@ class GameState:
         """Save the game's replay (action log and ``game_info``); returns its path, raises OSError on failure."""
         return serialization.save_replay_to_file(self, filepath)
 
-    # Standardized replay-log player config: {"player_no", "type", "name"}
-    # plus the LLM sampling fields for type "llm".
+    # Standardized replay-log player config: {"player_no", "type", "name"}.
     build_player_config = staticmethod(serialization.build_player_config)
     # The terrain a save recorded (a DataFrame), or None if it recorded none.
     saved_map_data = staticmethod(serialization.saved_map_data)

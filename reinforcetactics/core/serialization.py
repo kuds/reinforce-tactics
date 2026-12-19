@@ -314,7 +314,7 @@ def replay_player_type(config: dict[str, Any]) -> str:
         config: Player configuration dictionary
 
     Returns:
-        Player type string: 'human', 'bot', 'llm', or 'rl'
+        Player type string: 'human', 'bot' or 'rl'
     """
     if config.get("type") == "human":
         return "human"
@@ -334,30 +334,23 @@ def replay_player_type(config: dict[str, Any]) -> str:
     return player_type(config.get("bot_type", ""))
 
 
-def build_player_config(
-    player_no: int, name: str, player_type: str, temperature: float | None = None, max_tokens: int | None = None
-) -> dict[str, Any]:
+def build_player_config(player_no: int, name: str, player_type: str) -> dict[str, Any]:
     """
     Build a standardized player config for replay logs.
+
+    Replays recorded before the LLM bots were removed may also hold seats of
+    type 'llm' with ``temperature`` and ``max_tokens``; they are read as
+    they are (see ``_replay_player_configs``).
 
     Args:
         player_no: Player number (1, 2, etc.)
         name: Display name for the player/bot
-        player_type: One of 'human', 'bot', 'llm', 'rl'
-        temperature: LLM temperature (only for llm type)
-        max_tokens: LLM max tokens (only for llm type)
+        player_type: One of 'human', 'bot', 'rl'
 
     Returns:
         Standardized player config dictionary
     """
-    config: dict[str, Any] = {"player_no": player_no, "type": player_type, "name": name}
-
-    # Add LLM-specific fields
-    if player_type == "llm":
-        config["temperature"] = temperature
-        config["max_tokens"] = max_tokens
-
-    return config
+    return {"player_no": player_no, "type": player_type, "name": name}
 
 
 def _replay_player_configs(game: GameState) -> list[dict[str, Any]]:
@@ -369,16 +362,9 @@ def _replay_player_configs(game: GameState) -> list[dict[str, Any]]:
             configs.append(config)
             continue
         # The GUI's seat form (player_name, player_type, bot_type, ...).
-        player_type = replay_player_type(config)
-        standard = {
-            "player_no": i + 1,
-            "type": player_type,
-            "name": config.get("player_name", config.get("name", "Unknown")),
-        }
-        if player_type == "llm":
-            standard["temperature"] = config.get("temperature", None)
-            standard["max_tokens"] = config.get("max_tokens", None)
-        configs.append(standard)
+        configs.append(
+            build_player_config(i + 1, config.get("player_name", config.get("name", "Unknown")), replay_player_type(config))
+        )
     return configs
 
 

@@ -9,7 +9,6 @@ import hashlib
 import logging
 import os
 import random
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +22,7 @@ from reinforcetactics.core.setup import GameSetup, new_game
 from reinforcetactics.game.bot_registry import player_type as bot_player_type
 from reinforcetactics.utils.file_io import FileIO
 
-from .bots import BotDescriptor, BotType, create_bot_instance
+from .bots import BotDescriptor, create_bot_instance
 from .config import TournamentConfig
 from .elo import EloRatingSystem
 from .results import GameResult, ResultsExporter, TournamentResults
@@ -96,9 +95,6 @@ class TournamentRunner:
 
         if self.config.save_replays and self.config.replay_dir:
             os.makedirs(self.config.replay_dir, exist_ok=True)
-
-        if self.config.log_conversations and self.config.conversation_log_dir:
-            os.makedirs(self.config.conversation_log_dir, exist_ok=True)
 
     def set_completed_matches(self, completed: dict[str, list[CompletedMatchInfo]]) -> None:
         """
@@ -308,25 +304,11 @@ class TournamentRunner:
 
         # Set up directories for this game
         replay_path = None
-        matchup_log_dir = None
 
         if self.config.save_replays and self.config.replay_dir:
             replay_subdir = Path(self.config.replay_dir) / map_config.stem
             replay_subdir.mkdir(parents=True, exist_ok=True)
 
-        if self.config.log_conversations and self.config.conversation_log_dir:
-            matchup_log_dir = str(
-                Path(self.config.conversation_log_dir) / map_config.stem / f"{bot1_desc.name}_vs_{bot2_desc.name}"
-            )
-            os.makedirs(matchup_log_dir, exist_ok=True)
-
-        # Create session ID for logging (include game_id to avoid same-second collisions)
-        session_id = (
-            f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_id{scheduled_game.game_id:04d}_{bot1_desc.name}_vs_{bot2_desc.name}"
-        )
-
-        # Check if LLM bots are involved (for API delay)
-        has_llm = BotType.LLM in (bot1_desc.bot_type, bot2_desc.bot_type)
         game_state: GameState | None = None
 
         try:
@@ -356,32 +338,14 @@ class TournamentRunner:
                 scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name
             )
 
-            # Bots are built inside the try: an LLM bot whose SDK isn't
-            # installed raises ImportError here, and a missing key raises
-            # ValueError. Outside it, that aborted a sequential tournament
-            # (and was only logged per game in concurrent mode); inside it,
-            # the game becomes an errored result like one whose bot raised
-            # LLMBotError mid-game.
-            bot1 = create_bot_instance(
-                bot1_desc,
-                game_state,
-                player=1,
-                log_conversations=self.config.log_conversations,
-                conversation_log_dir=matchup_log_dir,
-                game_session_id=session_id,
-                should_reason=self.config.should_reason,
-                rng=bot1_rng,
-            )
-            bot2 = create_bot_instance(
-                bot2_desc,
-                game_state,
-                player=2,
-                log_conversations=self.config.log_conversations,
-                conversation_log_dir=matchup_log_dir,
-                game_session_id=session_id,
-                should_reason=self.config.should_reason,
-                rng=bot2_rng,
-            )
+            # Bots are built inside the try: a model bot whose framework isn't
+            # installed raises ImportError here, and a missing model file
+            # raises FileNotFoundError. Outside it, that aborted a sequential
+            # tournament (and was only logged per game in concurrent mode);
+            # inside it, the game becomes an errored result like one whose
+            # bot raised mid-game.
+            bot1 = create_bot_instance(bot1_desc, game_state, player=1, rng=bot1_rng)
+            bot2 = create_bot_instance(bot2_desc, game_state, player=2, rng=bot2_rng)
             bots = {1: bot1, 2: bot2}
 
             # Play the game; force end_turn if a bot returns without advancing
@@ -455,10 +419,6 @@ class TournamentRunner:
                     # replay is lost (the result then names no replay).
                     logger.error("Could not save the replay of game %d: %s", scheduled_game.game_id, e)
 
-            # Apply LLM API delay
-            if has_llm and self.config.llm_api_delay > 0:
-                time.sleep(self.config.llm_api_delay)
-
             end_reason = game_state.end_reason
             if end_reason is None and game_state.game_over and winner == 0:
                 end_reason = "max_turns_draw"
@@ -529,7 +489,7 @@ class TournamentRunner:
         # Capability telemetry (Step 1): scripted bots tally how often each
         # decision heuristic fired. Stored per-player in game_info so the
         # balance notebook can correlate decision frequency with outcome.
-        # Bots without the BaseBot hook (or LLM/RL bots that don't record)
+        # Bots without the BaseBot hook (or RL bots that don't record)
         # contribute an empty dict.
         def _capabilities_for(b: Any | None) -> dict[str, int]:
             if b is None:
@@ -573,24 +533,12 @@ class TournamentRunner:
             "heal_gold_p1": game_state.healing_totals.get(1, {}).get("gold", 0),
             "heal_hp_p2": game_state.healing_totals.get(2, {}).get("hp", 0),
             "heal_gold_p2": game_state.healing_totals.get(2, {}).get("gold", 0),
-            # The temperature is read from the bot when it has one: an LLM
-            # bot drops a configured temperature its model rejects (Claude
-            # Opus 4.7+, GPT-5 mini, ...), and the replay should record the
-            # value the games were actually played with.
             "player_configs": [
                 GameState.build_player_config(
-                    player_no=1,
-                    name=bot1_desc.name,
-                    player_type=bot_player_type(bot1_desc.bot_type),
-                    temperature=getattr(bot1, "temperature", bot1_desc.temperature),
-                    max_tokens=bot1_desc.max_tokens,
+                    player_no=1, name=bot1_desc.name, player_type=bot_player_type(bot1_desc.bot_type)
                 ),
                 GameState.build_player_config(
-                    player_no=2,
-                    name=bot2_desc.name,
-                    player_type=bot_player_type(bot2_desc.bot_type),
-                    temperature=getattr(bot2, "temperature", bot2_desc.temperature),
-                    max_tokens=bot2_desc.max_tokens,
+                    player_no=2, name=bot2_desc.name, player_type=bot_player_type(bot2_desc.bot_type)
                 ),
             ],
         }
@@ -621,10 +569,6 @@ class TournamentRunner:
 
         if self.config.concurrent_games > 1:
             logger.info(f"Concurrent games: {self.config.concurrent_games}")
-        if self.config.should_reason:
-            logger.info("LLM Reasoning: ENABLED")
-        if self.config.log_conversations:
-            logger.info("Conversation Logging: ENABLED")
         if self.config.save_replays:
             logger.info("Replay Saving: ENABLED")
 

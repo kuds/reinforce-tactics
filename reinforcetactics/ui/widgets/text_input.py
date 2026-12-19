@@ -88,7 +88,6 @@ class TextInput:
         font: pygame.font.Font,
         *,
         active: bool = True,
-        display_text: str | None = None,
         text_color: Color = theme.TEXT,
         bg_color: Color = theme.OPTION_BG,
         bg_active_color: Color = theme.OPTION_BG_HOVER,
@@ -102,8 +101,6 @@ class TextInput:
             rect: Box rectangle.
             font: Font for the contents.
             active: Whether the input has focus (focus border + cursor).
-            display_text: Optional override for the rendered text (e.g. a
-                masked API key). Defaults to the actual contents.
             text_color: Contents color.
             bg_color: Box background when inactive.
             bg_active_color: Box background when active.
@@ -121,9 +118,8 @@ class TextInput:
 
         padding = 10
         max_text_width = rect.width - 2 * padding - 4  # room for the cursor
-        shown = display_text if display_text is not None else self.text
-        # Keep the end of the text visible while typing (paths, long keys).
-        shown = ellipsize(shown, font, max_text_width, keep_end=True)
+        # Keep the end of the text visible while typing (long paths).
+        shown = ellipsize(self.text, font, max_text_width, keep_end=True)
 
         text_surface = font.render(shown, True, text_color)
         text_rect = text_surface.get_rect(midleft=(rect.left + padding, rect.centery))

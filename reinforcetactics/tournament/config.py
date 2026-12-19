@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Self
 
 from reinforcetactics.core.setup import load_map_file, startable_map_problems, validate_map
-from reinforcetactics.game.bot_registry import llm_provider
 from reinforcetactics.rules import unknown_unit_codes
 
 from .bots import SCRIPTED_TOURNAMENT_TYPES, BotDescriptor, BotType
@@ -61,11 +60,7 @@ class TournamentConfig:
         output_dir: Directory for results and replays
         save_replays: Whether to save game replays
         replay_dir: Directory for replays (default: output_dir/replays)
-        log_conversations: Enable LLM conversation logging
-        conversation_log_dir: Directory for conversation logs
-        should_reason: Enable LLM reasoning output
         concurrent_games: Number of concurrent games
-        llm_api_delay: Delay between LLM API calls (seconds)
     """
 
     # Tournament identification
@@ -83,12 +78,6 @@ class TournamentConfig:
     output_dir: str = "tournament_results"
     save_replays: bool = True
     replay_dir: str | None = None
-
-    # LLM settings
-    log_conversations: bool = False
-    conversation_log_dir: str | None = None
-    should_reason: bool = False
-    llm_api_delay: float = 1.0
 
     # Unit restriction settings
     enabled_units: list[str] | None = None
@@ -133,9 +122,6 @@ class TournamentConfig:
         if self.replay_dir is None:
             self.replay_dir = str(Path(self.output_dir) / "replays")
 
-        if self.log_conversations and self.conversation_log_dir is None:
-            self.conversation_log_dir = str(Path(self.output_dir) / "llm_conversations")
-
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """
@@ -164,10 +150,6 @@ class TournamentConfig:
                 output_dir=output_data.get("results_dir", "tournament_results"),
                 save_replays=tournament_data.get("save_replays", True),
                 replay_dir=output_data.get("replay_dir"),
-                log_conversations=tournament_data.get("log_conversations", False),
-                conversation_log_dir=output_data.get("conversation_log_dir"),
-                should_reason=tournament_data.get("should_reason", False),
-                llm_api_delay=tournament_data.get("llm_api_delay", 1.0),
                 concurrent_games=tournament_data.get("concurrent_games", 1),
                 enabled_units=tournament_data.get("enabled_units"),
                 rng_seed=tournament_data.get("rng_seed"),
@@ -187,10 +169,6 @@ class TournamentConfig:
             output_dir=data.get("output_dir", "tournament_results"),
             save_replays=data.get("save_replays", True),
             replay_dir=data.get("replay_dir"),
-            log_conversations=data.get("log_conversations", False),
-            conversation_log_dir=data.get("conversation_log_dir"),
-            should_reason=data.get("should_reason", False),
-            llm_api_delay=data.get("llm_api_delay", 1.0),
             concurrent_games=data.get("concurrent_games", 1),
             enabled_units=data.get("enabled_units"),
             rng_seed=data.get("rng_seed"),
@@ -222,10 +200,6 @@ class TournamentConfig:
             "output_dir": self.output_dir,
             "save_replays": self.save_replays,
             "replay_dir": self.replay_dir,
-            "log_conversations": self.log_conversations,
-            "conversation_log_dir": self.conversation_log_dir,
-            "should_reason": self.should_reason,
-            "llm_api_delay": self.llm_api_delay,
             "concurrent_games": self.concurrent_games,
             "enabled_units": self.enabled_units,
             "rng_seed": self.rng_seed,
@@ -299,8 +273,8 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
     Parse bot configurations from config dictionary.
 
     Each entry's ``type`` is any name the bot registry knows
-    (``BotType.parse``): a scripted bot by registry or class name, ``llm``,
-    ``model`` or ``alphazero``. A scripted bot's constructor arguments go
+    (``BotType.parse``): a scripted bot by registry or class name, ``model``
+    or ``alphazero``. A scripted bot's constructor arguments go
     under ``extra_kwargs`` (``mixed``: ``easy`` / ``hard`` / ``p_hard``;
     ``random``: ``max_actions``).
 
@@ -311,8 +285,9 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
         List of BotDescriptor objects
 
     Raises:
-        ValueError: If an entry's type names no bot, or a scripted bot is
-            given an argument it does not take.
+        ValueError: If an entry's type names no bot (``Unknown bot type: llm``
+            for the removed LLM bots), or a scripted bot is given an argument
+            it does not take.
     """
     bots = []
     bots_data = data.get("bots", [])
@@ -328,17 +303,6 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
                     name=name,
                     bot_type=bot_type,
                     extra_kwargs=dict(bot_config.get("extra_kwargs") or {}),
-                )
-            )
-        elif bot_type is BotType.LLM:
-            bots.append(
-                BotDescriptor(
-                    name=name,
-                    bot_type=BotType.LLM,
-                    provider=bot_config.get("provider") or llm_provider(named_type),
-                    model=bot_config.get("model"),
-                    temperature=bot_config.get("temperature"),
-                    max_tokens=bot_config.get("max_tokens", 8000),
                 )
             )
         elif bot_type is BotType.MODEL:

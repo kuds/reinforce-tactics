@@ -8,7 +8,7 @@ and keeps the names everyone calls (``update_visibility``,
 
 The component owns each player's ``VisibilityMap`` (``maps``) and the
 refresh that recomputes them; the knowledge queries the observation, the
-renderer, the LLM prompts and the legal actions read; the attack snapshot
+renderer and the legal actions read; the attack snapshot
 that stops a unit attacking what its own move uncovered; the view
 ``cancel_move`` restores; and the ambush rule. The per-unit parts of that
 state live on the units (``visible_enemies_at_action_start``,
@@ -75,8 +75,8 @@ class FogOfWar:
 
         Each player starts knowing where every HQ is and who owns it: the
         HQs are recorded in the last-seen memory at the current turn (and
-        their tiles count as explored), so observations, the renderer and
-        LLM prompts all show them, as the rules say ("enemy HQ is always
+        their tiles count as explored), so observations and the renderer
+        both show them, as the rules say ("enemy HQ is always
         known"). Their later HP and owner are only learnt by seeing them.
         """
         self.maps = {}
@@ -147,8 +147,8 @@ class FogOfWar:
     def known_structure(self, player: int, x: int, y: int) -> StructureSnapshot | None:
         """What ``player`` knows about the structure at ``(x, y)``.
 
-        The one view of structures under fog of war: ``to_numpy(for_player)``,
-        the renderer and the LLM prompt all read it, so none of them can show
+        The one view of structures under fog of war: ``to_numpy(for_player)``
+        and the renderer both read it, so neither of them can show
         a player more than it knows (review core-5, critic-integration-3,
         pygame-12).
 
@@ -264,7 +264,7 @@ class FogOfWar:
 
         Called by ``move_unit`` once the move is accepted, just before the
         unit moves. The attack snapshot is taken here if the action has none
-        yet (the GUI takes it when the unit is selected; RL, LLM and bot
+        yet (the GUI takes it when the unit is selected; RL and bot
         code paths move units directly). The side's view is kept on the
         unit (``pre_move_visibility``) so ``cancel_move`` can take back
         what the move reveals (review core-9).

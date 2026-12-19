@@ -1,39 +1,22 @@
 # Reinforce Tactics Tournament Docker Container
 
-Run LLM bot tournaments in a containerized environment.
+Run bot tournaments (scripted bots and trained models) in a containerized environment.
 
 ## Quick Start
 
-### 1. Set up API Keys
-
-Create a `.env` file in this directory with your API keys:
-
-```bash
-cp .env.example .env
-# Edit .env with your API keys
-```
-
-`docker compose` reads `.env` to fill the `${...}` variables in
-`docker-compose.yml`, so the keys reach the container as environment variables
-at run time. The repo's `.dockerignore` keeps every `.env` file (and `output/`)
-out of the build context, so the keys never end up in an image layer you push.
-
-Or export them directly:
-
-```bash
-export OPENAI_API_KEY="your-openai-key"
-export ANTHROPIC_API_KEY="your-anthropic-key"
-export GOOGLE_API_KEY="your-google-key"
-```
-
-### 2. Configure the Tournament
+### 1. Configure the Tournament
 
 Edit `config.json` to customize:
-- **bots**: Which bots to include (remove LLM bots if you don't have the API keys)
+- **bots**: Which bots to include
 - **maps**: Which maps to use
 - **tournament settings**: games per matchup, max turns, etc.
 
-### 3. Run the Tournament
+The optional logging settings (see [Logging](#logging)) can go in a `.env` file
+in this directory (`cp .env.example .env`); `docker compose` reads it to fill
+the `${...}` variables in `docker-compose.yml`. The repo's `.dockerignore`
+keeps every `.env` file (and `output/`) out of the build context.
+
+### 2. Run the Tournament
 
 ```bash
 # Build and run
@@ -46,12 +29,11 @@ docker-compose up -d --build
 docker-compose logs -f
 ```
 
-### 4. View Results
+### 3. View Results
 
 Results are saved to the `output/` directory:
 - `output/results/` - Tournament results (JSON, CSV)
 - `output/results/logs/` - Run log (`tournament.<UTC>.p<pid>.log`) with every log line of the run
-- `output/conversations/` - LLM conversation logs
 - `output/replays/` - Game replays
 
 ## Configuration
@@ -64,11 +46,8 @@ Results are saved to the `output/` directory:
 | `games_per_matchup` | Games per side per map | 1 |
 | `max_turns` | Default maximum turns before draw | 100 |
 | `map_pool_mode` | Map selection: `all`, `cycle`, `random` | `all` |
-| `should_reason` | Enable LLM reasoning output | `false` |
-| `log_conversations` | Save LLM conversations | `false` |
 | `save_replays` | Save game replays | `false` |
 | `concurrent_games` | Number of games to run in parallel (1-32) | 1 |
-| `llm_api_delay` | Delay in seconds between LLM API calls | 1.0 |
 
 ### Map Configuration
 
@@ -103,31 +82,23 @@ You can mix both formats:
 | `difficulty_beginner`, `difficulty_medium`, `difficulty_advanced`, `difficulty_master` | Difficulty levels from the game's player setup menu | None |
 | `simple`, `medium`, `advanced`, `master` | Historical scripted opponents used in training runs and tournament comparisons | None |
 | `random`, `balanced_random`, `mixed`, `noop` | The baseline opponents the RL environment trains against. Constructor arguments go under `extra_kwargs`, e.g. `{"max_actions": 10}` for `random` or `{"easy": "simple", "hard": "medium", "p_hard": 0.5}` for `mixed` | None |
-| `llm` | LLM-powered bot | API key for provider |
 | `model` | Trained RL model bot | Model file |
-
-### LLM Providers
-
-| Provider | Environment Variable | Supported Models |
-|----------|---------------------|------------------|
-| `openai` | `OPENAI_API_KEY` | gpt-5.2, gpt-5-mini, gpt-5-nano |
-| `anthropic` | `ANTHROPIC_API_KEY` | claude-haiku-4-5-20251001, claude-sonnet-4-6, claude-opus-4-6, claude-sonnet-5, claude-opus-5, claude-fable-5-1 (full list: `ANTHROPIC_MODELS` in `reinforcetactics/game/llm_bot.py`) |
-| `google` | `GOOGLE_API_KEY` | gemini-3-flash-preview, gemini-2.5-flash, gemini-2.5-pro |
+| `alphazero` | AlphaZero bot (MCTS guided by a trained network; optional `temperature`) | Model file |
 
 ### Logging
 
-Both variables are optional; set them in `.env` like the API keys.
+Both variables are optional; set them in `.env` or export them before `docker compose up`.
 
 | Variable | Effect | Default |
 |----------|--------|---------|
-| `RT_LOG_LEVEL` | Level SPEC: `LEVEL` or `LEVEL,logger=LEVEL,...`, e.g. `DEBUG` or `INFO,reinforcetactics.game.llm_bot=DEBUG` | `INFO` |
+| `RT_LOG_LEVEL` | Level SPEC: `LEVEL` or `LEVEL,logger=LEVEL,...`, e.g. `DEBUG` or `INFO,reinforcetactics.tournament=DEBUG` | `INFO` |
 | `RT_LOG_FORMAT` | `json` prints JSON lines on the console instead of text (the run log stays text) | text |
 
 `--log-level SPEC` after the image name (as with `--resume`) overrides `RT_LOG_LEVEL`.
 
 ## Example Configurations
 
-### Simple Tournament (No API Keys)
+### Simple Tournament
 
 ```json
 {
@@ -141,31 +112,6 @@ Both variables are optional; set them in `.env` like the API keys.
     {"name": "SimpleBot", "type": "simple"},
     {"name": "MediumBot", "type": "medium"},
     {"name": "AdvancedBot", "type": "advanced"}
-  ]
-}
-```
-
-### LLM Tournament
-
-```json
-{
-  "tournament": {
-    "games_per_matchup": 1,
-    "max_turns": 100,
-    "should_reason": true,
-    "log_conversations": true,
-    "save_replays": true,
-    "concurrent_games": 1,
-    "llm_api_delay": 1.0
-  },
-  "maps": [
-    "maps/1v1/beginner.csv",
-    "maps/1v1/funnel_point.csv"
-  ],
-  "bots": [
-    {"name": "SimpleBot", "type": "simple"},
-    {"name": "GPT-5 Mini", "type": "llm", "provider": "openai", "model": "gpt-5-mini-2025-08-07"},
-    {"name": "Claude Haiku 4.5", "type": "llm", "provider": "anthropic", "model": "claude-haiku-4-5-20251001"}
   ]
 }
 ```
@@ -203,23 +149,22 @@ docker run --rm \
   -v $(pwd)/docker/tournament/config.json:/app/config/config.json:ro \
   -v $(pwd)/docker/tournament/output:/app/output \
   -v $(pwd)/maps:/app/maps:ro \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
-  -e GOOGLE_API_KEY=$GOOGLE_API_KEY \
   reinforce-tactics-tournament
 ```
 
 ## Troubleshooting
 
-### API Key Not Found
+### Unknown Bot Type
 
-If you see warnings like "Skipping Bot: OPENAI_API_KEY not set":
-1. Check that your `.env` file exists and contains the correct keys
-2. Or export the environment variables before running docker-compose
+A bot whose `type` names no bot stops the run before any game with one line
+such as `Invalid bot in config: Unknown bot type: llm (accepted: ...)`. The LLM
+bots (`llm`) were removed; take them out of the config.
 
 ### Not Enough Bots
 
-The tournament requires at least 2 bots. If LLM bots are skipped due to missing API keys, add more rule-based bots or configure the API keys.
+The tournament requires at least 2 bots. A `model` or `alphazero` bot whose
+model file is missing is skipped with a warning; add more rule-based bots or
+fix the model paths.
 
 ### Permission Denied on Output
 
@@ -240,8 +185,6 @@ docker run --rm \
   -v $(pwd)/docker/tournament/config.json:/app/config/config.json:ro \
   -v $(pwd)/docker/tournament/output:/app/output \
   -v $(pwd)/maps:/app/maps:ro \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  -e ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
   reinforce-tactics-tournament --resume /app/output
 ```
 
@@ -255,13 +198,12 @@ The resume feature:
 
 ### Concurrent Game Execution
 
-To speed up tournaments with rule-based bots or when you have sufficient API quota, you can run multiple games in parallel:
+To speed up tournaments, you can run multiple games in parallel:
 
 ```json
 {
   "tournament": {
-    "concurrent_games": 4,
-    "llm_api_delay": 0.5
+    "concurrent_games": 4
   }
 }
 ```
@@ -269,11 +211,9 @@ To speed up tournaments with rule-based bots or when you have sufficient API quo
 | Setting | Description | Range | Default |
 |---------|-------------|-------|---------|
 | `concurrent_games` | Number of games to run simultaneously | 1-32 | 1 |
-| `llm_api_delay` | Seconds to wait between LLM API calls | 0-60 | 1.0 |
 
 **Usage Notes:**
 - For rule-based bots only (SimpleBot, MediumBot, AdvancedBot), you can safely use higher concurrency (e.g., 8-16)
-- For LLM bots, keep concurrency low (1-2) and increase `llm_api_delay` to avoid rate limits
 - Games within each round are executed concurrently, but rounds run sequentially
 - Actual concurrency is bounded by the number of games in the current round
 
@@ -338,7 +278,6 @@ docker push gcr.io/my-project/tournament
 # Deploy to Cloud Run
 gcloud run deploy tournament \
   --image gcr.io/my-project/tournament \
-  --set-env-vars OPENAI_API_KEY=$OPENAI_API_KEY,ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY \
   --memory 4Gi \
   --timeout 3600
 ```
@@ -353,12 +292,9 @@ gs://bucket-name/prefix/
 │   ├── tournament_results_YYYYMMDD_HHMMSS.json
 │   ├── tournament_standings_YYYYMMDD_HHMMSS.csv
 │   └── ...
-├── replays/
-│   └── {map_name}/{bot1}_vs_{bot2}/
-│       └── game_*.json
-└── conversations/
+└── replays/
     └── {map_name}/{bot1}_vs_{bot2}/
-        └── game_*_player{N}_*.json
+        └── game_*.json
 ```
 
 ### Combined Resume + GCS
@@ -368,8 +304,7 @@ You can use both features together for robust cloud execution:
 ```json
 {
   "tournament": {
-    "save_replays": true,
-    "log_conversations": true
+    "save_replays": true
   },
   "gcs": {
     "enabled": true,

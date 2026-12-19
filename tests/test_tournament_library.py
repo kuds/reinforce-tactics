@@ -7,6 +7,7 @@ Tests cover:
 - Scheduling (round-robin generation)
 - TournamentConfig validation
 - TournamentResults tracking
+- Errored games (reported, never scored)
 """
 
 import pytest
@@ -20,6 +21,7 @@ from reinforcetactics.tournament import (
     ScheduledGame,
     TournamentConfig,
     TournamentResults,
+    TournamentRunner,
     generate_round_robin_schedule,
 )
 
@@ -142,20 +144,6 @@ class TestBotDescriptorLibrary:
         assert bot.name == "TestAdvanced"
         assert bot.bot_type == BotType.ADVANCED
 
-    def test_llm_bot(self):
-        """Test LLM bot descriptor creation."""
-        bot = BotDescriptor.llm_bot(
-            name="TestLLM",
-            provider="openai",
-            model="gpt-4",
-            temperature=0.7,
-        )
-        assert bot.name == "TestLLM"
-        assert bot.bot_type == BotType.LLM
-        assert bot.provider == "openai"
-        assert bot.model == "gpt-4"
-        assert bot.temperature == 0.7
-
     def test_model_bot(self):
         """Test model bot descriptor creation."""
         bot = BotDescriptor.model_bot("TestModel", "/path/to/model.zip")
@@ -175,31 +163,22 @@ class TestBotDescriptorLibrary:
 
     def test_to_dict(self):
         """Test converting BotDescriptor to dictionary."""
-        bot = BotDescriptor.llm_bot(
-            name="TestLLM",
-            provider="openai",
-            model="gpt-4",
-        )
+        bot = BotDescriptor.model_bot("TestModel", "/path/to/model.zip")
         data = bot.to_dict()
 
-        assert data["name"] == "TestLLM"
-        assert data["type"] == "llm"
-        assert data["provider"] == "openai"
-        assert data["model"] == "gpt-4"
+        assert data == {
+            "name": "TestModel",
+            "type": "model",
+            "model_path": "/path/to/model.zip",
+        }
 
     def test_get_display_info(self):
         """Test display info generation."""
         simple_bot = BotDescriptor.simple_bot("TestSimple")
         assert "Simple" in simple_bot.get_display_info()
 
-        llm_bot = BotDescriptor.llm_bot(
-            name="TestLLM",
-            provider="openai",
-            model="gpt-4",
-        )
-        display = llm_bot.get_display_info()
-        assert "openai" in display
-        assert "gpt-4" in display
+        model_bot = BotDescriptor.model_bot("TestModel", "/path/to/model.zip")
+        assert model_bot.get_display_info() == "TestModel: Model (/path/to/model.zip)"
 
 
 class TestMapConfigLibrary:
@@ -653,59 +632,67 @@ class TestGameResultLibrary:
         assert "error" in data
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+class TestErroredGames:
+    """A game that ends in an error is reported, never scored.
 
-
-class TestAnthropicKeyCheck:
-    """The tournament's Anthropic key check talks to the API, like its OpenAI and Google siblings.
-
-    It used to build the client and return True. Building a client sends
-    nothing, so any string passed and ClaudeBot was enrolled with a dead key.
+    The runner records such a game with winner 0, which used to count
+    as a draw with an Elo update.
     """
 
     @staticmethod
-    def _stub_sdk(monkeypatch, *, valid_key: str):
-        import sys
-        import types
+    def _game(game_id, bot1, bot2, winner, error=None):
+        winner_name = "Error" if error else {0: "Draw", 1: bot1, 2: bot2}[winner]
+        return GameResult(game_id, bot1, bot2, winner, winner_name, turns=10, map_name="m.csv", error=error)
 
-        calls = []
+    def test_errored_game_is_not_scored_as_a_draw(self):
+        finished = self._game(2, "SimpleBot", "Model", winner=1)
+        results = TournamentResults()
+        results.add_game_result(self._game(1, "Model", "SimpleBot", winner=0, error="boom"))
+        results.add_game_result(finished)
+        reference = TournamentResults()
+        reference.add_game_result(finished)
 
-        class Models:
-            def __init__(self, api_key):
-                self.api_key = api_key
+        standings = {s.bot_name: s for s in results.get_standings()}
+        assert (standings["Model"].wins, standings["Model"].losses, standings["Model"].draws) == (0, 1, 0)
+        assert (standings["SimpleBot"].wins, standings["SimpleBot"].losses, standings["SimpleBot"].draws) == (1, 0, 0)
+        assert standings["Model"].errors == standings["SimpleBot"].errors == 1
+        assert standings["Model"].win_rate == 0.0 and standings["Model"].total_games == 1
+        assert [m.draws for m in results.get_matchups()] == [0]
+        for bot in ("Model", "SimpleBot"):
+            assert results.elo_system.get_rating(bot) == reference.elo_system.get_rating(bot)
+        data = results.to_dict()
+        assert data["total_games"] == 2 and data["errored_games"] == 1
+        assert {s["bot"]: s["errors"] for s in data["standings"]} == {"Model": 1, "SimpleBot": 1}
 
-            def list(self):
-                calls.append(("models.list", self.api_key))
-                if self.api_key != valid_key:
-                    raise RuntimeError("401 invalid x-api-key")
-                return []
+    def test_bot_with_only_errored_games_is_still_listed(self):
+        results = TournamentResults()
+        results.add_game_result(self._game(1, "Model", "SimpleBot", winner=0, error="boom"))
 
-        class Anthropic:
-            def __init__(self, api_key=None):
-                calls.append(("construct", api_key))
-                self.models = Models(api_key)
+        standings = {s.bot_name: s for s in results.get_standings()}
+        assert set(standings) == {"Model", "SimpleBot"}
+        assert standings["Model"].errors == 1 and standings["Model"].total_games == 0
 
-        monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(Anthropic=Anthropic))
-        return calls
+    def test_a_bot_that_cannot_be_built_does_not_end_the_tournament(self, tmp_path):
+        """Each game that needs the bot is an errored game; the run goes on to the end."""
+        missing = tmp_path / "missing.zip"
+        config = TournamentConfig(
+            name="build_errors",
+            maps=[MapConfig(path="maps/1v1/starter.csv", max_turns=4)],
+            games_per_side=1,
+            max_turns=4,
+            save_replays=False,
+            output_dir=str(tmp_path / "out"),
+        )
 
-    def test_a_bad_key_is_rejected_and_a_good_key_accepted(self, monkeypatch, caplog):
-        from reinforcetactics.tournament.bots import _test_anthropic_key
+        results = TournamentRunner(config).run(
+            [BotDescriptor.simple_bot("SimpleBot"), BotDescriptor.model_bot("Model", str(missing))]
+        )
 
-        calls = self._stub_sdk(monkeypatch, valid_key="good")
-        assert _test_anthropic_key("bogus") is False
-        assert calls == [("construct", "bogus"), ("models.list", "bogus")]
-        assert "Anthropic API key test failed: 401 invalid x-api-key" in caplog.text
-        assert _test_anthropic_key("good") is True
+        assert len(results.game_results) == 2
+        assert all(g.error and "Model file not found" in g.error for g in results.game_results)
+        assert {s.bot_name: s.errors for s in results.get_standings()} == {"SimpleBot": 2, "Model": 2}
+        assert results.to_dict()["errored_games"] == 2
 
-    def test_discovery_leaves_out_a_bot_whose_key_fails(self, monkeypatch, tmp_path):
-        from reinforcetactics.tournament.bots import discover_llm_bots
-        from reinforcetactics.utils import settings as settings_module
 
-        self._stub_sdk(monkeypatch, valid_key="good")
-        settings = settings_module.Settings(str(tmp_path / "settings.json"))
-        monkeypatch.setattr(settings_module, "_settings_instance", settings)
-        settings.set_api_key("anthropic", "bogus")
-        assert discover_llm_bots(test_keys=True) == []
-        settings.set_api_key("anthropic", "good")
-        assert [bot.name for bot in discover_llm_bots(test_keys=True)] == ["ClaudeBot"]
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

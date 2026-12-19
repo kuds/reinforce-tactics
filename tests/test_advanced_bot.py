@@ -261,11 +261,7 @@ class TestBotFactoryAdvancedBot:
 
     def test_bot_factory_creates_advancedbot(self, simple_game):
         """Test that bot factory can create AdvancedBot."""
-        from reinforcetactics.utils.settings import get_settings
-
-        settings = get_settings()
-
-        bot = create_bot(simple_game, 2, "AdvancedBot", settings)
+        bot = create_bot(simple_game, 2, "AdvancedBot")
 
         assert isinstance(bot, AdvancedBot)
         assert bot.bot_player == 2

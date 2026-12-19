@@ -6,7 +6,6 @@ from typing import Any, Protocol
 import pygame
 
 from reinforcetactics.ui.menus.base import Menu, drain_events
-from reinforcetactics.ui.menus.settings.api_keys_menu import APIKeysMenu
 from reinforcetactics.ui.menus.settings.graphics_menu import GraphicsMenu
 from reinforcetactics.ui.menus.settings.language_menu import LanguageMenu
 from reinforcetactics.ui.menus.settings.units_menu import UnitsMenu
@@ -52,7 +51,6 @@ class SettingsMenu(Menu):
             f"{lang.get('settings.confirm_end_turn', 'Confirm End Turn')}: {confirm_status}",
             self._toggle_confirm_end_turn,
         )
-        self.add_option(lang.get("settings.api_keys", "LLM API Keys"), self._configure_api_keys)
         self.add_option(lang.get("common.back", "Back"), lambda: None)
 
     def _refresh_options(self) -> None:
@@ -93,19 +91,13 @@ class SettingsMenu(Menu):
         self._refresh_options()
         return "toggled"
 
-    def _configure_api_keys(self) -> str:
-        """Open API keys configuration menu."""
-        return "api_keys_menu"
-
     # Sentinel returned by an option -> sub-menu class to open for it.
-    # Typed as a factory rather than ``type[Menu]`` because APIKeysMenu is a
-    # standalone screen, not a Menu subclass; all four share only the
-    # "construct with a screen, then run()" shape.
+    # Typed as a factory rather than ``type[Menu]``: the sub-menus share only
+    # the "construct with a screen, then run()" shape.
     _SUBMENUS: dict[str, Callable[[pygame.Surface], _SubMenu]] = {
         "language_menu": LanguageMenu,
         "graphics_menu": GraphicsMenu,
         "units_menu": UnitsMenu,
-        "api_keys_menu": APIKeysMenu,
     }
 
     def _on_result(self, result: Any) -> tuple[bool, Any]:

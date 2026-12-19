@@ -48,7 +48,6 @@ IMPORT_TO_DISTRIBUTION = {
     "yaml": "PyYAML",
     "pygame": "pygame-ce",
     "google.cloud.storage": "google-cloud-storage",
-    "google.genai": "google-genai",
     "sb3_contrib": "sb3-contrib",
     "stable_baselines3": "stable-baselines3",
     "imageio_ffmpeg": "imageio-ffmpeg",
@@ -155,7 +154,7 @@ def _collect(node: ast.AST, path: Path, optional: bool, sites: list[ImportSite])
     if isinstance(node, ast.ImportFrom):
         if node.level or not node.module:  # relative imports are first-party by definition
             return
-        # ``from google import genai`` names the module ``google.genai``; keep
+        # ``from google.cloud import storage`` names the module ``google.cloud.storage``; keep
         # the imported name so namespace packages resolve to the right distribution.
         modules = [f"{node.module}.{alias.name}" for alias in node.names if alias.name != "*"] or [node.module]
         sites.extend(ImportSite(module, path, node.lineno, optional) for module in modules)
@@ -346,7 +345,6 @@ def test_scanner_finds_function_level_imports():
     ("module", "distribution"),
     [
         ("google.cloud.storage", "google-cloud-storage"),
-        ("google.genai.types", "google-genai"),
         ("google.cloud.bigquery", "google"),
         ("cv2", "opencv-python"),
         ("PIL.Image", "pillow"),

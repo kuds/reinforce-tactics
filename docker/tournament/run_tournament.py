@@ -3,12 +3,11 @@
 Docker Tournament Runner for Reinforce Tactics.
 
 Reads tournament configuration from config.json and runs a round-robin tournament
-between specified bots. Supports built-in scripted bots and
-LLM bots (OpenAI, Anthropic, Google).
+between specified bots. Supports built-in scripted bots and trained model bots.
 
 Features:
 - Resume interrupted tournaments by passing --resume with a folder path
-- Upload replays and conversation logs to Google Cloud Storage
+- Upload results and replays to Google Cloud Storage
 - Concurrent game execution
 
 This script is a thin wrapper around the tournament library with Docker-specific
@@ -216,26 +215,17 @@ def load_config(config_path: str) -> dict[str, Any]:
     return config
 
 
-# The environment variable that carries each LLM provider's API key into the container.
-PROVIDER_KEY_VARIABLES = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY"}
-
-
 def create_bots_from_config(config: dict[str, Any]) -> list[BotDescriptor]:
     """The config's bots, without the ones this container cannot run.
 
     The tournament library parses the entries, so an unknown bot type raises
-    ``ValueError`` here as it does everywhere else. An LLM bot whose provider
-    key is not in the environment, or a model bot whose file is missing, is
-    left out with a warning, so that one config serves every deployment.
+    ``ValueError`` here as it does everywhere else (``Unknown bot type: llm``
+    for the LLM bots, which were removed). A model bot whose file is missing
+    is left out with a warning, so that one config serves every deployment.
     """
     bots = []
     for bot in parse_bots_from_config(config):
-        if bot.bot_type == BotType.LLM:
-            variable = PROVIDER_KEY_VARIABLES.get(bot.provider or "")
-            if variable and not os.environ.get(variable):
-                logger.warning("Skipping %s: %s not set", bot.name, variable)
-                continue
-        elif bot.bot_type in (BotType.MODEL, BotType.ALPHAZERO):
+        if bot.bot_type in (BotType.MODEL, BotType.ALPHAZERO):
             if not bot.model_path or not Path(bot.model_path).exists():
                 kind = "AlphaZero model" if bot.bot_type == BotType.ALPHAZERO else "model"
                 logger.warning("Skipping %s: %s file not found at %s", bot.name, kind, bot.model_path)
@@ -270,7 +260,7 @@ def main():
         logger.error("Invalid bot in config: %s", e)
         sys.exit(1)
     if len(bots) < 2:
-        logger.error("Need at least 2 bots for a tournament. Check API keys and config.")
+        logger.error("Need at least 2 bots for a tournament. Check the config and model paths.")
         sys.exit(1)
 
     logger.info(f"Created {len(bots)} bots from config")
@@ -289,10 +279,6 @@ def main():
         output_dir=output_data.get("results_dir", "/app/output/results"),
         save_replays=tournament_data.get("save_replays", True),
         replay_dir=output_data.get("replay_dir", "/app/output/replays"),
-        log_conversations=tournament_data.get("log_conversations", False),
-        conversation_log_dir=output_data.get("conversation_log_dir"),
-        should_reason=tournament_data.get("should_reason", False),
-        llm_api_delay=tournament_data.get("llm_api_delay", 1.0),
         concurrent_games=tournament_data.get("concurrent_games", 1),
         enabled_units=tournament_data.get("enabled_units"),
         rng_seed=tournament_data.get("rng_seed"),
@@ -348,10 +334,6 @@ def main():
 
             # Upload results directory
             gcs_uploader.upload_directory(config.output_dir, "results")
-
-            # Upload conversation logs
-            if config.conversation_log_dir and os.path.exists(config.conversation_log_dir):
-                gcs_uploader.upload_directory(config.conversation_log_dir, "conversations")
 
             # Upload replays
             if config.replay_dir and os.path.exists(config.replay_dir):

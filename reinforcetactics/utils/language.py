@@ -100,7 +100,6 @@ TRANSLATIONS = {
         "status": "Status",
         # Messages
         "error": "Error",
-        "success": "Success",
         "confirm": "Confirm",
         "cancel": "Cancel",
         # Map Editor
@@ -123,8 +122,6 @@ TRANSLATIONS = {
         "map_editor.shortcuts.grid": "G: Toggle Grid",
         "map_editor.shortcuts.esc": "Esc: Exit",
         # Additional UI keys
-        "api_keys.title": "LLM API Keys Configuration",
-        "api_keys.instructions": "Enter your API keys for LLM providers (leave blank to use environment variables)",
         "common.enabled": "Enabled",
         "common.disabled": "Disabled",
         "common.save": "Save",
@@ -156,7 +153,6 @@ TRANSLATIONS = {
         "save_game.invalid_name": "Invalid save name",
         "settings.graphics": "Graphics",
         "settings.units": "Unit Settings",
-        "settings.api_keys": "LLM API Keys",
         "units.title": "Unit Settings",
         "units.enable_all": "Enable All Units",
         "units.disable_all": "Disable All Units",
@@ -318,7 +314,6 @@ TRANSLATIONS = {
         "status": "Statut",
         # Messages
         "error": "Erreur",
-        "success": "Succès",
         "confirm": "Confirmer",
         "cancel": "Annuler",
         # Map Editor
@@ -341,8 +336,6 @@ TRANSLATIONS = {
         "map_editor.shortcuts.grid": "G: Activer/Désactiver Grille",
         "map_editor.shortcuts.esc": "Esc: Quitter",
         # Additional UI keys
-        "api_keys.title": "Configuration des Clés API LLM",
-        "api_keys.instructions": "Saisissez vos clés API pour les fournisseurs LLM (laissez vide pour les variables d'environnement)",
         "common.enabled": "Activé",
         "common.disabled": "Désactivé",
         "common.save": "Enregistrer",
@@ -374,7 +367,6 @@ TRANSLATIONS = {
         "save_game.invalid_name": "Nom de sauvegarde invalide",
         "settings.graphics": "Graphismes",
         "settings.units": "Paramètres des Unités",
-        "settings.api_keys": "Clés API LLM",
         "units.title": "Paramètres des Unités",
         "units.enable_all": "Activer Toutes les Unités",
         "units.disable_all": "Désactiver Toutes les Unités",
@@ -536,7 +528,6 @@ TRANSLATIONS = {
         "status": "상태",
         # Messages
         "error": "오류",
-        "success": "성공",
         "confirm": "확인",
         "cancel": "취소",
         # Map Editor
@@ -559,8 +550,6 @@ TRANSLATIONS = {
         "map_editor.shortcuts.grid": "G: 그리드 토글",
         "map_editor.shortcuts.esc": "Esc: 나가기",
         # Additional UI keys
-        "api_keys.title": "LLM API 키 설정",
-        "api_keys.instructions": "LLM 제공업체의 API 키를 입력하세요 (비워두면 환경 변수를 사용합니다)",
         "common.enabled": "활성화",
         "common.disabled": "비활성화",
         "common.save": "저장",
@@ -592,7 +581,6 @@ TRANSLATIONS = {
         "save_game.invalid_name": "잘못된 저장 이름",
         "settings.graphics": "그래픽",
         "settings.units": "유닛 설정",
-        "settings.api_keys": "LLM API 키",
         "units.title": "유닛 설정",
         "units.enable_all": "모든 유닛 활성화",
         "units.disable_all": "모든 유닛 비활성화",
@@ -754,7 +742,6 @@ TRANSLATIONS = {
         "status": "Estado",
         # Messages
         "error": "Error",
-        "success": "Éxito",
         "confirm": "Confirmar",
         "cancel": "Cancelar",
         # Map Editor
@@ -777,8 +764,6 @@ TRANSLATIONS = {
         "map_editor.shortcuts.grid": "G: Alternar Cuadrícula",
         "map_editor.shortcuts.esc": "Esc: Salir",
         # Additional UI keys
-        "api_keys.title": "Configuración de Claves API LLM",
-        "api_keys.instructions": "Ingresa tus claves API para proveedores LLM (déjalo vacío para usar variables de entorno)",
         "common.enabled": "Activado",
         "common.disabled": "Desactivado",
         "common.save": "Guardar",
@@ -810,7 +795,6 @@ TRANSLATIONS = {
         "save_game.invalid_name": "Nombre de guardado no válido",
         "settings.graphics": "Gráficos",
         "settings.units": "Configuración de Unidades",
-        "settings.api_keys": "Claves API LLM",
         "units.title": "Configuración de Unidades",
         "units.enable_all": "Activar Todas las Unidades",
         "units.disable_all": "Desactivar Todas las Unidades",
@@ -972,7 +956,6 @@ TRANSLATIONS = {
         "status": "状态",
         # Messages
         "error": "错误",
-        "success": "成功",
         "confirm": "确认",
         "cancel": "取消",
         # Map Editor
@@ -995,8 +978,6 @@ TRANSLATIONS = {
         "map_editor.shortcuts.grid": "G: 切换网格",
         "map_editor.shortcuts.esc": "Esc: 退出",
         # Additional UI keys
-        "api_keys.title": "LLM API 密钥设置",
-        "api_keys.instructions": "输入您的 LLM 提供商 API 密钥（留空则使用环境变量）",
         "common.enabled": "已启用",
         "common.disabled": "已禁用",
         "common.save": "保存",
@@ -1028,7 +1009,6 @@ TRANSLATIONS = {
         "save_game.invalid_name": "无效的存档名称",
         "settings.graphics": "图像",
         "settings.units": "单位设置",
-        "settings.api_keys": "LLM API 密钥",
         "units.title": "单位设置",
         "units.enable_all": "启用所有单位",
         "units.disable_all": "禁用所有单位",

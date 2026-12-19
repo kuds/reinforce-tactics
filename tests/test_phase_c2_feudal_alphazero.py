@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -816,16 +815,15 @@ class TestPhaseC2Wiring:
         az_ckpt = _save_tiny_alphazero_ckpt(tmp_path / "my_az.pt")
         feudal_ckpt = _save_tiny_feudal_ckpt(tmp_path / "my_feudal.pt")
         gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
-        settings = MagicMock()
 
-        az_direct = create_bot(gs, 2, "AlphaZeroBot", settings, model_path=str(az_ckpt))
+        az_direct = create_bot(gs, 2, "AlphaZeroBot", model_path=str(az_ckpt))
         assert isinstance(az_direct, AlphaZeroBot)
         assert get_player_name(az_direct, "AlphaZeroBot", str(az_ckpt)) == "my_az"
 
-        az_via_model = create_bot(gs, 2, "ModelBot", settings, model_path=str(az_ckpt))
+        az_via_model = create_bot(gs, 2, "ModelBot", model_path=str(az_ckpt))
         assert isinstance(az_via_model, AlphaZeroBot)
 
-        feudal_via_model = create_bot(gs, 2, "ModelBot", settings, model_path=str(feudal_ckpt))
+        feudal_via_model = create_bot(gs, 2, "ModelBot", model_path=str(feudal_ckpt))
         assert isinstance(feudal_via_model, ModelBot) and feudal_via_model.is_feudal
 
     def test_tournament_discovers_and_builds_feudal_and_alphazero_pt(self, tmp_path):

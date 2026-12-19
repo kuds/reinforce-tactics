@@ -2,9 +2,8 @@
 
 The README said Cleric move 2 / HP 8 / range 1-2, Sorcerer cost 400 / HP 10 /
 buffs +35%, Barbarian HP 24 and starting gold $200; the docs site said heals
-restore 5 HP at range 1-2; the LLM system prompts said buffs were 35% with
-3-turn cooldowns and the HQ earned 100 gold. None matched ``constants.py``,
-so players, prompt authors and balance analysts worked from wrong numbers.
+restore 5 HP at range 1-2. None matched ``constants.py``, so players and
+balance analysts worked from wrong numbers.
 These tests parse every place the numbers are written down and fail when one
 drifts from ``UNIT_DATA`` and the rule constants.
 """
@@ -15,8 +14,6 @@ from pathlib import Path
 import pytest
 
 from reinforcetactics import rules as C
-from reinforcetactics.core.unit import Unit
-from reinforcetactics.game import llm_prompts
 from reinforcetactics.rules import UNIT_DATA
 
 README = Path("README.md").read_text(encoding="utf-8")
@@ -152,64 +149,6 @@ def test_mechanics_page_documents_every_optional_terrain_rule():
 
     rows = _table(MECHANICS, "| Key | Default | Effect when set |")
     assert {row[0].strip("`") for row in rows} == set(TERRAIN_RULE_KEYS)
-
-
-# ---------------------------------------------------------------------------
-# LLM system prompts (sent to the LLM bots)
-# ---------------------------------------------------------------------------
-
-
-def _prompt_texts() -> dict[str, str]:
-    return {name: text for name, text in vars(llm_prompts).items() if name.startswith("PROMPT_") and isinstance(text, str)}
-
-
-@pytest.mark.parametrize("name", sorted(_prompt_texts()))
-def test_llm_prompt_numbers_match_the_constants(name):
-    text = _prompt_texts()[name]
-    for unit, code, cost, hp, attack, defence, movement in re.findall(
-        r"(\w+) \((\w)\): Cost (\d+) gold, HP (\d+), Attack (.+?), Defense (\d+), Movement (\d+)", text
-    ):
-        stats = UNIT_DATA[code]
-        assert unit == stats["name"]
-        assert (int(cost), int(hp), int(defence), int(movement)) == (
-            stats["cost"],
-            stats["health"],
-            stats["defence"],
-            stats["movement"],
-        ), (name, code)
-        raw = stats["attack"]
-        assert attack == (f"{raw['adjacent']} (adjacent) or {raw['range']} (range)" if isinstance(raw, dict) else str(raw))
-    for unit, code, hp, movement in re.findall(r"(\w+) \((\w)\): [^\n]*?, (\d+) HP, (\d+) movement", text):
-        assert (int(hp), int(movement)) == (UNIT_DATA[code]["health"], UNIT_DATA[code]["movement"]), (name, code)
-
-    for cooldown in re.findall(r"HASTE: [^\n]*\((\d+)-turn cooldown\)", text):
-        assert int(cooldown) == C.HASTE_COOLDOWN, name
-    for pct, turns, cooldown in re.findall(
-        r"BUFF: Give ally [-+](\d+)% damage \w+ for (\d+) turns \((\d+)-turn cooldown\)", text
-    ):
-        assert (f"{pct}%", int(turns), int(cooldown)) == (
-            _pct(C.SORCERER_ATTACK_BUFF_AMOUNT),
-            C.SORCERER_BUFF_DURATION,
-            C.SORCERER_BUFF_COOLDOWN,
-        ), name
-    for pct, turns in re.findall(r"Give an ally (\d+)% damage (?:reduction|boost) for (\d+) turns", text):
-        assert (f"{pct}%", int(turns)) == (_pct(C.SORCERER_ATTACK_BUFF_AMOUNT), C.SORCERER_BUFF_DURATION), name
-    assert "35%" not in text, name
-    for heal_range in re.findall(r"(?:HEAL|CURE)[^\n]*range 1-(\d+)", text):
-        assert int(heal_range) == C.CLERIC_HEAL_RANGE, name
-    assert "adjacent ally" not in text, name  # heal/cure reach CLERIC_HEAL_RANGE, not 1
-    archer = Unit("A", 0, 0, 1)
-    for low, high in re.findall(r"Archers?(?: attack)? at range (\d+)-(\d+)", text):
-        assert (int(low), int(high)) == archer.get_attack_range(), name
-    assert "Mages/Archers" not in text, name  # they have different ranges
-    for pct, forest_pct in re.findall(r"EVADE[^\n]*?(\d+)% (?:chance to )?dodge[^\n]*?(\d+)% in forest", text):
-        assert (f"{pct}%", f"{forest_pct}%") == (
-            _pct(C.ROGUE_EVADE_CHANCE),
-            _pct(C.ROGUE_EVADE_CHANCE + C.ROGUE_FOREST_EVADE_BONUS),
-        ), name
-    incomes = {"HQ": C.HEADQUARTERS_INCOME, "Building": C.BUILDING_INCOME, "Tower": C.TOWER_INCOME}
-    for structure, gold in re.findall(r"- (HQ|Building|Tower) \(\w\): (?:Generates )?(\d+) gold/turn", text):
-        assert int(gold) == incomes[structure], (name, structure)
 
 
 # ---------------------------------------------------------------------------

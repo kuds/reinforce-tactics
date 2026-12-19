@@ -4,8 +4,7 @@ Reinforce Tactics Tournament Library.
 This package provides a unified tournament system for running round-robin
 tournaments between bots. It supports:
 - Built-in bots (SimpleBot, MediumBot, AdvancedBot, MasterBot)
-- LLM bots (OpenAI, Anthropic, Google)
-- Trained model bots
+- Trained model bots (Stable-Baselines3, Feudal RL, AlphaZero)
 - Elo rating tracking
 - Concurrent game execution
 - Resume interrupted tournaments

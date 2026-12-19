@@ -68,7 +68,7 @@ class StructureSnapshot:
     """Snapshot of structure information when last visible.
 
     Frozen because ``GameState.known_structure`` hands the stored memory out
-    to observers (observations, renderer, LLM prompts); none may edit it.
+    to observers (observations, renderer); none may edit it.
     """
 
     tile_type: str

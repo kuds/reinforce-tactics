@@ -60,12 +60,6 @@ gui = [
     "imageio",
     "imageio-ffmpeg",
 ]
-llm = [
-    "openai",
-    # >=0.87.0 includes fixes for GHSA-w828-4qhx-vxx3 and GHSA-q5f5-3gjm-7mfm.
-    "anthropic>=0.87.0",
-    "google-genai",
-]
 cloud = [
     "google-cloud-storage",
 ]
@@ -80,7 +74,6 @@ dev = [
 ]
 all = [
     "reinforcetactics[gui]",
-    "reinforcetactics[llm]",
     "reinforcetactics[cloud]",
     "reinforcetactics[dev]",
 ]
@@ -157,7 +150,6 @@ ignore = [
 "reinforcetactics/ui/menus/map_editor/map_editor.py" = ["T20"]
 "reinforcetactics/ui/menus/map_editor/map_editor_menu.py" = ["T20"]
 "reinforcetactics/ui/menus/save_load/load_game_menu.py" = ["T20"]
-"reinforcetactics/ui/menus/settings/api_keys_menu.py" = ["T20"]
 "reinforcetactics/utils/dependency_checker.py" = ["T20"]
 "reinforcetactics/utils/file_io.py" = ["T20"]
 "reinforcetactics/utils/language.py" = ["T20"]

@@ -22,7 +22,7 @@ Reinforce Tactics is a 2D turn-based strategy game featuring:
 - **Structure capture**: Towers, Buildings, and Headquarters
 - **Save/Load system** for continuing games
 - **Replay system** for watching past games
-- **AI opponents**: SimpleBot, MediumBot, AdvancedBot, MasterBot, and LLM-powered bots (GPT, Claude, Gemini)
+- **AI opponents**: SimpleBot, MediumBot, AdvancedBot, MasterBot, and bots that play trained models (ModelBot, AlphaZero)
 - **Full Gymnasium integration** for RL training
 - **Headless mode** for fast training without rendering
 - **Multiple training algorithms**: a MaskablePPO curriculum via Stable-Baselines3 (sb3-contrib), AlphaZero with MCTS, Feudal RL, and Behavior Cloning warm-start (for MaskablePPO)
@@ -60,9 +60,6 @@ pip install .
 
 # With GUI support
 pip install ".[gui]"
-
-# With LLM bot support
-pip install ".[llm]"
 
 # Full Installation (all extras)
 pip install ".[all]"

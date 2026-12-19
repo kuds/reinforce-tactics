@@ -63,11 +63,6 @@ BTN_QUIT = (150, 120, 50)
 BTN_QUIT_HOVER = (180, 150, 70)
 BTN_QUIT_BORDER_HOVER = (255, 220, 120)
 
-# Neutral action button (API-key screen), plus its pass/fail result states.
-BTN_NEUTRAL = (60, 60, 80)
-BTN_TEST_OK = (50, 150, 50)
-BTN_TEST_FAIL = (150, 50, 50)
-
 BTN_END_TURN = (70, 120, 70)
 BTN_END_TURN_HOVER = (100, 150, 100)
 BTN_RESIGN = (120, 50, 50)
