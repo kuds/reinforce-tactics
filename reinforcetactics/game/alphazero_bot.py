@@ -153,6 +153,10 @@ class AlphaZeroBot(BaseBot):
 
         Shared by :class:`AlphaZeroBot` and worker-cached evaluators (e.g.
         ``bot_ladder.py``) so architecture recovery lives in one place.
+
+        Raises:
+            ValueError: not an AlphaZero checkpoint, or one saved with the
+                removed 10-plane / ``fc`` policy layout.
         """
         if isinstance(path_or_ckpt, dict):
             checkpoint = path_or_ckpt
@@ -172,17 +176,13 @@ class AlphaZeroBot(BaseBot):
         net_width = int(arch.get("grid_width", 20))
         num_res_blocks = int(arch.get("num_res_blocks", 6))
         channels = int(arch.get("channels", 128))
-        num_action_types = int(arch.get("num_action_types", 10))
-        policy_head_type = str(arch.get("policy_head_type", "conv"))
         fog_of_war = bool(arch.get("fog_of_war", False))
 
         network = AlphaZeroNet(
             grid_height=net_height,
             grid_width=net_width,
-            num_action_types=num_action_types,
             num_res_blocks=num_res_blocks,
             channels=channels,
-            policy_head_type=policy_head_type,
             fog_of_war=fog_of_war,
         ).to(device)
         network.load_state_dict(checkpoint["model_state_dict"])
@@ -229,13 +229,11 @@ class AlphaZeroBot(BaseBot):
         )
 
         logger.info(
-            "Loaded AlphaZero model from %s (iteration=%d, blocks=%d, channels=%d, planes=%d, head=%s)",
+            "Loaded AlphaZero model from %s (iteration=%d, blocks=%d, channels=%d)",
             model_path or "<preloaded>",
             checkpoint.get("iteration", 0),
             network.num_res_blocks,
             network.channels,
-            network.num_action_types,
-            network.policy_head_type,
         )
         return network, mcts
 

@@ -7,11 +7,26 @@ import pytest
 import torch
 
 from reinforcetactics.core.game_state import GameState
-from reinforcetactics.rl.alphazero_net import AlphaZeroNet, ResidualBlock
-from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer, ReplayBuffer, self_play_game
-from reinforcetactics.rl.mcts import MCTS, MCTSNode, _obs_from_game_state
+from reinforcetactics.game.alphazero_bot import AlphaZeroBot
+from reinforcetactics.rl.alphazero_net import RICH_END_TURN_PLANE, RICH_NUM_ACTION_PLANES, AlphaZeroNet, ResidualBlock
+from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer, ReplayBuffer, infer_alphazero_arch, self_play_game
+from reinforcetactics.rl.mcts import MCTS, MCTSNode, _obs_with_visibility_from_game_state
 from reinforcetactics.rl.observation import GLOBAL_FEATURES_DIM, GRID_CHANNELS, UNIT_CHANNELS
 from reinforcetactics.utils.file_io import FileIO
+
+ALL_ACTION_KEYS = (
+    "create_unit",
+    "move",
+    "attack",
+    "seize",
+    "heal",
+    "cure",
+    "end_turn",
+    "paralyze",
+    "haste",
+    "defence_buff",
+    "attack_buff",
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -67,7 +82,7 @@ class TestAlphaZeroNet:
         h = game_state.grid.height
         w = game_state.grid.width
         batch_size = 4
-        action_space_size = 10 * w * h
+        action_space_size = RICH_NUM_ACTION_PLANES * w * h
 
         grid = torch.randn(batch_size, h, w, GRID_CHANNELS)
         units = torch.randn(batch_size, h, w, UNIT_CHANNELS)
@@ -76,6 +91,7 @@ class TestAlphaZeroNet:
         policy_logits, value = small_network(grid, units, gf)
 
         assert policy_logits.shape == (batch_size, action_space_size)
+        assert small_network.action_space_size == action_space_size
         assert value.shape == (batch_size, 1)
 
     def test_value_in_range(self, small_network, game_state):
@@ -96,7 +112,7 @@ class TestAlphaZeroNet:
         """predict() applies action mask and normalizes probabilities."""
         h = game_state.grid.height
         w = game_state.grid.width
-        action_space = 10 * w * h
+        action_space = RICH_NUM_ACTION_PLANES * w * h
 
         grid = torch.randn(1, h, w, GRID_CHANNELS)
         units = torch.randn(1, h, w, UNIT_CHANNELS)
@@ -153,22 +169,23 @@ class TestMCTS:
         w = game_state.grid.width
         h = game_state.grid.height
 
-        grid, units, gf, mask = _obs_from_game_state(game_state, w, h)
+        grid, units, gf, mask, visibility = _obs_with_visibility_from_game_state(game_state, w, h)
 
         assert grid.shape == (h, w, GRID_CHANNELS)
         assert units.shape == (h, w, UNIT_CHANNELS)
         assert gf.shape == (GLOBAL_FEATURES_DIM,)
-        assert mask.shape == (10 * w * h,)
+        assert mask.shape == (RICH_NUM_ACTION_PLANES * w * h,)
         assert grid.dtype == np.float32
+        assert visibility is None  # no fog of war in this game
 
     def test_action_mask_has_end_turn(self, game_state):
         """Action mask always includes end_turn."""
         w = game_state.grid.width
         h = game_state.grid.height
-        _, _, _, mask = _obs_from_game_state(game_state, w, h)
+        _, _, _, mask, _ = _obs_with_visibility_from_game_state(game_state, w, h)
 
-        # End turn is at action_type=5, position (0,0)
-        end_turn_idx = 5 * w * h + 0 * w + 0
+        # End turn is at the end-turn plane, position (0,0)
+        end_turn_idx = RICH_END_TURN_PLANE * w * h + 0 * w + 0
         assert mask[end_turn_idx] == 1.0
 
     def test_mcts_node_legal_actions(self, game_state):
@@ -177,15 +194,15 @@ class TestMCTS:
         h = game_state.grid.height
 
         node = MCTSNode(game_state=game_state)
-        legal_flat = node.get_legal_flat_actions(w, h)
+        entries = node.get_legal_action_entries(w, h)
 
-        # Should have at least end_turn
-        assert len(legal_flat) >= 1
+        # End turn is always present, on its own index
+        end_turn_idx = RICH_END_TURN_PLANE * w * h
+        assert [(key, info["key"]) for key, idx, info in entries if idx == end_turn_idx] == [(("end_turn",), "end_turn")]
 
-        # End turn should be present
-        end_turn_idx = 5 * w * h
-        assert end_turn_idx in legal_flat
-        assert legal_flat[end_turn_idx]["key"] == "end_turn"
+        # The mask the network is given marks exactly the indices the tree expands.
+        _, _, _, mask, _ = _obs_with_visibility_from_game_state(game_state, w, h)
+        assert set(np.flatnonzero(mask)) == {idx for _key, idx, _info in entries}
 
     def test_mcts_search_returns_valid_distribution(self, small_network, game_state):
         """MCTS search returns a valid probability distribution."""
@@ -202,7 +219,7 @@ class TestMCTS:
 
         action_probs, value = mcts.search(game_state, add_noise=False)
 
-        assert action_probs.shape == (10 * w * h,)
+        assert action_probs.shape == (RICH_NUM_ACTION_PLANES * w * h,)
         # Should sum to ~1 (it's based on visit counts)
         total = action_probs.sum()
         assert total > 0
@@ -211,7 +228,7 @@ class TestMCTS:
         assert -1.0 <= value <= 1.0
 
     def test_mcts_select_action(self, small_network, game_state):
-        """MCTS select_action returns a valid flat action."""
+        """MCTS select_action_with_info returns a valid flat action and its structured action."""
         w = game_state.grid.width
         h = game_state.grid.height
 
@@ -223,11 +240,12 @@ class TestMCTS:
             device="cpu",
         )
 
-        action, probs = mcts.select_action(game_state, temperature=0, add_noise=False)
+        action, probs, info = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
 
         assert isinstance(action, int)
-        assert 0 <= action < 10 * w * h
+        assert 0 <= action < RICH_NUM_ACTION_PLANES * w * h
         assert probs[action] > 0  # Selected action should have visits
+        assert info is not None and info["key"] in ALL_ACTION_KEYS
 
     def test_mcts_greedy_vs_stochastic(self, small_network, game_state):
         """Greedy (temp=0) always picks the highest-visit action."""
@@ -242,7 +260,7 @@ class TestMCTS:
             device="cpu",
         )
 
-        action, probs = mcts.select_action(game_state, temperature=0, add_noise=False)
+        action, probs, _info = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
         assert action == int(np.argmax(probs))
 
     def test_mcts_get_action_info(self, small_network, game_state):
@@ -259,10 +277,13 @@ class TestMCTS:
         )
 
         # End turn should always resolve
-        end_turn_idx = 5 * w * h
+        end_turn_idx = RICH_END_TURN_PLANE * w * h
         info = mcts.get_action_info(game_state, end_turn_idx)
         assert info is not None
         assert info["key"] == "end_turn"
+        # An index no legal action maps to resolves to nothing.
+        _, _, _, mask, _ = _obs_with_visibility_from_game_state(game_state, w, h)
+        assert mcts.get_action_info(game_state, int(np.flatnonzero(mask == 0)[0])) is None
 
 
 # ---------------------------------------------------------------------------
@@ -285,21 +306,20 @@ class TestReplayBuffer:
             buf.push([(i, i, i, i, i, float(i))])
         assert len(buf) == 5
 
-    def test_sample(self):
+    def test_epoch_batches_cover_the_buffer_once(self):
         buf = ReplayBuffer(capacity=100)
-        examples = [(np.zeros(3), np.zeros(3), np.zeros(6), np.zeros(10), np.zeros(10), float(i)) for i in range(20)]
-        buf.push(examples)
+        buf.push([(i,) for i in range(20)])
 
-        batch = buf.sample(5)
-        assert len(batch) == 5
+        batches = list(buf.iter_epoch_batches(8, drop_last=False))
+        assert [len(b) for b in batches] == [8, 8, 4]
+        assert sorted(ex[0] for b in batches for ex in b) == list(range(20))
 
-    def test_sample_larger_than_buffer(self):
+    def test_epoch_batches_drop_the_short_tail_by_default(self):
         buf = ReplayBuffer(capacity=100)
-        examples = [(0, 0, 0, 0, 0, 0.0) for _ in range(3)]
-        buf.push(examples)
+        buf.push([(i,) for i in range(20)])
 
-        batch = buf.sample(10)
-        assert len(batch) == 3  # Can't sample more than buffer size
+        assert [len(b) for b in buf.iter_epoch_batches(8)] == [8, 8]
+        assert list(buf.iter_epoch_batches(32)) == []  # smaller than one batch
 
     def test_clear(self):
         buf = ReplayBuffer(capacity=100)
@@ -406,7 +426,7 @@ class TestAlphaZeroIntegration:
             channels=32,
         )
 
-        grid, units, gf, mask = _obs_from_game_state(game_state, w, h)
+        grid, units, gf, mask, _ = _obs_with_visibility_from_game_state(game_state, w, h)
 
         grid_t = torch.tensor(grid).unsqueeze(0)
         units_t = torch.tensor(units).unsqueeze(0)
@@ -415,7 +435,7 @@ class TestAlphaZeroIntegration:
 
         probs, value = network.predict(grid_t, units_t, gf_t, mask_t)
 
-        assert probs.shape == (1, 10 * w * h)
+        assert probs.shape == (1, RICH_NUM_ACTION_PLANES * w * h)
         assert value.shape == (1, 1)
         assert abs(probs.sum().item() - 1.0) < 1e-5
 
@@ -440,23 +460,14 @@ class TestAlphaZeroIntegration:
             device="cpu",
         )
 
-        action, probs = mcts.select_action(game_state, temperature=0, add_noise=False)
+        action, _probs, chosen = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
         info = mcts.get_action_info(game_state, action)
 
         assert info is not None
-        assert info["key"] in (
-            "create_unit",
-            "move",
-            "attack",
-            "seize",
-            "heal",
-            "cure",
-            "end_turn",
-            "paralyze",
-            "haste",
-            "defence_buff",
-            "attack_buff",
-        )
+        assert info["key"] in ALL_ACTION_KEYS
+        # The flat index names the action type and target cell, so the first
+        # legal action on it has the chosen edge's type.
+        assert chosen is not None and chosen["key"] == info["key"]
 
 
 def test_arena_preserves_candidate_weights_and_batch_norm(tmp_path):
@@ -474,3 +485,148 @@ def test_arena_preserves_candidate_weights_and_batch_norm(tmp_path):
     trainer._evaluation_phase(before)
     for name, value in trainer.network.state_dict().items():
         assert torch.equal(value, before[name]), name
+
+
+# ---------------------------------------------------------------------------
+# One policy layout: the 10-plane / dense "fc" head layout was removed
+# ---------------------------------------------------------------------------
+
+BEGINNER_MAP = "maps/1v1/beginner.csv"
+
+
+def _tiny_trainer(checkpoint_dir, **kwargs) -> AlphaZeroTrainer:
+    return AlphaZeroTrainer(
+        map_file=BEGINNER_MAP,
+        num_res_blocks=1,
+        channels=8,
+        num_simulations=2,
+        batch_size=4,
+        epochs_per_iteration=1,
+        games_per_iteration=1,
+        num_iterations=1,
+        max_game_steps=3,
+        eval_games=0,
+        checkpoint_dir=str(checkpoint_dir),
+        seed=3,
+        **kwargs,
+    )
+
+
+def _legacy_conv_checkpoint(path, *, record_layout: bool):
+    """A checkpoint as the removed 10-plane conv layout wrote it."""
+    gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
+    h, w = gs.grid.height, gs.grid.width
+    state = AlphaZeroNet(grid_height=h, grid_width=w, num_res_blocks=1, channels=8).state_dict()
+    state["policy_head.3.weight"] = torch.zeros(10, 32, 1, 1)
+    state["policy_head.3.bias"] = torch.zeros(10)
+    config = {"map_file": BEGINNER_MAP, "grid_height": h, "grid_width": w, "num_res_blocks": 1, "channels": 8}
+    if record_layout:
+        config.update(num_action_types=10, policy_head_type="conv")
+    torch.save({"iteration": 1, "model_state_dict": state, "config": config}, path)
+    return path
+
+
+def _legacy_fc_checkpoint(path, *, record_layout: bool):
+    """A checkpoint as the removed dense ``fc`` policy head wrote it."""
+    gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
+    h, w = gs.grid.height, gs.grid.width
+    state = AlphaZeroNet(grid_height=h, grid_width=w, num_res_blocks=1, channels=8).state_dict()
+    for key in ("policy_head.3.weight", "policy_head.3.bias", "end_turn_head.weight", "end_turn_head.bias"):
+        del state[key]
+    state["policy_fc.weight"] = torch.zeros(10 * h * w, 32 * h * w)
+    state["policy_fc.bias"] = torch.zeros(10 * h * w)
+    config = {"map_file": BEGINNER_MAP, "grid_height": h, "grid_width": w, "num_res_blocks": 1, "channels": 8}
+    if record_layout:
+        config.update(num_action_types=10, policy_head_type="fc")
+    torch.save({"iteration": 1, "model_state_dict": state, "config": config}, path)
+    return path
+
+
+class TestSingleLayout:
+    def test_every_default_uses_the_same_layout(self):
+        """The net, the tree, the mask and the trainer agree without being told a plane count.
+
+        ``AlphaZeroNet()`` and the MCTS helpers used to default to the 10-plane
+        layout while ``AlphaZeroTrainer`` defaulted to 18.
+        """
+        gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2, enabled_units=["W", "M", "C", "A"])
+        gs.player_gold[1] = 1000
+        h, w = gs.grid.height, gs.grid.width
+        size = RICH_NUM_ACTION_PLANES * w * h
+
+        net = AlphaZeroNet(grid_height=h, grid_width=w, num_res_blocks=1, channels=8)
+        assert net.action_space_size == size
+        probs, _ = MCTS(net.eval(), grid_width=w, grid_height=h, num_simulations=2).search(gs, add_noise=False)
+        assert probs.shape == (size,)
+
+        # Every unit type a building can produce has its own policy index
+        # (the 10-plane layout put all of them on one).
+        creates = [(idx, info) for _key, idx, info in MCTSNode(game_state=gs).get_legal_action_entries(w, h)]
+        creates = [(idx, info) for idx, info in creates if info["key"] == "create_unit"]
+        assert {info["action"]["unit_type"] for _idx, info in creates} == {"W", "M", "C", "A"}
+        assert len({idx for idx, _info in creates}) == len(creates)
+
+    def test_bot_without_a_checkpoint_builds_the_current_layout(self):
+        gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
+        bot = AlphaZeroBot(gs, player=1, num_simulations=2, seed=0)
+        assert bot.network.action_space_size == RICH_NUM_ACTION_PLANES * gs.grid.width * gs.grid.height
+        assert bot.network.policy_head[-1].out_channels == RICH_NUM_ACTION_PLANES
+        bot.take_turn()
+        assert gs.current_player == 2 or gs.game_over
+        assert bot.turn_errors == 0 and bot.invalid_actions == 0
+
+    @pytest.mark.parametrize("record_layout", [True, False], ids=["recorded", "sniffed"])
+    @pytest.mark.parametrize(
+        ("make", "found"),
+        [(_legacy_conv_checkpoint, "10-plane policy layout"), (_legacy_fc_checkpoint, "'fc' policy head")],
+        ids=["conv10", "fc"],
+    )
+    def test_legacy_layout_checkpoint_is_refused_with_a_clear_message(self, tmp_path, make, found, record_layout):
+        path = make(tmp_path / "legacy.pt", record_layout=record_layout)
+        checkpoint = torch.load(path, weights_only=True)
+
+        with pytest.raises(ValueError, match="was removed") as excinfo:
+            infer_alphazero_arch(checkpoint)
+        assert found in str(excinfo.value)
+        assert f"only the {RICH_NUM_ACTION_PLANES}-plane convolutional layout loads" in str(excinfo.value)
+
+        gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
+        with pytest.raises(ValueError, match="was removed"):
+            AlphaZeroBot(gs, player=2, model_path=str(path), num_simulations=2)
+        with pytest.raises(ValueError, match="was removed"):
+            AlphaZeroTrainer.load_checkpoint(str(path), checkpoint_dir=str(tmp_path / "resume"))
+
+    def test_checkpoint_that_recorded_the_current_layout_still_loads(self, tmp_path):
+        """Checkpoints written while the layout was selectable carry both keys in their config."""
+        trainer = _tiny_trainer(tmp_path / "run")
+        trainer.train()
+        path = tmp_path / "run" / "alphazero_final.pt"
+        checkpoint = torch.load(path, weights_only=True)
+        # The layout is no longer recorded...
+        assert "num_action_types" not in checkpoint["config"]
+        assert "policy_head_type" not in checkpoint["config"]
+        # ...but a checkpoint from before the removal records the surviving one.
+        checkpoint["config"].update(num_action_types=RICH_NUM_ACTION_PLANES, policy_head_type="conv")
+        old_path = tmp_path / "pre_removal.pt"
+        torch.save(checkpoint, old_path)
+
+        arch = infer_alphazero_arch(torch.load(old_path, weights_only=True))
+        assert "num_action_types" not in arch and "policy_head_type" not in arch
+
+        resumed = AlphaZeroTrainer.load_checkpoint(str(old_path), checkpoint_dir=str(tmp_path / "resume"))
+        assert resumed.start_iteration == 1
+        for name, value in trainer.network.state_dict().items():
+            assert torch.equal(resumed.network.state_dict()[name], value), name
+
+        gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
+        bot = AlphaZeroBot(gs, player=1, model_path=str(old_path), num_simulations=2)
+        bot.take_turn()
+        assert bot.turn_errors == 0
+
+    def test_layout_is_not_a_constructor_argument(self, tmp_path):
+        with pytest.raises(TypeError):
+            AlphaZeroNet(grid_height=6, grid_width=6, num_action_types=10)
+        with pytest.raises(TypeError):
+            AlphaZeroNet(grid_height=6, grid_width=6, policy_head_type="fc")
+        with pytest.raises(TypeError):
+            _tiny_trainer(tmp_path, num_action_types=10)

@@ -4,9 +4,9 @@ AlphaZero neural network for Reinforce Tactics.
 Dual-head architecture:
 - Shared residual CNN backbone that processes the spatial game state
 - Policy head: lightweight convolutional policy head (with a global-pooled
-  end-turn logit bias) outputting per-cell action logits over either the
-  legacy 10-plane layout or the collision-free 18-plane rich layout
-  (8 per-unit-type ``create_unit`` planes + separate ``heal`` / ``cure``)
+  end-turn logit bias) outputting per-cell action logits over the 18-plane
+  layout (8 per-unit-type ``create_unit`` planes + separate ``heal`` /
+  ``cure``; see ``rl.mcts.RICH_ACTION_PLANE_MAP``)
 - Value head: outputs a scalar in [-1, 1] estimating the expected outcome
 
 The network consumes the same observation format as StrategyGameEnv (see
@@ -23,13 +23,13 @@ import torch.nn.functional as F
 
 from reinforcetactics.rl.observation import GLOBAL_FEATURES_DIM, GRID_CHANNELS, UNIT_CHANNELS
 
-# Policy plane counts:
-# - Legacy 10-plane layout matches ACTION_KEY_MAP + end_turn at plane 5.
-# - Rich 18-plane layout gives each of the 8 unit types its own create_unit
-#   plane (0..7) and separates heal (11) from cure (12), with end_turn at 13.
-LEGACY_NUM_ACTION_PLANES = 10
+# The policy layout: each of the 8 unit types has its own create_unit plane
+# (0..7), heal (11) is separate from cure (12), and end_turn is plane 13.
+# This is the only layout. The 10-plane layout it replaced (one shared
+# create_unit plane, heal and cure on one plane) and the dense "fc" policy
+# head were removed; ``alphazero_trainer.infer_alphazero_arch`` refuses a
+# checkpoint saved with either.
 RICH_NUM_ACTION_PLANES = 18
-LEGACY_END_TURN_PLANE = 5
 RICH_END_TURN_PLANE = 13
 
 
@@ -59,44 +59,34 @@ class AlphaZeroNet(nn.Module):
     Architecture:
         Input -> Conv -> N ResidualBlocks -> (PolicyHead, ValueHead)
 
-    By default (``policy_head_type="conv"``), the policy head is fully
-    convolutional (``Conv2d(channels, 32, 1) -> BN -> ReLU -> Conv2d(32, P, 1)``)
-    plus a small global-pooled bias for the ``end_turn`` slot, avoiding the
-    51.2M-parameter dense projection of the legacy ``policy_head_type="fc"``
-    layout while preserving translation equivariance and exact output shapes.
+    The policy head is fully convolutional
+    (``Conv2d(channels, 32, 1) -> BN -> ReLU -> Conv2d(32, P, 1)`` with
+    ``P = RICH_NUM_ACTION_PLANES``) plus a small global-pooled bias for the
+    ``end_turn`` slot, so its size does not depend on the grid.
 
     The value head outputs a scalar in [-1, 1] representing the expected
     game outcome from the current player's perspective.
     """
 
-    _SUPPORTED_POLICY_HEADS = ("conv", "fc")
-
     def __init__(
         self,
         grid_height: int = 20,
         grid_width: int = 20,
-        num_action_types: int = LEGACY_NUM_ACTION_PLANES,
         num_res_blocks: int = 6,
         channels: int = 128,
         global_features_dim: int = GLOBAL_FEATURES_DIM,
         grid_channels: int = GRID_CHANNELS,
         unit_channels: int = UNIT_CHANNELS,
-        policy_head_type: str = "conv",
         fog_of_war: bool = False,
     ):
         super().__init__()
-        if policy_head_type not in self._SUPPORTED_POLICY_HEADS:
-            raise ValueError(f"policy_head_type must be one of {self._SUPPORTED_POLICY_HEADS}, got {policy_head_type!r}")
 
         self.grid_height = grid_height
         self.grid_width = grid_width
-        self.num_action_types = num_action_types
         self.num_res_blocks = num_res_blocks
         self.channels = channels
-        self.policy_head_type = policy_head_type
         self.fog_of_war = bool(fog_of_war)
-        self.action_space_size = num_action_types * grid_width * grid_height
-        self.end_turn_plane = RICH_END_TURN_PLANE if num_action_types == RICH_NUM_ACTION_PLANES else LEGACY_END_TURN_PLANE
+        self.action_space_size = RICH_NUM_ACTION_PLANES * grid_width * grid_height
 
         # Spatial input = grid one-hot + unit one-hot [+ 2 FOW visibility planes]
         # + global features broadcast to spatial dims.
@@ -116,24 +106,13 @@ class AlphaZeroNet(nn.Module):
         self.res_blocks = nn.Sequential(*[ResidualBlock(channels) for _ in range(num_res_blocks)])
 
         # Policy head
-        if policy_head_type == "conv":
-            self.policy_head = nn.Sequential(
-                nn.Conv2d(channels, 32, kernel_size=1, bias=False),
-                nn.BatchNorm2d(32),
-                nn.ReLU(),
-                nn.Conv2d(32, num_action_types, kernel_size=1),
-            )
-            self.end_turn_head: nn.Linear | None = nn.Linear(channels, 1)
-            self.policy_fc: nn.Linear | None = None
-        else:
-            # Legacy dense policy head kept solely for loading pre-conv checkpoints.
-            self.policy_head = nn.Sequential(
-                nn.Conv2d(channels, 32, kernel_size=1, bias=False),
-                nn.BatchNorm2d(32),
-                nn.ReLU(),
-            )
-            self.end_turn_head = None
-            self.policy_fc = nn.Linear(32 * grid_height * grid_width, self.action_space_size)
+        self.policy_head = nn.Sequential(
+            nn.Conv2d(channels, 32, kernel_size=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(),
+            nn.Conv2d(32, RICH_NUM_ACTION_PLANES, kernel_size=1),
+        )
+        self.end_turn_head = nn.Linear(channels, 1)
 
         # Value head
         self.value_head = nn.Sequential(
@@ -202,18 +181,11 @@ class AlphaZeroNet(nn.Module):
         x = self.res_blocks(x)
 
         # Policy head
-        if self.policy_head_type == "conv":
-            p = self.policy_head(x)  # (B, num_action_types, H, W)
-            if self.end_turn_head is not None and 0 <= self.end_turn_plane < self.num_action_types:
-                et_bias = self.end_turn_head(x.mean(dim=(2, 3))).squeeze(-1)  # (B,)
-                p = p.clone()
-                p[:, self.end_turn_plane, 0, 0] = p[:, self.end_turn_plane, 0, 0] + et_bias
-            policy_logits = p.reshape(batch_size, -1)
-        else:
-            assert self.policy_fc is not None
-            p = self.policy_head(x)
-            p = p.reshape(batch_size, -1)
-            policy_logits = self.policy_fc(p)
+        p = self.policy_head(x)  # (B, RICH_NUM_ACTION_PLANES, H, W)
+        et_bias = self.end_turn_head(x.mean(dim=(2, 3))).squeeze(-1)  # (B,)
+        p = p.clone()
+        p[:, RICH_END_TURN_PLANE, 0, 0] = p[:, RICH_END_TURN_PLANE, 0, 0] + et_bias
+        policy_logits = p.reshape(batch_size, -1)
 
         # Value head
         v = self.value_head(x)

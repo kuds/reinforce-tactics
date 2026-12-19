@@ -33,11 +33,7 @@ import torch.optim as optim
 
 from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
 from reinforcetactics.core.game_state import GameState, derive_seed
-from reinforcetactics.rl.alphazero_net import (
-    LEGACY_NUM_ACTION_PLANES,
-    RICH_NUM_ACTION_PLANES,
-    AlphaZeroNet,
-)
+from reinforcetactics.rl.alphazero_net import RICH_NUM_ACTION_PLANES, AlphaZeroNet
 from reinforcetactics.rl.mcts import (
     MCTS,
     _execute_action_on_state,
@@ -48,19 +44,49 @@ from reinforcetactics.utils.file_io import FileIO
 logger = logging.getLogger(__name__)
 
 
+def _reject_removed_layout(config: dict[str, Any], state: dict[str, Any]) -> None:
+    """Raise if a checkpoint was saved with the removed 10-plane / ``fc`` policy layout.
+
+    The weights are the authority; the recorded ``policy_head_type`` /
+    ``num_action_types`` are consulted only when the state dict holds no
+    policy head to inspect.
+    """
+    if "policy_fc.weight" in state:
+        head, planes = "fc", RICH_NUM_ACTION_PLANES
+    elif "policy_head.3.weight" in state:
+        head, planes = "conv", int(state["policy_head.3.weight"].shape[0])
+    else:
+        head = str(config.get("policy_head_type", "conv"))
+        planes = int(config.get("num_action_types", RICH_NUM_ACTION_PLANES))
+    if head == "conv" and planes == RICH_NUM_ACTION_PLANES:
+        return
+    found = f"the dense '{head}' policy head" if head != "conv" else f"the {planes}-plane policy layout"
+    raise ValueError(
+        f"This AlphaZero checkpoint was saved with {found}. Support for the legacy 10-plane layout and the "
+        f"dense 'fc' policy head was removed: only the {RICH_NUM_ACTION_PLANES}-plane convolutional layout "
+        "loads. Retrain with scripts/train/train_alphazero.py, or use a checkout from before the removal."
+    )
+
+
 def infer_alphazero_arch(checkpoint: dict[str, Any]) -> dict[str, Any]:
     """Infer AlphaZeroNet architecture kwargs from a checkpoint dict.
 
     Reads explicit keys from ``checkpoint["config"]`` when present and falls
-    back to inspecting ``checkpoint["model_state_dict"]`` tensor shapes so
-    legacy checkpoints (pre-conv FC head, 10 action planes, or missing
-    ``num_res_blocks`` / ``channels``) still load cleanly.
+    back to inspecting ``checkpoint["model_state_dict"]`` tensor shapes for a
+    checkpoint that lacks ``num_res_blocks`` / ``channels`` / ``fog_of_war``.
+
+    Raises:
+        ValueError: the checkpoint uses the removed 10-plane layout or the
+            removed dense ``fc`` policy head.
     """
     config = dict(checkpoint.get("config") or {})
     state = checkpoint.get("model_state_dict") or {}
 
-    if "policy_head_type" not in config:
-        config["policy_head_type"] = "fc" if "policy_fc.weight" in state else "conv"
+    _reject_removed_layout(config, state)
+    # Checkpoints written while the layout was selectable record it; it is no
+    # longer an argument of the net or the trainer.
+    config.pop("policy_head_type", None)
+    config.pop("num_action_types", None)
 
     if "channels" not in config and "input_conv.0.weight" in state:
         config["channels"] = int(state["input_conv.0.weight"].shape[0])
@@ -73,16 +99,6 @@ def infer_alphazero_arch(checkpoint: dict[str, Any]) -> dict[str, Any]:
         }
         if block_indices:
             config["num_res_blocks"] = max(block_indices) + 1
-
-    grid_h = config.get("grid_height")
-    grid_w = config.get("grid_width")
-    if "num_action_types" not in config:
-        if config["policy_head_type"] == "conv" and "policy_head.3.weight" in state:
-            config["num_action_types"] = int(state["policy_head.3.weight"].shape[0])
-        elif "policy_fc.weight" in state and grid_h and grid_w:
-            config["num_action_types"] = int(state["policy_fc.weight"].shape[0]) // (int(grid_h) * int(grid_w))
-        else:
-            config["num_action_types"] = LEGACY_NUM_ACTION_PLANES
 
     if "fog_of_war" not in config and "input_conv.0.weight" in state:
         from reinforcetactics.rl.observation import GLOBAL_FEATURES_DIM, GRID_CHANNELS, UNIT_CHANNELS
@@ -128,15 +144,6 @@ class ReplayBuffer:
             else:
                 self._data[self._pos] = ex
             self._pos = (self._pos + 1) % self.capacity
-
-    def sample(self, batch_size: int) -> list[tuple]:
-        """Sample a random batch of examples in O(batch_size) time without copying."""
-        n = len(self._data)
-        k = min(batch_size, n)
-        if k <= 0:
-            return []
-        indices = random.sample(range(n), k)
-        return [self._data[i] for i in indices]
 
     def iter_epoch_batches(
         self,
@@ -211,12 +218,11 @@ def self_play_game(
     while not game_state.game_over and step < max_steps:
         temperature = 1.0 if step < temperature_threshold else 0.0
 
-        # Get observation for the current state (matching MCTS plane count)
+        # Get observation for the current state
         grid, units, global_features, action_mask, visibility = _obs_with_visibility_from_game_state(
             game_state,
             mcts.grid_width,
             mcts.grid_height,
-            num_action_types=mcts.num_action_types,
         )
 
         # Run MCTS to get collision-free action + policy distribution
@@ -311,8 +317,6 @@ class AlphaZeroTrainer:
         device: str = "cpu",
         enabled_units: list | None = None,
         seed: int | None = None,
-        num_action_types: int = RICH_NUM_ACTION_PLANES,
-        policy_head_type: str = "conv",
         fog_of_war: bool = False,
         eval_batch_size: int = 8,
         reuse_tree: bool = True,
@@ -346,8 +350,6 @@ class AlphaZeroTrainer:
         self.checkpoint_dir = Path(checkpoint_dir)
         self.device = device
         self.enabled_units = list(enabled_units) if enabled_units is not None else None
-        self.num_action_types = int(num_action_types)
-        self.policy_head_type = policy_head_type
         self.fog_of_war = bool(fog_of_war)
         self.eval_batch_size = max(1, int(eval_batch_size))
         self.reuse_tree = bool(reuse_tree)
@@ -380,10 +382,8 @@ class AlphaZeroTrainer:
         self.network = AlphaZeroNet(
             grid_height=self.grid_height,
             grid_width=self.grid_width,
-            num_action_types=self.num_action_types,
             num_res_blocks=num_res_blocks,
             channels=channels,
-            policy_head_type=policy_head_type,
             fog_of_war=self.fog_of_war,
         ).to(device)
 
@@ -414,7 +414,6 @@ class AlphaZeroTrainer:
             dirichlet_alpha=dirichlet_alpha,
             dirichlet_epsilon=dirichlet_epsilon,
             device=device,
-            num_action_types=self.num_action_types,
             eval_batch_size=self.eval_batch_size,
             reuse_tree=self.reuse_tree,
         )
@@ -444,10 +443,8 @@ class AlphaZeroTrainer:
         return AlphaZeroNet(
             grid_height=self.grid_height,
             grid_width=self.grid_width,
-            num_action_types=self.num_action_types,
             num_res_blocks=self.num_res_blocks,
             channels=self.channels,
-            policy_head_type=self.policy_head_type,
             fog_of_war=self.fog_of_war,
         ).to(self.device)
 
@@ -460,14 +457,13 @@ class AlphaZeroTrainer:
             Training history dict.
         """
         logger.info(
-            "Starting AlphaZero training: iterations %d..%d, %d games/iter, %d simulations/move, grid=%dx%d, planes=%d",
+            "Starting AlphaZero training: iterations %d..%d, %d games/iter, %d simulations/move, grid=%dx%d",
             self.start_iteration + 1,
             self.num_iterations,
             self.games_per_iteration,
             self.num_simulations,
             self.grid_width,
             self.grid_height,
-            self.num_action_types,
         )
 
         best_network_state = (
@@ -847,8 +843,6 @@ class AlphaZeroTrainer:
                 "dirichlet_epsilon": self.dirichlet_epsilon,
                 "num_res_blocks": self.num_res_blocks,
                 "channels": self.channels,
-                "num_action_types": self.num_action_types,
-                "policy_head_type": self.policy_head_type,
                 "fog_of_war": self.fog_of_war,
                 "replay_buffer_size": self.replay_buffer_size,
                 "batch_size": self.batch_size,
