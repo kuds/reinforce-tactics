@@ -162,8 +162,7 @@ KNOWN_SIGNAL_HANDLERS_THAT_LOG: set[tuple[str, str]] = set()
 # print() and pprint() calls in library code (T20 per-file-ignores), converted per area.
 KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/app/action_executor.py": 9,
-    "reinforcetactics/app/bot_factory.py": 4,
-    "reinforcetactics/app/game_loop.py": 42,
+    "reinforcetactics/app/game_loop.py": 41,
     "reinforcetactics/app/input_handler.py": 18,
     "reinforcetactics/cli/commands.py": 23,
     "reinforcetactics/cli/main.py": 1,
@@ -179,7 +178,7 @@ KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/ui/menus/save_load/load_game_menu.py": 2,
     "reinforcetactics/ui/menus/settings/api_keys_menu.py": 1,
     "reinforcetactics/utils/dependency_checker.py": 2,
-    "reinforcetactics/utils/file_io.py": 11,
+    "reinforcetactics/utils/file_io.py": 7,
     "reinforcetactics/utils/language.py": 2,
     "reinforcetactics/utils/settings.py": 4,
     "reinforcetactics/utils/video.py": 2,

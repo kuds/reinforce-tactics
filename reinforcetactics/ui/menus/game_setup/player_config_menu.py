@@ -152,47 +152,34 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             if model_file.suffix not in (".zip", ".pt"):
                 return {"valid": False, "error": "Must be a .zip or .pt file"}
 
-            from reinforcetactics.core.game_state import GameState
-            from reinforcetactics.utils.file_io import FileIO
+            from reinforcetactics.core.setup import GameSetup, new_game
 
             # Validation uses the selected board shape and visibility channels.
             # A local seed for a random map leaves the real game's RNG alone.
-            terrain = FileIO.map_for_new_game(self.selected_map, self.num_players, seed=0)
-            if terrain is None:
-                return {"valid": False, "error": "Could not read the selected map"}
-            game = GameState(terrain, num_players=self.num_players, fog_of_war=self.fog_of_war)
-
-            if model_file.suffix == ".pt":
-                from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
-
-                kind, ckpt = inspect_pt_checkpoint(model_file)
-                if kind == "alphazero":
-                    from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-                    az_bot = AlphaZeroBot(
-                        game,
-                        player=2,
-                        model_path=str(model_path),
-                        num_simulations=1,
-                        preloaded_ckpt=ckpt,
+            try:
+                game = new_game(
+                    GameSetup(
+                        map_file=None if self.selected_map == "random" else self.selected_map,
+                        num_players=self.num_players,
+                        fog_of_war=self.fog_of_war,
+                        map_seed=0,
                     )
-                    if az_bot.network is None:
-                        return {"valid": False, "error": "Failed to load AlphaZero model"}
-                    return {"valid": True, "error": None}
-                if kind == "feudal":
-                    from reinforcetactics.game.model_bot import ModelBot
+                )
+            except (OSError, ValueError):
+                return {"valid": False, "error": "Could not read the selected map"}
 
-                    feudal_bot = ModelBot(game, player=2, model_path=str(model_path), preloaded_feudal_ckpt=ckpt)
-                    if not feudal_bot.is_feudal:
-                        return {"valid": False, "error": "Failed to load Feudal model"}
-                    return {"valid": True, "error": None}
-                return {"valid": False, "error": "Unrecognized .pt checkpoint format"}
+            # Built as the game will build it: the bot registry picks the
+            # class that plays the file (SB3, Feudal RL or AlphaZero) and
+            # refuses a .pt that is neither.
+            from reinforcetactics.game.bot_registry import build_model_bot
 
-            from reinforcetactics.game.model_bot import ModelBot
-
-            bot = ModelBot(game, player=2, model_path=str(model_path))
-
-            if bot.model is None:
+            bot = build_model_bot(game, 2, model_path)
+            loaded = (
+                getattr(bot, "model", None) is not None
+                or getattr(bot, "is_feudal", False)
+                or getattr(bot, "network", None) is not None
+            )
+            if not loaded:
                 return {"valid": False, "error": "Failed to load model"}
 
             return {"valid": True, "error": None}

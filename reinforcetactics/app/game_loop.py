@@ -7,6 +7,7 @@ This module manages the main game loop, game session, and game modes.
 
 import logging
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 
 import pygame
@@ -14,6 +15,7 @@ import pygame
 from reinforcetactics.app.bot_factory import create_bots_from_config
 from reinforcetactics.app.input_handler import InputHandler
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.core.setup import GameSetup, load_map_data, new_game
 from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import PLAYER_COLORS
@@ -255,7 +257,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
 
         # Auto-save replay on mid-game quit
         if self.game.action_history:
-            replay_path = self.game.save_replay_to_file()
+            replay_path = _autosave_replay(self.game)
             if replay_path:
                 print(f"Replay saved to {replay_path}")
 
@@ -540,7 +542,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
         print(f"\n🎉 Game Over! {_winner_text(self.game)}")
 
         # Automatically save replay
-        replay_path = self.game.save_replay_to_file()
+        replay_path = _autosave_replay(self.game)
         if replay_path:
             print(f"📼 Replay saved to {replay_path}")
 
@@ -554,6 +556,20 @@ class GameSession:  # pylint: disable=too-few-public-methods
         result = game_over_menu.run()
 
         return result if result else "main_menu"
+
+
+def _autosave_replay(game):
+    """Save the game's replay; the path, or None if it could not be written.
+
+    A failed write (a full disk, a read-only folder) is logged rather than
+    raised: it must not take the game-over screen or the way back to the
+    menu with it.
+    """
+    try:
+        return game.save_replay_to_file()
+    except OSError:
+        logger.exception("Could not save the replay")
+        return None
 
 
 def _winner_text(game):
@@ -647,6 +663,7 @@ def start_new_game(
     fog_of_war=False,
     num_players=None,
     max_turns=None,
+    engine_overrides=None,
 ):
     """
     Start a new game with the specified mode, map, and player configurations.
@@ -660,6 +677,9 @@ def start_new_game(
             seat count of the chosen mode. When omitted it is the number of
             player_configs, else the seat count of ``mode``, else 2.
         max_turns: Optional turn limit for the match (``None`` for unlimited).
+        engine_overrides: Optional rule variant for the match (see
+            ``GameState``), as the env, the tournament runner and the bot
+            ladder take it.
 
     Returns:
         'new_game', 'main_menu' or 'quit' for the caller's navigation, or
@@ -691,14 +711,16 @@ def start_new_game(
     try:
         # Play on the same coordinates used by training and saved policies.
         # The renderer sizes its board and HUD independently.
-        map_data = FileIO.map_for_new_game(selected_map, num_players)
-        if map_data is None:
-            print("Failed to load map")
-            return "main_menu"
-
-        # Get settings for enabled units
         settings = get_settings()
-        enabled_units = settings.get_enabled_units()
+        setup = GameSetup(
+            map_file=None if selected_map == "random" else selected_map,
+            num_players=num_players,
+            max_turns=max_turns,
+            enabled_units=settings.get_enabled_units(),
+            fog_of_war=fog_of_war,
+            engine_overrides=engine_overrides,
+        )
+        map_data = load_map_data(setup)
 
         # Teams (review core-4): a map declares its own on its HQ codes, and
         # GameState derives them; for a map that declares none (e.g. a random
@@ -707,23 +729,13 @@ def start_new_game(
         if teams and GameState.map_team_declarations(map_data, num_players):
             teams = None
 
-        # Create game state with enabled units from settings
-        game = GameState(
-            map_data,
-            num_players=num_players,
-            enabled_units=enabled_units,
-            fog_of_war=fog_of_war,
-            teams=teams,
-            max_turns=max_turns,
-        )
+        # A map the seats do not fit, or a missing file, raises here and is
+        # reported below.
+        game = new_game(replace(setup, map_data=map_data, teams=teams))
 
         # GameState computes fog-of-war visibility itself
         if fog_of_war:
             print("Fog of war enabled!")
-
-        # Store map file for saving
-        if selected_map != "random":
-            game.map_file_used = selected_map
 
         # Set player configurations
         if player_configs:

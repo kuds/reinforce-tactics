@@ -25,11 +25,7 @@ from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
-from reinforcetactics.utils.replay_actions import (
-    execute_replay_action,
-    get_schema_version,
-    replay_game_state_kwargs,
-)
+from reinforcetactics.utils.replay_actions import execute_replay_action, get_schema_version, new_replay_game
 
 # Default border size for replay padding (same as UI)
 REPLAY_BORDER_SIZE = 2
@@ -88,9 +84,7 @@ class ReplayPlayer:
         self.current_action_description = ""
 
         # Create initial game state with padded map
-        from reinforcetactics.core.game_state import GameState
-
-        self.game_state = GameState(padded_map, **replay_game_state_kwargs(self.game_info))
+        self.game_state = new_replay_game(self.game_info, padded_map, self._translate_coords)
 
         # Create renderer with 100px reserved below the board for the 40px info
         # bar + 60px control bar so bottom map rows are never obscured, and a
@@ -244,9 +238,7 @@ class ReplayPlayer:
         reloads every sprite from disk, which made each backward step,
         turn skip, and seek visibly hitch.
         """
-        from reinforcetactics.core.game_state import GameState
-
-        self.game_state = GameState(self.initial_map_data, **replay_game_state_kwargs(self.game_info))
+        self.game_state = new_replay_game(self.game_info, self.initial_map_data, self._translate_coords)
         self.renderer.game_state = self.game_state
 
     def toggle_pause(self):

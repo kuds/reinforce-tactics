@@ -102,6 +102,7 @@ You can mix both formats:
 |------|-------------|--------------|
 | `difficulty_beginner`, `difficulty_medium`, `difficulty_advanced`, `difficulty_master` | Difficulty levels from the game's player setup menu | None |
 | `simple`, `medium`, `advanced`, `master` | Historical scripted opponents used in training runs and tournament comparisons | None |
+| `random`, `balanced_random`, `mixed`, `noop` | The baseline opponents the RL environment trains against. Constructor arguments go under `extra_kwargs`, e.g. `{"max_actions": 10}` for `random` or `{"easy": "simple", "hard": "medium", "p_hard": 0.5}` for `mixed` | None |
 | `llm` | LLM-powered bot | API key for provider |
 | `model` | Trained RL model bot | Model file |
 

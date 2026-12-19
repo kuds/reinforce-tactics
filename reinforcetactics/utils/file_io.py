@@ -3,24 +3,52 @@ File I/O utilities for maps, saves, and replays.
 """
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from reinforcetactics.experiments.artifacts import write_json_atomic
 from reinforcetactics.rules import MIN_MAP_SIZE, MIN_STRIP_SIZE
+
+logger = logging.getLogger(__name__)
 
 
 class FileIO:
     """Handles all file I/O operations for the game."""
 
     @staticmethod
-    def map_for_new_game(selected_map, num_players, *, seed=None):
-        """Load the playable terrain in map coordinates for the given seats."""
-        if selected_map == "random":
-            return FileIO.generate_random_map(MIN_MAP_SIZE, MIN_MAP_SIZE, num_players=num_players, seed=seed)
-        return FileIO.load_map(selected_map)
+    def read_map(filepath):
+        """
+        Load a map from a CSV file to start a game on (``core.setup``).
+
+        Unlike ``load_map`` it raises instead of returning None, and it
+        refuses a grid with missing cells, which ``load_map`` quietly fills
+        with grass. For a well-formed file both return the same grid.
+
+        Args:
+            filepath: Path to the CSV map file
+
+        Returns:
+            pandas DataFrame containing the map data
+
+        Raises:
+            FileNotFoundError: If there is no such file
+            ValueError: If the file is not a rectangular grid of tile codes
+        """
+        try:
+            map_data = pd.read_csv(filepath, header=None, dtype=str, skipinitialspace=True)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError) as exc:
+            raise ValueError(f"Map file {filepath} is not a rectangular grid of tile codes: {exc}") from exc
+        missing = np.argwhere(map_data.isna().to_numpy())
+        if len(missing):
+            row, column = (int(i) + 1 for i in missing[0])
+            raise ValueError(
+                f"Map file {filepath} is not a rectangular grid of tile codes: row {row} has no tile code in column {column}"
+            )
+        return map_data.map(lambda cell: str(cell).strip())
 
     @staticmethod
     def load_map(filepath):
@@ -337,73 +365,55 @@ class FileIO:
         """
         Save a game state to a JSON file.
 
+        The file is replaced in one step, so an interrupted save leaves the
+        previous file (or none), never half of one.
+
         Args:
             game_state: GameState instance to save
-            filepath: Path to save file (auto-generated if None)
+            filepath: Path to save file (auto-generated under ``saves/`` if None)
 
         Returns:
             Path to the saved file
+
+        Raises:
+            OSError: If the file cannot be written.
         """
         if filepath is None:
-            # Auto-generate filename
-            saves_dir = Path("saves")
-            saves_dir.mkdir(exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filepath = saves_dir / f"save_{timestamp}.json"
+            filepath = Path("saves") / f"save_{timestamp}.json"
 
-        filepath = Path(filepath)
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-
-        try:
-            # Convert game state to dictionary
-            save_data = game_state.to_dict()
-
-            # Save to JSON
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(save_data, f, indent=2)
-
-            print(f"✅ Game saved: {filepath}")
-            return str(filepath)
-
-        except Exception as e:
-            print(f"❌ Error saving game: {e}")
-            return None
+        write_json_atomic(filepath, game_state.to_dict())
+        logger.info("Game saved: %s", filepath)
+        return str(filepath)
 
     @staticmethod
     def save_replay(action_history, game_info, filepath=None):
         """
         Save a replay to a JSON file.
 
+        The file is replaced in one step, so an interrupted save leaves the
+        previous file (or none), never half of one.
+
         Args:
             action_history: List of actions taken during the game
-            game_info: Dictionary with game metadata (winner, turns, etc.)
-            filepath: Path to save file (auto-generated if None)
+            game_info: Dictionary with game metadata (see
+                ``serialization.build_replay_game_info``)
+            filepath: Path to save file (auto-generated under ``replays/`` if None)
 
         Returns:
             Path to the saved replay file
+
+        Raises:
+            OSError: If the file cannot be written.
         """
         if filepath is None:
-            # Auto-generate filename
-            replays_dir = Path("replays")
-            replays_dir.mkdir(exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filepath = replays_dir / f"replay_{timestamp}.json"
+            filepath = Path("replays") / f"replay_{timestamp}.json"
 
-        filepath = Path(filepath)
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-
-        try:
-            replay_data = {"timestamp": datetime.now().isoformat(), "game_info": game_info, "actions": action_history}
-
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(replay_data, f, indent=2)
-
-            print(f"✅ Replay saved: {filepath}")
-            return str(filepath)
-
-        except Exception as e:
-            print(f"❌ Error saving replay: {e}")
-            return None
+        replay_data = {"timestamp": datetime.now().isoformat(), "game_info": game_info, "actions": action_history}
+        write_json_atomic(filepath, replay_data)
+        logger.info("Replay saved: %s", filepath)
+        return str(filepath)
 
     @staticmethod
     def load_replay(filepath):

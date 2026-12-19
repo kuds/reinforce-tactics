@@ -26,6 +26,7 @@ from reinforcetactics.ui.menus.save_load.utils import (
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
+from reinforcetactics.utils.replay_actions import replay_summary
 
 logger = logging.getLogger(__name__)
 
@@ -126,21 +127,26 @@ class ReplaySelectionMenu(ListDetailMenu):
         player3_name = safe_player_display_name(player_configs, 2) if num_players > 2 else None
         player4_name = safe_player_display_name(player_configs, 3) if num_players > 3 else None
 
-        # Get winner info
-        winner = as_optional_int(game_info.get("winner"))
-        game_over = bool(game_info.get("game_over", False))
+        # Result, turn count and map, whichever writer recorded the replay.
+        summary = replay_summary(game_info)
 
-        if winner == 0 or not game_over:
-            result = "Draw" if game_over else "Incomplete"
+        # A finished game nobody won is a draw: the tournament runner records
+        # that as winner 0, GameState as null (once shown as "PNone Wins").
+        winner = as_optional_int(summary["winner"]) or None
+        game_over = summary["game_over"]
+
+        if not game_over:
+            result = "Incomplete"
+        elif winner is None:
+            result = "Draw"
         else:
             result = f"P{winner} Wins"
 
-        # Get turn count
-        total_turns = as_int(game_info.get("total_turns"), 0)
+        total_turns = as_int(summary["total_turns"], 0)
 
-        # Get map info. Random-map games record "map_file": null, which
-        # os.path.basename() used to choke on; they are labelled "Random Map".
-        map_file = game_info.get("map_file")
+        # Random-map games record "map_file": null, which os.path.basename()
+        # used to choke on; they are labelled "Random Map".
+        map_file = summary["map_file"]
         map_name = map_display_name(map_file)
 
         # Store initial map for preview

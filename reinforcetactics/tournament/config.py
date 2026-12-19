@@ -5,12 +5,43 @@ This module provides a unified configuration class for tournament settings.
 """
 
 import json
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
+from reinforcetactics.core.setup import load_map_file, startable_map_problems, validate_map
+from reinforcetactics.game.bot_registry import llm_provider
+from reinforcetactics.rules import unknown_unit_codes
+
 from .bots import SCRIPTED_TOURNAMENT_TYPES, BotDescriptor, BotType
 from .schedule import MapConfig
+
+logger = logging.getLogger(__name__)
+
+# Tournament games are 1v1.
+_NUM_PLAYERS = 2
+
+
+def startable_maps_in_directory(directory: str | Path, num_players: int = _NUM_PLAYERS) -> list[str]:
+    """The ``*.csv`` maps in ``directory`` a new ``num_players`` game can be played on, sorted.
+
+    A file is left out, with the reason logged, when it is not a valid map
+    for the seats or when a seat owns no building: on such terrain (the
+    layouts under the bundled scenario saves) nobody can recruit a unit, so
+    every game would be a draw at the turn limit.
+    """
+    maps = []
+    for path in sorted(Path(directory).glob("*.csv")):
+        try:
+            problems = startable_map_problems(load_map_file(path), num_players)
+        except ValueError as exc:
+            problems = [str(exc)]
+        if problems:
+            logger.warning("Skipping map %s: %s", path, "; ".join(problems))
+        else:
+            maps.append(str(path))
+    return maps
 
 
 @dataclass
@@ -220,6 +251,12 @@ class TournamentConfig:
         for m in self.maps:
             if not Path(m.path).exists():
                 errors.append(f"Map file not found: {m.path}")
+                continue
+            try:
+                problems = validate_map(load_map_file(m.path), _NUM_PLAYERS)
+            except ValueError as exc:
+                problems = [str(exc)]
+            errors.extend(f"Map {m.path}: {problem}" for problem in problems)
 
         if self.games_per_side < 1:
             errors.append("games_per_side must be at least 1")
@@ -234,8 +271,7 @@ class TournamentConfig:
             errors.append("concurrent_games must be at least 1")
 
         if self.enabled_units is not None:
-            valid_units = {"W", "M", "C", "A", "K", "R", "S", "B"}
-            invalid = [u for u in self.enabled_units if u not in valid_units]
+            invalid = unknown_unit_codes(self.enabled_units)
             if invalid:
                 errors.append(f"Invalid unit types in enabled_units: {invalid}")
             if not self.enabled_units:
@@ -262,38 +298,50 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
     """
     Parse bot configurations from config dictionary.
 
+    Each entry's ``type`` is any name the bot registry knows
+    (``BotType.parse``): a scripted bot by registry or class name, ``llm``,
+    ``model`` or ``alphazero``. A scripted bot's constructor arguments go
+    under ``extra_kwargs`` (``mixed``: ``easy`` / ``hard`` / ``p_hard``;
+    ``random``: ``max_actions``).
+
     Args:
         data: Configuration dictionary with 'bots' key
 
     Returns:
         List of BotDescriptor objects
+
+    Raises:
+        ValueError: If an entry's type names no bot, or a scripted bot is
+            given an argument it does not take.
     """
     bots = []
     bots_data = data.get("bots", [])
 
     for bot_config in bots_data:
         name = bot_config.get("name", "Bot")
-        bot_type = bot_config.get("type", "simple")
+        named_type = bot_config.get("type", "simple")
+        bot_type = BotType.parse(named_type)
 
-        if bot_type in SCRIPTED_TOURNAMENT_TYPES:
+        if bot_type.value in SCRIPTED_TOURNAMENT_TYPES:
             bots.append(
                 BotDescriptor(
                     name=name,
-                    bot_type=BotType(bot_type),
+                    bot_type=bot_type,
+                    extra_kwargs=dict(bot_config.get("extra_kwargs") or {}),
                 )
             )
-        elif bot_type == "llm":
+        elif bot_type is BotType.LLM:
             bots.append(
                 BotDescriptor(
                     name=name,
                     bot_type=BotType.LLM,
-                    provider=bot_config.get("provider"),
+                    provider=bot_config.get("provider") or llm_provider(named_type),
                     model=bot_config.get("model"),
                     temperature=bot_config.get("temperature"),
                     max_tokens=bot_config.get("max_tokens", 8000),
                 )
             )
-        elif bot_type == "model":
+        elif bot_type is BotType.MODEL:
             bots.append(
                 BotDescriptor(
                     name=name,
@@ -301,7 +349,7 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
                     model_path=bot_config.get("model_path"),
                 )
             )
-        elif bot_type == "alphazero":
+        else:
             extra = {
                 k: v
                 for k, v in bot_config.items()
@@ -316,7 +364,5 @@ def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
                     extra_kwargs=extra,
                 )
             )
-        else:
-            raise ValueError(f"Unknown bot type: {bot_type}")
 
     return bots

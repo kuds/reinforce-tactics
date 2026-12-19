@@ -5,10 +5,13 @@ writes; format 1 saves and schema 1/2 replays are refused with the reason
 (they used to load with defaults for what they lacked, and the two schema 1
 replays that were committed no longer reproduced their games). The eight
 scenario saves under ``saves/`` were format 1 files and are format 2 now;
-``tests/data/replays`` holds one replay from each writer
-(``GameState.save_replay_to_file`` and the tournament runner). A file added
-to those places in a format the game cannot open, or a change that makes a
-committed one stop loading or play back differently, fails here.
+``tests/data/replays`` holds replays from each writer
+(``GameState.save_replay_to_file`` and the tournament runner): two recorded
+before the writers shared one ``game_info`` layout, which must keep playing,
+and two recorded since, which also carry a structure checksum and, for the
+game continued from a scenario save, the position it started from. A file
+added to those places in a format the game cannot open, or a change that
+makes a committed one stop loading or play back differently, fails here.
 """
 
 import json
@@ -21,6 +24,7 @@ import pytest
 from reinforcetactics.app import game_loop
 from reinforcetactics.app.bot_factory import create_bots_from_config
 from reinforcetactics.core.game_state import SAVE_FORMAT_VERSION, GameState
+from reinforcetactics.core.serialization import structure_checksum
 from reinforcetactics.utils import replay_actions, video
 from reinforcetactics.utils import settings as settings_module
 from reinforcetactics.utils.file_io import FileIO
@@ -163,6 +167,12 @@ def _recorded_outcome(game_info):
     return game_info["game_over"], winner, counts, hp, healing
 
 
+def _assert_structures_match(game, game_info):
+    """Unit counts and HP do not show a playback whose structures alone differ; replays written since record them too."""
+    if "final_structure_checksum" in game_info:
+        assert structure_checksum(game) == game_info["final_structure_checksum"]
+
+
 def _played_outcome(game):
     counts: dict[int, int] = {}
     hp: dict[int, int] = {}
@@ -172,9 +182,26 @@ def _played_outcome(game):
     return game.game_over, game.winner, counts, hp, {p: dict(totals) for p, totals in game.healing_totals.items()}
 
 
+# Recorded before the writers shared serialization.build_replay_game_info, and since.
+EARLIER_REPLAYS = {"engine_writer_skirmish_fog.json", "tournament_runner_starter.json"}
+SHARED_LAYOUT_REPLAYS = {"engine_writer_scenario_continued.json", "tournament_runner_shared_game_info.json"}
+
+
 def test_a_replay_from_each_writer_is_committed():
-    names = {path.name for path in COMMITTED_REPLAYS}
-    assert {"engine_writer_skirmish_fog.json", "tournament_runner_starter.json"} <= names
+    by_name = {path.name: json.loads(path.read_text())["game_info"] for path in COMMITTED_REPLAYS}
+    assert EARLIER_REPLAYS | SHARED_LAYOUT_REPLAYS <= set(by_name)
+
+    # The earlier ones are the proof that a replay without the added keys still plays.
+    for name in EARLIER_REPLAYS:
+        assert "final_structure_checksum" not in by_name[name] and "initial_state" not in by_name[name]
+    assert "total_turns" not in by_name["tournament_runner_starter.json"]
+    for name in SHARED_LAYOUT_REPLAYS:
+        assert by_name[name]["final_structure_checksum"]
+        assert by_name[name]["replay_schema_version"] == replay_actions.REPLAY_SCHEMA_VERSION
+    # A game continued from a bundled scenario: its armies are in no action, so the replay records them.
+    scenario = by_name["engine_writer_scenario_continued.json"]
+    assert len(scenario["initial_state"]["units"]) == SCENARIO_UNITS["last_stand_scenario.json"]
+    assert "initial_state" not in by_name["tournament_runner_shared_game_info.json"]
 
 
 @pytest.mark.parametrize("path", COMMITTED_REPLAYS, ids=lambda p: str(p.relative_to(REPO_ROOT)))
@@ -186,7 +213,7 @@ class TestCommittedReplays:
     def test_it_plays_back_to_its_recorded_outcome(self, path, caplog):
         replay = json.loads(path.read_text())
         game_info = replay["game_info"]
-        game = GameState(FileIO.load_replay_map(game_info), **replay_actions.replay_game_state_kwargs(game_info))
+        game = replay_actions.new_replay_game(game_info, FileIO.load_replay_map(game_info))
 
         with caplog.at_level(logging.WARNING, logger="reinforcetactics.utils.replay_actions"):
             for action in replay["actions"]:
@@ -195,6 +222,7 @@ class TestCommittedReplays:
         assert not caplog.records  # no action refused, no unit lost
         assert _played_outcome(game) == _recorded_outcome(game_info)
         assert game.end_reason == game_info["end_reason"]
+        _assert_structures_match(game, game_info)
 
     def test_the_replay_viewer_plays_it_back_the_same(self, path, headless_gui, caplog):
         replay = json.loads(path.read_text())
@@ -207,6 +235,30 @@ class TestCommittedReplays:
 
         assert not caplog.records
         assert _played_outcome(player.game_state) == _recorded_outcome(game_info)
+        _assert_structures_match(player.game_state, game_info)
+
+    def test_the_replay_list_shows_its_turns_map_and_result(self, path, headless_gui):
+        """Tournament replays used to be listed as "0 turns" on a "Random Map", and an engine draw as "PNone Wins"."""
+        from reinforcetactics.ui.menus.save_load.replay_selection_menu import ReplaySelectionMenu
+
+        game_info = json.loads(path.read_text())["game_info"]
+        replays_dir = headless_gui / "replays"
+        replays_dir.mkdir()
+        listed = replays_dir / f"replay_{path.name}"
+        listed.write_bytes(path.read_bytes())
+
+        menu = ReplaySelectionMenu(pygame.display.set_mode((900, 700)), replays_dir=str(replays_dir))
+
+        assert menu.replay_files == [str(listed)]
+        shown = menu.replay_metadata[str(listed)]
+        turns = game_info["total_turns"] if "total_turns" in game_info else game_info["turns"]
+        map_file = game_info.get("map_file") or game_info["map"]
+        assert shown["total_turns"] == turns > 0
+        assert shown["map_name"] == Path(map_file).stem.replace("_", " ").title()
+        winner = game_info["winner"] or None
+        assert shown["winner"] == winner
+        assert shown["result"] == (f"P{winner} Wins" if winner else "Draw")
+        assert shown["initial_map"] == game_info["initial_map"]
 
 
 # ---------------------------------------------------------------------------

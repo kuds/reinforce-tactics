@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
+import json
 import logging
 import random
 import struct
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -32,8 +35,9 @@ if TYPE_CHECKING:
 # saves also carry padding metadata (original_map_width/height,
 # map_padding_offset_x/y, original_map_data); nothing ever set it, so it
 # always described the saved grid itself, and ``from_dict`` ignores it.
-# Later additions, optional on load: per-unit haste_refreshed and the
-# fog-of-war pre-move view cancel_move restores.
+# Later additions, optional on load: per-unit haste_refreshed, the
+# fog-of-war pre-move view cancel_move restores, and initial_state (see
+# ``starting_position``).
 SAVE_FORMAT_VERSION = 2
 
 # Load warnings keep the logger they had while this code lived in
@@ -82,6 +86,124 @@ def unit_to_save_dict(unit: Unit) -> dict[str, Any]:
     return data
 
 
+def starting_position(game: GameState) -> dict[str, Any]:
+    """The position ``game`` is in now, as the record a replay can start from.
+
+    A game's action log only rebuilds the game when it starts from the bare
+    map. A game continued from a save with no log of its own (the bundled
+    scenarios) starts with armies, gold and structures that no action
+    created, so ``from_dict`` keeps this record of where it started
+    (``GameState.initial_state``) and the replay writer stores it as
+    ``game_info["initial_state"]`` (see ``restore_starting_position``).
+    JSON-ready, and the same before and after a JSON round trip.
+    """
+    return {
+        "current_player": game.current_player,
+        "turn_number": game.turn_number,
+        "player_gold": {str(p): gold for p, gold in game.player_gold.items()},
+        "healing_totals": {str(p): dict(totals) for p, totals in game.healing_totals.items()},
+        "eliminated_players": sorted(game.eliminated_players),
+        "next_unit_id": game._next_unit_id,
+        "units": [unit.to_dict() for unit in game.units],
+        "tiles": game.grid.to_dict()["tiles"],
+    }
+
+
+def _restore_units(game: GameState, units: list[dict[str, Any]]) -> None:
+    """Replace the game's units with saved ones, built with this game's stats.
+
+    The game's own table (engine_overrides may change it) rather than the
+    module defaults, so max_health and attack match the game the save was
+    made in.
+    """
+    game.units = []
+    for unit_data in units:
+        unit = Unit.from_dict(unit_data, stats=game.unit_data[unit_data["type"]])
+        if game.fog_of_war and unit_data.get("pre_move_visibility") is not None:
+            unit.pre_move_visibility = game.fog.map_from_dict(unit_data["pre_move_visibility"], unit.player)
+        game.units.append(unit)
+
+
+def _restore_tiles(game: GameState, tiles: list[dict[str, Any]]) -> None:
+    """Set the owner, HP and regeneration of every saved structure that is on the board."""
+    for tile_data in tiles:
+        x, y = tile_data["x"], tile_data["y"]
+        if 0 <= x < game.grid.width and 0 <= y < game.grid.height:
+            tile = game.grid.tiles[y][x]
+            # Restore a recorded neutral owner too: an eliminated
+            # player's structures turn neutral (review core-7).
+            if "player" in tile_data:
+                tile.player = tile_data["player"] or None
+            if tile_data.get("health") is not None:
+                tile.health = tile_data["health"]
+            if tile_data.get("regenerating") is not None:
+                tile.regenerating = tile_data["regenerating"]
+
+
+def _moved_unit(unit_data: dict[str, Any], translate: Callable[[int, int], tuple[int, int]]) -> dict[str, Any]:
+    """``unit_data`` with every coordinate passed through ``translate``."""
+    moved = dict(unit_data)
+    moved["x"], moved["y"] = translate(unit_data["x"], unit_data["y"])
+    if unit_data.get("original_x") is not None and unit_data.get("original_y") is not None:
+        moved["original_x"], moved["original_y"] = translate(unit_data["original_x"], unit_data["original_y"])
+    if unit_data.get("visible_enemies_at_action_start") is not None:
+        moved["visible_enemies_at_action_start"] = [
+            list(translate(x, y)) for x, y in unit_data["visible_enemies_at_action_start"]
+        ]
+    return moved
+
+
+def restore_starting_position(
+    game: GameState, position: Mapping[str, Any], translate: Callable[[int, int], tuple[int, int]] | None = None
+) -> None:
+    """Put a recorded ``starting_position`` onto a freshly built game, for replay playback.
+
+    ``translate`` maps the record's coordinates (the game's own grid) onto
+    ``game``'s, for a playback that frames the map for display. Each
+    player's fog-of-war view is recomputed from the restored board; what
+    they had explored before is not part of the record.
+    """
+    if translate is None:
+        units = list(position.get("units", []))
+        tiles = list(position.get("tiles", []))
+    else:
+        units = [_moved_unit(unit_data, translate) for unit_data in position.get("units", [])]
+        tiles = []
+        for tile_data in position.get("tiles", []):
+            x, y = translate(tile_data["x"], tile_data["y"])
+            tiles.append({**tile_data, "x": x, "y": y})
+
+    game.current_player = position.get("current_player", 1)
+    game.turn_number = position.get("turn_number", 0)
+    for p, gold in (position.get("player_gold") or {}).items():
+        game.player_gold[int(p)] = gold
+    for p, totals in (position.get("healing_totals") or {}).items():
+        game.healing_totals[int(p)] = {"hp": int(totals.get("hp", 0)), "gold": int(totals.get("gold", 0))}
+    game.eliminated_players = {int(p) for p in position.get("eliminated_players", [])}
+    game._next_unit_id = position.get("next_unit_id", 0)
+    _restore_units(game, units)
+    _restore_tiles(game, tiles)
+    game._invalidate_cache()
+    game.fog.reset()
+
+
+def structure_checksum(game: GameState) -> str:
+    """A digest of every structure's owner, HP and regeneration, in board order.
+
+    Board order without coordinates, so a game and its playback on a map
+    framed for display give the same value. The replay writers record it as
+    ``game_info["final_structure_checksum"]``: unit counts and HP do not
+    show a playback whose structures alone ended up different.
+    """
+    state = [
+        [tile.type, tile.player, tile.health, bool(tile.regenerating)]
+        for row in game.grid.tiles
+        for tile in row
+        if tile.is_capturable()
+    ]
+    return hashlib.sha256(json.dumps(state).encode("utf-8")).hexdigest()[:16]
+
+
 def game_to_dict(game: GameState) -> dict[str, Any]:
     """Convert game state to dictionary for serialization (``GameState.to_dict``).
 
@@ -92,7 +214,7 @@ def game_to_dict(game: GameState) -> dict[str, Any]:
     caches and the UI-only ``Unit.selected``. Mutable containers are
     copied, so the result shares nothing with the live game.
     """
-    return {
+    save_data = {
         "save_format_version": SAVE_FORMAT_VERSION,
         "timestamp": game.game_start_time.strftime("%Y-%m-%d %H-%M-%S"),
         "current_player": game.current_player,
@@ -157,9 +279,15 @@ def game_to_dict(game: GameState) -> dict[str, Any]:
         # schema bump is meant to eliminate).
         "next_unit_id": game._next_unit_id,
     }
+    # Where the action log starts, for a game that did not start from the
+    # bare map. A save with no log yet is itself that position (from_dict
+    # derives it), so it is written only once there is a log.
+    if game.initial_state is not None and game.action_history:
+        save_data["initial_state"] = copy.deepcopy(game.initial_state)
+    return save_data
 
 
-def save_to_file(game: GameState, filepath: str | None = None) -> str | None:
+def save_to_file(game: GameState, filepath: str | None = None) -> str:
     """
     Save game state to file.
 
@@ -169,6 +297,9 @@ def save_to_file(game: GameState, filepath: str | None = None) -> str | None:
 
     Returns:
         Path to saved file
+
+    Raises:
+        OSError: If the file cannot be written (see ``FileIO.save_game``).
     """
     from reinforcetactics.utils.file_io import FileIO
 
@@ -229,57 +360,55 @@ def build_player_config(
     return config
 
 
-def save_replay_to_file(game: GameState, filepath: str | None = None) -> str | None:
-    """
-    Save replay to file.
+def _replay_player_configs(game: GameState) -> list[dict[str, Any]]:
+    """The game's seats in the replay log's standard form (see ``build_player_config``)."""
+    configs = []
+    for i, config in enumerate(game.player_configs):
+        # A seat already in the standard form (it has 'player_no') is kept.
+        if "player_no" in config:
+            configs.append(config)
+            continue
+        # The GUI's seat form (player_name, player_type, bot_type, ...).
+        player_type = replay_player_type(config)
+        standard = {
+            "player_no": i + 1,
+            "type": player_type,
+            "name": config.get("player_name", config.get("name", "Unknown")),
+        }
+        if player_type == "llm":
+            standard["temperature"] = config.get("temperature", None)
+            standard["max_tokens"] = config.get("max_tokens", None)
+        configs.append(standard)
+    return configs
+
+
+def build_replay_game_info(
+    game: GameState, *, map_file: str | None = None, extra: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """The ``game_info`` of ``game``'s replay: what every replay writer records.
+
+    The one layout the replay list, the replay viewer and video export
+    read. ``GameState.save_replay_to_file`` writes it as is; the tournament
+    runner adds its own fields (bot names, per-seat totals) through
+    ``extra``, whose entries win over the ones built here.
 
     Args:
-        game: The game whose replay to save
-        filepath: Path to replay file (auto-generated if None)
-
-    Returns:
-        Path to saved replay
+        game: The game whose replay is being written
+        map_file: The map's path, for a caller that knows it when the game
+            does not (``game.map_file_used`` is the default)
+        extra: Further entries, merged last
     """
-    from reinforcetactics.utils.file_io import FileIO
-
-    # Build player_configs for replay
-    # If already in standardized format (has 'player_no'), use directly
-    # Otherwise, transform from old format for backward compatibility
-    enhanced_player_configs = []
-
-    for i, config in enumerate(game.player_configs):
-        player_num = i + 1
-
-        # Check if already in standardized format
-        if "player_no" in config:
-            enhanced_player_configs.append(config)
-        else:
-            # Transform from old format (player_name, player_type, bot_type, etc.)
-            player_name = config.get("player_name", config.get("name", "Unknown"))
-
-            # Always use replay_player_type to map old format types (e.g., 'computer' -> 'bot')
-            player_type = replay_player_type(config)
-
-            enhanced_config = {"player_no": player_num, "type": player_type, "name": player_name}
-
-            # Add LLM-specific fields if applicable
-            if player_type == "llm":
-                enhanced_config["temperature"] = config.get("temperature", None)
-                enhanced_config["max_tokens"] = config.get("max_tokens", None)
-
-            enhanced_player_configs.append(enhanced_config)
-
     from reinforcetactics import __version__ as _rt_version
 
-    # Final-state snapshot doubles as a replay-integrity checksum;
-    # see runner._save_replay for the same fields.
+    # Final-state snapshot, doubling as replay-integrity checksums: after
+    # the action log has been played back, the game must match them.
     final_units_by_player: dict[int, list] = {}
     for u in game.units:
         final_units_by_player.setdefault(u.player, []).append(u)
     final_counts = {p: len(us) for p, us in final_units_by_player.items()}
     final_hp = {p: sum(u.health for u in us) for p, us in final_units_by_player.items()}
 
-    game_info = {
+    game_info: dict[str, Any] = {
         "num_players": game.num_players,
         "max_turns": game.max_turns,
         "total_turns": game.turn_number,
@@ -289,10 +418,10 @@ def save_replay_to_file(game: GameState, filepath: str | None = None) -> str | N
         "winning_action_index": game.game_over_action_index,
         "start_time": game.game_start_time.isoformat(),
         "end_time": datetime.now().isoformat(),
-        "map_file": game.map_file_used,
+        "map_file": map_file if map_file is not None else game.map_file_used,
         # The grid the actions' coordinates refer to (see record_action)
         "initial_map": game.initial_map_data,
-        "player_configs": enhanced_player_configs,
+        "player_configs": _replay_player_configs(game),
         "enabled_units": game.enabled_units,
         "fog_of_war": game.fog_of_war,
         "fog_of_war_method": game.fog_of_war_method,
@@ -302,6 +431,10 @@ def save_replay_to_file(game: GameState, filepath: str | None = None) -> str | N
         "replay_schema_version": 3,
         "final_unit_counts": final_counts,
         "final_hp_totals": final_hp,
+        # Unit counts and HP do not show a playback whose structures alone
+        # ended up different; this does. Replays written before it was
+        # added have no such entry.
+        "final_structure_checksum": structure_checksum(game),
         # Structure auto-heal economics (HP restored / gold spent per
         # player over the whole game). Queryable without re-simulating
         # the action log, and doubles as a replay-integrity checksum:
@@ -318,8 +451,33 @@ def save_replay_to_file(game: GameState, filepath: str | None = None) -> str | N
         "teams": game.teams,
         "eliminated_players": sorted(game.eliminated_players),
     }
+    if game.initial_state is not None:
+        # The position the action log starts from, for a game continued
+        # from a save that had no log (see starting_position). Absent for a
+        # game that started from the bare map.
+        game_info["initial_state"] = game.initial_state
+    if extra:
+        game_info.update(extra)
+    return game_info
 
-    return FileIO.save_replay(game.action_history, game_info, filepath)
+
+def save_replay_to_file(game: GameState, filepath: str | None = None) -> str:
+    """
+    Save replay to file.
+
+    Args:
+        game: The game whose replay to save
+        filepath: Path to replay file (auto-generated if None)
+
+    Returns:
+        Path to saved replay
+
+    Raises:
+        OSError: If the file cannot be written (see ``FileIO.save_replay``).
+    """
+    from reinforcetactics.utils.file_io import FileIO
+
+    return FileIO.save_replay(game.action_history, build_replay_game_info(game), filepath)
 
 
 def saved_map_data(save_data: dict[str, Any]) -> pd.DataFrame | None:
@@ -409,6 +567,9 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
         teams=teams,
         map_teams="teams" in save_data,
     )
+    # What a new game on this map looks like, to tell below whether the save
+    # is of one.
+    new_game_position = starting_position(game)
     if save_data.get("rng_state"):
         # Continue the saved stream exactly. The seed stays what the save
         # recorded (None for a caller-supplied rng), not a fresh draw.
@@ -446,32 +607,19 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
     # Restore player_configs
     game.player_configs = copy.deepcopy(save_data.get("player_configs", []))
 
-    # Restore units, with this game's stats (engine_overrides may change
-    # them) rather than the module defaults, so max_health and attack
-    # match the game the save was made in.
-    game.units = []
-    for unit_data in save_data.get("units", []):
-        unit = Unit.from_dict(unit_data, stats=game.unit_data[unit_data["type"]])
-        if game.fog_of_war and unit_data.get("pre_move_visibility") is not None:
-            unit.pre_move_visibility = game.fog.map_from_dict(unit_data["pre_move_visibility"], unit.player)
-        game.units.append(unit)
-
-    # Restore tile states
-    for tile_data in save_data.get("tiles", []):
-        x, y = tile_data["x"], tile_data["y"]
-        if 0 <= x < game.grid.width and 0 <= y < game.grid.height:
-            tile = game.grid.tiles[y][x]
-            # Restore a recorded neutral owner too: an eliminated
-            # player's structures turn neutral (review core-7).
-            if "player" in tile_data:
-                tile.player = tile_data["player"] or None
-            if tile_data.get("health") is not None:
-                tile.health = tile_data["health"]
-            if tile_data.get("regenerating") is not None:
-                tile.regenerating = tile_data["regenerating"]
+    _restore_units(game, save_data.get("units", []))
+    _restore_tiles(game, save_data.get("tiles", []))
 
     # Restore action history (for continuing replay recording from a loaded save)
     game.action_history = copy.deepcopy(save_data.get("action_history", []))
+    # Where that log starts. A save that carries no log is the starting
+    # position itself, unless it is simply a new game.
+    if save_data.get("initial_state") is not None:
+        game.initial_state = copy.deepcopy(save_data["initial_state"])
+    elif not game.action_history:
+        position = starting_position(game)
+        if position != new_game_position:
+            game.initial_state = position
 
     # Fog of war: restore what each player had explored and remembers.
     # The maps __init__ computed describe the fresh map, not this game.

@@ -15,10 +15,7 @@ import numpy as np
 from reinforcetactics.utils.replay_actions import (
     execute_replay_action as _execute_replay_action,
 )
-from reinforcetactics.utils.replay_actions import (
-    get_schema_version,
-    replay_game_state_kwargs,
-)
+from reinforcetactics.utils.replay_actions import get_schema_version, new_replay_game
 
 logger = logging.getLogger(__name__)
 
@@ -303,7 +300,6 @@ def record_replay_to_video(
         Path to the saved video file
     """
     _ensure_headless_pygame()
-    from reinforcetactics.core.game_state import GameState
     from reinforcetactics.ui.renderer import FOW_OMNISCIENT, Renderer
     from reinforcetactics.utils.file_io import FileIO
 
@@ -325,8 +321,12 @@ def record_replay_to_video(
 
     effective_view = FOW_OMNISCIENT if viewing_player is None else viewing_player
 
+    # Helper to translate coordinates
+    def _translate(x, y):
+        return x + offset_x, y + offset_y
+
     # Create game state and headless renderer
-    game_state = GameState(bordered, **replay_game_state_kwargs(game_info))
+    game_state = new_replay_game(game_info, bordered, _translate)
     renderer = Renderer(
         game_state,
         replay_mode=True,
@@ -334,10 +334,6 @@ def record_replay_to_video(
         headless=True,
         pixel_art=use_pixel_art,
     )
-
-    # Helper to translate coordinates
-    def _translate(x, y):
-        return x + offset_x, y + offset_y
 
     def _capture_frame():
         renderer.render()

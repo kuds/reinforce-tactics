@@ -27,7 +27,7 @@ from reinforcetactics.core.serialization import SAVE_FORMAT_VERSION as SAVE_FORM
 from reinforcetactics.core.terrain_rules import TerrainRules
 from reinforcetactics.core.unit import Unit
 from reinforcetactics.core.visibility import UNEXPLORED, VISIBLE, StructureSnapshot, VisibilityMap
-from reinforcetactics.rules import ALL_UNIT_TYPES, STRUCTURE_HEAL_AMOUNTS, TileType
+from reinforcetactics.rules import ALL_UNIT_TYPES, STRUCTURE_HEAL_AMOUNTS, TileType, normalize_enabled_units
 
 # Debug mode: with RT_CHECK_CACHE=1, every legal-action cache hit is
 # recomputed and compared, so a mutator that forgets to invalidate fails
@@ -220,7 +220,10 @@ class GameState:
                 list of lists
             num_players: Number of players (default 2)
             max_turns: Maximum turns for the game (None = unlimited)
-            enabled_units: List of enabled unit types (default all units enabled)
+            enabled_units: Unit codes that can be recruited, in the order
+                create actions list them (default: all of them). Unknown
+                codes raise ``ValueError`` and a string ``TypeError``
+                (``rules.normalize_enabled_units``); duplicates are dropped.
             fog_of_war: Enable fog of war (default False for backward compatibility)
             rng: Optional random source exposing ``random()`` used for
                 engine-side stochastic outcomes -- currently only the Rogue
@@ -349,7 +352,9 @@ class GameState:
         self.fog: FogOfWar = FogOfWar(self, fog_of_war)
 
         # Enabled unit types (defaults to all if not specified)
-        self.enabled_units: list[str] = enabled_units if enabled_units is not None else self.ALL_UNIT_TYPES.copy()
+        self.enabled_units: list[str] = (
+            normalize_enabled_units(enabled_units) if enabled_units is not None else self.ALL_UNIT_TYPES.copy()
+        )
 
         # Optional map file reference for saving
         self.map_file_used: str | None = None
@@ -369,6 +374,11 @@ class GameState:
 
         # Action history for replay
         self.action_history: list[dict[str, Any]] = []
+        # The position action_history starts from, for a game continued from
+        # a save that carried no history (serialization.starting_position);
+        # None for a game that started from the bare map. Never changed
+        # once set.
+        self.initial_state: dict[str, Any] | None = None
         self.game_start_time: datetime = datetime.now()
 
         # Called as ``listener(unit, path)`` after every accepted move, with
@@ -1877,6 +1887,7 @@ class GameState:
             "mechanics",
             "enabled_units",
             "initial_map_data",
+            "initial_state",
             "player_configs",
             "game_start_time",
         }
@@ -2067,12 +2078,12 @@ class GameState:
         """The game as a JSON-ready save dict ``from_dict`` resumes exactly (``serialization.game_to_dict``)."""
         return serialization.game_to_dict(self)
 
-    def save_to_file(self, filepath: str | None = None) -> str | None:
-        """Save the game to a JSON file (auto-named if ``filepath`` is None); returns its path, None on failure."""
+    def save_to_file(self, filepath: str | None = None) -> str:
+        """Save the game to a JSON file (auto-named if ``filepath`` is None); returns its path, raises OSError on failure."""
         return serialization.save_to_file(self, filepath)
 
-    def save_replay_to_file(self, filepath: str | None = None) -> str | None:
-        """Save the game's replay (action log and ``game_info``); returns its path, None on failure."""
+    def save_replay_to_file(self, filepath: str | None = None) -> str:
+        """Save the game's replay (action log and ``game_info``); returns its path, raises OSError on failure."""
         return serialization.save_replay_to_file(self, filepath)
 
     # Standardized replay-log player config: {"player_no", "type", "name"}

@@ -36,8 +36,9 @@ from reinforcetactics.core.actions import ACTOR_KEYS
 logger = logging.getLogger(__name__)
 
 
-# The schema every writer emits (``serialization.save_replay_to_file``, the
-# tournament runner) and the oldest one playback accepts.
+# The schema every writer emits (``serialization.build_replay_game_info``:
+# ``GameState.save_replay_to_file`` and the tournament runner) and the oldest
+# one playback accepts.
 REPLAY_SCHEMA_VERSION = 3
 
 
@@ -90,6 +91,54 @@ def replay_game_state_kwargs(game_info: dict[str, Any]) -> dict[str, Any]:
         "engine_overrides": engine_overrides or None,
         "teams": teams,
         "map_teams": "teams" in game_info,
+    }
+
+
+def new_replay_game(game_info: dict[str, Any], map_data, translate_fn: Callable | None = None):
+    """The game a replay's actions are applied to, as it stood before the first one.
+
+    Built on ``map_data`` with what the replay recorded
+    (:func:`replay_game_state_kwargs`), then put in the replay's recorded
+    starting position if it has one. A game continued from a save that
+    carried no action log (the bundled scenarios) starts with armies, gold
+    and structure owners that no action created; its replay records them as
+    ``game_info["initial_state"]``. ``translate_fn`` maps recorded
+    coordinates onto ``map_data`` when the caller framed the map for
+    display, as for :func:`execute_replay_action`.
+    """
+    from reinforcetactics.core.game_state import GameState
+    from reinforcetactics.core.serialization import restore_starting_position
+
+    game_state = GameState(map_data, **replay_game_state_kwargs(game_info))
+    initial_state = game_info.get("initial_state")
+    if initial_state:
+        restore_starting_position(game_state, initial_state, translate_fn)
+    return game_state
+
+
+def replay_summary(game_info: dict[str, Any]) -> dict[str, Any]:
+    """What a list of replays shows about one, whichever writer recorded it.
+
+    Returns ``total_turns``, ``map_file``, ``game_over`` and ``winner``
+    (``None`` unless a player won). Every replay written since
+    ``build_replay_game_info`` records these under the same keys. Tournament
+    replays written before it recorded ``turns`` and ``map`` instead, and
+    still record a draw as winner ``0`` where a GameState replay has
+    ``None``; both readings are folded in here so a caller needs neither.
+    Values are returned as recorded (a caller listing files it did not
+    write coerces them itself).
+    """
+    total_turns = game_info.get("total_turns")
+    if total_turns is None:
+        total_turns = game_info.get("turns")
+    map_file = game_info.get("map_file")
+    if map_file is None:
+        map_file = game_info.get("map")
+    return {
+        "total_turns": total_turns,
+        "map_file": map_file,
+        "game_over": bool(game_info.get("game_over", False)),
+        "winner": game_info.get("winner") or None,
     }
 
 
@@ -296,7 +345,13 @@ def _apply_move_outcome(game_state, action: dict[str, Any], unit, to_x: int, to_
 
 
 def _resolve_or_warn(game_state, unit_id: int | None, position, label: str):
-    """Find unit by id; warn and fall back to position lookup on miss."""
+    """Find unit by id; warn and fall back to position lookup on miss.
+
+    A record with no id is looked up by position alone; when nothing stands
+    there either the unit is missing from the playback altogether, which is
+    reported too (it used to pass silently, so a replay that started
+    without its armies played back as an empty board with no complaint).
+    """
     unit = find_unit_by_id(game_state, unit_id)
     if unit is not None:
         return unit
@@ -310,9 +365,14 @@ def _resolve_or_warn(game_state, unit_id: int | None, position, label: str):
             unit_id,
             position,
         )
-    if position is not None:
-        return game_state.get_unit_at_position(*position)
-    return None
+    unit = game_state.get_unit_at_position(*position) if position is not None else None
+    if unit is None and unit_id is None:
+        logger.warning(
+            "replay: %s has no unit id and no unit stands at %s; playback has diverged from the recorded game",
+            label,
+            position,
+        )
+    return unit
 
 
 def apply_recorded_attack(game_state, action: dict[str, Any], translate_fn: Callable) -> None:

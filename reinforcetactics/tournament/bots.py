@@ -12,7 +12,18 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
-from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS, build_scripted, is_scripted_name
+from reinforcetactics.game.bot_registry import (
+    DIFFICULTY_BOTS,
+    bot_family,
+    build_model_bot,
+    build_scripted,
+    canonical_name,
+    is_scripted_name,
+    llm_provider,
+    resolve_llm,
+    resolve_scripted,
+    validate_scripted_kwargs,
+)
 
 if TYPE_CHECKING:
     from reinforcetactics.core.game_state import GameState
@@ -21,12 +32,22 @@ logger = logging.getLogger(__name__)
 
 
 class BotType(Enum):
-    """Types of bots that can participate in tournaments."""
+    """Types of bots that can participate in tournaments.
+
+    Every scripted bot of the registry (``bot_registry.SCRIPTED_BOTS``) has a
+    member whose value is its registry name, so a tournament can field the
+    same opponents the RL env trains against; then ``llm``, ``model`` and
+    ``alphazero``.
+    """
 
     SIMPLE = "simple"
     MEDIUM = "medium"
     ADVANCED = "advanced"
     MASTER = "master"
+    MIXED = "mixed"
+    RANDOM = "random"
+    BALANCED_RANDOM = "balanced_random"
+    NOOP = "noop"
     DIFFICULTY_BEGINNER = "difficulty_beginner"
     DIFFICULTY_MEDIUM = "difficulty_medium"
     DIFFICULTY_ADVANCED = "difficulty_advanced"
@@ -34,6 +55,22 @@ class BotType(Enum):
     LLM = "llm"
     MODEL = "model"
     ALPHAZERO = "alphazero"
+
+    @classmethod
+    def parse(cls, value: Any) -> Self:
+        """The member any identifier the bot registry knows stands for.
+
+        Besides the members' own values this takes what the GUI and the RL
+        env take: the alias ``bot``, class names (``SimpleBot``,
+        ``ModelBot``, ``ClaudeBot``) and any letter case.
+
+        Raises:
+            ValueError: If ``value`` names no bot (``Unknown bot type: ...``).
+        """
+        if isinstance(value, cls):
+            return value
+        family = bot_family(value)
+        return cls(canonical_name(value) if family == "scripted" else family)
 
 
 SCRIPTED_TOURNAMENT_TYPES = tuple(member.value for member in BotType if is_scripted_name(member))
@@ -56,7 +93,11 @@ class BotDescriptor:
         temperature: For LLM bots, sampling temperature
         max_tokens: For LLM bots, max tokens in response
         api_key: Optional API key (if not using environment variables)
-        extra_kwargs: Additional keyword arguments for bot creation
+        extra_kwargs: Additional keyword arguments for the bot's constructor.
+            For a scripted bot they are checked here, when the descriptor is
+            made (``bot_registry.validate_scripted_kwargs``), e.g.
+            ``{"easy": "simple", "hard": "medium", "p_hard": 0.5}`` for
+            ``mixed`` or ``{"max_actions": 10}`` for ``random``.
     """
 
     name: str
@@ -71,8 +112,15 @@ class BotDescriptor:
 
     def __post_init__(self):
         """Validate the descriptor after initialization."""
-        if isinstance(self.bot_type, str):
-            self.bot_type = BotType(self.bot_type)
+        if not isinstance(self.bot_type, BotType):
+            named = self.bot_type
+            self.bot_type = BotType.parse(named)
+            if self.bot_type is BotType.LLM and self.provider is None:
+                # "ClaudeBot" names its provider; plain "llm" does not.
+                self.provider = llm_provider(named)
+        if is_scripted_name(self.bot_type):
+            # A kwarg the bot does not take used to be dropped without a word.
+            validate_scripted_kwargs(self.bot_type, self.extra_kwargs)
 
     @classmethod
     def simple_bot(cls, name: str = "SimpleBot") -> Self:
@@ -184,7 +232,7 @@ class BotDescriptor:
         bot_type = data.get("type", data.get("bot_type", "simple"))
         return cls(
             name=data["name"],
-            bot_type=BotType(bot_type),
+            bot_type=bot_type,
             model=data.get("model"),
             provider=data.get("provider"),
             model_path=data.get("model_path"),
@@ -227,7 +275,7 @@ class BotDescriptor:
         elif self.bot_type.value in DIFFICULTY_BOTS:
             return f"{self.name}: {self.bot_type.value.removeprefix('difficulty_').title()}"
         else:
-            return f"{self.name}: {self.bot_type.value.title()}Bot"
+            return f"{self.name}: {resolve_scripted(self.bot_type).__name__}"
 
     def __repr__(self) -> str:
         return f"BotDescriptor(name={self.name!r}, type={self.bot_type.value!r})"
@@ -262,13 +310,14 @@ def create_bot_instance(
         Bot instance ready to play
 
     Raises:
-        ValueError: If bot type is unknown
+        ValueError: If the descriptor lacks what its type needs (a provider,
+            a model path) or names an unknown LLM provider
         ImportError: If required package is not installed
     """
     bot_type = descriptor.bot_type
 
     if is_scripted_name(bot_type):
-        return build_scripted(bot_type, game_state, player=player, rng=rng)
+        return build_scripted(bot_type, game_state, player=player, rng=rng, **descriptor.extra_kwargs)
 
     elif bot_type == BotType.LLM:
         return _create_llm_bot(
@@ -291,32 +340,12 @@ def create_bot_instance(
             az_kwargs.setdefault("temperature", descriptor.temperature)
         return AlphaZeroBot(game_state, player, model_path=descriptor.model_path, **az_kwargs)
 
-    elif bot_type == BotType.MODEL:
-        from reinforcetactics.game.model_bot import ModelBot
-
+    else:
+        # BotType.MODEL: an SB3, Feudal RL or AlphaZero file; the registry
+        # picks the class that plays it.
         if not descriptor.model_path:
             raise ValueError(f"Model bot {descriptor.name} requires model_path")
-        path = Path(descriptor.model_path)
-        if path.suffix == ".pt" and path.is_file():
-            from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
-
-            kind, ckpt = inspect_pt_checkpoint(path)
-            if kind == "alphazero":
-                from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-                return AlphaZeroBot(
-                    game_state,
-                    player,
-                    model_path=descriptor.model_path,
-                    preloaded_ckpt=ckpt,
-                    **descriptor.extra_kwargs,
-                )
-            if kind == "feudal":
-                return ModelBot(game_state, player, model_path=descriptor.model_path, preloaded_feudal_ckpt=ckpt)
-        return ModelBot(game_state, player, model_path=descriptor.model_path)
-
-    else:
-        raise ValueError(f"Unknown bot type: {bot_type}")
+        return build_model_bot(game_state, player, descriptor.model_path, **descriptor.extra_kwargs)
 
 
 def _create_llm_bot(
@@ -355,23 +384,8 @@ def _create_llm_bot(
     # Add any extra kwargs
     kwargs.update(descriptor.extra_kwargs)
 
-    if provider == "openai":
-        from reinforcetactics.game.llm_bot import OpenAIBot
-
-        return OpenAIBot(**kwargs)
-
-    elif provider == "anthropic":
-        from reinforcetactics.game.llm_bot import ClaudeBot
-
-        return ClaudeBot(**kwargs)
-
-    elif provider == "google":
-        from reinforcetactics.game.llm_bot import GeminiBot
-
-        return GeminiBot(**kwargs)
-
-    else:
-        raise ValueError(f"Unknown LLM provider: {provider}")
+    _, llm_class = resolve_llm(provider)  # ValueError for an unknown provider
+    return llm_class(**kwargs)
 
 
 def discover_builtin_bots(include_difficulty_tiers: bool = False) -> list[BotDescriptor]:
@@ -615,14 +629,13 @@ def _test_model_file(model_path: Path, preloaded_ckpt: dict[str, Any] | None = N
     will be reported in the warning log.
     """
     try:
-        from reinforcetactics.core.game_state import GameState
+        from reinforcetactics.core.setup import GameSetup, new_game
         from reinforcetactics.game.model_bot import ModelBot
-        from reinforcetactics.utils.file_io import FileIO
 
         # Create a dummy game state for testing. The map file just needs to
-        # exist and be 1v1; ``beginner.csv`` is a 6x6 starter.
-        map_data = FileIO.load_map("maps/1v1/beginner.csv")
-        dummy_state = GameState(map_data, num_players=2)
+        # exist and be 1v1; ``beginner.csv`` is a 6x6 starter, found from
+        # any working directory of a source checkout.
+        dummy_state = new_game(GameSetup(map_file="maps/1v1/beginner.csv"))
 
         kwargs: dict[str, Any] = {"model_path": str(model_path)}
         if preloaded_ckpt is not None:

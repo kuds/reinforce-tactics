@@ -153,6 +153,10 @@
               "medium",
               "advanced",
               "master",
+              "mixed",
+              "random",
+              "balanced_random",
+              "noop",
               "difficulty_beginner",
               "difficulty_medium",
               "difficulty_advanced",
@@ -162,6 +166,10 @@
               "alphazero"
             ],
             "description": "Bot type"
+          },
+          "extra_kwargs": {
+            "type": "object",
+            "description": "Constructor arguments for a scripted bot, e.g. {\"easy\": \"simple\", \"hard\": \"medium\", \"p_hard\": 0.5} for type='mixed' or {\"max_actions\": 10} for type='random'. An argument the bot does not take is an error."
           },
           "provider": {
             "type": "string",

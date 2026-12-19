@@ -143,7 +143,6 @@ ignore = [
 "reinforcetactics/tournament/runner.py" = ["G004"]
 # Library files that still print, converted to a logger or logsetup.say() per area:
 "reinforcetactics/app/action_executor.py" = ["T20"]
-"reinforcetactics/app/bot_factory.py" = ["T20"]
 "reinforcetactics/app/game_loop.py" = ["T20"]
 "reinforcetactics/app/input_handler.py" = ["T20"]
 "reinforcetactics/cli/commands.py" = ["T20"]
