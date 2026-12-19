@@ -320,6 +320,8 @@ class TestPeriodicEvalMeasures:
         assert row["win_rate_stochastic"] == pytest.approx(0.6)
         assert row["win_rate_greedy"] == pytest.approx(0.9)
         assert row["other_mode"]["deterministic"] is True and row["other_mode"]["wins"] == 9
+        # Its per-seat counts too: the seed report's paired-seat interval is computed from them.
+        assert row["other_mode"]["by_seat"] == {"1": {"wins": 9, "losses": 1, "draws": 0, "episodes": 10}}
         # Draws are reported on their own, not folded into losses.
         assert row["draw_rate"] == pytest.approx(0.1) and row["loss_rate"] == pytest.approx(0.3)
         records = cb.model.logger.records
