@@ -95,7 +95,7 @@ class TestEveryFieldSurvivesAReload:
         assert loaded.healing_totals == {1: {"hp": 7, "gold": 93}, 2: {"hp": 0, "gold": 0}}
 
     def test_a_mid_turn_move_off_a_seized_structure_still_resets_it(self):
-        """has_moved was not saved, so end_turn skipped the vacated-structure reset after a load."""
+        """The reset reads the board, so a save in between changes nothing (it read has_moved, which was not saved)."""
         game = GameState(_map())
         warrior = game.place_unit("W", 3, 3, player=1)
         game.seize(warrior)

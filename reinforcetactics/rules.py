@@ -140,6 +140,15 @@ HEADQUARTERS_MAX_HEALTH = 50
 # Structure regeneration rate (percentage of max HP per turn)
 STRUCTURE_REGEN_RATE = 0.5
 
+# HP a damaged unit regains at the start of its owner's turn while standing on
+# a structure that owner holds, by tile code. The owner pays for it (see
+# GameState.heal_units_on_structures).
+STRUCTURE_HEAL_AMOUNTS: dict[str, int] = {
+    TileType.TOWER.value: 1,
+    TileType.HEADQUARTERS.value: 2,
+    TileType.BUILDING.value: 2,
+}
+
 # Combat
 COUNTER_ATTACK_MULTIPLIER = 0.8
 DEFENCE_REDUCTION_PER_POINT = 0.05  # Each defence point reduces damage by 5%

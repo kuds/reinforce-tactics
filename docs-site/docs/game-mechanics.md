@@ -128,7 +128,8 @@ Structures provide income and serve as strategic objectives. They can be capture
 
 #### Structure Regeneration
 - A partly seized structure recovers when the seizing stops:
-  - If the seizing unit moves off it, its HP is restored to full at the end of that player's turn
+  - If nobody is standing on it when a turn ends (the seizing unit moved off, or its player was eliminated), its HP is restored to full
+  - While any unit stands on it, it keeps its damage, so a second unit that steps on in the same turn can carry the seize on
   - If the seizing unit is killed on it, it regenerates **50% of its max HP** (`STRUCTURE_REGEN_RATE = 0.5`) at the end of every turn until it is back to full; a unit stepping onto it stops the regeneration
 - A captured structure starts at full HP under its new owner
 

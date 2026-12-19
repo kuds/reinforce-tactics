@@ -27,7 +27,7 @@ from reinforcetactics.core.serialization import SAVE_FORMAT_VERSION as SAVE_FORM
 from reinforcetactics.core.terrain_rules import TerrainRules
 from reinforcetactics.core.unit import Unit
 from reinforcetactics.core.visibility import UNEXPLORED, VISIBLE, StructureSnapshot, VisibilityMap
-from reinforcetactics.rules import ALL_UNIT_TYPES, TileType
+from reinforcetactics.rules import ALL_UNIT_TYPES, STRUCTURE_HEAL_AMOUNTS, TileType
 
 # Debug mode: with RT_CHECK_CACHE=1, every legal-action cache hit is
 # recomputed and compared, so a mutator that forgets to invalidate fails
@@ -1398,21 +1398,10 @@ class GameState:
             if not tile or tile.player != player:
                 continue
 
-            # Determine heal amount based on structure type
-            heal_amount = 0
-            structure_name = ""
-
-            if tile.type == TileType.TOWER.value:
-                heal_amount = 1
-                structure_name = "Tower"
-            elif tile.type == TileType.HEADQUARTERS.value:
-                heal_amount = 2
-                structure_name = "Headquarters"
-            elif tile.type == TileType.BUILDING.value:
-                heal_amount = 2
-                structure_name = "Building"
+            heal_amount = STRUCTURE_HEAL_AMOUNTS.get(tile.type, 0)
 
             if heal_amount > 0:
+                structure_name = TileType(tile.type).name.capitalize()
                 distance = float("inf")
                 if enemy_hq_pos:
                     distance = abs(unit.x - enemy_hq_pos[0]) + abs(unit.y - enemy_hq_pos[1])
@@ -1514,14 +1503,9 @@ class GameState:
         # Record action
         self.record_action("end_turn", player=self.current_player)
 
-        # Reset structures that were vacated this turn
-        for unit in self.units:
-            if unit.player == self.current_player and unit.has_moved:
-                old_tile = self.grid.get_tile(unit.original_x, unit.original_y)
-                if (unit.x, unit.y) != (unit.original_x, unit.original_y):
-                    self.mechanics.reset_structure_if_vacated(old_tile, self.units)
-
-        # Regenerate structures
+        # Half-seized structures nobody stands on return to full HP; the ones
+        # whose seizer was killed regenerate gradually instead.
+        self.mechanics.reset_vacated_structures(self.grid, self.units)
         self.mechanics.regenerate_structures(self.grid, self.units)
 
         # Vision a move revealed can no longer be taken back (cancel_move).

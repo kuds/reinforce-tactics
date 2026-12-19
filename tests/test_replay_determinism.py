@@ -12,7 +12,8 @@ evade RNG, this module:
   4. asserts the post-replay game_state matches the original on
      every checksum the runner now records: ``game_over``,
      ``winner``, ``end_reason``, per-player unit count, per-player
-     HP total.
+     HP total -- and on every structure's owner, HP and regenerating
+     flag, which no recorded checksum covers.
 
 The Rogue-evade case is deliberately replayed with a *different*
 ``random.seed`` than the original run -- the v2 path applies
@@ -27,15 +28,20 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 # ``video.py`` initialises pygame, but ``_execute_replay_action``
 # itself never renders, so we just need a headless SDL driver.
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
 from reinforcetactics.core.game_state import GameState  # noqa: E402
+from reinforcetactics.game.bot import MediumBot, SimpleBot  # noqa: E402
 from reinforcetactics.utils.file_io import FileIO  # noqa: E402
-from reinforcetactics.utils.replay_actions import get_schema_version  # noqa: E402
+from reinforcetactics.utils.replay_actions import get_schema_version, replay_game_state_kwargs  # noqa: E402
 from reinforcetactics.utils.video import _execute_replay_action  # noqa: E402
+from tests.helpers.structures import structure_snapshot  # noqa: E402
+
+MAPS_DIR = Path(__file__).resolve().parents[1] / "maps"
 
 
 def _translate(x: int, y: int) -> tuple[int, int]:
@@ -177,6 +183,12 @@ def _assert_replay_matches(original: GameState, replay_path: str) -> None:
         orig_heal = original.healing_totals.get(player, {"hp": 0, "gold": 0})
         repl_heal = replay_game.healing_totals.get(player, {"hp": 0, "gold": 0})
         assert orig_heal == repl_heal, f"P{player} healing_totals mismatch: original={orig_heal}, replay={repl_heal}"
+
+    # Structures: owner, HP and the regenerating flag of every tower,
+    # building and HQ. None of the recorded checksums covers the grid, so
+    # a rule that fires in the live game but not on playback (or the
+    # reverse) stayed invisible here (review game-2).
+    assert structure_snapshot(replay_game) == structure_snapshot(original)
 
     # v2 invariant: no actions logged past the winning action.
     if original.game_over:
@@ -952,10 +964,10 @@ def test_hasted_cleric_heal_then_cure_replays_through_v3(tmp_path):
 
 
 def test_hasted_seize_then_walk_off_resets_the_structure_on_v3_replay(tmp_path):
-    """The unrecorded haste refresh also restarts the unit's move
-    bookkeeping, which end_turn reads to reset a structure its unit seized
-    and walked off. v3 applies moves and seizes directly, so the replay has
-    to reproduce the refresh there too or the building keeps its damage."""
+    """A hasted unit seizes, is refreshed and walks off: the building is
+    restored at the end of the turn, live and on playback. The reset once
+    read the unit's move bookkeeping, which the unrecorded haste refresh
+    restarts, so playback had to reproduce the refresh to agree."""
     g = _make_game()
     sorcerer = _place(g, "S", 3, 3, 1)
     warrior = _place(g, "W", 4, 2, 1)
@@ -976,6 +988,54 @@ def test_hasted_seize_then_walk_off_resets_the_structure_on_v3_replay(tmp_path):
     replayed_building = replay_game.grid.get_tile(4, 3)
     assert (replayed_building.health, replayed_building.player) == (building.health, building.player)
     _assert_replay_matches(g, path)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "map_name", "seed"),
+    [
+        (SimpleBot, MediumBot, "1v1/beginner.csv", 1),
+        (MediumBot, SimpleBot, "1v1/beginner.csv", 12),
+        (SimpleBot, MediumBot, "1v1/crossroads.csv", 11),
+    ],
+)
+def test_a_rule_bot_game_replays_to_the_same_structures(first, second, map_name, seed, tmp_path):
+    """Rule bots end every unit's action (``end_unit_turn``, as the GUI's
+    Wait does) and playback never does. The vacated-structure reset used to
+    read move bookkeeping that call clears, so it fired on playback and not
+    in the live game, and nothing compared the two boards (review game-1,
+    game-2). In each of these games a bot walks off a structure it has
+    partly seized, and before the fix the final boards differed."""
+    map_data = FileIO.load_map(str(MAPS_DIR / map_name))
+    game = GameState(map_data, num_players=2, max_turns=40, rng=random.Random(seed))
+    bots = {
+        1: first(game, player=1, rng=random.Random(seed * 10 + 1)),
+        2: second(game, player=2, rng=random.Random(seed * 10 + 2)),
+    }
+    walked_off_a_half_seized_structure = False
+    while not game.game_over:
+        player = game.current_player
+        damaged = {s[:2] for s in structure_snapshot(game) if s[4] < game.grid.get_tile(s[0], s[1]).max_health}
+        seizers = {u: (u.x, u.y) for u in game.units if u.player == player and (u.x, u.y) in damaged}
+        bots[player].take_turn()
+        if not game.game_over and game.current_player == player:
+            game.end_turn()
+        occupied = {(u.x, u.y) for u in game.units}
+        walked_off_a_half_seized_structure |= any(u in game.units and pos not in occupied for u, pos in seizers.items())
+    assert walked_off_a_half_seized_structure, "this game no longer exercises the vacated-structure reset; pick another seed"
+
+    path = game.save_replay_to_file(str(tmp_path / "replay.json"))
+    assert path is not None
+    data = FileIO.load_replay(path)
+    replay_game = GameState(FileIO.load_replay_map(data["game_info"]), **replay_game_state_kwargs(data["game_info"]))
+    for action in data["actions"]:
+        _execute_replay_action(replay_game, action, _translate)
+
+    assert structure_snapshot(replay_game) == structure_snapshot(game)
+    assert sorted((u.unit_id, u.player, u.type, u.x, u.y, u.health) for u in replay_game.units) == sorted(
+        (u.unit_id, u.player, u.type, u.x, u.y, u.health) for u in game.units
+    )
+    assert replay_game.player_gold == game.player_gold
+    assert (replay_game.winner, replay_game.end_reason) == (game.winner, game.end_reason)
 
 
 def test_rehaste_after_consumed_haste_replays_through_v3(tmp_path):

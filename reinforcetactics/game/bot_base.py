@@ -27,7 +27,7 @@ from reinforcetactics.core.actions import ACTOR_KEYS
 from reinforcetactics.core.legal_actions import find_paths, move_paths
 from reinforcetactics.core.mechanics import same_side
 from reinforcetactics.core.tile import Tile
-from reinforcetactics.rules import ABILITY_RANGES, CHARGE_MIN_DISTANCE
+from reinforcetactics.rules import ABILITY_RANGES, CHARGE_MIN_DISTANCE, STRUCTURE_HEAL_AMOUNTS
 
 # Strategic categories used by bot decision logic to bucket unit types by
 # role. Kept as tuples so they're immutable shared constants.
@@ -371,21 +371,17 @@ class BotUnitMixin:
         # A copy: callers shuffle and extend what they get.
         return list(self._memo(("reach", id(unit)), lambda: self.game_state.get_move_destinations(unit)))
 
-    # Heal amounts mirror GameState.heal_units_on_structures: tower=+1,
-    # HQ/building=+2 at the start of the owner's next turn.
-    _STRUCTURE_HEAL_AMOUNTS = {"t": 1, "h": 2, "b": 2}
-
     def heal_amount_at(self, x: int, y: int) -> int:
         """Return the per-turn HP a bot-owned unit would heal on tile (x, y)."""
         if self.game_state.fog_of_war:
             known = self.game_state.known_structure(self.bot_player, x, y)
             if known is None or known.owner != self.bot_player:
                 return 0
-            return self._STRUCTURE_HEAL_AMOUNTS.get(known.tile_type, 0)
+            return STRUCTURE_HEAL_AMOUNTS.get(known.tile_type, 0)
         tile = self.game_state.grid.get_tile(x, y)
         if tile is None or tile.player != self.bot_player:
             return 0
-        return self._STRUCTURE_HEAL_AMOUNTS.get(tile.type, 0)
+        return STRUCTURE_HEAL_AMOUNTS.get(tile.type, 0)
 
     def is_on_heal_tile(self, unit) -> bool:
         """True if the unit currently stands on one of our heal-providing tiles."""

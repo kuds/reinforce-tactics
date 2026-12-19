@@ -140,8 +140,8 @@ def _refresh_hasted_actor(game_state, unit, slot: str = "can_attack") -> None:
 
     The outcome helpers bypass the engine's gates, but they refresh
     too: the refresh also restarts the unit's move bookkeeping
-    (``original_x/y``, ``has_moved``, ``distance_moved``), and end_turn
-    reads that to reset a structure the unit seized and then walked off.
+    (``original_x/y``, ``has_moved``, ``distance_moved``), which a
+    recorded ``cancel_move`` reads.
     """
     if unit is not None and unit.is_hasted and not getattr(unit, slot):
         game_state.end_unit_turn(unit)

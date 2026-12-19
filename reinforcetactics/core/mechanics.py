@@ -806,22 +806,34 @@ class GameMechanics:
         }
 
     @staticmethod
-    def reset_structure_if_vacated(tile, units):
-        """Reset structure HP if no unit is on it."""
-        if not tile.is_capturable():
-            return False
+    def reset_vacated_structures(grid, units):
+        """Restore full HP to every half-seized structure nobody stands on.
 
-        # Check if any unit is on this tile
-        for unit in units:
-            if unit.x == tile.x and unit.y == tile.y:
-                return False
+        The rule: a structure a unit seized without capturing returns to
+        full HP at the end of the turn in which it is left empty. It is
+        read off the board (capturable, damaged, unoccupied, not
+        regenerating) and not off per-unit move bookkeeping, which
+        ``Unit.end_unit_turn`` and haste clear before the turn ends, so
+        every driver of the engine plays the same rule. A tile whose seizer
+        was killed is ``regenerating`` and is left to
+        ``regenerate_structures``.
 
-        if tile.health < tile.max_health:
-            tile.health = tile.max_health
-            tile.regenerating = False
-            return True
-
-        return False
+        Returns:
+            The tiles that were restored.
+        """
+        occupied = {(unit.x, unit.y) for unit in units}
+        restored = []
+        for row in grid.tiles:
+            for tile in row:
+                if (
+                    tile.is_capturable()
+                    and tile.health < tile.max_health
+                    and not tile.regenerating
+                    and (tile.x, tile.y) not in occupied
+                ):
+                    tile.health = tile.max_health
+                    restored.append(tile)
+        return restored
 
     @staticmethod
     def regenerate_structures(grid, units):

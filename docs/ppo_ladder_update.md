@@ -10,7 +10,7 @@ Each of 15 opponents met the other 14 on five maps at the configured turn limits
 | --- | --- | --- |
 | Beginner | End on Advanced after the 50/50 Medium–Advanced mix. | Advanced beat the mix 36–14. Medium lost to the mix 20–30 and to Advanced 14–36. |
 | Skirmish | Keep Advanced as the final opponent. Lower its Wilson threshold from 0.53 to 0.43. | Medium was the strongest challenger in this matchup, winning 26 of 50. The old threshold required 73 wins in 120 episodes. The revised threshold requires 61. |
-| Corner Points | Use Balanced Random, then an episode-level 50/50 mix of Random (20 actions) and Medium, then Medium. | The mix went 26–24–0 against Balanced Random. Medium went 35–0–15 against the mix and 28–13–9 against the old capstone, Simple. |
+| Corner Points | Use Balanced Random, then an episode-level 50/50 mix of Random (20 actions) and Medium, then Medium. | The mix went 26–24–0 against Balanced Random. Medium went 35–0–15 against the mix and 29–12–9 against the old capstone, Simple. |
 
 Starter and Intermediate keep their opponents and thresholds. The largest pooled win counts achieved by a challenger against each final opponent were 17/50 on Starter, 23/50 on Beginner, 24/50 on Intermediate, 26/50 on Skirmish and 22/50 on Corner Points. Each map now ends with a threshold of 0.43, which requires 61 wins across 60 episodes per seat before a checkpoint can pass that evaluation. This is an aspirational target on four of the five maps. The eight-stage validation slice keeps the same early opponents and budgets. [Training configuration](../configs/ppo/bootstrap.yaml) · [Validation slice](../configs/ppo/bootstrap_validation.yaml)
 
@@ -38,7 +38,7 @@ The three pure opponents also met directly on seeds 80000–80024. Each pair pla
 | Beginner, 75 | 50–0–0 | 50–0–0 | 15–0–35 |
 | Intermediate, 75 | 49–1–0 | 50–0–0 | 32–0–18 |
 | Skirmish, 120 | 37–3–10 | 50–0–0 | 29–0–21 |
-| Corner Points, 200 | 22–16–12 | 39–0–11 | 33–0–17 |
+| Corner Points, 200 | 22–15–13 | 40–0–10 | 33–0–17 |
 
 On Beginner, Advanced beat Medium in 23 of its 25 first-seat games and 12 of its 25 second-seat games. A strong first-seat result can mask a much closer matchup in the other seat. Evaluate a promoted policy against earlier opponents and maps in both seats, and report wins, draws and losses for each seat. The runbook includes the held-out checkpoint command. [Validation runbook](validation_run.md#evaluate-a-checkpoint-on-held-out-episodes)
 
