@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import gymnasium as gym
 import numpy as np
 import pytest
 import torch
@@ -147,10 +148,13 @@ class TestActionMaskedEnvAttributes:
             env.agent_playr = 2  # typo: must not silently create a wrapper-only attribute
 
     def test_wrapper_owned_attribute_stays_on_wrapper(self):
+        """``action_space`` is gym.Wrapper's own property: setting it must not rewrite the base env's space."""
         env = make_maskable_env(map_file=MAP, opponent="noop")
-        env.track_stats = True
-        assert env.__dict__["track_stats"] is True
-        assert not hasattr(env.unwrapped, "track_stats")
+        base_space = env.unwrapped.action_space
+        replacement = gym.spaces.Discrete(3)
+        env.action_space = replacement
+        assert env.action_space is replacement
+        assert env.unwrapped.action_space is base_space
 
 
 # ==============================================================================
@@ -705,3 +709,257 @@ class TestTrainSelfPlayScript:
 
         assert (tmp_path / "best_model" / "best_model.zip").read_text() == "10"
         assert [row["saved_best"] for row in callback.results] == [True, False]
+
+
+# ==============================================================================
+# train_self_play.py: the run directory, its records, stop signals and resume
+# ==============================================================================
+
+TINY_RUN = [
+    "--n-envs", "1", "--no-subprocess", "--map-file", MAP, "--action-space", "flat_discrete", "--max-flat-actions", "64",
+    "--max-steps", "16", "--n-steps", "32", "--batch-size", "32", "--n-epochs", "1", "--eval-freq", "100000",
+    "--n-eval-episodes", "1", "--checkpoint-freq", "100000", "--no-progress-bar", "--device", "cpu",
+    "--policy-kwargs", '{"net_arch": [8]}',
+]  # fmt: skip
+
+
+def _json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def finished_run(train_script, tmp_path_factory):
+    """A 64-step self-play run that ran to its end."""
+    log_dir = tmp_path_factory.mktemp("finished")
+    args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "64", "--seed", "3", "--log-dir", str(log_dir)])
+    return train_script.run_self_play(args, argv=["train_self_play.py", "--seed", "3"])
+
+
+@pytest.fixture
+def stop_signals():
+    """Put the SIGTERM / SIGINT handlers back (the tests below raise the signals for real)."""
+    import signal
+
+    saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
+
+
+class TestTrainSelfPlayRun:
+    def test_a_run_records_what_it_is_and_how_it_ended(self, finished_run):
+        """config.json was a bare vars(args); nothing said whether the run finished, and final_stats held the flag."""
+        import re
+
+        run_dir = finished_run.run_dir
+        assert re.fullmatch(r"self_play_\d{8}T\d{6}Z_s3", run_dir.name)
+        assert (finished_run.status, finished_run.exit_code) == ("completed", 0)
+
+        record = _json(run_dir / "config.json")
+        assert (record["seed"], record["total_timesteps"], record["n_envs"]) == (3, 64, 1)  # the arguments, flat
+        assert record["env_kwargs"]["map_file"] == MAP and record["ignored_config_fields"] == []
+        assert "resume" not in record
+        provenance = record["provenance"]
+        assert provenance["trainer"] == "train_self_play.py" and provenance["argv"] == ["train_self_play.py", "--seed", "3"]
+        assert set(provenance) >= {"created_at", "git", "libraries", "pid", "host"}
+
+        status = _json(run_dir / "run_status.json")
+        assert status["status"] == "completed" and status["exit_code"] == 0
+        assert (status["start_num_timesteps"], status["total_timesteps"], status["requested_total_timesteps"]) == (0, 64, 64)
+        assert status["model"] == "final_model.zip"
+        stats = _json(run_dir / "final_stats.json")
+        assert (stats["status"], stats["total_timesteps"]) == ("completed", 64)
+        assert not (run_dir / "interrupted_model.zip").exists()
+        assert not list(run_dir.rglob("*.partial"))
+
+    def test_runs_started_in_the_same_second_do_not_share_a_directory(self, train_script, tmp_path, monkeypatch):
+        """Both used to write <log-dir>/self_play_<second>: one config.json, one final_model.zip, whoever came last."""
+        from datetime import UTC, datetime
+
+        from reinforcetactics.experiments import run_context
+
+        class SameSecond(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 19, 3, 4, 30, tzinfo=UTC)
+
+        monkeypatch.setattr(run_context, "datetime", SameSecond)
+        argv = [*TINY_RUN, "--total-timesteps", "32", "--log-dir", str(tmp_path)]
+        first = train_script.train_self_play(train_script.parse_args([*argv, "--seed", "1"]))
+        second = train_script.train_self_play(train_script.parse_args([*argv, "--seed", "1"]))
+        third = train_script.train_self_play(train_script.parse_args([*argv, "--seed", "2"]))
+
+        assert [p.name for p in (first, second, third)] == [
+            "self_play_20261219T030430Z_s1",
+            "self_play_20261219T030430Z_s1_2",
+            "self_play_20261219T030430Z_s2",
+        ]
+        assert all((p / "final_model.zip").is_file() and (p / "config.json").is_file() for p in (first, second, third))
+
+    def test_a_run_that_dies_building_its_envs_says_what_it_was_and_that_it_failed(self, train_script, tmp_path, monkeypatch):
+        """config.json was written only once the model existed, and nothing recorded the failure."""
+
+        def no_envs(*args, **kwargs):
+            raise RuntimeError("no envs today")
+
+        monkeypatch.setattr(train_script, "make_self_play_vec_env", no_envs)
+        args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "64", "--log-dir", str(tmp_path)])
+        with pytest.raises(RuntimeError, match="no envs today"):
+            train_script.train_self_play(args)
+
+        (run_dir,) = tmp_path.iterdir()
+        assert _json(run_dir / "config.json")["provenance"]["trainer"] == "train_self_play.py"
+        status = _json(run_dir / "run_status.json")
+        assert (status["status"], status["exit_code"]) == ("failed", 1)
+        assert status["error"] == {"type": "RuntimeError", "message": "no envs today"}
+
+    def test_a_crash_while_training_saves_no_final_model(self, train_script, tmp_path, monkeypatch):
+        monkeypatch.setattr(MaskablePPO, "learn", Mock(side_effect=RuntimeError("boom")))
+        args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "64", "--log-dir", str(tmp_path)])
+        with pytest.raises(RuntimeError, match="boom"):
+            train_script.train_self_play(args)
+
+        (run_dir,) = tmp_path.iterdir()
+        status = _json(run_dir / "run_status.json")
+        assert status["status"] == "failed" and status["error"]["type"] == "RuntimeError"
+        assert (status["start_num_timesteps"], status["total_timesteps"]) == (0, 0)
+        assert not list(run_dir.glob("*_model.zip")) and not list(run_dir.glob("*_stats.json"))
+
+    def test_sigterm_saves_the_model_and_exits_143(self, train_script, tmp_path, monkeypatch, stop_signals):
+        """SIGTERM used to kill the run: exit 143 with only config.json and a tensorboard file left."""
+        import signal
+
+        class TermAtStep40(train_script.StopTrainingCallback):
+            def _on_step(self) -> bool:
+                if self.num_timesteps == 40:
+                    signal.raise_signal(signal.SIGTERM)
+                return super()._on_step()
+
+        monkeypatch.setattr(train_script, "StopTrainingCallback", TermAtStep40)
+        code = train_script.main([*TINY_RUN, "--total-timesteps", "100000", "--log-dir", str(tmp_path)])
+
+        assert code == 143
+        (run_dir,) = tmp_path.iterdir()
+        status = _json(run_dir / "run_status.json")
+        assert (status["status"], status["exit_code"]) == ("interrupted", 143)
+        assert status["signal"] == {"number": 15, "name": "SIGTERM"} and status["forced"] is False
+        assert (status["model"], status["total_timesteps"], status["requested_total_timesteps"]) == (
+            "interrupted_model.zip",
+            40,
+            100000,
+        )
+        assert MaskablePPO.load(run_dir / "interrupted_model.zip", device="cpu").num_timesteps == 40
+        assert _json(run_dir / "interrupted_stats.json")["status"] == "interrupted"
+        # Nothing that says "finished".
+        assert not (run_dir / "final_model.zip").exists() and not (run_dir / "final_stats.json").exists()
+
+    def test_ctrl_c_whose_workers_died_still_saves(self, train_script, tmp_path, monkeypatch, stop_signals):
+        """A terminal's Ctrl-C reaches the env workers too: the next env step then fails on a broken pipe."""
+        import signal
+
+        learn = MaskablePPO.learn
+
+        def learn_then_lose_the_workers(self, *args, **kwargs):
+            signal.raise_signal(signal.SIGINT)
+            learn(self, *args, **kwargs)  # stops at its first step
+            raise BrokenPipeError("worker gone")
+
+        monkeypatch.setattr(MaskablePPO, "learn", learn_then_lose_the_workers)
+        monkeypatch.setattr(
+            train_script.SelfPlayCallback, "_get_average_win_rate", Mock(side_effect=BrokenPipeError("worker gone"))
+        )
+        args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "100000", "--log-dir", str(tmp_path)])
+        run = train_script.run_self_play(args)
+
+        assert (run.status, run.exit_code) == ("interrupted", 130)
+        assert (run.run_dir / "interrupted_model.zip").is_file()
+        assert _json(run.run_dir / "interrupted_stats.json")["final_win_rate"] is None
+
+    def test_a_broken_pipe_without_a_stop_request_is_a_failure(self, train_script, tmp_path, monkeypatch):
+        monkeypatch.setattr(MaskablePPO, "learn", Mock(side_effect=BrokenPipeError("worker gone")))
+        args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "64", "--log-dir", str(tmp_path)])
+        with pytest.raises(BrokenPipeError):
+            train_script.train_self_play(args)
+        (run_dir,) = tmp_path.iterdir()
+        assert _json(run_dir / "run_status.json")["status"] == "failed"
+        assert not (run_dir / "interrupted_model.zip").exists()
+
+    def test_resume_trains_to_the_total_not_by_it(self, train_script, finished_run, tmp_path):
+        """--total-timesteps was added to the checkpoint's steps (64 + 128 = 192) and final_stats recorded 128.
+
+        The other trainers train to their budget, so repeating an
+        interrupted run's command finished a feudal or bootstrap run but
+        doubled a self-play one.
+        """
+        checkpoint = finished_run.run_dir / "final_model.zip"
+        args = train_script.parse_args(
+            [*TINY_RUN, "--resume-from", str(checkpoint), "--total-timesteps", "128", "--log-dir", str(tmp_path)]
+        )
+        run = train_script.run_self_play(args)
+
+        assert MaskablePPO.load(run.run_dir / "final_model.zip", device="cpu").num_timesteps == 128
+        stats = _json(run.run_dir / "final_stats.json")
+        assert (stats["start_num_timesteps"], stats["total_timesteps"], stats["requested_total_timesteps"]) == (64, 128, 128)
+        status = _json(run.run_dir / "run_status.json")
+        assert (status["status"], status["start_num_timesteps"], status["total_timesteps"]) == ("completed", 64, 128)
+        record = _json(run.run_dir / "config.json")
+        assert record["resume"] == {"from": str(checkpoint), "start_num_timesteps": 64, "opponent_pool": None}
+        assert record["provenance"]["trainer"] == "train_self_play.py" and "requested_ppo" in record
+        assert run.run_dir.parent == tmp_path  # a run directory of its own, not the checkpoint's
+
+    def test_a_resumed_pool_is_recorded_as_starting_empty(self, train_script, finished_run, tmp_path, caplog):
+        checkpoint = finished_run.run_dir / "final_model.zip"
+        args = train_script.parse_args(
+            [*TINY_RUN, "--resume-from", str(checkpoint), "--total-timesteps", "96", "--use-opponent-pool",
+             "--log-dir", str(tmp_path)]
+        )  # fmt: skip
+        with caplog.at_level("WARNING"):
+            run = train_script.run_self_play(args)
+        assert _json(run.run_dir / "config.json")["resume"]["opponent_pool"] == "fresh"
+        assert "opponent pool of the run this checkpoint comes from is not restored" in caplog.text
+
+    def test_a_total_the_checkpoint_already_has_is_a_usage_error(self, train_script, finished_run, tmp_path, capsys):
+        checkpoint = str(finished_run.run_dir / "final_model.zip")
+        argv = [*TINY_RUN, "--resume-from", checkpoint, "--log-dir", str(tmp_path / "logs")]
+        with pytest.raises(SystemExit) as exit_info:
+            train_script.parse_args([*argv, "--total-timesteps", "64"])
+        assert exit_info.value.code == 2
+        error = capsys.readouterr().err
+        assert "--total-timesteps 64 is the total the model trains to" in error
+        assert "already has 64 timesteps" in error and "--total-timesteps 64 + N" in error
+        assert not (tmp_path / "logs").exists()
+
+        # Arguments changed after parsing are caught when the checkpoint is loaded.
+        args = train_script.parse_args([*argv, "--total-timesteps", "65"])
+        args.total_timesteps = 10
+        with pytest.raises(ValueError, match="already has 64 timesteps"):
+            train_script.train_self_play(args)
+        (run_dir,) = (tmp_path / "logs").iterdir()
+        assert _json(run_dir / "run_status.json")["error"]["type"] == "ValueError"
+
+    def test_env_kwargs_are_the_configs_mapping(self, train_script):
+        """One mapping (EnvConfig.to_env_kwargs) instead of a hand-written dict a new field had to be added to."""
+        from reinforcetactics.rl.config import TrainingConfig
+
+        args = train_script.parse_args(
+            ["--map-file", MAP, "--enabled-units", "W,M", "--pad-to-size", "8", "8", "--gamma", "0.9"]
+        )
+        env_kwargs = train_script.build_env_kwargs(args)
+        expected = TrainingConfig().env.to_env_kwargs(exclude=("opponent", "opponent_kwargs"))
+        assert set(env_kwargs) == set(expected) | {"gamma"}
+        assert env_kwargs["enabled_units"] == ["W", "M"] and env_kwargs["pad_to_size"] == (8, 8)
+        assert env_kwargs["gamma"] == 0.9 and env_kwargs["flat_action_version"] is not None
+        assert train_script.training_config(args).env.enabled_units == ["W", "M"]
+        # Arguments changed after parsing still reach the envs.
+        args.max_turns = 12
+        assert train_script.build_env_kwargs(args)["max_turns"] == 12
+
+
+def test_stop_training_callback_ends_learn_once_asked():
+    from reinforcetactics.rl.callbacks import StopTrainingCallback
+
+    asked = [False]
+    callback = StopTrainingCallback(lambda: asked[0])
+    assert callback._on_step() is True
+    asked[0] = True
+    assert callback._on_step() is False
