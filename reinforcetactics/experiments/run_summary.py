@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from reinforcetactics.experiments.retired_config import strip_retired
 from reinforcetactics.experiments.seed_runs import parse_run_dir_name, steps_per_hour
 from reinforcetactics.experiments.stats import describe, finite, median, wilson_interval
 
@@ -1425,9 +1426,12 @@ def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[st
         return [], notes
     ref = resolved[0]
     diffs: list[str] = []
+    # A key retired from the schema is in records written before its removal
+    # and absent from later ones; that is not a different configuration.
+    ref_config = strip_retired(ref.config)
     for other in resolved[1:]:
         found: list[str] = []
-        _diff_paths(ref.config, other.config, "", found)
+        _diff_paths(ref_config, strip_retired(other.config), "", found)
         for path in found:
             if any(path == p or path.startswith(p + ".") or path.startswith(p + "[") for p in REPLICATE_IGNORED):
                 continue

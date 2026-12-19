@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from reinforcetactics.core.engine_config import EngineConfig
+from reinforcetactics.experiments.retired_config import STAGE_SCOPE, TOP_LEVEL_SCOPE, drop_retired
 from reinforcetactics.game.bot_registry import accepted_names as accepted_bot_names
 from reinforcetactics.game.bot_registry import canonical_name as canonical_bot_name
 from reinforcetactics.game.bot_registry import resolve_scripted
@@ -1444,6 +1445,7 @@ def _stage_defaults(raw: Mapping[str, Any]) -> dict[str, Any]:
     stage_fields = {f.name for f in fields(CurriculumStage)}
     if "name" in defaults:
         raise ValueError("'curriculum.stage_defaults' cannot set 'name': every stage names itself")
+    defaults = drop_retired(STAGE_SCOPE, defaults, where="curriculum.stage_defaults")
     unknown = set(defaults) - stage_fields
     if unknown:
         raise ValueError(
@@ -1466,6 +1468,7 @@ def _build_curriculum(raw: Any) -> CurriculumConfig:
         return CurriculumConfig()
     if not isinstance(raw, Mapping):
         raise TypeError(f"Section 'curriculum' must be a mapping, got {type(raw).__name__}")
+    raw = drop_retired("curriculum", raw, where="curriculum")
     valid_fields = {f.name for f in fields(CurriculumConfig)} | {"stage_defaults"}
     unknown = set(raw.keys()) - valid_fields
     if unknown:
@@ -1479,6 +1482,7 @@ def _build_curriculum(raw: Any) -> CurriculumConfig:
     for i, s in enumerate(raw_stages):
         if not isinstance(s, Mapping):
             raise TypeError(f"curriculum.stages[{i}] must be a mapping, got {type(s).__name__}")
+        s = drop_retired(STAGE_SCOPE, s, where=f"curriculum.stages[{i}]")
         unknown_stage = set(s.keys()) - stage_fields
         if unknown_stage:
             raise ValueError(
@@ -1505,6 +1509,7 @@ def _build_section(section_name: str, raw: Any):
     if not isinstance(raw, Mapping):
         raise TypeError(f"Section '{section_name}' must be a mapping, got {type(raw).__name__}")
     cls = _SECTION_TYPES[section_name]
+    raw = drop_retired(section_name, raw, where=section_name)
     valid_fields = {f.name for f in fields(cls)}
     unknown = set(raw.keys()) - valid_fields
     if unknown:
@@ -1531,6 +1536,7 @@ def config_from_dict(data: Mapping[str, Any]) -> TrainingConfig:
         _apply_stage_directives(curriculum, where="curriculum")
         data = {**data, "curriculum": curriculum}
 
+    data = drop_retired(TOP_LEVEL_SCOPE, data, where="config")
     top_level_scalars = {"algorithm", "total_timesteps", "seed", "warm_start_path"}
     valid_keys = top_level_scalars | set(_SECTION_TYPES)
     unknown = set(data.keys()) - valid_keys
