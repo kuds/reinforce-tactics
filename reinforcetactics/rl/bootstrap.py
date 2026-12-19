@@ -51,6 +51,7 @@ import hashlib
 import json
 import logging
 import shutil
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -68,7 +69,14 @@ from reinforcetactics.experiments.artifacts import (
     write_json_atomic,
     write_text_atomic,
 )
-from reinforcetactics.rl.config import CurriculumStage, EnvConfig, TrainingConfig, check_ignored_config_fields
+from reinforcetactics.experiments.run_context import close_resource
+from reinforcetactics.rl.config import (
+    CurriculumStage,
+    EnvConfig,
+    TrainingConfig,
+    check_ignored_config_fields,
+    select_config_fields,
+)
 from reinforcetactics.rl.runtime import build_ppo, ppo_class, resolve_policy_kwargs
 
 logger = logging.getLogger(__name__)
@@ -509,6 +517,21 @@ IGNORED_FIELD_HINTS: dict[str, str] = {
 }
 
 
+def consumed_config(cfg: TrainingConfig | Mapping[str, Any]) -> dict[str, Any]:
+    """The part of a config (as :meth:`TrainingConfig.to_dict` dumps it) that a curriculum run reads.
+
+    The one definition of "what matters to a train_bootstrap.py run" for
+    comparing two configs of such a run: the resume guard
+    (:func:`resume_config_differences`) and the seed launcher's group digest
+    (scripts/train/run_seeds.py) both compare this view, which follows
+    :data:`CONSUMED_CONFIG_FIELDS`. A full dump also holds the ``feudal``,
+    ``self_play`` and ``alphazero`` sections, whose defaults and fields
+    change with those trainers; comparing them refused to continue a
+    curriculum run across such a change, although nothing it runs had changed.
+    """
+    return select_config_fields(cfg.to_dict() if isinstance(cfg, TrainingConfig) else cfg, CONSUMED_CONFIG_FIELDS)
+
+
 def _note_flat_version_change(checkpoint: Path, env_version: int | None) -> None:
     """Say so when a warm-started flat_discrete policy continues on a different decode table.
 
@@ -824,7 +847,7 @@ def _print_policy_summary(model: Any, output_dir: Path | None = None, failures: 
         if output_dir is not None:
             try:
                 path = Path(output_dir) / "policy_summary.json"
-                path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                write_json_atomic(path, summary)
                 print(f"  policy summary written to {path}")
             except Exception:  # noqa: BLE001
                 # File write failure shouldn't mask the printed summary.
@@ -1130,9 +1153,12 @@ def _write_results_csv(history: Sequence[dict[str, Any]], csv_path: Path) -> Non
 MANIFEST_NAME = "run_manifest.json"
 MANIFEST_VERSION = 1
 
-# Config paths a resume may change without ``--force``: they change neither
-# what is trained nor what is measured.
-RESUME_NONMATERIAL_PATHS: tuple[str, ...] = ("ppo.device", "logging.", "total_timesteps", "algorithm")
+# Config paths the runner reads that a resume may still change without
+# ``--force``: they change neither what is trained nor what is measured.
+# (What the runner does not read -- logging, the ``total_timesteps`` /
+# ``algorithm`` labels, the other trainers' sections -- is never compared:
+# see consumed_config.)
+RESUME_NONMATERIAL_PATHS: tuple[str, ...] = ("ppo.device",)
 
 # What a resolved_config.yaml written before the eval-gate change meant by
 # the fields it does not have: the gate measured the greedy policy, measured
@@ -1160,6 +1186,20 @@ _FAILURE_LOG_LIMIT = 50
 
 class ResumeError(ValueError):
     """A run directory cannot be resumed as asked."""
+
+
+def checkpoint_timesteps(path: ConfigPath) -> int | None:
+    """The step count an SB3 checkpoint records (``num_timesteps`` in its ``data`` entry), read without torch.
+
+    None when ``path`` is not such an archive (missing, torn, a test fake):
+    the caller then has nothing to compare, and the model loader reports a
+    checkpoint it cannot load.
+    """
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return int(json.loads(archive.read("data"))["num_timesteps"])
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, zipfile.BadZipFile):
+        return None
 
 
 def load_recorded_config(path: ConfigPath) -> TrainingConfig:
@@ -1203,9 +1243,15 @@ def resume_config_differences(cfg: TrainingConfig, run_dir: ConfigPath) -> list[
     them had filled in -- ``eval.eval_seats: null`` in an older record -- is
     not a difference; the record is read with :func:`load_recorded_config`,
     so a pre-change record that gated on the greedy policy differs from a
-    config that gates on the stochastic one. Paths in
-    :data:`RESUME_NONMATERIAL_PATHS` (the device, logging, the
-    informational ``total_timesteps`` / ``algorithm``) are ignored.
+    config that gates on the stochastic one.
+
+    Only what the runner reads is compared (:func:`consumed_config`): a
+    record holds every section of the schema, and a default that changed in
+    another trainer's section since the record was written -- which the
+    freshly loaded ``cfg`` has and the record does not -- is not a
+    difference between the two runs. Neither are logging and the
+    informational ``total_timesteps`` / ``algorithm``. Of the paths that are
+    read, those in :data:`RESUME_NONMATERIAL_PATHS` (the device) are ignored.
 
     Raises:
         ResumeError: ``run_dir`` has no ``resolved_config.yaml``.
@@ -1213,8 +1259,8 @@ def resume_config_differences(cfg: TrainingConfig, run_dir: ConfigPath) -> list[
     recorded_path = Path(run_dir) / "resolved_config.yaml"
     if not recorded_path.is_file():
         raise ResumeError(f"{run_dir} has no resolved_config.yaml: not a train_bootstrap.py run directory")
-    recorded = resolve_config(load_recorded_config(recorded_path)).to_dict()
-    current = resolve_config(cfg).to_dict()
+    recorded = consumed_config(resolve_config(load_recorded_config(recorded_path)))
+    current = consumed_config(resolve_config(cfg))
     diffs = diff_paths(recorded, current)
     return [d for d in diffs if not any(d == p or d.startswith(p) for p in RESUME_NONMATERIAL_PATHS)]
 
@@ -1315,6 +1361,10 @@ class _ResumePlan:
         self.kept_rows: list[dict[str, Any]] = []
         self.prior_attempt_rows: list[dict[str, Any]] = []
         self.warm_start_info: dict[str, Any] | None = None
+        # Set when the manifest recorded a later step than latest.zip holds:
+        # what the resume rolled back (stage, attempt, both steps, the evals
+        # dropped), for the manifest's ``resume_rollbacks``.
+        self.rollback: dict[str, Any] | None = None
 
 
 def _stage_has_output(stage_dir: Path) -> bool:
@@ -1417,13 +1467,16 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
     before its first checkpoint: from the checkpoint the retry started
     from), else from the previous stage's ``stage_final.zip`` (plus its
     ``best_model.zip`` when ``restore_best_checkpoint_between_stages``);
-    with neither, stage 1 starts over.
+    with neither, stage 1 starts over. When the manifest records a later
+    step than ``latest.zip`` holds, the resume continues from the zip's step
+    and leaves out what the manifest recorded after it (``plan.rollback``).
 
     Raises:
         ResumeError: The run stalled (``run_status.json``, a stage's
             ``config.json`` or the manifest says so), a stage's
             ``config.json`` is unreadable and the manifest does not vouch
-            for it, a checkpoint it needs is missing, or -- unless
+            for it, a checkpoint it needs is missing (or ``latest.zip``
+            is from before the attempt in progress began), or -- unless
             ``force`` -- later stages already have output, which resuming
             here would overwrite.
     """
@@ -1542,6 +1595,36 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
             latest_ts = int(current["latest_timesteps"])
             last_block = current.get("last_eval_block")
             eval_freq = int(cfg.eval.eval_freq)
+            # The checkpoint's own step count is what training continues
+            # from. A manifest recording a later step (a GCS sync that stored
+            # the manifest but not the zip, an older zip restored over a newer
+            # one) describes weights that are gone: the evals after the zip's
+            # step, the promotion streak and the regression guard's count
+            # they built belong to them. Roll back to the zip (review
+            # infra-23). A zip that holds the later step (killed between the
+            # save and the manifest write) is the case handled below as is.
+            held = checkpoint_timesteps(latest)
+            if held is not None and held < latest_ts:
+                attempt_start = current.get("attempt_start_timesteps")
+                if attempt_start is not None and held < int(attempt_start):
+                    raise ResumeError(
+                        f"{latest} holds step {held:,}, from before attempt {attempt + 1} of stage '{stage.name}' "
+                        f"began at step {int(attempt_start):,}, and {MANIFEST_NAME} records step {latest_ts:,}: "
+                        "this attempt's checkpoint is missing (a sync cut short?). Restore the newer "
+                        f"{stage.name}/latest.zip, or start a new run with warm_start_path set to a checkpoint of "
+                        "this one."
+                    )
+                lost = [r for r in this_attempt if held < int(r.get("timesteps", 0)) <= latest_ts]
+                plan.rollback = {
+                    "stage": stage.name,
+                    "attempt": attempt,
+                    "manifest_timesteps": latest_ts,
+                    "checkpoint_timesteps": held,
+                    "evals_dropped": len(lost),
+                }
+                latest_ts = held
+                if last_block is not None:
+                    last_block = min(int(last_block), held // eval_freq)
 
             def committed(row: dict[str, Any]) -> bool:
                 # An eval is part of the checkpoint when it ran at or before
@@ -1566,6 +1649,24 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
                 if gate is not None and (peak is None or gate > peak):
                     eval_state.update(peak_win_rate=gate, peak_timestep=int(row["timesteps"]))
             plan.stage_state = {**current, "eval_state": eval_state}
+            if plan.rollback is not None:
+                # The gate is rebuilt from the kept rows: with no promotion
+                # state the runner replays them through PromotionCallback,
+                # from the gate record the attempt began with. The guard
+                # starts a new count. (best / peak stay as recorded, true to
+                # best_model.zip as above.)
+                plan.stage_state.update(
+                    latest_timesteps=latest_ts,
+                    last_eval_block=last_block,
+                    promotion_state=None,
+                    regression_guard_state=None,
+                    regression_restores=[
+                        r
+                        for r in current.get("regression_restores") or []
+                        if int(r.get("restored_at", r.get("timesteps", 0)) or 0) <= latest_ts
+                    ],
+                    evals_at_checkpoint=len(plan.kept_rows),
+                )
             plan.model_path = latest
             return plan
         restored = current.get("restored_from")
@@ -1637,6 +1738,19 @@ class _RunManifest:
             "warm_start": prev.get("warm_start"),
             "resume_count": int(prev.get("resume_count", 0)) + (1 if resumed else 0),
         }
+        if resumed and prev.get("resume_rollbacks"):
+            self.data["resume_rollbacks"] = list(prev["resume_rollbacks"])
+
+    def record_rollback(self, rollback: Mapping[str, Any], current: dict[str, Any]) -> None:
+        """Record a resume that rolled back to its checkpoint, and the progress it resumes from, at once.
+
+        Written now rather than at the first checkpoint, so a kill before it
+        does not leave the manifest ahead of the checkpoint again.
+        """
+        entry = {"at": datetime.now(UTC).isoformat(timespec="seconds"), **rollback}
+        self.data.setdefault("resume_rollbacks", []).append(entry)
+        self.data["current"] = current
+        self.write()
 
     @property
     def resume_count(self) -> int:
@@ -1861,13 +1975,17 @@ def _best_checkpoint_attempt(
 
 
 def _close_stage_env(env_obj: Any, stage_name: str) -> None:
-    """Best-effort close for a stage's training or evaluation environment."""
-    close = getattr(env_obj, "close", None)
-    if close is not None:
-        try:
-            close()
-        except Exception:  # noqa: BLE001
-            logger.warning("could not close an env of stage '%s'", stage_name, exc_info=True)
+    """Best-effort close for a stage's training or evaluation environment.
+
+    While a KeyboardInterrupt or SystemExit unwinds (Ctrl-C; SIGTERM, as
+    train_bootstrap.py raises it) a SubprocVecEnv's workers are ended, not
+    asked to close: the exception can have left the env in the middle of a
+    step, where its ``close()`` waits for good
+    (:func:`reinforcetactics.experiments.run_context.close_resource`).
+    """
+    if getattr(env_obj, "close", None) is None:
+        return
+    close_resource(env_obj, f"an env of stage '{stage_name}'")
 
 
 @logsetup.context_scope
@@ -2107,6 +2225,19 @@ def _run_curriculum_body(
         where = cfg.curriculum.stages[plan.start_index].name
         how = f"from {plan.model_path}" if plan.model_path is not None else "from scratch"
         print(f"  resuming {output_dir} at stage '{where}' ({plan.start_index} stage(s) already promoted) {how}")
+        if plan.rollback is not None and plan.stage_state is not None:
+            logger.warning(
+                "%s records step %d of stage '%s', but its latest.zip holds step %d: resuming from the checkpoint "
+                "without the %d eval(s) recorded after it; the promotion streak is rebuilt from the evals before "
+                "it and the regression guard counts afresh (recorded in %s resume_rollbacks)",
+                MANIFEST_NAME,
+                plan.rollback["manifest_timesteps"],
+                plan.rollback["stage"],
+                plan.rollback["checkpoint_timesteps"],
+                plan.rollback["evals_dropped"],
+                MANIFEST_NAME,
+            )
+            manifest.record_rollback(plan.rollback, dict(plan.stage_state))
     # True once any stage has set the learning rate: later stages then set
     # their own (the base LR when they configure none) instead of
     # inheriting an earlier stage's schedule. A model loaded to resume

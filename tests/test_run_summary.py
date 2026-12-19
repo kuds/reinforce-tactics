@@ -1112,6 +1112,10 @@ class TestCli:
         assert "- **unreadable_artifact** s42:" in (out / "report.md").read_text()
 
     def test_group_manifest_input_and_files(self, summarize_seeds, tmp_path, monkeypatch, capsys):
+        # report.md names its generation time to the second, and two reports
+        # of this test are compared byte for byte: pin the clock the report
+        # reads, or they differ whenever the runs straddle a second.
+        monkeypatch.setenv("SOURCE_DATE_EPOCH", "1790000000")
         root = tmp_path / "root"
         _write_group(root)
         manifest = root / "_groups" / "20260928_120000_val" / "seed_group.json"

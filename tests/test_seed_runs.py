@@ -484,6 +484,37 @@ class TestManifest:
         problems = sr.manifest_mismatches(manifest, digest="0" * 64, seeds=[42], train_args=[])
         assert len(problems) == 3
 
+    def test_the_digest_scheme_is_recorded_and_an_older_one_is_not_compared(self):
+        """A digest over the whole config dump (scheme 1, unrecorded) cannot be recomputed by code with another schema."""
+        made = {"group": GROUP, "root": "r", "backend": "local", "config": "c.yaml", "seeds": [42], "train_args": []}
+        manifest = sr.new_group_manifest(digest="a" * 64, **made)
+        assert manifest["config_digest_scheme"] == sr.CONFIG_DIGEST_SCHEME == sr.digest_scheme(manifest) == 2
+        assert sr.manifest_mismatches(manifest, digest="b" * 64, seeds=[42], train_args=[]) == [
+            "config digest bbbbbbbbbbbb != the group's aaaaaaaaaaaa"
+        ]
+        # Written before the scheme was recorded: not refused on the digest; seeds and args are compared as ever.
+        legacy = {k: v for k, v in manifest.items() if k != "config_digest_scheme"}
+        assert sr.digest_scheme(legacy) == 1 and sr.digest_scheme({"config_digest_scheme": None}) == 1
+        assert sr.manifest_mismatches(legacy, digest="b" * 64, seeds=[42], train_args=[]) == []
+        assert len(sr.manifest_mismatches(legacy, digest="b" * 64, seeds=[7], train_args=["--strict"])) == 2
+        # Written by a later tool: its digest means something this one does not compute.
+        newer = {**manifest, "config_digest_scheme": sr.CONFIG_DIGEST_SCHEME + 1}
+        assert sr.manifest_mismatches(newer, digest="a" * 64, seeds=[42], train_args=[]) == [
+            "the group's config digest has scheme 3; this tool computes scheme 2"
+        ]
+
+    def test_the_launchers_digest_ignores_what_the_curriculum_runner_does_not_read(self, run_seeds):
+        """It covered every section, so a default changed in another trainer's section changed every group's digest."""
+        from reinforcetactics.rl.config import apply_overrides
+
+        cfg = load_config(BOOTSTRAP)
+        digest = sr.config_digest(run_seeds._consumed(cfg))
+        unread = {"feudal.reward_scale": 0.5, "self_play.pool_size": 3, "alphazero.c_puct": 2.0, "logging.log_dir": "x"}
+        assert sr.config_digest(run_seeds._consumed(apply_overrides(cfg, unread))) == digest
+        assert sr.config_digest(run_seeds._consumed(apply_overrides(cfg, {"seed": 7, "ppo.device": "cuda"}))) == digest
+        for read in ({"ppo.gamma": 0.9}, {"eval.n_eval_episodes": 5}, {"env.max_steps": 100}, {"curriculum.max_retries": 0}):
+            assert sr.config_digest(run_seeds._consumed(apply_overrides(cfg, read))) != digest
+
     def test_a_manifest_that_cannot_be_read_says_which_file(self, tmp_path):
         """A torn manifest raised json.JSONDecodeError ('Expecting value: line 1 ...'), which names no file."""
         path = tmp_path / "seed_group.json"
@@ -842,10 +873,36 @@ class TestLocalScheduler:
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pids: list[int] = []
+
+        def recorded_running() -> list[int] | None:
+            """The children's pids once the launcher's group file records both as running, else None."""
+            try:
+                runs = sr.read_group(sr.group_manifest_path(root, GROUP))["runs"]
+            except (OSError, ValueError):
+                return None
+            found = []
+            for seed in (0, 1000):
+                record = runs.get(str(seed)) or {}
+                sessions = record.get("sessions") or []
+                if record.get("last_state") != sr.RUNNING or not sessions or not sessions[-1].get("pid"):
+                    return None
+                found.append(int(sessions[-1]["pid"]))
+            return found
+
         try:
+            # Wait for the children to be up *and* for the launcher to have
+            # recorded them: the stub takes no run lock, so the group file is
+            # what tells a later launcher they run. A child can be up before
+            # its record lands (the launcher preempted under load); killing
+            # the launcher then made the relaunch below start that seed again.
             deadline = time.monotonic() + 120
-            while not all((root / f"{GROUP}_s{s}" / "waiting").exists() for s in (0, 1000)):
-                assert proc.poll() is None and time.monotonic() < deadline, "the children never started"
+            while True:
+                if all((root / f"{GROUP}_s{s}" / "waiting").exists() for s in (0, 1000)):
+                    recorded = recorded_running()
+                    if recorded is not None:
+                        pids = recorded
+                        break
+                assert proc.poll() is None and time.monotonic() < deadline, "the children never started and were recorded"
                 time.sleep(0.05)
             # While that launcher lives it holds the group: a second one is refused, not let loose on its queue.
             relaunch = ["--group", GROUP, "--root", str(root), "--train-script", str(script)]
@@ -947,6 +1004,121 @@ sr.acquire_group_lock(sys.argv[1], sys.argv[2])
 Path(sys.argv[3]).write_text("held")
 time.sleep(120)
 """
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+class TestAGroupTheBaseCommitLaunched:
+    """tests/data/base_8d9b90e_group: a group commit 8d9b90e launched and SIGINT stopped (tests/test_cross_version_records.py).
+
+    Its manifest holds a digest of that commit's whole config dump and no
+    scheme. Seed 5 was interrupted; seed 1005 had not started.
+    """
+
+    FIXTURE = REPO_ROOT / "tests" / "data" / "base_8d9b90e_group"
+    GROUP = "20261219_082537_val"
+
+    @pytest.fixture
+    def base_group(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        path = sr.group_manifest_path(root, self.GROUP)
+        path.parent.mkdir(parents=True)
+        path.write_bytes((self.FIXTURE / "seed_group.json").read_bytes())
+        run = root / f"{self.GROUP}_s5"
+        run.mkdir()
+        (run / "resolved_config.yaml").write_bytes((self.FIXTURE / "resolved_config.yaml").read_bytes())
+        monkeypatch.chdir(REPO_ROOT)  # the manifest names its config as the launch did, relative to the checkout
+        return root, path
+
+    def test_it_continues_with_the_command_its_launcher_printed(self, run_seeds, stub, base_group, capsys):
+        """cfgrun-1: "config digest ... != the group's ..." and exit 2; with --force, every child refused its run dir."""
+        script, set_plan = stub
+        root, path = base_group
+        before = sr.read_group(path)
+        assert "config_digest_scheme" not in before
+        set_plan({5: ["complete"], 1005: ["complete"]})
+        # "continue with: run_seeds.py --group <id> --root <root>  (same settings)"
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*argv, "--dry-run"]) == 0
+        assert sr.read_group(path) == before
+        capsys.readouterr()
+        assert run_seeds.main(argv) == 0
+        err = capsys.readouterr().err
+        assert f"group {self.GROUP} was started before config digests were versioned" in err
+        assert "compared with seed 5's resolved_config.yaml instead" in err and "differs from the group" not in err
+        for seed in (5, 1005):
+            (call,) = _calls(root, seed)
+            assert call["argv"] == [
+                "--config",
+                str(self.FIXTURE / "source.yaml"),
+                "--seed",
+                str(seed),
+                "--output-dir",
+                str(root / f"{self.GROUP}_s{seed}"),
+                "--resume-if-exists",
+                "--device",
+                "cpu",
+                "--skip-plots",
+                "--skip-videos",
+                "--no-gcs",
+            ]
+        manifest = sr.read_group(path)
+        assert {s: manifest["runs"][s]["last_state"] for s in ("5", "1005")} == {"5": "completed", "1005": "completed"}
+        # The digest is re-recorded in the current scheme, so the next continuation is checked on it.
+        assert manifest["config_digest_scheme"] == sr.CONFIG_DIGEST_SCHEME
+        assert manifest["config_digest"] == sr.config_digest(run_seeds._consumed(load_config(self.FIXTURE / "source.yaml")))
+        (event,) = manifest["history"]
+        assert event["event"] == "config digest re-recorded" and event["previous_digest"] == before["config_digest"]
+
+    def _changed_config(self, tmp_path, **sections) -> Path:
+        data = yaml.safe_load((self.FIXTURE / "source.yaml").read_text(encoding="utf-8"))
+        for name, values in sections.items():
+            data[name] = {**data.get(name, {}), **values}
+        changed = tmp_path / "changed.yaml"
+        changed.write_text(yaml.safe_dump(data), encoding="utf-8")
+        return changed
+
+    def test_a_changed_config_is_refused_on_what_a_started_seed_recorded(self, run_seeds, stub, base_group, tmp_path, capsys):
+        """No digest to compare: without this, seed 1005 (no run dir yet) would start on the changed config."""
+        script, _ = stub
+        root, path = base_group
+        before = path.read_bytes()
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9}))]) == 2
+        err = capsys.readouterr().err
+        assert "differs from the group: the config differs from seed 5's resolved_config.yaml at ppo.gamma" in err
+        assert path.read_bytes() == before and _calls(root, 5) == [] and _calls(root, 1005) == []
+        # What the curriculum runner does not read is not a difference (dry runs: nothing is recorded).
+        unread = self._changed_config(tmp_path, feudal={"manager_horizon": 3}, self_play={"pool_size": 3})
+        assert run_seeds.main([*argv, "--config", str(unread), "--dry-run"]) == 0
+        # No seed has a record here (a Vertex group that was not fetched): the launch is taken as the group's.
+        (root / f"{self.GROUP}_s5" / "resolved_config.yaml").unlink()
+        capsys.readouterr()
+        assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9})), "--dry-run"]) == 0
+        assert "no seed has a resolved_config.yaml here to compare" in capsys.readouterr().err
+
+    def test_once_re_recorded_a_changed_config_is_refused_again(self, run_seeds, stub, base_group, tmp_path, capsys):
+        script, set_plan = stub
+        root, _ = base_group
+        set_plan({5: ["interrupt"], 1005: ["interrupt"]})
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main(argv) == 143
+        capsys.readouterr()
+        assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9})), "--dry-run"]) == 2
+        assert "differs from the group: config digest" in capsys.readouterr().err
+        # A change the runner does not read is not a different config.
+        unread = self._changed_config(tmp_path, feudal={"manager_horizon": 3})
+        assert run_seeds.main([*argv, "--config", str(unread), "--dry-run"]) == 0
+
+    def test_the_launch_command_run_again_still_finds_it(self, run_seeds, stub, base_group, capsys):
+        """Its config cannot be compared, and passing it over would start its seeds from step 0 in a new group."""
+        script, _ = stub
+        root, _ = base_group
+        launch = ["--config", str(self.FIXTURE / "source.yaml"), "--seeds", "5,1005", "--tag", "val", "--root", str(root)]
+        assert run_seeds.main([*launch, "--train-script", str(script), "--dry-run"]) == 2
+        err = capsys.readouterr().err
+        assert f"unfinished group {self.GROUP}: s5 interrupted, s1005 pending (started before config digests" in err
+        assert f"--group {self.GROUP}" in err
+        assert run_seeds.main([*launch, "--train-script", str(script), "--new-group", "--dry-run"]) == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="flock")
@@ -1149,21 +1321,30 @@ class TestChildThatCannotStart:
 
     def test_a_crash_in_the_scheduler_stops_the_children_first(self, tmp_path):
         """Any other exception: the running children are stopped and recorded before it propagates."""
-        marker = tmp_path / "terminated"
-        child = (
-            "import signal, sys, time, pathlib\n"
-            f"signal.signal(signal.SIGTERM, lambda *a: (pathlib.Path({str(marker)!r}).write_text('1'), sys.exit(143)))\n"
-            f"pathlib.Path({str(tmp_path / 'ready')!r}).write_text('1')\n"
-            "time.sleep(120)\n"
-        )
         exits: list[tuple[int, int]] = []
 
         def make_spec(seed: int, slot: int) -> sr.ChildSpec:
+            child = (
+                "import signal, sys, time, pathlib\n"
+                f"signal.signal(signal.SIGTERM, lambda *a: (pathlib.Path({str(tmp_path / f'terminated_{seed}')!r})"
+                ".write_text('1'), sys.exit(143)))\n"
+                f"pathlib.Path({str(tmp_path / f'ready_{seed}')!r}).write_text('1')\n"
+                "time.sleep(120)\n"
+            )
             return self._spec(tmp_path, seed, [sys.executable, "-c", child])
 
         def on_start(spec: sr.ChildSpec, session: dict) -> None:
             if spec.seed == 1000:
-                while not (tmp_path / "ready").exists():
+                # Crash only once *both* children handle SIGTERM. Both used to
+                # write one shared ready file, so seed 0's could release this
+                # before seed 1000's child had its handler; a SIGTERM then
+                # found the disposition it inherited, which is SIG_IGN in a
+                # pytest worker after an in-process train_bootstrap.main()
+                # (its finally ignores SIGTERM): the child slept on until the
+                # SIGKILL at kill_timeout, recorded as 137.
+                deadline = time.monotonic() + 120
+                while not all((tmp_path / f"ready_{s}").exists() for s in (0, 1000)):
+                    assert time.monotonic() < deadline, "the children never got ready"
                     time.sleep(0.02)
                 raise OSError(28, "No space left on device")  # the group file cannot be written
 
@@ -1179,8 +1360,9 @@ class TestChildThatCannotStart:
                 on_start=on_start,
                 on_exit=lambda spec, session: exits.append((spec.seed, session["exit_code"])),
             )
-        assert marker.exists() and (0, 143) in exits  # seed 0 checkpointed and was recorded
-        assert sorted(code for _, code in exits) == [143, 143]
+        # Both children checkpointed (their handlers ran) and were recorded.
+        assert all((tmp_path / f"terminated_{s}").exists() for s in (0, 1000))
+        assert sorted(exits) == [(0, 143), (1000, 143)]
 
 
 # ---------------------------------------------------------------------------
