@@ -9,6 +9,7 @@ reported as exit 0, and no record of how a run ended.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -336,6 +337,293 @@ class TestStopSignals:
         thread.start()
         thread.join()
         assert seen == [signal_handlers[signal.SIGTERM], "completed"]
+
+
+# ----------------------------------------------------------------------------- a forced exit
+
+
+class _Worker:
+    """A worker process as close_resource() sees one."""
+
+    def __init__(self, *, dies_on_terminate: bool = True) -> None:
+        self.calls: list[str] = []
+        self._alive = True
+        self._dies_on_terminate = dies_on_terminate
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        if self._dies_on_terminate:
+            self._alive = False
+
+    def join(self, timeout: float | None = None) -> None:
+        assert timeout is not None, "an unbounded join can wait for good"
+        self.calls.append("join")
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        self._alive = False
+
+
+class _SubprocEnv:
+    """A SubprocVecEnv as close_resource() sees one: its close() waits on the workers."""
+
+    def __init__(self, workers: list[_Worker], *, waiting: bool = False) -> None:
+        self.processes = workers
+        self.waiting = waiting  # a step sent, its replies not all read
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _Wrapper:
+    """A VecEnvWrapper: it holds the env in ``venv`` and forwards every other attribute to it."""
+
+    def __init__(self, venv: object) -> None:
+        self.venv = venv
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.venv, name)
+
+    def close(self) -> None:
+        self.venv.close()  # type: ignore[attr-defined]
+
+
+class TestForcedExit:
+    """The second signal: the run is cut off where it stood, and what unwinds next must not be able to keep it alive."""
+
+    def test_the_status_is_written_before_anything_unwinds(self, tmp_path, signal_handlers):
+        """It used to be written when the context exited: a trainer stuck in its finally block left none."""
+        seen: dict = {}
+        run = _context(tmp_path)
+        with pytest.raises(SystemExit), run:
+            try:
+                run.record(start_num_timesteps=0)
+                signal.raise_signal(signal.SIGTERM)
+                assert not (tmp_path / STATUS_FILE).exists() and not run.forced_exit
+                signal.raise_signal(signal.SIGTERM)
+            finally:
+                seen["forced_exit"] = run.forced_exit
+                seen["status"] = _status(tmp_path)
+                run.record(total_timesteps=64)  # what the trainer's finally adds still reaches the record
+
+        assert seen["forced_exit"] is True
+        assert seen["status"]["status"] == "interrupted" and seen["status"]["forced"] is True
+        assert seen["status"]["exit_code"] == 143 and seen["status"]["start_num_timesteps"] == 0
+        assert _status(tmp_path)["total_timesteps"] == 64
+
+    def test_a_stop_request_alone_is_not_a_forced_exit(self, tmp_path, signal_handlers):
+        with _context(tmp_path) as run:
+            signal.raise_signal(signal.SIGTERM)
+            assert run.stop_requested and not run.forced_exit
+
+    def test_exit_mode_is_forced_from_the_first_signal(self, tmp_path, signal_handlers):
+        run = _context(tmp_path, on_signal="exit")
+        with pytest.raises(SystemExit), run:
+            signal.raise_signal(signal.SIGTERM)
+        assert run.forced_exit
+
+    def test_close_ends_the_workers_instead_of_waiting_on_them(self, tmp_path, signal_handlers):
+        """SubprocVecEnv.close() after a SystemExit in the middle of a step waits for replies that were already read."""
+        workers = [_Worker(), _Worker(dies_on_terminate=False)]
+        env = _Wrapper(_SubprocEnv(workers))
+        run = _context(tmp_path)
+        with pytest.raises(SystemExit), run:
+            try:
+                signal.raise_signal(signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
+            finally:
+                run.close(env, "the training envs")
+
+        assert not env.venv.closed
+        assert workers[0].calls == ["terminate", "join"]
+        assert workers[1].calls == ["terminate", "join", "kill"]  # one that ignores SIGTERM is killed
+
+    def test_close_is_an_ordinary_close_otherwise(self, tmp_path, signal_handlers, caplog):
+        workers = [_Worker()]
+        env = _Wrapper(_SubprocEnv(workers))
+        with _context(tmp_path) as run:
+            signal.raise_signal(signal.SIGTERM)  # a stop request: the trainer reached its safe point
+            run.close(env, "the training envs")
+        assert env.venv.closed and workers[0].calls == []
+
+        class Broken:
+            def close(self) -> None:
+                raise BrokenPipeError("worker gone")
+
+        with caplog.at_level("WARNING"), _context(tmp_path / "b") as run:
+            run.close(Broken(), "the eval env")  # logged, not raised: the run's own outcome matters more
+        assert "could not close the eval env" in caplog.text
+
+    def test_an_env_left_in_the_middle_of_a_step_is_never_asked_to_close(self):
+        """A worker that died mid-step (OOM kill) left ``waiting`` set, and close() then read a live worker's pipe for good."""
+        workers = [_Worker(), _Worker()]
+        env = _Wrapper(_SubprocEnv(workers, waiting=True))
+        run_context.close_resource(env, "the training envs")
+        assert not env.venv.closed and all(w.calls == ["terminate", "join"] for w in workers)
+
+    def test_an_interrupt_unwinding_through_the_caller_counts_as_a_forced_exit(self):
+        """Ctrl-C without a RunContext handler (a notebook): the KeyboardInterrupt left step_wait half read too."""
+        workers = [_Worker()]
+        env = _Wrapper(_SubprocEnv(workers))
+        with pytest.raises(KeyboardInterrupt):
+            try:
+                raise KeyboardInterrupt
+            finally:
+                run_context.close_resource(env, "the training envs")
+        assert not env.venv.closed and workers[0].calls == ["terminate", "join"]
+
+        settled = _Wrapper(_SubprocEnv([_Worker()]))
+        try:
+            raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            pass
+        run_context.close_resource(settled, "the training envs")  # handled and over: an ordinary close
+        assert settled.venv.closed
+
+    def test_an_in_process_env_is_closed_even_after_a_forced_exit(self):
+        class Env:
+            closed = False
+            processes = "not worker processes"
+
+            def close(self) -> None:
+                self.closed = True
+
+        env = Env()
+        assert run_context.worker_processes(env) == []
+        run_context.close_resource(env, "the eval env", forced=True)
+        assert env.closed
+
+    def test_worker_processes_are_found_under_wrappers(self):
+        workers = [_Worker(), _Worker()]
+        assert run_context.worker_processes(_Wrapper(_Wrapper(_SubprocEnv(workers)))) == workers
+        assert run_context.worker_processes(None) == []
+
+    def test_a_signal_while_the_record_is_written_changes_nothing(self, tmp_path, signal_handlers, monkeypatch):
+        """Two signals inside __exit__ used to raise SystemExit out of the status write: a finished run with no record."""
+        real = run_context.write_json_atomic
+
+        def interrupted_write(path, payload, **kwargs):
+            if Path(path).name == STATUS_FILE:
+                signal.raise_signal(signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
+            real(path, payload, **kwargs)
+
+        monkeypatch.setattr(run_context, "write_json_atomic", interrupted_write)
+        with _context(tmp_path) as run:
+            run.finish(total_timesteps=128)
+        assert (run.status, run.exit_code) == ("completed", 0)
+        assert _status(tmp_path)["status"] == "completed"
+
+    def _run_script(self, tmp_path, body: str) -> subprocess.CompletedProcess:
+        script = tmp_path / "forced.py"
+        script.write_text(
+            "import signal, sys, threading, time\n"
+            "from reinforcetactics.experiments.run_context import RunContext\n"
+            f"run = RunContext({str(tmp_path / 'run')!r}, trainer='t.py', log_name=None, forced_exit_timeout=0.5)\n" + body,
+            encoding="utf-8",
+        )
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        return subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=30, env=env)
+
+    def test_cleanup_that_never_returns_cannot_keep_the_process_alive(self, tmp_path):
+        """The hang this is for: a finally block waiting on a worker pipe, after 'send it again to exit now'."""
+        result = self._run_script(
+            tmp_path,
+            "with run:\n"
+            "    try:\n"
+            "        signal.raise_signal(signal.SIGTERM)\n"
+            "        signal.raise_signal(signal.SIGTERM)\n"
+            "    finally:\n"
+            "        threading.Event().wait()\n",
+        )
+        assert result.returncode == 143, result.stderr
+        assert "still unwinding 0.5 s after the forced exit: ending the process" in result.stderr
+        status = _status(tmp_path / "run")
+        assert status["status"] == "interrupted" and status["forced"] is True and status["exit_code"] == 143
+
+    def test_the_limit_ends_with_the_context(self, tmp_path):
+        """A caller that catches the SystemExit (a notebook, a test) is not ended behind its back."""
+        result = self._run_script(
+            tmp_path,
+            "try:\n"
+            "    with run:\n"
+            "        signal.raise_signal(signal.SIGTERM)\n"
+            "        signal.raise_signal(signal.SIGTERM)\n"
+            "except SystemExit as exc:\n"
+            "    assert exc.code == 143\n"
+            "time.sleep(1.5)\n"
+            "print('still here')\n",
+        )
+        assert (result.returncode, result.stdout.strip()) == (0, "still here"), result.stderr
+
+    def test_no_limit_when_the_timeout_is_none(self, tmp_path, signal_handlers, monkeypatch):
+        started: list[str] = []
+        monkeypatch.setattr(threading.Thread, "start", lambda self: started.append(self.name))
+        with pytest.raises(SystemExit), _context(tmp_path, forced_exit_timeout=None):
+            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
+        assert started == []
+
+
+# ----------------------------------------------------------------------------- what a resume keeps
+
+
+class TestCheckpointRunRecord:
+    def test_found_from_every_place_a_trainer_saves_a_model(self, tmp_path):
+        run_dir = tmp_path / "feudal_rl_20261219_080605"
+        (run_dir / "checkpoints").mkdir(parents=True)
+        (run_dir / CONFIG_FILE).write_text(json.dumps({"reward_scale": 1.0}), encoding="utf-8")
+        for model in ("final_model.pt", "checkpoints/feudal_256.pt", "best_model/best_feudal.pt"):
+            assert run_context.checkpoint_run_record(run_dir / model) == ({"reward_scale": 1.0}, run_dir / CONFIG_FILE)
+
+    def test_none_without_a_record_or_with_one_that_is_not_an_object(self, tmp_path, caplog):
+        assert run_context.checkpoint_run_record(tmp_path / "loose" / "final_model.pt") is None
+        (tmp_path / CONFIG_FILE).write_text("[1, 2]", encoding="utf-8")
+        with caplog.at_level("WARNING"):
+            assert run_context.checkpoint_run_record(tmp_path / "final_model.pt") is None
+        assert CONFIG_FILE in caplog.text
+
+
+class TestResumeSettings:
+    """A resumed run continues as it was trained: the defaults it would otherwise get may have changed since."""
+
+    OPTIONS = {"reward_scale": "--reward-scale", "intrinsic_reward_scale": "--intrinsic-reward-scale"}
+
+    def _settings(self, current, **kwargs):
+        recorded = {"reward_scale": 1.0, "intrinsic_reward_scale": 1.0}
+        kwargs.setdefault("on_command_line", ())
+        return run_context.resume_settings(recorded, current, options=self.OPTIONS, source="recorded in r.json", **kwargs)
+
+    def test_a_default_gives_way_to_the_recorded_value(self):
+        kept, notes = self._settings({"reward_scale": 0.001, "intrinsic_reward_scale": 1.0})
+        assert kept == {"reward_scale": 1.0}
+        ((level, message),) = notes
+        assert level == logging.INFO
+        assert "reward_scale" in message and "1.0 (recorded in r.json), not the default 0.001" in message
+        assert "pass --reward-scale to change it" in message
+
+    def test_so_does_a_config_files_value_with_a_warning(self):
+        kept, notes = self._settings({"reward_scale": 0.001, "intrinsic_reward_scale": 1.0}, in_config_file={"reward_scale"})
+        assert kept == {"reward_scale": 1.0}
+        assert notes[0][0] == logging.WARNING and "not the --config file's 0.001" in notes[0][1]
+
+    def test_a_value_on_the_command_line_stays_with_a_warning_naming_both(self):
+        kept, notes = self._settings(
+            {"reward_scale": 0.001, "intrinsic_reward_scale": 0.1},
+            on_command_line={"reward_scale"},
+            in_config_file={"reward_scale"},
+        )
+        assert kept == {"intrinsic_reward_scale": 1.0}
+        warning = next(message for level, message in notes if level == logging.WARNING)
+        assert warning.startswith("--reward-scale 0.001 differs from the 1.0") and "continuing with 0.001" in warning
+
+    def test_nothing_to_say_when_they_agree_or_nothing_was_recorded(self):
+        assert self._settings({"reward_scale": 1.0, "intrinsic_reward_scale": 1}) == ({}, [])
+        assert run_context.resume_settings({}, {"reward_scale": 0.001}, on_command_line=(), options={}, source="") == ({}, [])
 
 
 # ----------------------------------------------------------------------------- the run lock

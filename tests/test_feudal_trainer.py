@@ -10,6 +10,7 @@ either nothing or a file named like a finished run's, a crash that saved a
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import re
 import signal
@@ -521,6 +522,156 @@ class TestSelfPlayRun:
 # --------------------------------------------------------------------------
 
 
+class TestGeneratedMap:
+    def test_every_env_of_a_run_without_a_map_file_plays_the_run_seeds_map(self, script, tmp_path):
+        """The rollout envs and the eval env each generated an unseeded map of their own."""
+        no_map = [a for a in TINY if a not in ("--map-file", MAP)]
+        args = script.parse_args([*no_map, "--seed", "7", "--log-dir", str(tmp_path / "logs")])
+        env_kwargs = script.build_env_kwargs(args)
+        assert env_kwargs["map_file"] is None and env_kwargs["map_seed"] == 7
+
+        reference = StrategyGameEnv(map_file=None, map_seed=7).initial_map_data.values.tolist()
+        # Built as _train builds the training env, the eval env and a vectorized rollout env.
+        envs = [
+            script._make_strategy_env(args, seed=args.seed),
+            script._make_strategy_env(args, seed=args.seed + 10_000, opponent=args.eval_opponent, opponent_kwargs=None),
+            script._make_strategy_env(args, seed=args.seed + 1),
+        ]
+        assert [env.initial_map_data.values.tolist() for env in envs] == [reference] * 3
+        assert script._run_record(args)["env_kwargs"]["map_seed"] == 7
+
+    def test_a_map_file_needs_no_map_seed(self, script, tmp_path):
+        assert "map_seed" not in script.build_env_kwargs(_args(script, tmp_path, "--seed", "7"))
+
+
+# What the trainer of the base commit (8d9b90e) recorded in config.json: a
+# bare vars(args), at the reward scales that were then the defaults.
+OLD_RECORD = {
+    "mode": "feudal", "autoregressive_worker": True, "use_action_masking": False, "config": None, "resume": None,
+    "map_file": MAP, "seed": 4, "manager_horizon": 10, "worker_reward_alpha": 0.5, "reward_scale": 1.0,
+    "intrinsic_reward_scale": 1.0,
+}  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def old_scale_run(script, tmp_path_factory):
+    """(a run's final model saved by this trainer, a checkpoint as a run recorded at the old 1.0 / 1.0 scales left it).
+
+    Both trained at 1.0 / 1.0. The second carries no reward settings of its
+    own: only the config.json of its run directory says what they were.
+    """
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        base = tmp_path_factory.mktemp("old_scale_run")
+        args = script.parse_args(
+            [*TINY, "--reward-scale", "1.0", "--intrinsic-reward-scale", "1.0", "--log-dir", str(base / "new")]
+        )
+        final = script.run_feudal_rl(args, argv=["train_feudal_rl.py"]).run_dir / "final_model.pt"
+    finally:
+        torch.set_num_threads(threads)
+    state = torch.load(final, map_location="cpu", weights_only=True)
+    del state["training_state"]["reward_settings"]
+    run_dir = base / "old" / "feudal_rl_20261219_080605"
+    (run_dir / "checkpoints").mkdir(parents=True)
+    torch.save(state, run_dir / "checkpoints" / "feudal_32.pt")
+    (run_dir / "config.json").write_text(json.dumps(OLD_RECORD), encoding="utf-8")
+    return final, run_dir / "checkpoints" / "feudal_32.pt"
+
+
+def _notes(args) -> dict[str, tuple[int, str]]:
+    """``args._resume_notes`` by the setting each is about (named as a field or as a flag)."""
+    names = ("intrinsic_reward_scale", "worker_reward_alpha", "reward_scale")  # the last is part of the first
+
+    def about(message: str) -> str:
+        return next(name for name in names if name in message or "--" + name.replace("_", "-") in message)
+
+    return {about(message): (level, message) for level, message in args._resume_notes}
+
+
+class TestResumeKeepsTheRewardSettings:
+    """The default scales changed (1.0 / 1.0 -> 0.001 / 0.1): a resume with the command that started a run
+    trained its value heads on against targets 1000x smaller, without a word."""
+
+    def test_a_run_recorded_at_the_old_scales_continues_at_them(self, script, old_scale_run, tmp_path, caplog):
+        _, old = old_scale_run
+        args = _args(script, tmp_path, "--resume", str(old), "--total-timesteps", "48")
+        assert (args.reward_scale, args.intrinsic_reward_scale, args.worker_reward_alpha) == (1.0, 1.0, 0.5)
+        assert (args._cfg.feudal.reward_scale, args._cfg.feudal.intrinsic_reward_scale) == (1.0, 1.0)
+        notes = _notes(args)
+        assert notes.keys() == {"reward_scale", "intrinsic_reward_scale"}
+        assert notes["reward_scale"][0] == logging.INFO
+        assert f"1.0 (recorded in {old.parent.parent / 'config.json'}), not the default 0.001" in notes["reward_scale"][1]
+
+        with caplog.at_level("INFO"):
+            run = script.run_feudal_rl(args, argv=["train_feudal_rl.py"])
+        assert run.status == "completed"
+        assert "Keeping the reward_scale the resumed checkpoint was trained with, 1.0" in caplog.text
+        record = json.loads((run.run_dir / "config.json").read_text())
+        assert (record["reward_scale"], record["config"]["feudal"]["intrinsic_reward_scale"]) == (1.0, 1.0)
+        assert record["resume"]["recorded_reward_settings"] == {
+            "source": str(old.parent.parent / "config.json"),
+            "worker_reward_alpha": 0.5,
+            "reward_scale": 1.0,
+            "intrinsic_reward_scale": 1.0,
+        }
+        final = torch.load(run.run_dir / "final_model.pt", map_location="cpu", weights_only=True)
+        # Recorded in the checkpoint from now on: it no longer depends on its run directory.
+        assert final["training_state"]["reward_settings"] == {
+            "worker_reward_alpha": 0.5,
+            "reward_scale": 1.0,
+            "intrinsic_reward_scale": 1.0,
+        }
+
+    def test_a_flag_on_the_command_line_wins_with_a_warning_naming_both(self, script, old_scale_run, tmp_path):
+        _, old = old_scale_run
+        args = _args(script, tmp_path, "--resume", str(old), "--reward-scale", "0.001")
+        assert (args.reward_scale, args.intrinsic_reward_scale) == (0.001, 1.0)
+        level, message = _notes(args)["reward_scale"]
+        assert level == logging.WARNING and message.startswith("--reward-scale 0.001 differs from the 1.0")
+
+    def test_a_config_files_value_gives_way_too(self, script, old_scale_run, tmp_path):
+        """The shipped configs/feudal/feudal_rl.yaml changed from 1.0 to 0.001 as well."""
+        _, old = old_scale_run
+        config = tmp_path / "feudal.yaml"
+        config.write_text("feudal:\n  reward_scale: 0.001\n", encoding="utf-8")
+        args = _args(script, tmp_path, "--config", str(config), "--resume", str(old))
+        assert args.reward_scale == 1.0
+        level, message = _notes(args)["reward_scale"]
+        assert level == logging.WARNING and "not the --config file's 0.001; pass --reward-scale" in message
+
+    def test_a_checkpoint_of_this_trainer_carries_its_own(self, script, old_scale_run, tmp_path):
+        final, _ = old_scale_run
+        assert script.recorded_reward_settings(final) == (
+            {"worker_reward_alpha": 0.5, "reward_scale": 1.0, "intrinsic_reward_scale": 1.0},
+            str(final),
+        )
+        loose = tmp_path / "copied.pt"  # away from its run directory
+        loose.write_bytes(final.read_bytes())
+        assert _args(script, tmp_path, "--resume", str(loose)).reward_scale == 1.0
+
+    def test_a_checkpoint_that_records_nothing_continues_with_a_warning(self, script, old_scale_run, tmp_path):
+        _, old = old_scale_run
+        loose = tmp_path / "feudal_32.pt"
+        loose.write_bytes(old.read_bytes())
+        args = _args(script, tmp_path, "--resume", str(loose))
+        assert (args.reward_scale, args.intrinsic_reward_scale) == (0.001, 0.1)
+        ((level, message),) = args._resume_notes
+        assert level == logging.WARNING and "does not record the reward settings it was trained with" in message
+        assert "reward_scale=0.001" in message and "intrinsic_reward_scale=0.1" in message
+
+    def test_a_file_that_does_not_load_keeps_the_settings_with_a_warning(self, script, tmp_path):
+        """parse_args only checks that the checkpoint exists; the run's own load reports a broken one."""
+        junk = tmp_path / "junk.pt"
+        junk.write_bytes(b"not a checkpoint")
+        args = _args(script, tmp_path, "--resume", str(junk), "--reward-scale", "0.01")
+        assert (args.reward_scale, args.intrinsic_reward_scale) == (0.01, 0.1)
+        assert args._resume_reward_settings is None
+        ((level, message),) = args._resume_notes
+        assert level == logging.WARNING and f"could not read the reward settings {junk} was trained with" in message
+        assert "continuing with worker_reward_alpha=0.5, reward_scale=0.01, intrinsic_reward_scale=0.1" in message
+
+
 class TestRunDirectory:
     def test_two_runs_with_one_seed_get_two_directories_and_the_same_weights(self, script, tmp_path):
         """Same second, same seed: the timestamp-only name made the second run write into the first's directory."""
@@ -644,7 +795,16 @@ class TestRunDirectory:
         status = _status(resumed.run_dir)
         assert (status["start_timesteps"], status["total_timesteps"], status["trained_timesteps"]) == (16, 64, 48)
         record = json.loads((resumed.run_dir / "config.json").read_text())
-        assert record["resume"] == {"from": str(interrupted), "start_timesteps": 16}
+        assert record["resume"] == {
+            "from": str(interrupted),
+            "start_timesteps": 16,
+            "recorded_reward_settings": {
+                "source": str(interrupted),
+                "worker_reward_alpha": 0.5,
+                "reward_scale": 0.001,
+                "intrinsic_reward_scale": 0.1,
+            },
+        }
         final = torch.load(resumed.run_dir / "final_model.pt", map_location="cpu", weights_only=True)
         assert final["training_state"]["total_timesteps"] == 64
 

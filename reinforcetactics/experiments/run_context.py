@@ -17,10 +17,17 @@ directory looked like a finished one. :class:`RunContext` gives a trainer:
   ``provenance`` key added: commit, library versions, command line;
 - stop-flag signal handling: the first SIGTERM / SIGINT sets
   :attr:`RunContext.stop_requested` for the trainer to act on at its next
-  safe point, a second one exits at once;
+  safe point, a second one exits at once: ``run_status.json`` is written
+  before anything is unwound, :meth:`RunContext.close` ends env workers
+  without waiting on them, and the process is ended outright if the
+  unwinding still takes longer than :data:`FORCED_EXIT_TIMEOUT`;
 - ``run_status.json``, written when the run ends: ``completed``,
   ``interrupted`` or ``failed`` (with the exception's type);
 - :attr:`RunContext.exit_code`: 0, ``128 + signal`` or 1.
+
+On a resume, :func:`checkpoint_run_record` reads the ``config.json`` of the
+run a checkpoint comes from, and :func:`resume_settings` says which of its
+settings the new run keeps.
 
 A run that is killed outright (SIGKILL, power loss) writes no
 ``run_status.json``: as for the curriculum runner, a missing file means the
@@ -31,8 +38,11 @@ Usage::
     run = RunContext(new_run_dir(log_dir, "self_play", seed=seed), trainer="train_self_play.py", seed=seed)
     with run:
         run.write_config(record)
-        ...  # train, checking run.stop_requested; save
-        run.finish(total_timesteps=steps)
+        try:
+            ...  # train, checking run.stop_requested; save
+            run.finish(total_timesteps=steps)
+        finally:
+            run.close(vec_env, "the training envs")  # inside the context: see close()
     return run.exit_code
 
 Stdlib only at import, and it never imports ``reinforcetactics.rl`` or
@@ -48,14 +58,15 @@ import platform
 import signal
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType, TracebackType
 from typing import Any, Literal
 
 from reinforcetactics import logsetup
-from reinforcetactics.experiments.artifacts import write_json_atomic
+from reinforcetactics.experiments.artifacts import read_json, write_json_atomic
 from reinforcetactics.experiments.seed_runs import (
     COMPLETED,
     EXIT_FAILED,
@@ -79,6 +90,13 @@ GIT_COMMIT_ENV = "RT_GIT_COMMIT"
 # Distributions whose versions a run records.
 LIBRARIES = ("reinforcetactics", "torch", "numpy", "gymnasium", "stable-baselines3", "sb3-contrib")
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+# Seconds a forced exit (the second stop signal) may spend unwinding the
+# trainer's ``finally`` blocks before the process is ended where it stands. A
+# cleanup step that waits on something that will never answer (a worker
+# pipe, a thread) must not keep a run alive that was told twice to exit.
+FORCED_EXIT_TIMEOUT = 3.0
+# Seconds :func:`close_resource` gives terminated worker processes to go before it kills them.
+WORKER_EXIT_TIMEOUT = 1.0
 _MAX_NAME_ATTEMPTS = 1000
 _MAX_ERROR_CHARS = 2000
 
@@ -134,6 +152,132 @@ def json_default(obj: Any) -> str:
     return str(obj)
 
 
+def checkpoint_run_record(checkpoint: str | Path) -> tuple[dict[str, Any], Path] | None:
+    """The ``config.json`` of the run directory ``checkpoint`` sits in, with its path; None when there is none.
+
+    A trainer keeps its models at the top of its run directory
+    (``final_model.*``, ``interrupted_model.*``) and one level down
+    (``checkpoints/``, ``best_model/``, snapshots). A record that does not
+    read as a JSON object is logged and counts as none.
+    """
+    parent = Path(checkpoint).parent
+    for run_dir in (parent, parent.parent):
+        path = run_dir / CONFIG_FILE
+        if path.is_file():
+            record = read_json(path, on_error="warn", expect=dict)
+            return None if record is None else (record, path)
+    return None
+
+
+def resume_settings(
+    recorded: Mapping[str, Any],
+    current: Mapping[str, Any],
+    *,
+    on_command_line: Collection[str],
+    options: Mapping[str, str],
+    source: str,
+    in_config_file: Collection[str] = (),
+) -> tuple[dict[str, Any], list[tuple[int, str]]]:
+    """The settings a resumed run takes from the run it continues, and what to say about each that differs.
+
+    For every key of ``current`` (the values in effect) that ``recorded``
+    holds: a value named on the command line (``on_command_line``, by key)
+    stays, with a WARNING naming both; any other value -- a default, or one
+    from the ``--config`` file (``in_config_file``) -- gives way to the
+    recorded one. Defaults change between versions and so does a shipped
+    config, and a run continued with the command that started it must
+    continue as it was trained. ``options`` names each key's flag and
+    ``source`` where ``recorded`` was read, for the messages.
+
+    Returns:
+        The recorded values to set, by key, and ``(logging level, message)``
+        pairs for the caller to log once its run log is open.
+    """
+    kept: dict[str, Any] = {}
+    notes: list[tuple[int, str]] = []
+    for key, value in current.items():
+        old = recorded.get(key)
+        if old is None or old == value:
+            continue
+        option = options[key]
+        if key in on_command_line:
+            notes.append(
+                (
+                    logging.WARNING,
+                    f"{option} {value} differs from the {old} the resumed checkpoint was trained with ({source}): "
+                    f"continuing with {value}",
+                )
+            )
+            continue
+        kept[key] = old
+        origin = "the --config file's" if key in in_config_file else "the default"
+        notes.append(
+            (
+                logging.WARNING if key in in_config_file else logging.INFO,
+                f"Keeping the {key} the resumed checkpoint was trained with, {old} ({source}), not {origin} "
+                f"{value}; pass {option} to change it",
+            )
+        )
+    return kept, notes
+
+
+def _worker_env(resource: Any) -> Any:
+    """The env under ``resource``'s wrappers that keeps worker processes (a ``SubprocVecEnv``), or None."""
+    seen: set[int] = set()
+    while resource is not None and id(resource) not in seen:
+        seen.add(id(resource))
+        # The instance's own attributes: a wrapper's __getattr__ forwards to the env it wraps.
+        own = getattr(resource, "__dict__", {})
+        processes = own.get("processes")
+        if processes and all(hasattr(p, "terminate") and hasattr(p, "join") for p in processes):
+            return resource
+        resource = own.get("venv")
+    return None
+
+
+def worker_processes(resource: Any) -> list[Any]:
+    """The worker processes of a vectorized env, found under its wrappers; ``[]`` for an in-process one.
+
+    Duck-typed (nothing is imported): a ``SubprocVecEnv`` keeps its workers
+    in ``processes``, and its wrappers keep it in ``venv``.
+    """
+    env = _worker_env(resource)
+    return [] if env is None else list(env.__dict__["processes"])
+
+
+def close_resource(resource: Any, what: str, *, forced: bool = False) -> None:
+    """Close an env (or anything with ``close()``) at the end of a run; a failure is logged, not raised.
+
+    A ``SubprocVecEnv``'s ``close()`` first reads the replies to a step it
+    sent and has not finished reading (``waiting``). Where some of them were
+    already read it waits for good: after an exception raised in the middle
+    of ``step_wait`` -- from a signal handler (a second stop signal, Ctrl-C)
+    or by a worker that died. So its worker processes are terminated instead
+    (killed after :data:`WORKER_EXIT_TIMEOUT`) and ``close()`` is not
+    called when ``forced`` (the run is being cut off where it stood), when a
+    KeyboardInterrupt or SystemExit is unwinding through the caller, or when
+    the env is ``waiting``. Anything else is closed as usual.
+    """
+    env = _worker_env(resource)
+    cut_off = forced or isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit))
+    workers = list(env.__dict__["processes"]) if env is not None and (cut_off or env.__dict__.get("waiting")) else []
+    try:
+        if not workers:
+            resource.close()
+            return
+        for process in workers:
+            process.terminate()
+        deadline = time.monotonic() + WORKER_EXIT_TIMEOUT
+        for process in workers:
+            process.join(max(0.0, deadline - time.monotonic()))
+        for process in workers:
+            if process.is_alive():
+                process.kill()
+    except Exception:
+        # Workers a terminal's Ctrl-C already ended, say: the run's own outcome matters more.
+        logger.warning("could not close %s", what, exc_info=True)
+
+
 class RunContext:
     """One training run in ``run_dir``: its lock, log, records, stop signals and exit code.
 
@@ -154,6 +298,11 @@ class RunContext:
             ``SystemExit(128 + signal)`` at once, for a run stuck before
             that point. ``"exit"``: the first signal raises it, for a
             trainer that saves in its own ``finally`` blocks.
+        forced_exit_timeout: With ``on_signal="stop"``, how long the
+            unwinding after the second signal may take before the process
+            is ended with ``os._exit(128 + signal)``
+            (:data:`FORCED_EXIT_TIMEOUT`; None never does). The limit ends
+            with the context, so cleanup that can block belongs inside it.
         log_name: Open the run log ``<run_dir>/logs/<log_name>.*.log`` and
             set the log context's ``run`` and ``seed`` (a launcher's values
             win). None leaves logging alone.
@@ -169,6 +318,7 @@ class RunContext:
         lock: bool = True,
         handle_signals: bool = True,
         on_signal: Literal["stop", "exit"] = "stop",
+        forced_exit_timeout: float | None = FORCED_EXIT_TIMEOUT,
         log_name: str | None = "train",
     ) -> None:
         if on_signal not in ("stop", "exit"):
@@ -186,7 +336,12 @@ class RunContext:
         self._lock = lock
         self._handle_signals = handle_signals
         self._on_signal = on_signal
+        self._forced_exit_timeout = forced_exit_timeout
         self._stop = False
+        self._forced = False
+        self._exiting = False
+        # Set when the context has exited: the forced-exit limit no longer applies.
+        self._closed = threading.Event()
         self._finished = False
         self._fields: dict[str, Any] = {}
         self._provenance: dict[str, Any] | None = None
@@ -198,6 +353,16 @@ class RunContext:
     def stop_requested(self) -> bool:
         """Whether a stop signal arrived: the trainer should stop at its next safe point and save."""
         return self._stop
+
+    @property
+    def forced_exit(self) -> bool:
+        """Whether a signal handler raised ``SystemExit`` into the run: it is being cut off where it stood.
+
+        True from the second stop signal on (the first, with
+        ``on_signal="exit"``). Cleanup then must not wait on anything the
+        interrupted code was in the middle of: see :meth:`close`.
+        """
+        return self._forced
 
     @property
     def exit_code(self) -> int:
@@ -261,6 +426,14 @@ class RunContext:
         self.record(**fields)
         self._finished = True
 
+    def close(self, resource: Any, what: str) -> None:
+        """Close an env at the end of the run (:func:`close_resource`): its workers are ended, not waited on, after a forced exit.
+
+        Call it inside the context, from the trainer's ``finally``: the
+        forced-exit limit covers it there.
+        """
+        close_resource(resource, what, forced=self._forced)
+
     # ---------------------------------------------------------------- context
 
     def __enter__(self) -> RunContext:
@@ -284,6 +457,8 @@ class RunContext:
     def __exit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
     ) -> Literal[False]:
+        # From here a stop signal changes nothing: the run is ending, and its record is being written.
+        self._exiting = True
         try:
             payload = self._end(exc)
             try:
@@ -293,6 +468,7 @@ class RunContext:
                 logger.warning("could not write %s", self.run_dir / STATUS_FILE, exc_info=True)
         finally:
             self._release()
+            self._closed.set()
         return False
 
     # -------------------------------------------------------------- internals
@@ -339,15 +515,41 @@ class RunContext:
     def _handle_signal(self, signum: int, frame: FrameType | None) -> None:
         # No logging here (it can deadlock in a handler): signal_note writes to stderr directly.
         name = signal.Signals(signum).name
+        if self._exiting:
+            return
         if self._stop or self._on_signal == "exit":
+            second = self._on_signal == "stop"
             self._stop = True
+            self._forced = True
             self.signum = signum
             self._restore_handlers()
             logsetup.signal_note(f"received {name}: exiting now")
-            raise SystemExit(128 + signum)
+            leaving = SystemExit(128 + signum)
+            if second:
+                # The record first: what is unwound next (the trainer's finally
+                # blocks) can block, and is cut off after the timeout.
+                try:
+                    write_json_atomic(self.run_dir / STATUS_FILE, self._end(leaving), default=json_default)
+                except Exception:
+                    logsetup.signal_note(f"could not write {self.run_dir / STATUS_FILE}")
+                self._limit_forced_exit(128 + signum)
+            raise leaving
         self._stop = True
         self.signum = signum
         logsetup.signal_note(f"received {name}: stopping at the next safe point to save; send it again to exit now")
+
+    def _limit_forced_exit(self, code: int) -> None:
+        """End the process with ``code`` if the context has not exited ``forced_exit_timeout`` seconds from now."""
+        timeout = self._forced_exit_timeout
+        if timeout is None:
+            return
+
+        def expire() -> None:
+            if not self._closed.wait(timeout):
+                logsetup.signal_note(f"still unwinding {timeout:g} s after the forced exit: ending the process")
+                os._exit(code)
+
+        threading.Thread(target=expire, name="forced-exit-limit", daemon=True).start()
 
     def _restore_handlers(self) -> None:
         while self._previous_handlers:

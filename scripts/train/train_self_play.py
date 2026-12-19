@@ -74,13 +74,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from gymnasium import spaces
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.utils import ConstantSchedule
 from stable_baselines3.common.vec_env import VecMonitor
 
 from reinforcetactics import logsetup
 from reinforcetactics.experiments.artifacts import write_json_atomic
-from reinforcetactics.experiments.run_context import RunContext, new_run_dir
+from reinforcetactics.experiments.run_context import RunContext, checkpoint_run_record, new_run_dir, resume_settings
 from reinforcetactics.experiments.seed_runs import COMPLETED, INTERRUPTED
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.rl.callbacks import (
@@ -141,6 +142,12 @@ BASE_DEFAULTS: dict[str, Any] = {
     "env.action_space_type": "flat_discrete",
     "self_play.eval_opponent": "bot",
 }
+
+# Settings a --resume-from run keeps from the config.json of the run it
+# continues unless a flag names them. The pool gate's default changed (0.55 ->
+# 0.0), and a run resumed with the command that started it changed which
+# snapshots enter its pool, unannounced.
+RESUME_KEPT_SETTINGS = ("min_win_rate_for_pool",)
 
 FINAL_MODEL = "final_model.zip"
 FINAL_STATS = "final_stats.json"
@@ -217,6 +224,109 @@ def _checkpoint_has_action_descriptors(path: str | Path) -> bool:
     return checkpoint_has_action_descriptors(path)
 
 
+def checkpoint_action_space(path: str | Path) -> Any:
+    """The action space an SB3 archive records, read from its metadata (no weights are loaded)."""
+    from stable_baselines3.common.save_util import json_to_data
+
+    meta = checkpoint_metadata(path)
+    return json_to_data(json.dumps({"action_space": meta.get("action_space")})).get("action_space")
+
+
+def follow_resume_action_space(parser: argparse.ArgumentParser, args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Make the run's action space the ``--resume-from`` checkpoint's; a setting that contradicts it is a usage error.
+
+    A policy only continues on the action space it was trained on:
+    ``Discrete(n)`` is ``flat_discrete`` with ``max_flat_actions`` n,
+    ``MultiDiscrete`` is ``multi_discrete``. Where neither the command line
+    nor the ``--config`` file names ``env.action_space_type`` /
+    ``env.max_flat_actions``, the checkpoint's value replaces the default
+    (a run recorded when the default was ``multi_discrete`` continues with
+    the command that started it). Where one does and differs, SB3 would
+    refuse the checkpoint only after the run directory existed.
+    """
+    try:
+        space = checkpoint_action_space(args.resume_from)
+    except ValueError as exc:
+        parser.error(f"--resume-from: {exc}")
+    if isinstance(space, spaces.Discrete):
+        kind = "flat_discrete"
+    elif isinstance(space, spaces.MultiDiscrete):
+        kind = "multi_discrete"
+    else:
+        parser.error(
+            f"--resume-from: checkpoint '{args.resume_from}' records the action space {space!r}; this script "
+            "continues Discrete (flat_discrete) and MultiDiscrete (multi_discrete) policies"
+        )
+    if not resolved.given("action_space_type"):
+        args.action_space_type = kind
+    elif args.action_space_type != kind:
+        parser.error(
+            f"--resume-from: checkpoint '{args.resume_from}' was trained on {kind} ({space!r}), not on "
+            f"{args.action_space_type}. Leave out --action-space (with --config: env.action_space_type) to "
+            "continue on the checkpoint's action space"
+        )
+    if kind == "flat_discrete":
+        if not resolved.given("max_flat_actions"):
+            args.max_flat_actions = int(space.n)
+        elif int(args.max_flat_actions) != int(space.n):
+            parser.error(
+                f"--resume-from: checkpoint '{args.resume_from}' has {int(space.n)} flat actions, not "
+                f"{args.max_flat_actions}. Leave out --max-flat-actions (with --config: env.max_flat_actions) "
+                "to continue with the checkpoint's"
+            )
+    try:
+        # The other settings must hold for the action space the run now has.
+        training_config(args)
+    except (TypeError, ValueError) as exc:
+        parser.error(f"--resume-from: with the checkpoint's action space ({kind}): {exc}")
+
+
+def follow_resume_recorded_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume-from`` with the :data:`RESUME_KEPT_SETTINGS` its run recorded, unless a flag names one.
+
+    Read from the ``config.json`` of the checkpoint's run directory; a
+    checkpoint without one (a bootstrap stage's, say) keeps the values in
+    effect. Only with the opponent pool, the one reader of the gate. A flag
+    on the command line wins, with a warning when it differs; a default or a
+    ``--config`` value gives way to the recorded one
+    (:func:`reinforcetactics.experiments.run_context.resume_settings`). Sets
+    ``args``, ``args._resume_recorded_settings`` (what ``config.json``
+    records under ``resume``) and ``args._resume_notes`` (what the run logs
+    once its log is open).
+    """
+    args._resume_recorded_settings = None
+    args._resume_notes = []
+    found = checkpoint_run_record(args.resume_from) if args.use_opponent_pool else None
+    if found is None:
+        return
+    record, path = found
+    recorded = {
+        key: record[key]
+        for key in RESUME_KEPT_SETTINGS
+        if isinstance(record.get(key), (int, float)) and not isinstance(record.get(key), bool)
+    }
+    if not recorded:
+        return
+    kept, args._resume_notes = resume_settings(
+        recorded,
+        {key: getattr(args, key) for key in recorded},
+        on_command_line=resolved.explicit,
+        options={key: "--" + key.replace("_", "-") for key in recorded},
+        source=f"recorded in {path}",
+        in_config_file=[key for key in recorded if resolved.given(key) and key not in resolved.explicit],
+    )
+    for key, value in kept.items():
+        setattr(args, key, value)
+    args._resume_recorded_settings = {"source": str(path), **recorded}
+
+
+def checkpoint_map_seed(path: str | Path) -> int | None:
+    """The seed of the generated map an SB3 archive's policy trained on, when its env recorded one."""
+    settings = getattr(checkpoint_action_space(path), "policy_env_settings", None) or {}
+    seed = settings.get("map_seed")
+    return None if seed is None else int(seed)
+
+
 def _apply_ppo_resume_overrides(model: Any, args: argparse.Namespace, explicit_keys: set[str]) -> None:
     """Apply explicitly requested PPO hyperparameter overrides onto a resumed SB3 model."""
     if not explicit_keys:
@@ -266,6 +376,12 @@ def build_env_kwargs(args) -> dict[str, Any]:
     policy-invariant for the trainer's own), the action descriptors its
     observation space has, and its ``flat_action_version`` (an explicit
     value wins, else the checkpoint's table, else the latest).
+    (:func:`follow_resume_action_space` has set the action space itself.)
+
+    Without a map file, ``map_seed`` names the one generated map every env
+    of the run plays, the eval env included: the run seed, or on a resume
+    the map the checkpoint's policy trained on when its env recorded one.
+    With a map file there is no ``map_seed`` (the keys stay the config's).
     """
     cfg = training_config(args)
     explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
@@ -278,6 +394,10 @@ def build_env_kwargs(args) -> dict[str, Any]:
         or policy_requires_action_descriptors(cfg.ppo.policy)
         or (resume_from and _checkpoint_has_action_descriptors(resume_from))
     )
+    generated_map: dict[str, Any] = {}
+    if cfg.env.map_file is None:
+        recorded = checkpoint_map_seed(resume_from) if resume_from else None
+        generated_map["map_seed"] = cfg.seed if recorded is None else recorded
     return cfg.env.to_env_kwargs(
         gamma=gamma,
         exclude=("opponent", "opponent_kwargs"),
@@ -289,6 +409,7 @@ def build_env_kwargs(args) -> dict[str, Any]:
             action_space_type=cfg.env.action_space_type,
             checkpoint_path=resume_from,
         ),
+        **generated_map,
     )
 
 
@@ -316,6 +437,10 @@ def run_record(args, env_kwargs: dict[str, Any], model=None, *, restored_pool: d
             "start_num_timesteps": int(model.num_timesteps),
             "opponent_pool": (restored_pool or "fresh") if args.use_opponent_pool else None,
         }
+        recorded = getattr(args, "_resume_recorded_settings", None)
+        if recorded:
+            # What the resumed run recorded (parse_args kept these unless a flag differs).
+            record["resume"]["recorded_settings"] = recorded
         # A continuation inherits PPO settings from the archive unless explicitly
         # overridden via CLI/config. Retain the requested values separately.
         keys = (
@@ -402,14 +527,6 @@ class SelfPlayEvalCallback(PeriodicEvalCallback):
             partial.unlink(missing_ok=True)
 
 
-def _close(env: Any, what: str) -> None:
-    """Close an env at the end of a run; a failure (workers a Ctrl-C already killed) is logged, not raised."""
-    try:
-        env.close()
-    except Exception:
-        logger.warning("could not close %s", what, exc_info=True)
-
-
 def train_self_play(args) -> Path:
     """Self-play (or mixed) training; returns the run directory. See :func:`run_self_play`."""
     return run_self_play(args).run_dir
@@ -449,6 +566,8 @@ def run_self_play(args, *, argv: Sequence[str] | None = None) -> RunContext:
         # Before any env or model exists, so a run that dies building them still says what it was.
         config_path = run.write_config(run_record(args, env_kwargs))
         logger.info("Saved config to %s", config_path)
+        for level, message in getattr(args, "_resume_notes", ()):
+            logger.log(level, "%s", message)
         for warning in setting_warnings(args):
             logger.warning("%s", warning)
         _train(args, cfg, env_kwargs, run)
@@ -502,7 +621,8 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
     vec_env = VecMonitor(vec_env)
 
     # Evaluate against a fixed scripted bot: a self-play eval opponent moves
-    # with the learner, so its win rate says nothing about progress.
+    # with the learner, so its win rate says nothing about progress. On the
+    # training envs' map: env_kwargs carries the map file or the map seed.
     eval_env = make_maskable_env(opponent=args.eval_opponent, seed=args.seed + 10_000, **env_kwargs)
 
     model = None
@@ -679,8 +799,10 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
             run.record(total_timesteps=int(model.num_timesteps))
             if start_steps is not None:
                 run.record(trained_timesteps=int(model.num_timesteps) - start_steps)
-        _close(vec_env, "the training envs")
-        _close(eval_env, "the eval env")
+        # Through the run: after a second signal the workers are ended, not
+        # asked to close (their pipes may be mid-step, and close() would wait).
+        run.close(vec_env, "the training envs")
+        run.close(eval_env, "the eval env")
 
 
 _ARG_TO_CONFIG_PATH = {
@@ -853,7 +975,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-win-rate-for-pool",
         type=float,
-        help="Minimum win rate (over the games since the previous pool check) to add the model to the pool",
+        help="Minimum win rate (over the games since the previous pool check) to add the model to the pool "
+        "(with --resume-from: the resumed run's, unless given here)",
     )
     parser.add_argument(
         "--latest-opponent-prob",
@@ -883,9 +1006,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="action_space_type",
         type=str,
         choices=["multi_discrete", "flat_discrete"],
-        help="Action space type",
+        help="Action space type (with --resume-from: the checkpoint's, whatever the default)",
     )
-    parser.add_argument("--max-flat-actions", type=int, help="Action-space size for flat_discrete")
+    parser.add_argument(
+        "--max-flat-actions",
+        type=int,
+        help="Action-space size for flat_discrete (with --resume-from: the checkpoint's, whatever the default)",
+    )
     parser.add_argument(
         "--flat-action-version",
         type=int,
@@ -1038,6 +1165,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     but leaves the bot workers without a scripted opponent. So does a
     ``--resume-from`` checkpoint that does not exist. Each would otherwise
     fail only once the run had created its directory.
+
+    With ``--resume-from`` the action space is the checkpoint's
+    (:func:`follow_resume_action_space`): it replaces the default, and a
+    different one given on the command line or in the file is a usage error.
+    The pool gate is the resumed run's (:func:`follow_resume_recorded_settings`)
+    unless ``--min-win-rate-for-pool`` is given.
     """
     parser = build_parser()
     resolved = resolve_cli_config(
@@ -1077,6 +1210,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # MaskablePPO.load, like the flat-table version read, also tries the
         # path with ".zip" appended.
         parser.error(f"--resume-from: checkpoint '{args.resume_from}' does not exist")
+    if args.resume_from:
+        follow_resume_action_space(parser, args, resolved)
+        follow_resume_recorded_settings(args, resolved)
     return args
 
 
