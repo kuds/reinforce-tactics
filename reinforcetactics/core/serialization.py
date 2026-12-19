@@ -23,17 +23,17 @@ from reinforcetactics.core.unit import Unit
 if TYPE_CHECKING:
     from reinforcetactics.core.game_state import GameState
 
-# Version of the save format written by ``GameState.to_dict``. Saves without
-# the field are version 1 (everything before it existed) and still load.
-# 2: adds the fields ``from_dict`` needs to resume a game exactly
+# Version of the save format written by ``GameState.to_dict``, and the
+# oldest one ``from_dict`` loads. Version 1 (a save without the field:
+# everything before it existed) is refused with a clear error. Version 2
+# records what ``from_dict`` needs to resume a game exactly
 # (winning_action_index, healing_totals, per-unit has_moved, fog-of-war
 # attack snapshot and ambushed flag, the fog-of-war state). Early version 2
 # saves also carry padding metadata (original_map_width/height,
 # map_padding_offset_x/y, original_map_data); nothing ever set it, so it
-# always described the saved grid itself, and ``from_dict`` ignores it
-# (with a warning should the offsets not be zero). Later additions, optional
-# on load: per-unit haste_refreshed and the fog-of-war pre-move view
-# cancel_move restores.
+# always described the saved grid itself, and ``from_dict`` ignores it.
+# Later additions, optional on load: per-unit haste_refreshed and the
+# fog-of-war pre-move view cancel_move restores.
 SAVE_FORMAT_VERSION = 2
 
 # Load warnings keep the logger they had while this code lived in
@@ -135,8 +135,7 @@ def game_to_dict(game: GameState) -> dict[str, Any]:
         "fog_of_war_state": game.fog.to_dict(),
         # Persist the engine-constant overlay so a reloaded game runs under
         # the same balance (damage_model, structure HP, economy, unit cap)
-        # it was saved under. Absent in pre-0.3.3 saves -> from_dict falls
-        # back to {} (== module defaults), preserving backward-compat.
+        # it was saved under.
         "engine_overrides": game.engine_config.to_overrides(),
         # The combat RNG (review core-10): its seed, and its position so a
         # reloaded game rolls exactly what the unsaved game would have.
@@ -324,11 +323,7 @@ def save_replay_to_file(game: GameState, filepath: str | None = None) -> str | N
 
 
 def saved_map_data(save_data: dict[str, Any]) -> pd.DataFrame | None:
-    """Return the terrain a save recorded via ``to_dict``, or None.
-
-    Saves written before the terrain was recorded return None; their
-    callers fall back to reloading ``save_data["map_file"]``.
-    """
+    """Return the terrain a save recorded via ``to_dict``, or None if it recorded none."""
     terrain = save_data.get("map_data")
     if not terrain:
         return None
@@ -339,10 +334,9 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
     """
     Restore game state from dictionary (``GameState.from_dict``).
 
-    Loads every save format version up to ``SAVE_FORMAT_VERSION``; a
-    field an older save lacks takes the value a new game would have (a
-    version 1 fog-of-war save, for one, gets fog rebuilt from the
-    current board).
+    Loads save format version ``SAVE_FORMAT_VERSION``. A field the format
+    gained later (see ``SAVE_FORMAT_VERSION``) is optional and takes the
+    value a new game would have.
 
     Args:
         cls: The GameState class to build
@@ -354,38 +348,40 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
         Restored GameState instance
 
     Raises:
-        ValueError: If ``map_data`` is None and the save predates recorded
-            terrain (it only names a map file, or none for random maps).
+        ValueError: If the save is format version 1 (or its version is not
+            a number), or if ``map_data`` is None and the save records no
+            terrain.
     """
+    # Checked before anything is read: a version 1 save lacks the unit
+    # ids, terrain and resume state the rest of this function relies on,
+    # and loading it anyway would give a silently different game.
+    raw_version = save_data.get("save_format_version", 1)
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError):
+        raise ValueError(f"save_format_version must be an integer, got {raw_version!r}") from None
+    if version < SAVE_FORMAT_VERSION:
+        raise ValueError(
+            f"save format v{version} is no longer supported; only saves written in format v{SAVE_FORMAT_VERSION} can be loaded"
+        )
+    if version > SAVE_FORMAT_VERSION:
+        logger.warning(
+            "Save format version %s is newer than this version of the game (%s); loading what it recognises",
+            version,
+            SAVE_FORMAT_VERSION,
+        )
+
     if map_data is None:
         map_data = saved_map_data(save_data)
         if map_data is None:
             raise ValueError("Save has no recorded terrain ('map_data'); pass the map explicitly")
 
-    # Nothing below depends on the version yet (every field falls back
-    # to a new game's value), so an unknown one only earns a warning. A
-    # hand-edited, non-numeric version must not make the load crash.
-    raw_version = save_data.get("save_format_version", 1)
-    try:
-        version = int(raw_version)
-    except (TypeError, ValueError):
-        logger.warning("Save format version %r is not a number; loading what it recognises", raw_version)
-    else:
-        if version > SAVE_FORMAT_VERSION:
-            logger.warning(
-                "Save format version %s is newer than this version of the game (%s); loading what it recognises",
-                version,
-                SAVE_FORMAT_VERSION,
-            )
-
     # Every container read from save_data is copied: the caller keeps its
     # dict, and a game must not share lists with it (or with the
     # class-level ALL_UNIT_TYPES) that either side could mutate.
-    # Extract enabled_units from save data (default to all if not present for backward compatibility)
     saved_units = save_data.get("enabled_units")
     enabled_units = list(saved_units) if saved_units is not None else list(cls.ALL_UNIT_TYPES)
 
-    # Extract fog_of_war from save data (default to False for backward compatibility)
     fog_of_war = save_data.get("fog_of_war", False)
 
     # Extract fog_of_war_method (default to 'simple_radius' if FOW enabled, 'none' otherwise)
@@ -393,12 +389,12 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
 
     max_turns = save_data.get("max_turns")
     # Restore the engine-constant overlay (damage_model / structure HP /
-    # economy / unit cap). Absent in pre-0.3.3 saves -> {} == module
-    # defaults, byte-identical to the old load behaviour.
+    # economy / unit cap).
     engine_overrides = copy.deepcopy(save_data.get("engine_overrides") or {})
-    # JSON turns the int player keys into strings. A save from before
-    # teams existed has none and was played free-for-all, whatever team
-    # codes its map carries: load it that way (map_teams=False).
+    # JSON turns the int player keys into strings. An early version 2
+    # save, from before teams existed, has none and was played
+    # free-for-all, whatever team codes its map carries: load it that way
+    # (map_teams=False).
     teams = {int(p): int(t) for p, t in (save_data.get("teams") or {}).items()} or None
     game = cls(
         map_data,
@@ -407,7 +403,8 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
         enabled_units=enabled_units,
         fog_of_war=fog_of_war,
         engine_overrides=engine_overrides,
-        # Saves from before the seed was recorded get a fresh one.
+        # A save that records no seed (early version 2 saves, the bundled
+        # scenarios) gets a fresh one.
         seed=save_data.get("seed"),
         teams=teams,
         map_teams="teams" in save_data,
@@ -432,34 +429,21 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
     game.winner = save_data.get("winner")
     game.end_reason = save_data.get("end_reason")
     game.game_over_action_index = save_data.get("winning_action_index")
-    # Restore unit-id counter. Old saves predate this field; ``from_dict``
-    # for the units themselves leaves ``unit.unit_id = None`` in that
-    # case and ``find_unit_by_id`` falls back to position-based lookup.
+    # Restore the unit-id counter, so units created after the load do not
+    # reuse an id.
     game._next_unit_id = save_data.get("next_unit_id", 0)
 
     # Fix player_gold dictionary key type (JSON serializes as strings)
     saved_gold = save_data.get("player_gold", {})
     game.player_gold = {int(k): v for k, v in saved_gold.items()}
 
-    # Game-lifetime auto-heal totals (version 2+; older saves restart at 0)
+    # Game-lifetime auto-heal totals
     for p, totals in (save_data.get("healing_totals") or {}).items():
         game.healing_totals[int(p)] = {"hp": int(totals.get("hp", 0)), "gold": int(totals.get("gold", 0))}
 
     game.map_file_used = save_data.get("map_file")
 
-    # Early version 2 saves carry padding metadata, always zero offsets
-    # (see SAVE_FORMAT_VERSION). Only a script calling the since-removed
-    # GameState.set_map_metadata could have saved others, and then the
-    # saved action_history is not on the saved grid.
-    offsets = (save_data.get("map_padding_offset_x") or 0, save_data.get("map_padding_offset_y") or 0)
-    if offsets != (0, 0):
-        logger.warning(
-            "Save records map padding offsets %s; its action history is not on its grid, so a replay "
-            "saved from this game will misplace the actions before the save",
-            offsets,
-        )
-
-    # Restore player_configs (backward compatible with old saves)
+    # Restore player_configs
     game.player_configs = copy.deepcopy(save_data.get("player_configs", []))
 
     # Restore units, with this game's stats (engine_overrides may change
@@ -491,8 +475,6 @@ def game_from_dict(cls: type[GameState], save_data: dict[str, Any], map_data=Non
 
     # Fog of war: restore what each player had explored and remembers.
     # The maps __init__ computed describe the fresh map, not this game.
-    # A version 1 save has no such state, so its fog is rebuilt from the
-    # current board (anything explored before the save is lost).
     game.fog.restore(save_data.get("fog_of_war_state"))
 
     game._invalidate_cache()

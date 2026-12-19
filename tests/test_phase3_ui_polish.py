@@ -735,7 +735,7 @@ class TestLocalizedPhase3UI:
         # ReplayPlayer tooltips & notifications use French labels
         replay_data = {
             "actions": [{"type": "end_turn", "player": 1, "turn": 0}],
-            "game_info": {"num_players": 2, "total_turns": 1, "fog_of_war": False},
+            "game_info": {"replay_schema_version": 3, "num_players": 2, "total_turns": 1, "fog_of_war": False},
         }
         player = ReplayPlayer(replay_data, _make_map(8, 8))
         tooltip_labels = [lbl for _, lbl in player._control_tooltips]

@@ -110,11 +110,6 @@ class GameState:
         """Whether Player 1 got start-of-turn processing on turn 0."""
         return self.engine_config.begin_first_turn
 
-    @property
-    def legacy_end_rules(self) -> bool:
-        """Whether the game plays by the pre-2026-09 end rules (old replays only)."""
-        return self.engine_config.legacy_end_rules
-
     @staticmethod
     def map_team_declarations(map_data: Any, num_players: int) -> dict[int, int]:
         """Teams a map declares, as ``{player: team}`` (empty if it declares none).
@@ -256,7 +251,6 @@ class GameState:
                       "damage_model": "flat" | "hp_scaled",  # combat model
                       "max_units_per_player": int,  # per-player unit cap
                       "begin_first_turn": bool,    # P1 turn-0 start-of-turn
-                      "legacy_end_rules": bool,    # pre-2026-09 replays only
                       "unit_data": {CODE: {field: value}},  # sparse deltas
                       # optional terrain rules, see core/terrain_rules.py:
                       "terrain_move_cost": {TILE_CODE: cost},
@@ -362,8 +356,9 @@ class GameState:
 
         # The tile codes the grid was built from (a 2D list), for saves and
         # replays. Every coordinate the engine uses or records -- units,
-        # structures, action_history -- is on this grid. This includes legacy
-        # GUI saves whose recorded terrain contains a decorative border.
+        # structures, action_history -- is on this grid. This includes saves
+        # whose recorded terrain contains a decorative border (the bundled
+        # scenarios).
         self.initial_map_data: list[list[str]] = np.asarray(map_data, dtype=object).tolist()
 
         # Player configurations (human vs bot)
@@ -519,26 +514,7 @@ class GameState:
         """
         if any(u.player == defeated_player for u in self.units):
             return
-        if self.legacy_end_rules:
-            self._legacy_last_player_standing(defeated_player, "elimination")
-            return
         self._eliminate_player(defeated_player, "elimination", by_player=self.current_player)
-
-    def _legacy_last_player_standing(self, defeated_player: int, reason: str) -> None:
-        """The pre-September-2026 end check after ``defeated_player`` lost its units (see ``legacy_end_rules``).
-
-        Two seats: the other player wins. More: the game ends when only one
-        player has units left (after a resign, also when none has). Nobody
-        is eliminated otherwise.
-        """
-        if self.num_players == 2:
-            self._set_game_over(winner=2 if defeated_player == 1 else 1, end_reason=reason)
-            return
-        players_with_units = {u.player for u in self.units}
-        if len(players_with_units) == 1:
-            self._set_game_over(winner=players_with_units.pop(), end_reason=reason)
-        elif not players_with_units and reason == "resign":
-            self._set_game_over(winner=None, end_reason=reason)
 
     def _on_hq_captured(self, capturer: int, previous_owner: int | None) -> None:
         """Apply the end rule for an HQ that ``capturer`` just took from ``previous_owner``.
@@ -551,7 +527,7 @@ class GameState:
         """
         if previous_owner is None or self.game_over:
             return
-        if self.legacy_end_rules or self._starting_team_count() <= 2:
+        if self._starting_team_count() <= 2:
             self._set_game_over(winner=capturer, end_reason="hq_capture")
         elif not self._player_owns_hq(previous_owner):
             self._eliminate_player(previous_owner, "hq_capture", by_player=capturer)
@@ -1646,9 +1622,6 @@ class GameState:
         self.units[:] = [u for u in self.units if u.player != player]
         self._invalidate_cache()
 
-        if self.legacy_end_rules:
-            self._legacy_last_player_standing(player, "resign")
-            return
         self._eliminate_player(player, "resign")
 
     def end_unit_turn(self, unit: Unit, force_end: bool = False) -> bool:
@@ -2121,7 +2094,7 @@ class GameState:
     # Standardized replay-log player config: {"player_no", "type", "name"}
     # plus the LLM sampling fields for type "llm".
     build_player_config = staticmethod(serialization.build_player_config)
-    # The terrain a save recorded (a DataFrame), or None for older saves.
+    # The terrain a save recorded (a DataFrame), or None if it recorded none.
     saved_map_data = staticmethod(serialization.saved_map_data)
 
     @classmethod
@@ -2129,6 +2102,8 @@ class GameState:
         """Restore a game ``to_dict`` saved (``serialization.game_from_dict``).
 
         ``map_data`` None rebuilds the grid from the terrain the save
-        recorded; raises ValueError for a save too old to have it.
+        recorded. Raises ValueError for a save in a format older than
+        ``SAVE_FORMAT_VERSION`` (format 1), or one that records no terrain
+        when ``map_data`` is None.
         """
         return serialization.game_from_dict(cls, save_data, map_data)

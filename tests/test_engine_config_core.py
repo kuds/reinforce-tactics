@@ -37,7 +37,6 @@ FULL_OVERLAY = {
     "max_units_per_player": 6,
     "unit_data": {"W": {"attack": 8, "cost": 150}, "K": {"defence": 5}},
     "begin_first_turn": True,
-    "legacy_end_rules": True,
     "terrain_move_cost": {"r": 0.5, "f": 2},
     "charge_distance": "path",
     "forest_concealment": True,
@@ -67,7 +66,7 @@ class TestResolution:
             assert config.structure_health == {}
             assert config.max_units_per_player == rules.MAX_UNITS_PER_PLAYER
             assert config.terrain_rules == TerrainRules()
-            assert config.begin_first_turn is False and config.legacy_end_rules is False
+            assert config.begin_first_turn is False
 
     def test_every_key_resolves(self):
         config = EngineConfig.from_overrides(FULL_OVERLAY)
@@ -81,7 +80,7 @@ class TestResolution:
         assert config.structure_health == {"t": 20, "b": 25, "h": 30}
         assert config.max_units_per_player == 6
         assert config.terrain_rules == TerrainRules.from_overrides(FULL_OVERLAY)
-        assert config.begin_first_turn is True and config.legacy_end_rules is True
+        assert config.begin_first_turn is True
 
     def test_the_overlay_is_copied_and_the_module_table_untouched(self):
         overlay = {"unit_data": {"W": {"attack": 1}}}
@@ -109,6 +108,8 @@ _VALID = sorted(ENGINE_OVERRIDE_KEYS)
 BAD_OVERLAYS = [
     ({"starting_gld": 1}, KeyError, f"engine_overrides: unknown key(s) ['starting_gld'] (valid: {_VALID})"),
     ({"starting_gold": 1, "zzz": 2, "aaa": 3}, KeyError, f"engine_overrides: unknown key(s) ['aaa', 'zzz'] (valid: {_VALID})"),
+    # Removed with the pre-September-2026 end rules: no longer an accepted key.
+    ({"legacy_end_rules": True}, KeyError, f"engine_overrides: unknown key(s) ['legacy_end_rules'] (valid: {_VALID})"),
     ({"unit_data": {"ZZ": {"attack": 1}}}, KeyError, "engine_overrides.unit_data: unknown unit code 'ZZ'"),
     (
         {"unit_data": {"W": {"not_a_field": 1}}},
@@ -129,7 +130,6 @@ BAD_OVERLAYS = [
         "engine_overrides.tower_health must be a positive int, got 0",
     ),
     ({"begin_first_turn": "false"}, ValueError, "engine_overrides.begin_first_turn must be a bool, got 'false'"),
-    ({"legacy_end_rules": 1}, ValueError, "engine_overrides.legacy_end_rules must be a bool, got 1"),
     (
         {"terrain_move_cost": {"w": 2}},
         KeyError,
@@ -236,7 +236,7 @@ class TestGameStateViews:
         assert gs.starting_gold == config.starting_gold == 1800
         assert gs.damage_model == "hp_scaled"
         assert gs.max_units_per_player == 6
-        assert gs.begin_first_turn is True and gs.legacy_end_rules is True
+        assert gs.begin_first_turn is True
 
     @pytest.mark.parametrize(
         "name",
@@ -250,7 +250,6 @@ class TestGameStateViews:
             "max_units_per_player",
             "terrain_rules",
             "begin_first_turn",
-            "legacy_end_rules",
         ],
     )
     def test_old_names_are_read_only(self, name):

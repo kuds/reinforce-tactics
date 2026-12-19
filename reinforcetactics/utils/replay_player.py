@@ -49,6 +49,9 @@ class ReplayPlayer:
         self.replay_data = replay_data
         self.actions = replay_data.get("actions", [])
         self.game_info = replay_data.get("game_info", {})
+        # Refuse a replay in a schema playback no longer supports (ValueError
+        # with the reason) before anything is built from it.
+        get_schema_version(self.game_info)
 
         # Frame the map for display the way UI games are (minimum size plus a
         # water border); _translate_coords maps the recorded coordinates in.
@@ -61,11 +64,6 @@ class ReplayPlayer:
         self.paused = True
         # True while the progress bar is being dragged (scrubbing)
         self.scrubbing = False
-
-        # v2 replays carry per-action outcome data so we can apply
-        # recorded effects directly instead of re-calling the engine.
-        # v1 (legacy) replays fall through to the recompute path.
-        self.schema_version = get_schema_version(self.game_info)
 
         # Actions record 0-based turn numbers; the in-game HUD shows 1-based
         # ("Turn 1" on the opening move), so the info panel displays 1-based
@@ -209,7 +207,7 @@ class ReplayPlayer:
         Args:
             action: Action dictionary to execute
         """
-        execute_replay_action(self.game_state, action, self._translate_coords, self.schema_version)
+        execute_replay_action(self.game_state, action, self._translate_coords)
 
     def update(self):
         """Update replay playback."""

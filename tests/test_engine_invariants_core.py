@@ -220,7 +220,7 @@ def test_random_play_keeps_engine_invariants(scenario):
     }
     replay = GameState(map_data, **replay_actions.replay_game_state_kwargs(info))
     for action in game.action_history:
-        execute_replay_action(replay, action, lambda x, y: (x, y), schema_version=3)
+        execute_replay_action(replay, action, lambda x, y: (x, y))
     assert sorted((u.unit_id, u.player, u.type, u.x, u.y, u.health) for u in replay.units) == sorted(
         (u.unit_id, u.player, u.type, u.x, u.y, u.health) for u in game.units
     )

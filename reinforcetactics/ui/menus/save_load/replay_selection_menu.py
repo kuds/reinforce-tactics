@@ -76,27 +76,30 @@ class ReplaySelectionMenu(ListDetailMenu):
 
         # Sort by modification time (newest first)
         all_replays.sort(key=mtime_or_zero, reverse=True)
-        self.replay_files = all_replays
 
-        # Load metadata for each replay
-        for filepath in self.replay_files:
-            self._load_replay_metadata(filepath)
+        # Load metadata for each replay; a file that is some other JSON is not listed
+        self.replay_files = [filepath for filepath in all_replays if self._load_replay_metadata(filepath)]
 
-    def _load_replay_metadata(self, filepath: str) -> None:
-        """Load metadata from a replay file.
+    def _load_replay_metadata(self, filepath: str) -> bool:
+        """Load metadata from a replay file; False if the file is not a replay at all.
 
         Never raises for a bad file. This runs for every file when the menu
         opens, so one replay the menu can't parse used to crash Watch Replay
         (and the app) on every visit; such a file now gets minimal
-        "Unknown" metadata instead.
+        "Unknown" metadata instead. A JSON object with neither ``game_info``
+        nor ``actions`` is something else the name filter let through (an
+        LLM conversation log, ``llm_logs/game_*.json``) and is left out.
         """
         try:
             with open(filepath, encoding="utf-8") as f:
                 data = json.load(f)
+            if isinstance(data, dict) and "game_info" not in data and "actions" not in data:
+                return False
             self.replay_metadata[filepath] = self._parse_replay_metadata(filepath, data)
         except Exception as e:
             logger.warning("Could not read replay metadata from %s: %s", filepath, e)
             self.replay_metadata[filepath] = self._minimal_metadata(filepath)
+        return True
 
     def _parse_replay_metadata(self, filepath: str, data: Any) -> dict[str, Any]:
         """Extract the fields the menu draws, coerced to the types it expects."""

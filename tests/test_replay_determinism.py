@@ -120,7 +120,7 @@ def _replay(path: str) -> tuple[GameState, dict[str, Any]]:
     data = FileIO.load_replay(path)
     game_info = data["game_info"]
     actions: list[dict[str, Any]] = data["actions"]
-    schema = get_schema_version(game_info)
+    get_schema_version(game_info)  # raises for a schema playback does not support
 
     replay_game = GameState(SMALL_MAP, num_players=2)
     replay_game.max_turns = game_info["max_turns"]
@@ -135,7 +135,7 @@ def _replay(path: str) -> tuple[GameState, dict[str, Any]]:
     random.seed(12345)
 
     for action in actions:
-        _execute_replay_action(replay_game, action, _translate, schema)
+        _execute_replay_action(replay_game, action, _translate)
         if replay_game.game_over:
             break
 
@@ -396,15 +396,6 @@ def test_rogue_evade_rng_independence(tmp_path):
 # ===================================================================
 
 
-def test_schema_version_default_is_1():
-    assert get_schema_version({}) == 1
-    assert get_schema_version({"replay_schema_version": 1}) == 1
-
-
-def test_schema_version_v2():
-    assert get_schema_version({"replay_schema_version": 2}) == 2
-
-
 def test_schema_version_v3():
     assert get_schema_version({"replay_schema_version": 3}) == 3
 
@@ -497,17 +488,16 @@ def test_dead_unit_cannot_attack_seize_or_buff(tmp_path):
 
 
 # ===================================================================
-# v2 helper resiliency for older replays with ghost actions
+# Outcome helpers' resiliency when playback has lost a recorded unit
 # ===================================================================
 
 
-def test_v2_attack_helper_terminates_even_with_missing_units(tmp_path):
-    """A pre-fix replay can contain a recorded eliminating attack whose
-    target unit is missing in the replay state (because earlier ghost
-    actions moved it elsewhere or removed it). The v2 helper must
-    still trigger ``_check_player_eliminated`` on the recorded
-    outcome so the replay reaches game_over on the recorded winning
-    action index.
+def test_attack_helper_terminates_even_with_missing_units(tmp_path):
+    """A replay that has diverged can reach a recorded eliminating attack
+    whose target unit is missing in the replay state (neither its id nor
+    its recorded position finds it). The helper must still trigger
+    ``_check_player_eliminated`` on the recorded outcome so the replay
+    reaches game_over on the recorded winning action index.
     """
     # Build a state where P2 has zero units and P1 has one. Synthesise
     # an attack action that records target_killed=True against a
@@ -525,6 +515,8 @@ def test_v2_attack_helper_terminates_even_with_missing_units(tmp_path):
         "player": 1,
         "attacker_pos": [2, 1],
         "target_pos": [9, 9],  # nothing here
+        "attacker_unit_id": p1_only.unit_id,
+        "target_unit_id": 99,  # no such unit
         "attacker_type": "W",
         "target_type": "W",
         "damage": 7,
@@ -541,14 +533,14 @@ def test_v2_attack_helper_terminates_even_with_missing_units(tmp_path):
     }
     apply_recorded_attack(g, fake_killing_attack, _translate)
 
-    assert g.game_over, "v2 helper must still fire game_over even with missing target"
+    assert g.game_over, "helper must still fire game_over even with missing target"
     assert g.end_reason == "elimination"
     assert g.winner == 1
 
 
-def test_v2_seize_helper_applies_tile_state_even_without_seizer(tmp_path):
-    """Pre-fix replays can record a seize whose unit is missing in the
-    replay state. Tile mutations are fully described by tile_hp_after
+def test_seize_helper_applies_tile_state_even_without_seizer(tmp_path):
+    """A diverged replay can reach a recorded seize whose unit is missing
+    in the replay state. Tile mutations are fully described by tile_hp_after
     / tile_owner_after, so the helper must apply them regardless of
     whether the seizer is present, and fire ``hq_capture`` end-game
     on a recorded captured HQ.
@@ -566,6 +558,7 @@ def test_v2_seize_helper_applies_tile_state_even_without_seizer(tmp_path):
         "player": 1,
         "unit_type": "W",
         "position": hq_pos,
+        "actor_unit_id": 99,  # no such unit, and nobody stands on the tile
         "structure_type": "h",
         "captured": True,
         "tile_hp_after": 30,
@@ -652,7 +645,7 @@ def test_v3_replay_uses_unit_id_when_position_is_ambiguous(tmp_path):
     """
     g = _make_game()
 
-    from reinforcetactics.utils.replay_actions import apply_recorded_attack_v3
+    from reinforcetactics.utils.replay_actions import apply_recorded_attack
 
     # Two P1 units; the second is the "ghost target" of the action
     # below. If the v3 lookup wrongly used position, it would attack
@@ -688,7 +681,7 @@ def test_v3_replay_uses_unit_id_when_position_is_ambiguous(tmp_path):
         "attacker_unit_id": 200,
         "target_unit_id": 101,
     }
-    apply_recorded_attack_v3(g, fake_attack, _translate)
+    apply_recorded_attack(g, fake_attack, _translate)
 
     # Only u_b should have taken damage.
     assert u_b.health == 7
@@ -701,7 +694,7 @@ def test_v3_replay_warns_on_missing_unit_id(caplog):
     bot bugs surface in tests instead of cascading silently."""
     import logging
 
-    from reinforcetactics.utils.replay_actions import apply_recorded_attack_v3
+    from reinforcetactics.utils.replay_actions import apply_recorded_attack
 
     g = _make_game()
     p1 = g.create_unit("W", 2, 1, player=1)
@@ -728,7 +721,7 @@ def test_v3_replay_warns_on_missing_unit_id(caplog):
         "target_unit_id": 8888,  # not in units
     }
     with caplog.at_level(logging.WARNING, logger="reinforcetactics.utils.replay_actions"):
-        apply_recorded_attack_v3(g, fake_attack, _translate)
+        apply_recorded_attack(g, fake_attack, _translate)
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any("attacker_unit_id" in str(r.args) or "9999" in r.getMessage() for r in warnings), (
@@ -742,7 +735,7 @@ def test_v3_move_helper_bypasses_can_move_gate(tmp_path):
     This is the Sorcerer-Haste-double-move case Option A papered
     over by toggling ``can_move = True`` before calling the engine;
     v3 just applies the recorded outcome directly."""
-    from reinforcetactics.utils.replay_actions import apply_recorded_move_v3
+    from reinforcetactics.utils.replay_actions import apply_recorded_move
 
     g = _make_game()
     u = g.create_unit("W", 2, 1, player=1)
@@ -759,7 +752,7 @@ def test_v3_move_helper_bypasses_can_move_gate(tmp_path):
         "unit_type": "W",
         "actor_unit_id": u.unit_id,
     }
-    apply_recorded_move_v3(g, fake_move, _translate)
+    apply_recorded_move(g, fake_move, _translate)
 
     assert (u.x, u.y) == (3, 1), "v3 move helper must apply position directly"
     assert u.has_moved is True
@@ -809,7 +802,7 @@ def test_haste_double_move_replay_through_v3(tmp_path):
     Then saves the replay and runs it through the v3 dispatch on a
     fresh ``GameState`` -- which previously dropped the second move
     silently because ``game_state.move_unit`` refused it on
-    ``can_move=False``. The v3 ``apply_recorded_move_v3`` helper
+    ``can_move=False``. The v3 ``apply_recorded_move`` helper
     sets ``unit.x, unit.y`` directly with no engine gate, so the
     Knight ends up at its recorded final position.
 

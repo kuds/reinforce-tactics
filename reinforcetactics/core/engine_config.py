@@ -53,7 +53,6 @@ ENGINE_OVERRIDE_KEYS = frozenset(
         "max_units_per_player",
         "unit_data",
         "begin_first_turn",
-        "legacy_end_rules",
         *TERRAIN_RULE_KEYS,
     }
 )
@@ -103,8 +102,6 @@ class EngineConfig:
     terrain_rules: TerrainRules
     # Player 1's turn-0 start-of-turn processing (see _resolve_begin_first_turn).
     begin_first_turn: bool
-    # The pre-2026-09 end rules, for old replays (see _resolve_legacy_end_rules).
-    legacy_end_rules: bool
 
     @classmethod
     def from_overrides(cls, overrides: Mapping[str, Any] | None = None) -> EngineConfig:
@@ -137,7 +134,6 @@ class EngineConfig:
             max_units_per_player=max_units_per_player,
             terrain_rules=terrain_rules,
             begin_first_turn=_resolve_begin_first_turn(overlay),
-            legacy_end_rules=_resolve_legacy_end_rules(overlay),
         )
 
     def to_overrides(self) -> dict[str, Any]:
@@ -283,21 +279,6 @@ def _resolve_begin_first_turn(overrides: dict[str, Any]) -> bool:
     loud: ``"false"`` would otherwise read as true.
     """
     return _resolve_bool_override(overrides, "begin_first_turn")
-
-
-def _resolve_legacy_end_rules(overrides: dict[str, Any]) -> bool:
-    """Resolve ``legacy_end_rules`` from the overlay.
-
-    ``True`` plays by the end rules of games recorded before September
-    2026 (review core-7), so their replays play back as they were played:
-    any HQ capture wins the game for the capturer, whatever the seat
-    count; nobody is eliminated, so a seat that lost its units or resigned
-    keeps its turns, income and structures; and with three or more seats
-    the game ends only when a single player has units left.
-    ``replay_actions.replay_game_state_kwargs`` sets it for those replays;
-    nothing else should.
-    """
-    return _resolve_bool_override(overrides, "legacy_end_rules")
 
 
 def _resolve_bool_override(overrides: dict[str, Any], key: str) -> bool:
