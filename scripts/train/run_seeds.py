@@ -28,7 +28,11 @@ Launch rules:
   ``REPLICA_COUNT`` / ``SERVICE_ACCOUNT`` / ``RESTART_ON_WORKER_RESTART``)
   default to the group's. A different config, seeds, args, bucket or image
   is refused unless ``--force`` (recorded in the manifest's history);
-  scheduling options given again replace the stored ones.
+  scheduling options given again replace the stored ones. The config is
+  compared on its digest over what train_bootstrap.py reads
+  (``seed_runs.CONFIG_DIGEST_SCHEME``); a group whose manifest predates the
+  scheme is compared with a started seed's ``resolved_config.yaml`` instead,
+  and its digest is re-recorded.
 * Re-running a launch command without ``--group`` would start a new group
   from step 0, so it is refused while an unfinished group with the same tag
   and config exists under ``--root`` (the message names it); ``--new-group``
@@ -262,6 +266,42 @@ def _load_config(config: str, passthrough: Sequence[str]) -> tuple[Any, Any]:
         raise UsageError(f"cannot load {config} with the given --set values: {exc}") from None
 
 
+def _consumed(cfg: Any) -> dict[str, Any]:
+    """The part of ``cfg`` that train_bootstrap.py reads, which is what a group's config digest covers."""
+    from reinforcetactics.rl.bootstrap import consumed_config
+
+    return consumed_config(cfg)
+
+
+def _differences_from_a_seeds_record(
+    root: Path, manifest: dict[str, Any], effective: Any, train_args: Sequence[str]
+) -> tuple[int | None, list[str]]:
+    """``(seed, where this launch's config differs from that seed's recorded config)``, for a group without a comparable digest.
+
+    A seed that has started holds the group's config in its run directory's
+    ``resolved_config.yaml``, and the comparison is the one its trainer makes
+    when it resumes (``bootstrap.resume_config_differences``), without what
+    the launcher sets per seed. ``(None, [])`` when no seed has a record
+    under ``root`` that can be read (a Vertex group not fetched, a group
+    nothing started in); each trainer then decides for its own run
+    directory.
+    """
+    from reinforcetactics.rl import bootstrap
+
+    per_seed = {"seed"} | ({"warm_start_path"} if "--build-bc" in train_args else set())
+    for seed in manifest.get("seeds") or []:
+        record = (manifest.get("runs") or {}).get(str(seed)) or {}
+        run_dir = root / str(record.get("run_dir"))
+        if not (run_dir / "resolved_config.yaml").is_file():
+            continue
+        try:
+            differences = bootstrap.resume_config_differences(effective, run_dir)
+        except Exception:  # noqa: BLE001 - an unreadable record is that seed's trainer's to report
+            continue
+        return int(seed), [d for d in differences if d not in per_seed]
+    return None, []
+
+
 def _resolve_manifest(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     if args.group_manifest:
         path = Path(args.group_manifest)
@@ -346,15 +386,24 @@ def _resolve_launch(args: argparse.Namespace, stored: dict[str, Any]) -> tuple[d
     return launch, reused
 
 
-def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[tuple[str, dict[int, str]]]:
-    """Groups under ``root`` with this tag and config digest that have a seed not finished: ``[(group, {seed: state})]``."""
+def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[tuple[str, dict[int, str], bool]]:
+    """Groups under ``root`` with this tag and config that have a seed not finished: ``[(group, {seed: state}, compared)]``.
+
+    ``compared`` is False for a group whose digest is of an older scheme
+    (``sr.digest_scheme``): its config cannot be compared with this
+    launch's, and it is listed all the same. Passing it over would start its
+    seeds again from step 0 in a new group, which is what this check is for.
+    """
     found = []
     for path in sorted((root / sr.GROUPS_DIR).glob(f"*_{tag}/{sr.GROUP_MANIFEST}")):
         try:
             other = sr.read_group(path)
         except (OSError, ValueError):
             continue
-        if other.get("group") == exclude or other.get("tag") != tag or other.get("config_digest") != digest:
+        if other.get("group") == exclude or other.get("tag") != tag:
+            continue
+        compared = sr.digest_scheme(other) == sr.CONFIG_DIGEST_SCHEME
+        if compared and other.get("config_digest") != digest:
             continue
         runs = other.get("runs") or {}
         states = {}
@@ -363,7 +412,7 @@ def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[
             states[int(seed)] = sr.seed_state(root / str(record.get("run_dir")), record)
         unfinished = {s: st for s, st in states.items() if st not in sr.DONE_STATES}
         if unfinished:
-            found.append((str(other.get("group")), unfinished))
+            found.append((str(other.get("group")), unfinished, compared))
     return found
 
 
@@ -426,7 +475,7 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     backend = args.backend or (manifest or {}).get("backend") or "local"
     if continuing and manifest.get("backend") != backend:  # type: ignore[union-attr]
         raise UsageError(f"the group runs on {manifest.get('backend')}; it cannot continue on {backend}")  # type: ignore[union-attr]
-    digest = sr.config_digest(effective)
+    digest = sr.config_digest(_consumed(effective))
     git = sr.git_info()
     if not continuing and not args.new_group:
         # Re-running a launch command without --group would start every seed
@@ -434,12 +483,14 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
         # unfinished, and name it.
         others = _unfinished_groups(root, sr.parse_group_id(group)[1], digest, group)
         if others:
-            for other, states in others:
+            for other, states, compared in others:
                 shown = ", ".join(f"s{s} {st}" for s, st in states.items())
-                print(f"  unfinished group {other}: {shown}", file=sys.stderr)
+                note = "" if compared else " (started before config digests were versioned: its config was not compared)"
+                print(f"  unfinished group {other}: {shown}{note}", file=sys.stderr)
             newest = others[-1][0]
+            same = "and config" if all(compared for _, _, compared in others) else "(its config may be this one)"
             raise UsageError(
-                f"an unfinished group with this tag and config exists under {root}; continue it with "
+                f"an unfinished group with this tag {same} exists under {root}; continue it with "
                 f"`{Path(sys.argv[0]).name} --group {newest} --root {root}` (its config, seeds, args and "
                 "scheduling are reused), or pass --new-group to start another group from scratch"
             )
@@ -448,6 +499,17 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     if continuing:
         assert manifest is not None
         problems = sr.manifest_mismatches(manifest, digest=digest, seeds=seeds, train_args=train_args)
+        # A group started before digests were versioned: its digest covers the
+        # whole config dump of the code that wrote it, which this code cannot
+        # recompute, so the launch is not refused on it. What a started seed
+        # recorded is compared instead.
+        unversioned = sr.digest_scheme(manifest) < sr.CONFIG_DIGEST_SCHEME
+        compared_seed: int | None = None
+        if unversioned:
+            compared_seed, differences = _differences_from_a_seeds_record(root, manifest, effective, train_args)
+            if differences:
+                shown = ", ".join(differences[:8]) + (", ..." if len(differences) > 8 else "")
+                problems.insert(0, f"the config differs from seed {compared_seed}'s resolved_config.yaml at {shown}")
         if problems:
             for line in problems:
                 print(f"  differs from the group: {line}", file=sys.stderr)
@@ -456,7 +518,37 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
             manifest["history"].append(
                 {"at": sr.utc_now(), "event": "forced relaunch", "differences": problems, "git": git.get("short")}
             )
-            manifest.update(config=str(config), config_digest=digest, seeds=seeds, train_args=train_args)
+            manifest.update(
+                config=str(config),
+                config_digest=digest,
+                config_digest_scheme=sr.CONFIG_DIGEST_SCHEME,
+                seeds=seeds,
+                train_args=train_args,
+            )
+        if sr.digest_scheme(manifest) < sr.CONFIG_DIGEST_SCHEME:
+            checked = (
+                f"this launch's config was compared with seed {compared_seed}'s resolved_config.yaml instead (no "
+                "difference in what train_bootstrap.py reads), and each seed's trainer still compares it with its own "
+                "run directory's record when it resumes"
+                if compared_seed is not None
+                else "no seed has a resolved_config.yaml here to compare this launch's config with, so it is taken as "
+                "the group's (each seed's trainer still compares it with its own run directory's record on resume)"
+            )
+            print(
+                f"  note: group {group} was started before config digests were versioned, so its digest cannot be "
+                f"checked; {checked}",
+                file=sys.stderr,
+            )
+            manifest["history"].append(
+                {
+                    "at": sr.utc_now(),
+                    "event": "config digest re-recorded",
+                    "previous_digest": manifest.get("config_digest"),
+                    "scheme": sr.CONFIG_DIGEST_SCHEME,
+                    "git": git.get("short"),
+                }
+            )
+            manifest.update(config_digest=digest, config_digest_scheme=sr.CONFIG_DIGEST_SCHEME)
         for s in seeds:
             manifest["runs"].setdefault(
                 str(s),

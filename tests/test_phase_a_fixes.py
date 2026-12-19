@@ -697,9 +697,9 @@ class TestCallbacksBootstrapSummaryAndSeeds:
         eff_b = apply_overrides(base_cfg, {"ppo.ent_coef": 0.02})
         assert sr.config_digest(eff_a) != sr.config_digest(eff_b)
 
-        # Verify scripts/train/run_seeds.py uses sr.config_digest(effective) rather than base cfg.
+        # Verify scripts/train/run_seeds.py digests the effective config (the part the runner reads) rather than base cfg.
         source = (REPO_ROOT / "scripts/train/run_seeds.py").read_text(encoding="utf-8")
-        assert "sr.config_digest(effective)" in source
+        assert "sr.config_digest(_consumed(effective))" in source
         assert "sr.config_digest(cfg)" not in source
 
 

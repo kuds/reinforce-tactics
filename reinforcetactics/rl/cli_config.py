@@ -26,6 +26,7 @@ default is not something the file "sets".
 from __future__ import annotations
 
 import argparse
+import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -161,7 +162,7 @@ def check_cli_mapping(
 
 
 def load_trainer_config(
-    config_path: str | None, base_defaults: Mapping[str, Any] | None = None
+    config_path: str | None, base_defaults: Mapping[str, Any] | None = None, *, validate_as: str | None = None
 ) -> tuple[TrainingConfig, TrainingConfig | None, dict[str, Any] | None]:
     """The config a trainer's flags default to: ``(config, the file alone, the file's raw tree)``.
 
@@ -171,14 +172,30 @@ def load_trainer_config(
     about other things. A value of None is not written into the config:
     it marks a flag that stays unset by default (see
     :func:`resolve_cli_config`).
+
+    ``validate_as`` is the ``algorithm`` of a trainer that trains one thing
+    whatever label the file carries (``"feudal"``, ``"alphazero"``). The
+    config is then validated as that trainer's and carries its label: a
+    rule that depends on the algorithm (the shaping/discount pairing, which
+    binds only the trainers that read those two settings) is judged for the
+    trainer that runs. Trusting the file instead rejected a config with no
+    label, which reads as ``maskable_ppo``, for a setting this trainer only
+    ignores. The file-alone config keeps the label its author wrote, so the
+    ignored-field report still names a label that describes another trainer.
     """
     base = {path: value for path, value in (base_defaults or {}).items() if value is not None}
+    label = {} if validate_as is None else {"algorithm": validate_as}
     if config_path is None:
-        return apply_overrides(TrainingConfig(), base), None, None
+        return apply_overrides(TrainingConfig(), {**base, **label}), None, None
     raw = read_config_tree(config_path)
-    file_cfg = config_from_dict(raw)
+    validated = config_from_dict({**raw, **label})
+    file_cfg = validated
+    if validate_as is not None:
+        file_cfg = copy.deepcopy(validated)
+        # Validated on its own (an unknown label is still an error); absent, the default.
+        file_cfg.algorithm = config_from_dict({k: raw[k] for k in ("algorithm",) if k in raw}).algorithm
     unset = {path: value for path, value in base.items() if not file_sets(raw, path)}
-    return apply_overrides(file_cfg, unset), file_cfg, raw
+    return apply_overrides(validated, unset), file_cfg, raw
 
 
 def explicit_dests(parser: argparse.ArgumentParser, argv: Sequence[str] | None) -> frozenset[str]:
@@ -227,6 +244,7 @@ def resolve_cli_config(
     hints: Mapping[str, str] | None = None,
     extra_defaults: Callable[[TrainingConfig], Mapping[str, Any]] | None = None,
     check_args: Callable[[argparse.ArgumentParser, argparse.Namespace], None] | None = None,
+    validate_as: str | None = None,
 ) -> ResolvedCli:
     """Parse ``argv`` with ``parser`` and resolve the validated config the run uses.
 
@@ -252,6 +270,10 @@ def resolve_cli_config(
             ``self_play.mixed_training``).
         check_args: Called with ``(parser, args)`` right after parsing,
             before the config checks, for usage errors between flags.
+        validate_as: The ``algorithm`` of a trainer that trains one thing
+            whatever label the file carries; the config is validated as
+            that trainer's and carries its label (see
+            :func:`load_trainer_config`).
 
     ``entry_point``, ``consumed`` and ``algorithms`` may be callables of the
     parsed arguments, for a script whose modes read different fields.
@@ -274,7 +296,7 @@ def resolve_cli_config(
     pre_parser.add_argument("--config", type=str, default=None)
     config_path = pre_parser.parse_known_args(None if argv is None else list(argv))[0].config
 
-    cfg, file_cfg, raw = load_trainer_config(config_path, base_defaults)
+    cfg, file_cfg, raw = load_trainer_config(config_path, base_defaults, validate_as=validate_as)
     defaults = config_to_argparse_defaults(cfg, arg_to_config)
     for dest, path in arg_to_config.items():
         if base_defaults and path in base_defaults and base_defaults[path] is None and not (raw and file_sets(raw, path)):

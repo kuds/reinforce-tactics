@@ -11,6 +11,15 @@ table is the one place a removed key is listed, so that
 * ``run_summary.replicate_differences`` does not report a run recorded before
   the removal and one recorded after it as different configurations.
 
+That covers removed keys only. What else differs between two code versions'
+dumps of one config is handled where records are compared: the sections a
+curriculum run never reads (their defaults and fields change with the other
+trainers) are left out by ``run_summary.REPLICATE_UNREAD_SECTIONS`` and by
+``rl.bootstrap.consumed_config`` (the resume guard, the seed-group digest).
+A field added to a section the runner does read is absent from older
+records; a loader fills in its default, while the replicate check, which
+knows no defaults, reports it.
+
 It lives under ``experiments`` (not ``rl``) because the aggregator must stay
 importable without torch, and ``rl`` may import ``experiments`` but not the
 other way round.

@@ -1,0 +1,192 @@
+algorithm: maskable_ppo
+total_timesteps: 1000000
+seed: 5
+warm_start_path: null
+env:
+  map_file: null
+  opponent: bot
+  max_steps: 300
+  max_turns: 20
+  fog_of_war: false
+  enabled_units: null
+  action_space_type: flat_discrete
+  max_flat_actions: 512
+  flat_action_version: 4
+  max_actions_per_turn: 60
+  reward_config:
+    win_by_hq_capture: 80.0
+    win: 50.0
+    loss: -50.0
+    draw: -50.0
+    income_diff: 0.05
+    unit_diff: 0.0
+    structure_control: 1.0
+    turn_penalty: -1.0
+  engine_overrides: null
+  n_envs: 2
+  use_subprocess: false
+  pad_to_size:
+  - 10
+  - 12
+  gold_scale: 1000.0
+  turn_scale: 60.0
+  unit_count_scale: 20.0
+  opponent_kwargs: null
+  agent_seat: random
+  per_turn_potential: false
+  include_action_descriptors: false
+ppo:
+  learning_rate: 0.0003
+  n_steps: 128
+  batch_size: 64
+  n_epochs: 1
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+  ent_coef: 0.05
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+  use_action_masking: true
+  device: cpu
+  policy: MultiInputPolicy
+  lr_schedule: constant
+  policy_kwargs:
+    net_arch:
+      pi:
+      - 64
+      - 64
+      vf:
+      - 64
+      - 64
+    features_extractor_class: reinforcetactics.rl.extractors.SpatialFeatureExtractor
+    features_extractor_kwargs:
+      features_dim: 64
+      pool: masked_avg
+      coord_conv: true
+      extra_conv: true
+  purchase_explore_eps: 0.0
+  turn_discounting: false
+feudal:
+  manager_horizon: 10
+  worker_reward_alpha: 0.5
+  manager_lr_scale: 1.0
+  worker_lr_scale: 1.0
+  autoregressive_worker: false
+  reward_scale: 1.0
+  intrinsic_reward_scale: 1.0
+self_play:
+  swap_players: true
+  opponent_update_freq: 10000
+  use_opponent_pool: false
+  pool_size: 10
+  pool_strategy: uniform
+  add_to_pool_freq: 50000
+  min_win_rate_for_pool: 0.55
+  latest_opponent_prob: 0.0
+  mixed_training: false
+  bot_ratio: 0.3
+  snapshot_freq: 10000
+  eval_opponent: random
+alphazero:
+  res_blocks: 6
+  channels: 128
+  num_simulations: 100
+  c_puct: 1.5
+  dirichlet_alpha: 0.3
+  iterations: 100
+  games_per_iter: 25
+  epochs_per_iter: 10
+  batch_size: 256
+  buffer_size: 100000
+  max_game_steps: 400
+  temperature_threshold: 30
+  eval_games: 20
+  eval_threshold: 0.55
+  lr: 0.001
+  weight_decay: 0.0001
+curriculum:
+  stages:
+  - name: starter_simple
+    map_file: maps/1v1/starter.csv
+    opponent: simple
+    promotion_win_rate: 0.73
+    patience: 2
+    max_timesteps: 4096
+    min_timesteps_before_promotion: 512
+    n_eval_episodes: null
+    screen_episodes: null
+    max_steps: null
+    max_turns: null
+    ent_coef:
+      start: 0.1
+      end: 0.05
+      schedule: linear
+    reward_config: null
+    opponent_kwargs: null
+    purchase_explore_eps: null
+    learning_rate: null
+    anneal_horizon: 2048
+    promotion_criterion: null
+    promotion_rolling_k: null
+    promotion_confidence: null
+    promotion_score: null
+    max_retries: null
+    regression_guard_evals: null
+    regression_guard_drop: null
+  - name: starter_mixed_random_simple
+    map_file: maps/1v1/starter.csv
+    opponent: mixed
+    promotion_win_rate: 0.68
+    patience: 2
+    max_timesteps: 4096
+    min_timesteps_before_promotion: 512
+    n_eval_episodes: null
+    screen_episodes: null
+    max_steps: null
+    max_turns: null
+    ent_coef: 0.05
+    reward_config: null
+    opponent_kwargs:
+      easy: random
+      hard: simple
+      p_hard: 0.5
+    purchase_explore_eps: null
+    learning_rate: null
+    anneal_horizon: null
+    promotion_criterion: null
+    promotion_rolling_k: null
+    promotion_confidence: null
+    promotion_score: null
+    max_retries: null
+    regression_guard_evals: null
+    regression_guard_drop: null
+  restore_best_checkpoint_between_stages: true
+  promotion_criterion: wilson
+  promotion_rolling_k: 3
+  promotion_confidence: 0.95
+  promotion_score: win_rate
+  max_retries: 1
+  regression_guard_evals: 3
+  regression_guard_drop: 0.25
+eval:
+  eval_freq: 256
+  n_eval_episodes: 2
+  screen_episodes: 0
+  screen_confidence: 0.99
+  confirmation_episodes: 2
+  checkpoint_freq: 128
+  seed_offset: 1000000
+  resample_eval_seeds: false
+  best_eligible_after: null
+  eval_deterministic: false
+  eval_both_modes: false
+  eval_seats:
+  - 1
+  - 2
+  pair_seat_seeds: false
+  seat_aggregate: mean
+  n_eval_envs: 1
+  eval_use_subprocess: false
+logging:
+  log_dir: ./logs
+  tensorboard: true

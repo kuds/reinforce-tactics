@@ -293,12 +293,24 @@ In the first two hours check:
   a cancel); after exit 1, or a failure whose error names no exit status
   (a timeout, say), read its log and pass `--retry-failed`.
 - **Stalls are results.** Never resume or retry a stalled seed; report it.
-- **A failed seed (exit 1):** read `<run dir>/logs/train.*.log` (Vertex:
+- **A failed seed (exit 1, or 2 for a config `train_bootstrap.py` refuses
+  at startup):** read `<run dir>/logs/train.*.log` (Vertex:
   `gcloud ai custom-jobs stream-logs <job>`), fix the cause, then re-run
   with `--retry-failed`.
 - **`--force`** (continuing a group with a different config, seeds, args,
   bucket or image) is recorded in `seed_group.json`'s `history`; report any
   use of it. Changed launch settings are recorded there too.
+- **What "a different config" means.** The group's `config_digest` (and its
+  `config_digest_scheme`) covers only what `train_bootstrap.py` reads, and a
+  seed's trainer compares only that with its run directory's
+  `resolved_config.yaml` when it resumes. The other trainers' sections
+  (`feudal`, `self_play`, `alphazero`), `logging`, `total_timesteps` and
+  `algorithm` are not part of it, so a change to their defaults in the code
+  never stops a group or a seed from continuing. A group started before the
+  digest was versioned (its manifest has no `config_digest_scheme`) is not
+  refused on its digest: the launcher prints a note, compares the launch's
+  config with a started seed's `resolved_config.yaml` instead, and records
+  the digest in the current scheme (`history`: `config digest re-recorded`).
 - A resumed seed is valid but not bit-reproducible (the RNG streams are not
   restored); the report flags resumed seeds.
 
@@ -345,6 +357,10 @@ It writes `report.md`, `runs.csv`, `per_seed_stage.csv`, `per_stage.csv`,
 `comparison.csv` and `summary.json` (with every metric's definition) to
 `<root>/_groups/<group>/report/`. It exits 1 when the runs' resolved configs
 differ beyond seed, device and logging (`--allow-mixed` to report anyway).
+The sections the curriculum runner does not read (`feudal`, `self_play`,
+`alphazero`) are not compared, so seeds recorded by different versions of
+the code are still one configuration; a difference in `env`, `ppo`,
+`curriculum` or `eval` is reported.
 A seed the manifest lists but that has no run records here (not started, or
 not fetched) is left out and named: the report's `runs` line reads "2 of 3
 expected", it gets a `missing_run` flag, and `--require-all-seeds` makes

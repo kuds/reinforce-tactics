@@ -37,7 +37,9 @@ run's notes, in an ``unreadable_artifact`` flag and on stderr. The report is
 still written from the records around it.
 
 Exit codes: 0 ok; 1 the replicate check failed (the runs' resolved configs
-differ beyond seed, device and logging; ``--allow-mixed`` accepts it), an
+differ beyond seed, device and logging, in what the curriculum runner reads:
+``run_summary.REPLICATE_UNREAD_SECTIONS`` are not compared; ``--allow-mixed``
+accepts it), an
 input was unreadable or not a run, or ``--require-all-seeds`` and a seed is
 missing (the report is still written); 2 no runs, or a usage error.
 

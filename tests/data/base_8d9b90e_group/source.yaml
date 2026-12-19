@@ -1,0 +1,78 @@
+# Source config of the seed group in this directory, which the base commit
+# 8d9b90e launched (see tests/test_cross_version_records.py for how). The
+# production config's settings (configs/ppo/bootstrap.yaml at that commit),
+# scaled down to two short stages.
+algorithm: maskable_ppo
+seed: 42
+env:
+  n_envs: 2
+  use_subprocess: false
+  agent_seat: random
+  max_turns: 20
+  max_actions_per_turn: 60
+  max_steps: 300
+  action_space_type: flat_discrete
+  pad_to_size: [10, 12]
+  reward_config:
+    win_by_hq_capture: 80.0
+    win: 50.0
+    loss: -50.0
+    draw: -50.0
+    income_diff: 0.05
+    unit_diff: 0.0
+    structure_control: 1.0
+    turn_penalty: -1.0
+ppo:
+  learning_rate: 3.0e-4
+  n_steps: 128
+  batch_size: 64
+  n_epochs: 1
+  ent_coef: 0.05
+  policy_kwargs:
+    net_arch:
+      pi: [64, 64]
+      vf: [64, 64]
+    features_extractor_class: reinforcetactics.rl.extractors.SpatialFeatureExtractor
+    features_extractor_kwargs:
+      features_dim: 64
+      pool: masked_avg
+      coord_conv: true
+      extra_conv: true
+eval:
+  eval_freq: 256
+  n_eval_episodes: 2
+  confirmation_episodes: 2
+  eval_seats: [1, 2]
+  pair_seat_seeds: false
+  seat_aggregate: mean
+  eval_deterministic: false
+  eval_both_modes: false
+  n_eval_envs: 1
+  eval_use_subprocess: false
+  checkpoint_freq: 128
+curriculum:
+  promotion_criterion: wilson
+  promotion_confidence: 0.95
+  promotion_score: win_rate
+  max_retries: 1
+  regression_guard_evals: 3
+  regression_guard_drop: 0.25
+  stages:
+    - name: starter_simple
+      map_file: maps/1v1/starter.csv
+      opponent: simple
+      promotion_win_rate: 0.73
+      patience: 2
+      max_timesteps: 4096
+      anneal_horizon: 2048
+      min_timesteps_before_promotion: 512
+      ent_coef: {start: 0.10, end: 0.05, schedule: linear}
+    - name: starter_mixed_random_simple
+      map_file: maps/1v1/starter.csv
+      opponent: mixed
+      opponent_kwargs: {easy: random, hard: simple, p_hard: 0.5}
+      promotion_win_rate: 0.68
+      patience: 2
+      max_timesteps: 4096
+      min_timesteps_before_promotion: 512
+      ent_coef: 0.05

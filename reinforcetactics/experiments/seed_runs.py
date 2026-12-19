@@ -788,8 +788,25 @@ def build_child_env(cpu_set: Sequence[int] | None, gpu: str | None, base: Mappin
 # ---------------------------------------------------------------------------
 
 
+# How a group manifest's ``config_digest`` was computed, recorded beside it as
+# ``config_digest_scheme``:
+#
+#   1 (the key is absent)  over the whole ``TrainingConfig.to_dict()``: every
+#       default and every field of every section, those of the trainers the
+#       curriculum runner never reads included. Code whose schema differs
+#       anywhere cannot recompute it, so it cannot be compared with a launch.
+#   2  over the part of the config train_bootstrap.py reads (the launcher
+#       hashes ``bootstrap.consumed_config``; this package cannot import it).
+CONFIG_DIGEST_SCHEME = 2
+
+
 def config_digest(cfg: Any) -> str:
-    """sha256 of the config's canonical JSON, without ``seed`` and ``ppo.device`` (the same for every seed)."""
+    """sha256 of the config's canonical JSON, without ``seed`` and ``ppo.device`` (the same for every seed).
+
+    Pass the part of the config the group's trainer reads (see
+    :data:`CONFIG_DIGEST_SCHEME`): a digest over a full dump changes with
+    every default or field of another trainer's section.
+    """
     data = json.loads(json.dumps(_as_dict(cfg), default=str))
     data.pop("seed", None)
     if isinstance(data.get("ppo"), dict):
@@ -836,6 +853,14 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def digest_scheme(manifest: Mapping[str, Any]) -> int:
+    """The :data:`CONFIG_DIGEST_SCHEME` of a group manifest's ``config_digest`` (1 when it records none)."""
+    try:
+        return int(manifest.get("config_digest_scheme") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 def new_group_manifest(
     *,
     group: str,
@@ -851,6 +876,8 @@ def new_group_manifest(
 ) -> dict[str, Any]:
     """A new ``seed_group.json``.
 
+    ``digest`` is a :func:`config_digest` of the current
+    :data:`CONFIG_DIGEST_SCHEME`, which is recorded with it.
     ``launch`` holds the local scheduling options (``parallel``,
     ``cpu_sets``, ``no_pin``, ``gpus``, ``device``, ``tee``) that a
     continuation without them reuses, as it reuses the config, seeds and
@@ -866,6 +893,7 @@ def new_group_manifest(
         "backend": backend,
         "config": str(config),
         "config_digest": digest,
+        "config_digest_scheme": CONFIG_DIGEST_SCHEME,
         "git": dict(git or {}),
         "seeds": [int(s) for s in seeds],
         "train_args": list(train_args),
@@ -943,9 +971,19 @@ def record_session(
 def manifest_mismatches(
     manifest: Mapping[str, Any], *, digest: str, seeds: Sequence[int], train_args: Sequence[str]
 ) -> list[str]:
-    """How a relaunch differs from the group it continues (empty: it does not)."""
+    """How a relaunch differs from the group it continues (empty: it does not).
+
+    ``digest`` is of the current :data:`CONFIG_DIGEST_SCHEME`. A group whose
+    digest is of an older scheme (:func:`digest_scheme`) cannot be compared
+    on it and is not: the digests of one config differ between schemes. Its
+    seeds and train args are compared as ever, and each seed's trainer
+    compares the config with its own run directory's record when it resumes.
+    """
     problems = []
-    if manifest.get("config_digest") != digest:
+    scheme = digest_scheme(manifest)
+    if scheme > CONFIG_DIGEST_SCHEME:
+        problems.append(f"the group's config digest has scheme {scheme}; this tool computes scheme {CONFIG_DIGEST_SCHEME}")
+    elif scheme == CONFIG_DIGEST_SCHEME and manifest.get("config_digest") != digest:
         problems.append(f"config digest {digest[:12]} != the group's {str(manifest.get('config_digest'))[:12]}")
     if [int(s) for s in manifest.get("seeds", [])] != [int(s) for s in seeds]:
         problems.append(f"seeds {list(seeds)} != the group's {manifest.get('seeds')}")

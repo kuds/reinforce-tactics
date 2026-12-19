@@ -17,6 +17,7 @@ Review findings covered here:
 
 import importlib.util
 import json
+import re
 import sys
 from dataclasses import fields
 from pathlib import Path
@@ -370,18 +371,29 @@ class TestTrainBootstrapEntryPoint:
             assert train_bootstrap.main(self._argv(config, tmp_path / "out")) == 0
         assert len(seen) == 1
 
-    def test_strict_rejects_before_any_output(self, train_bootstrap, monkeypatch, tmp_path):
+    def test_strict_rejects_before_any_output(self, train_bootstrap, monkeypatch, tmp_path, capsys):
+        """A usage error (exit 2, the report on stderr); it used to be an IgnoredConfigFieldError traceback."""
         seen = self._stub_curriculum(monkeypatch)
         config = _write_yaml(tmp_path / "c.yaml", {**MINIMAL_BOOTSTRAP, "total_timesteps": 5_000})
-        with pytest.raises(IgnoredConfigFieldError, match="total_timesteps.*sum of curriculum.stages"):
+        with pytest.raises(SystemExit) as excinfo:
             train_bootstrap.main(self._argv(config, tmp_path / "out", "--strict"))
+        assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert err.startswith("train_bootstrap.py: error: ")
+        assert re.search("total_timesteps.*sum of curriculum.stages", err)
         assert not seen and not (tmp_path / "out").exists()
 
-    def test_missing_warm_start_fails_before_any_output(self, train_bootstrap, monkeypatch, tmp_path):
+    def test_missing_warm_start_fails_before_any_output(self, train_bootstrap, monkeypatch, tmp_path, capsys):
+        """A usage error naming the path (exit 2); it used to be a FileNotFoundError traceback."""
         seen = self._stub_curriculum(monkeypatch)
         config = _write_yaml(tmp_path / "c.yaml", {**MINIMAL_BOOTSTRAP, "warm_start_path": str(tmp_path / "nope.zip")})
-        with pytest.raises(FileNotFoundError, match="warm_start_path"):
-            train_bootstrap.main(self._argv(config, tmp_path / "out"))
+        for extra in ([], ["--check-only"]):
+            with pytest.raises(SystemExit) as excinfo:
+                train_bootstrap.main(self._argv(config, tmp_path / "out", *extra))
+            assert excinfo.value.code == 2
+            err = capsys.readouterr().err
+            assert err.startswith("train_bootstrap.py: error: ") and len(err.splitlines()) == 1
+            assert f"warm_start_path '{tmp_path / 'nope.zip'}' does not exist" in err
         assert not seen and not (tmp_path / "out").exists()
 
     def test_device_defaults_to_the_config(self, train_bootstrap, monkeypatch, tmp_path):

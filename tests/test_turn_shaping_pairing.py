@@ -8,7 +8,9 @@ the other, which adds a policy-dependent shaping return.
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
+import json
 import re
 import warnings
 from pathlib import Path
@@ -75,6 +77,44 @@ class TestPairingIsValidated:
                 cfg.validate()
 
 
+def _trainer_script(name: str):
+    spec = importlib.util.spec_from_file_location(f"{name}_pairing_test", Path("scripts/train") / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestTrainersThatReadNeitherSetting:
+    """train_feudal_rl.py and train_alphazero.py report an unpaired flag as a field they ignore (review cfgrun-5).
+
+    They train one thing whatever ``algorithm`` says, yet the rule was
+    decided on that label: a file without one was validated as
+    ``maskable_ppo`` and ended in a ValueError traceback.
+    """
+
+    FILES = [
+        pytest.param({"env": {"per_turn_potential": True}}, "env.per_turn_potential", id="per-turn-potential-only"),
+        pytest.param({"ppo": {"turn_discounting": True}}, "ppo.turn_discounting", id="turn-discounting-only"),
+    ]
+
+    @pytest.mark.parametrize("script", ["train_feudal_rl", "train_alphazero"])
+    @pytest.mark.parametrize(("data", "path"), FILES)
+    def test_a_config_without_a_label_loads_and_the_flag_is_reported(self, tmp_path, script, data, path):
+        from reinforcetactics.rl.config import IgnoredConfigFieldError, IgnoredConfigFieldWarning
+
+        config = tmp_path / "unpaired.json"
+        config.write_text(json.dumps(data), encoding="utf-8")  # only the unpaired flag: no algorithm label
+        module = _trainer_script(script)
+        with pytest.warns(
+            IgnoredConfigFieldWarning, match=rf"{script}\.py does not read 1 field.*\n  {re.escape(path)} = True"
+        ):
+            args = module.parse_args(["--config", str(config)])
+        assert args._cfg.algorithm == module.CONSUMED_ALGORITHMS[0]
+        with pytest.raises(IgnoredConfigFieldError, match=re.escape(path)):
+            module.parse_args(["--config", str(config), "--strict"])
+
+
 class TestNoPotentialNoRule:
     """With every potential weight at 0 there is no shaping for the flags to disagree about."""
 
@@ -100,10 +140,42 @@ class TestNoPotentialNoRule:
         with pytest.raises(ValueError, match=r"non-zero in: stage 's2'\)"):
             _cfg(True, False, reward_config=NO_POTENTIAL, stages=stages)
 
-    def test_a_stage_overlay_that_turns_shaping_off_does_not_clear_the_env_level(self):
+    @pytest.mark.parametrize(("per_turn_potential", "turn_discounting"), UNPAIRED)
+    def test_with_stages_the_env_level_overlay_alone_is_not_counted(self, per_turn_potential, turn_discounting):
+        """Every stage zeroes the weights: no curriculum env runs on env.reward_config alone (review cfgrun-5).
+
+        The rule named ``env.reward_config`` (the defaults, non-zero) and
+        rejected a curriculum in which nothing pays a potential.
+        """
+        stages = [{**STAGE, "reward_config": NO_POTENTIAL}, {**STAGE, "name": "s2", "reward_config": NO_POTENTIAL}]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cfg = _cfg(per_turn_potential, turn_discounting, stages=stages)
+        assert [stage.name for stage in cfg.curriculum.stages] == ["s1", "s2"]
+
+    def test_a_stage_that_runs_on_the_env_level_overlay_is_still_held_to_it(self):
+        """The rule stays strict for what runs: a stage without an overlay of its own runs env.reward_config."""
+        stages = [{**STAGE, "reward_config": NO_POTENTIAL}, {**STAGE, "name": "s2"}]
+        with pytest.raises(ValueError, match=r"non-zero in: stage 's2'\)"):
+            _cfg(True, False, stages=stages)
+        with pytest.raises(ValueError, match=r"non-zero in: stage 's1', stage 's2'\)"):
+            _cfg(True, False, reward_config={"income_diff": 0.05}, stages=[STAGE, {**STAGE, "name": "s2"}])
+
+    def test_without_stages_the_env_level_overlay_is_what_runs(self):
+        with pytest.raises(ValueError, match=r"non-zero in: env\.reward_config\)"):
+            _cfg(True, False)
+
+    @pytest.mark.parametrize("algorithm", ["ppo", "self_play", "mixed"])
+    def test_a_trainer_that_ignores_the_stages_is_held_to_the_env_level_overlay(self, algorithm):
+        """Only the curriculum runs the stages; train_self_play.py runs env.reward_config whatever stages a file has."""
         stages = [{**STAGE, "reward_config": NO_POTENTIAL}]
         with pytest.raises(ValueError, match=r"non-zero in: env\.reward_config\)"):
-            _cfg(True, False, stages=stages)
+            _cfg(True, False, stages=stages, algorithm=algorithm)
+
+    def test_the_curriculum_label_is_the_curriculum_runners(self):
+        from reinforcetactics.rl import bootstrap
+
+        assert TrainingConfig.CURRICULUM_ALGORITHMS == bootstrap.CONSUMED_ALGORITHMS
 
     def test_the_weight_list_is_what_the_potential_reads(self):
         """A potential term added to the env without its weight in POTENTIAL_REWARD_KEYS would escape the exemption."""

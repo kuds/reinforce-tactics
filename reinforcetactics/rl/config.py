@@ -1227,6 +1227,10 @@ class TrainingConfig:
     # Algorithms whose trainers read neither env.per_turn_potential nor
     # ppo.turn_discounting (see _check_turn_shaping_pairing).
     TURN_SHAPING_IGNORED_BY = ("feudal", "alphazero")
+    # The label of a config whose curriculum stages are what runs
+    # (train_bootstrap.py's, bootstrap.CONSUMED_ALGORITHMS); the other
+    # trainers run env.reward_config and ignore the stages.
+    CURRICULUM_ALGORITHMS = ("maskable_ppo",)
 
     def validate(self, *, check_files: bool = False) -> None:
         """Coerce every field to its annotated type, then check ranges and cross-field rules.
@@ -1460,8 +1464,15 @@ class TrainingConfig:
 
         Nothing to check when every potential weight
         (:data:`~reinforcetactics.rl.gym_env.POTENTIAL_REWARD_KEYS`) is 0 in
-        the reward config the env would run with: the defaults overlaid with
-        ``env.reward_config``, and again with each stage's overlay.
+        the reward config every env would run with: the defaults overlaid
+        with each stage's resolved overlay (``env.reward_config`` under the
+        stage's own) for a curriculum config
+        (:attr:`CURRICULUM_ALGORITHMS`) with stages, and with
+        ``env.reward_config`` itself otherwise. No curriculum env runs on
+        ``env.reward_config`` alone, so a curriculum whose every stage zeroes
+        the weights is not held to a shaping only the env-level overlay
+        would have paid; the other trainers run ``env.reward_config`` and
+        ignore the stages.
 
         A ``ValueError`` for the algorithms whose trainers read both
         settings; a warning for the others (:attr:`TURN_SHAPING_IGNORED_BY`),
@@ -1470,7 +1481,9 @@ class TrainingConfig:
         env, ppo = self.env, self.ppo
         if env.per_turn_potential == ppo.turn_discounting:
             return
-        overlays: dict[str, Mapping[str, Any]] = {"env.reward_config": env.reward_config or {}}
+        overlays: dict[str, Mapping[str, Any]] = {}
+        if not self.curriculum.stages or self.algorithm not in self.CURRICULUM_ALGORITHMS:
+            overlays["env.reward_config"] = env.reward_config or {}
         for stage in self.curriculum.stages:
             overlays[f"stage '{stage.name}'"] = stage.resolve_reward_config(env) or {}
         shaped = [
@@ -2171,6 +2184,30 @@ def _matches(path: str, patterns: Iterable[str]) -> bool:
     """``path`` equals a pattern, or a pattern is ``"<section>.*"`` for its section."""
     section = path.split(".", 1)[0]
     return any(p == path or p == f"{section}.*" for p in patterns)
+
+
+def select_config_fields(data: Mapping[str, Any], consumed: Iterable[str]) -> dict[str, Any]:
+    """The part of a :meth:`TrainingConfig.to_dict` tree that the ``consumed`` paths name.
+
+    ``consumed`` is what an entry point reads, as for
+    :func:`ignored_config_fields`: exact paths (``"env.max_steps"``,
+    ``"seed"``) or a whole section (``"curriculum.*"``). A section with no
+    consumed field is left out altogether. Two configs of one trainer are
+    compared on this view (a resume against the run's record, a relaunch
+    against its seed group), so that a field no code of that trainer reads
+    -- another trainer's section, whose defaults and fields change with that
+    trainer -- never makes them differ.
+    """
+    consumed = tuple(consumed)
+    selected: dict[str, Any] = {}
+    for name, value in data.items():
+        if name in _SECTION_TYPES and isinstance(value, Mapping):
+            kept = {key: item for key, item in value.items() if _matches(f"{name}.{key}", consumed)}
+            if kept:
+                selected[name] = kept
+        elif _matches(str(name), consumed):
+            selected[name] = value
+    return selected
 
 
 def ignored_config_fields(

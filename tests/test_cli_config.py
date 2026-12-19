@@ -289,6 +289,63 @@ class TestMappingRules:
             resolve_cli_config(parser, [], arg_to_config=mapping, entry_point="x", consumed=())
 
 
+# ----------------------------------------------------------------------------- the trainer says what validates
+
+
+class TestValidateAs:
+    """A trainer that trains one thing whatever the file's label is validated as that trainer (review cfgrun-5).
+
+    The shaping/discount pairing rule binds the trainers that read
+    ``env.per_turn_potential`` and ``ppo.turn_discounting``. It was decided
+    on the file's ``algorithm`` label, so a file without one (it reads as
+    ``maskable_ppo``) was rejected by train_feudal_rl.py and
+    train_alphazero.py, which only ignore both settings.
+    """
+
+    UNPAIRED = [
+        pytest.param({"env": {"per_turn_potential": True}}, "env.per_turn_potential", id="per-turn-potential-only"),
+        pytest.param({"ppo": {"turn_discounting": True}}, "ppo.turn_discounting", id="turn-discounting-only"),
+    ]
+
+    @pytest.mark.parametrize(("data", "path"), UNPAIRED)
+    def test_an_unlabelled_file_is_reported_not_rejected(self, tmp_path, data, path):
+        config = _file(tmp_path / "c.json", data)
+        with pytest.raises(ValueError, match="must be set together"):
+            _resolve(["--config", config])  # judged by its label, which is the default: maskable_ppo
+        with pytest.warns(IgnoredConfigFieldWarning, match=path):
+            resolved = _resolve(["--config", config], validate_as="feudal")
+        assert resolved.ignored == (path,) and resolved.config.algorithm == "feudal"
+        with pytest.raises(IgnoredConfigFieldError, match=path):
+            _resolve(["--config", config, "--strict"], validate_as="feudal")
+
+    def test_the_file_alone_keeps_the_label_its_author_wrote(self, tmp_path):
+        config = _file(tmp_path / "c.json", {"algorithm": "self_play", "env": {"per_turn_potential": True}})
+        with pytest.warns(IgnoredConfigFieldWarning, match="algorithm = 'self_play'"):
+            resolved = _resolve(["--config", config], validate_as="alphazero", algorithms=("alphazero",))
+        assert resolved.ignored == ("algorithm", "env.per_turn_potential")
+        assert resolved.file_config is not None and resolved.file_config.algorithm == "self_play"
+        assert resolved.config.algorithm == "alphazero"
+
+    def test_an_unknown_label_in_the_file_is_still_an_error(self, tmp_path):
+        config = _file(tmp_path / "c.json", {"algorithm": "bogus"})
+        with pytest.raises(ValueError, match="Unknown algorithm 'bogus'"):
+            _resolve(["--config", config], validate_as="feudal")
+
+    def test_the_label_applies_without_a_file_and_under_base_defaults(self, tmp_path):
+        assert _resolve([], validate_as="feudal").config.algorithm == "feudal"
+        assert _resolve([]).config.algorithm == TrainingConfig().algorithm
+        config, file_config, raw = load_trainer_config(None, BASE, validate_as="alphazero")
+        assert (config.algorithm, config.env.n_envs, file_config, raw) == ("alphazero", 8, None, None)
+        config, file_config, _ = load_trainer_config(_file(tmp_path / "c.json", {"seed": 3}), BASE, validate_as="alphazero")
+        assert (config.algorithm, config.env.n_envs, config.seed) == ("alphazero", 8, 3)
+        assert file_config is not None and file_config.algorithm == TrainingConfig().algorithm
+
+    def test_a_trainer_that_reads_the_pair_is_still_held_to_it(self, tmp_path):
+        config = _file(tmp_path / "c.json", {"algorithm": "feudal", "env": {"per_turn_potential": True}})
+        with pytest.raises(ValueError, match="must be set together"):
+            _resolve(["--config", config], validate_as="self_play")
+
+
 # ----------------------------------------------------------------------------- --set
 
 

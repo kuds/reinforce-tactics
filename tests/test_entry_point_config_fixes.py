@@ -145,9 +145,12 @@ class TestSetNull:
         assert run("env.max_turns=12").env.max_turns == 12
         assert run().env.max_turns == 30
 
-    def test_null_for_a_required_field_is_an_error(self, run):
-        with pytest.raises(TypeError, match="ppo.gamma must be float, got null"):
+    def test_null_for_a_required_field_is_an_error(self, run, capsys):
+        """A usage error (exit 2, one line); train_bootstrap.py used to let the TypeError out as a traceback."""
+        with pytest.raises(SystemExit) as excinfo:
             run("ppo.gamma=null")
+        assert excinfo.value.code == 2
+        assert "ppo.gamma must be float, got null" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
