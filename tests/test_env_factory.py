@@ -166,14 +166,6 @@ class TestEnvKwargChecks:
         assert (base.gold_scale, base.turn_scale, base.unit_count_scale) == (1000.0, 30.0, 20.0)
         assert base.flat_action_version == FLAT_ACTION_VERSION_LATEST
 
-    def test_signature_lists_the_env_parameters(self):
-        """``saved_policy.make_saved_policy_env`` filters recorded settings by this signature."""
-        for factory in (make_maskable_env, make_maskable_vec_env):
-            parameters = inspect.signature(factory).parameters
-            assert ENV_PARAMETERS <= set(parameters)
-            assert all(p.kind is not inspect.Parameter.VAR_KEYWORD for p in parameters.values())
-            assert parameters["gold_scale"].default == 1000.0  # the env's default: what omitting it gives
-
 
 class TestBuildEnv:
     def test_wrapper_order(self):

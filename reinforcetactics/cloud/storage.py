@@ -24,6 +24,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# PARTIAL_SUFFIX: the suffix of a file still being written and renamed into
+# place once complete (``artifacts.write_json_atomic``,
+# ``rl.callbacks.save_model_atomically``). Uploads and downloads skip these: a
+# sync that runs mid-write would store a truncated copy.
+from reinforcetactics.experiments.artifacts import PARTIAL_SUFFIX
+
 logger = logging.getLogger(__name__)
 
 # Local output directories produced by the training entry points. These are all
@@ -37,11 +43,6 @@ DEFAULT_OUTPUT_DIRS: tuple[str, ...] = ("models", "checkpoints", "tensorboard", 
 # synced directories); keyed by the local path alone, the first upload marked
 # the second as done and it never happened.
 Manifest = MutableMapping[tuple[str, str], tuple[float, int]]
-
-# Suffix of a file that is still being written and gets renamed into place
-# once complete (``reinforcetactics.rl.callbacks.save_model_atomically``).
-# Uploads skip these: a sync that runs mid-write would store a truncated copy.
-PARTIAL_SUFFIX = ".partial"
 
 # Environment variable through which scripts/cloud/vertex_train.py tells the
 # training command it wraps which local directories its final sync uploads,

@@ -12,6 +12,7 @@ The scripted-bot ladder is covered by ``test_bot_ladder.py``.
 import hashlib
 import importlib.util
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -94,6 +95,56 @@ def test_strict_is_an_opt_in_spec_setting(ladder, ckpt):
     for text in (f"model:{ckpt},strict=maybe", "alphazero:az.pt,strict=1"):
         with pytest.raises(ValueError, match="'strict' must be a bool"):
             ladder.OpponentSpec.parse(text)
+
+
+def test_the_ladder_builds_its_model_bots_through_the_registry(ladder, ckpt, tmp_path, monkeypatch):
+    """bot_registry.build_model_bot picks the class that plays a file; the ladder hands it the spec and the loaded model."""
+    az = tmp_path / "az.pt"
+    az.write_bytes(b"")
+    loaded = {str(az.resolve()): ("alphazero", "network"), str(Path(ckpt).resolve()): ("sb3", "policy")}
+    calls = []
+
+    def router(game_state, player, model_path, *, preloaded=None, **kwargs):
+        calls.append((player, model_path, preloaded, kwargs))
+        return "bot"
+
+    monkeypatch.setattr(ladder, "_load_model_artifact", loaded.__getitem__)
+    monkeypatch.setattr(ladder, "build_model_bot", router)
+    seed = random.Random(0).getrandbits(64)
+    for text in (f"alphazero:{az},num_simulations=2", f"model:{az},deterministic=false", f"model:{ckpt},strict=true"):
+        assert ladder.OpponentSpec.parse(text).build("game", 2, random.Random(0)) == "bot"
+
+    assert calls == [
+        (
+            2,
+            str(az.resolve()),
+            ("alphazero", "network"),
+            {"num_simulations": 2, "c_puct": 1.5, "temperature": 0.0, "eval_batch_size": 8, "reuse_tree": True}
+            | {"strict": False, "seed": seed},
+        ),
+        (
+            2,
+            str(az.resolve()),
+            ("alphazero", "network"),
+            {"num_simulations": 50, "temperature": 1.0, "strict": False, "seed": seed},
+        ),
+        (
+            2,
+            str(Path(ckpt).resolve()),
+            ("sb3", "policy"),
+            {"deterministic": True, "max_invalid_actions_per_turn": 3, "strict": True, "seed": seed},
+        ),
+    ]
+    with pytest.raises(ValueError, match="Expected an AlphaZero .pt checkpoint"):
+        ladder.OpponentSpec.parse(f"alphazero:{ckpt}").build("game", 2, random.Random(0))
+
+
+def test_a_ladder_model_bot_plays_the_model_its_worker_loaded(ladder, ckpt, trained_board):
+    ladder._load_model_artifact.cache_clear()
+    spec = ladder.OpponentSpec.parse(f"model:{ckpt}")
+    game = ladder._new_game(trained_board, seed=0)
+    first, second = (spec.build(game, 1, random.Random(seed)) for seed in (0, 1))
+    assert type(first) is ModelBot and first.model is second.model
 
 
 # --------------------------------------------------------------------------

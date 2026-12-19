@@ -9,6 +9,7 @@ import importlib.util
 import json
 import logging
 import os
+import signal
 import sys
 import time
 from contextlib import closing
@@ -59,7 +60,10 @@ def _env(**overrides):
 
 
 def _faulty_env(mode: str, after: int = 3):
-    """An eval env whose ``step`` fails after ``after`` healthy steps: it raises, kills its process, or hangs."""
+    """An eval env whose ``step`` fails after ``after`` healthy steps: it raises, kills its process, or hangs.
+
+    ``"hang_ignoring_sigterm"`` hangs in a process that ignores SIGTERM.
+    """
     env = _env()
     base = env.unwrapped
     real_step = base.step
@@ -72,6 +76,8 @@ def _faulty_env(mode: str, after: int = 3):
                 raise KeyError("injected eval env failure")
             if mode == "die":
                 os._exit(41)
+            if mode == "hang_ignoring_sigterm":
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
             time.sleep(600)
         return real_step(action)
 
@@ -131,20 +137,55 @@ class TestEvalWorkerFailures:
         message = str(excinfo.value)
         assert "Eval worker 1 failed" in message and "exit code 41" in message and "'step'" in message
 
-    def test_a_stuck_worker_times_out(self, model):
-        started = time.monotonic()
-        pool = self._pool("hang")
+    @staticmethod
+    def _time_only_the_hanging_step(pool: EvalEnvPool, monkeypatch, timeout: float) -> None:
+        """Give the pool ``timeout`` for the step worker 1 hangs in, and every other command a generous limit.
+
+        The limit is the whole command's. With 2 s for every command, a
+        healthy reset or step that took that long on a loaded machine (or
+        worker 0's share of the hanging step) failed the test instead.
+        """
+        inner = pool._pool
+        call, generous, steps = inner._call, 600.0, [0]
+        inner.worker_timeout = generous
+
+        def call_timing_the_hang(commands):
+            if commands.get(1, ("",))[0] != "step":
+                return call(commands)
+            steps[0] += 1
+            if steps[0] <= 3:  # _faulty_env's healthy steps
+                return call(commands)
+            replies = call({j: command for j, command in commands.items() if j != 1})
+            inner.worker_timeout = timeout
+            try:
+                return {**replies, **call({1: commands[1]})}
+            finally:
+                inner.worker_timeout = generous
+
+        monkeypatch.setattr(inner, "_call", call_timing_the_hang)
+
+    @staticmethod
+    def _wait_until_ended(processes, within: float = 60.0) -> bool:
+        deadline = time.monotonic() + within
+        while any(p.is_alive() for p in processes) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return not any(p.is_alive() for p in processes)
+
+    @pytest.mark.parametrize("mode", ["hang", "hang_ignoring_sigterm"])
+    def test_a_stuck_worker_times_out(self, model, monkeypatch, mode):
+        pool = self._pool(mode)
+        self._time_only_the_hanging_step(pool, monkeypatch, timeout=2.0)
         try:
-            # Set after construction: starting the workers (imports) is not what is being timed.
-            pool._pool.worker_timeout = 2.0
             with pytest.raises(EvalWorkerError, match="did not answer 'step' within 2s") as excinfo:
                 evaluate_model_vec(model, pool, n_episodes=2, seed=5, seats=[1, 2])
             assert "Eval worker 1 failed" in str(excinfo.value)
         finally:
+            closing_started = time.monotonic()
             pool.close()
-        # close() does not wait for the stuck worker either.
-        assert time.monotonic() - started < 120
-        assert not any(p.is_alive() for p in pool._pool.processes)
+            closed_in = time.monotonic() - closing_started
+        # close() does not wait for the stuck worker (it sleeps 600 s), and ends it.
+        assert closed_in < 60
+        assert self._wait_until_ended(pool._pool.processes)
 
     def test_timeout_is_a_pool_argument_with_a_generous_default(self):
         assert evaluation.DEFAULT_EVAL_WORKER_TIMEOUT_S >= 600

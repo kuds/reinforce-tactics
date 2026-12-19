@@ -19,13 +19,25 @@ from reinforcetactics.rules import ALL_UNIT_TYPES
 # Configure logging
 logger = logging.getLogger(__name__)
 
-# Turn budget for a checkpoint that records none (one saved before the env
-# stamped its settings on the action space, with no training record).
-LEGACY_MAX_ACTIONS_PER_TURN = 50
 # A checkpoint that records "no cap" plays with this many actions per unit
 # the engine allows a player. A turn cannot legally hold that many, so it
 # only stops a loop that would not end.
 UNCAPPED_ACTIONS_PER_UNIT = 10
+
+
+def env_default_max_actions_per_turn() -> int | None:
+    """The per-turn action cap a policy trains under when nothing sets one: ``StrategyGameEnv``'s default.
+
+    A checkpoint that records no cap (one saved before the env stamped its
+    settings, with no training record) plays under it, like the learner
+    that a self-play snapshot opponent is a copy of. The default is no cap.
+    """
+    import inspect  # pylint: disable=import-outside-toplevel
+
+    from reinforcetactics.rl.gym_env import StrategyGameEnv  # pylint: disable=import-outside-toplevel
+
+    return inspect.signature(StrategyGameEnv.__init__).parameters["max_actions_per_turn"].default
+
 
 # (checkpoint, difference) pairs already logged by this process: a ladder or
 # tournament builds a bot per game, and one warning per difference is enough.
@@ -136,7 +148,8 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         self.board_mismatches: list[str] = []
         self.training_record: str | None = None
         self._mismatches_reported = False
-        self._max_actions_per_turn = LEGACY_MAX_ACTIONS_PER_TURN
+        # The env's default until a loaded checkpoint says otherwise (_apply_env_settings).
+        self._max_actions_per_turn = self._action_budget(env_default_max_actions_per_turn())
         self._sampling_seed: int | None = None
         if seed is not None and not self.deterministic:
             self._sampling_seed = int(seed) & 0xFFFF_FFFF_FFFF_FFFF  # the range torch.Generator.manual_seed takes
@@ -214,6 +227,13 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         self.training_record = str(source) if source is not None else None
         return dict(record) if isinstance(record, dict) else {}
 
+    def _action_budget(self, cap: int | None) -> int:
+        """The actions this bot takes in a turn when the policy trained under the env cap ``cap``."""
+        if cap is None:
+            # No cap: the env let the policy act until it ended its turn.
+            return UNCAPPED_ACTIONS_PER_UNIT * int(self.game_state.max_units_per_player)
+        return int(cap)
+
     def _apply_env_settings(self, settings: dict[str, Any] | None, path: Path | None) -> None:
         """Take the checkpoint's turn budget and observation scales, and compare its board settings with the game.
 
@@ -230,16 +250,15 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         record = self._read_training_record(path, required=not stamp)
         resolved = stamp or record
         name = str(path) if path is not None else "<preloaded>"
-        if "max_actions_per_turn" not in resolved:
-            self._max_actions_per_turn = LEGACY_MAX_ACTIONS_PER_TURN
-            source = "the checkpoint records no limit; fallback"
-        elif resolved["max_actions_per_turn"] is None:
-            # Trained without a cap: the env let the policy act until it ended its turn.
-            self._max_actions_per_turn = UNCAPPED_ACTIONS_PER_UNIT * int(self.game_state.max_units_per_player)
-            source = "the checkpoint was trained without a cap; safety bound"
+        if "max_actions_per_turn" in resolved:
+            cap = resolved["max_actions_per_turn"]
+            source = "recorded by the checkpoint" if cap is not None else "the checkpoint was trained without a cap"
         else:
-            self._max_actions_per_turn = int(resolved["max_actions_per_turn"])
-            source = "recorded by the checkpoint"
+            cap = env_default_max_actions_per_turn()
+            source = "the checkpoint records no limit; the env's default"
+        self._max_actions_per_turn = self._action_budget(cap)
+        if cap is None:
+            source += ", so a safety bound"
         logger.info("%s: at most %d actions per turn (%s)", name, self._max_actions_per_turn, source)
         self._observation_scales = {
             key: float(resolved[key])

@@ -51,7 +51,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from reinforcetactics import logsetup  # noqa: E402
-from reinforcetactics.core.game_state import GameState  # noqa: E402
+from reinforcetactics.core.setup import GameSetup, new_game  # noqa: E402
 from reinforcetactics.experiments.run_context import RunContext, new_run_dir  # noqa: E402
 from reinforcetactics.experiments.seed_runs import COMPLETED  # noqa: E402
 from reinforcetactics.rl.alphazero_trainer import (  # noqa: E402
@@ -75,7 +75,6 @@ from reinforcetactics.rl.config import (  # noqa: E402
     config_to_argparse_defaults,
 )
 from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device, seed_everything  # noqa: E402
-from reinforcetactics.utils.file_io import FileIO  # noqa: E402
 
 logger = logsetup.script_logger(__file__)
 
@@ -330,7 +329,7 @@ def _resume_overrides(
             )
     if overrides.get("map_file") and "grid_height" in recorded and "grid_width" in recorded:
         try:
-            grid = GameState(FileIO.load_map(overrides["map_file"]), num_players=2).grid
+            grid = new_game(GameSetup(map_file=overrides["map_file"], num_players=2)).grid
         except Exception as exc:
             parser.error(f"--map-file {overrides['map_file']}: {exc}")
         if (grid.height, grid.width) != (recorded["grid_height"], recorded["grid_width"]):
@@ -378,6 +377,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         consumed=CONSUMED_CONFIG_FIELDS,
         algorithms=CONSUMED_ALGORITHMS,
         hints=IGNORED_FIELD_HINTS,
+        validate_as="alphazero",
     )
     args = resolved.args
     cfg, sets = _apply_set_overrides(parser, resolved)

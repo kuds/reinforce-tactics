@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 
 import pytest
 
@@ -299,8 +300,9 @@ class TestSchemaAndAccessors:
         from reinforcetactics.cloud import storage
 
         assert "resign" in artifacts.END_REASONS
-        # cloud.storage keeps its own copy of the suffix its sync skips.
-        assert artifacts.PARTIAL_SUFFIX == storage.PARTIAL_SUFFIX
+        # The suffix cloud.storage's sync skips is this one (it imports it rather than keeping a copy).
+        assert storage.PARTIAL_SUFFIX is artifacts.PARTIAL_SUFFIX
+        assert "PARTIAL_SUFFIX =" not in Path(storage.__file__).read_text(encoding="utf-8")
 
     def test_diff_paths(self):
         a = {"x": 1, "l": [{"a": 1}, {"a": 2}], "same": {"k": [1, 2]}, "gone": 0, "n": [{"a": 1}]}

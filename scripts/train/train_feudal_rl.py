@@ -18,7 +18,11 @@ one-stage starter config for it).
 
 ``--total-timesteps`` is the step count the run ends at. A ``--resume``
 checkpoint brings its own count, so resuming trains the steps that are left
-(none, if the checkpoint already reached the total).
+(none, if the checkpoint already reached the total). It also brings the
+reward settings it was trained with (:data:`REWARD_SETTINGS`, from its
+``training_state`` or its run's ``config.json``): they replace the defaults
+and the ``--config`` file's values, and only a flag on the command line
+changes them.
 
 Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
 (:mod:`reinforcetactics.experiments.run_context`), holding:
@@ -37,6 +41,7 @@ Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
 """
 
 import argparse
+import logging
 import random
 import sys
 from collections.abc import Callable, Sequence
@@ -45,10 +50,10 @@ from typing import Any
 
 # Local imports
 from reinforcetactics import logsetup
-from reinforcetactics.experiments.run_context import RunContext, new_run_dir
+from reinforcetactics.experiments.run_context import RunContext, checkpoint_run_record, new_run_dir, resume_settings
 from reinforcetactics.experiments.seed_runs import COMPLETED
 from reinforcetactics.game.bot_registry import accepted_names
-from reinforcetactics.rl.cli_config import add_config_arguments, explicit_dests, resolve_cli_config
+from reinforcetactics.rl.cli_config import ResolvedCli, add_config_arguments, explicit_dests, resolve_cli_config
 from reinforcetactics.rl.config import EnvConfig, apply_overrides
 from reinforcetactics.rl.gym_env import accepted_opponents
 from reinforcetactics.rl.masking import build_env
@@ -82,6 +87,13 @@ INTERRUPTED_MODEL = "interrupted_model.pt"
 # (multi_discrete) action, so the flat_discrete settings apply to nothing.
 _ENV_FIELDS_NOT_FORWARDED = ("per_turn_potential", "include_action_descriptors", "max_flat_actions", "flat_action_version")
 
+# The settings that define the rewards the agent's value heads learn. A
+# --resume keeps the checkpoint's unless a flag names one: two of their
+# defaults changed (reward_scale 1.0 -> 0.001, intrinsic_reward_scale 1.0 ->
+# 0.1), and a run resumed with the command that started it went on against
+# value targets 1000x smaller than the ones its heads had learned, unannounced.
+REWARD_SETTINGS = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
+
 # A collapsed policy: its entropy at a small fraction of the first update's,
 # or the env rejecting most of a rollout's actions.
 ENTROPY_COLLAPSE_FRACTION = 0.1
@@ -95,9 +107,16 @@ def build_env_kwargs(args) -> dict[str, Any]:
     :data:`_ENV_FIELDS_NOT_FORWARDED`, plus the trainer's discount: the
     env's potential-based shaping ``gamma * Phi(s') - Phi(s)`` is only
     policy-invariant for the discount the learner uses.
+
+    Without a map file, ``map_seed`` (the run seed) names the one generated
+    map all of the run's envs play, the eval env included; left to
+    themselves they would each generate another. A ``--resume`` with the
+    seed of the run it continues gets that run's map. With a map file there
+    is no ``map_seed`` (the keys stay the config's).
     """
     cfg = args._cfg
-    return cfg.env.to_env_kwargs(gamma=cfg.ppo.gamma, exclude=_ENV_FIELDS_NOT_FORWARDED)
+    generated_map = {"map_seed": cfg.seed} if cfg.env.map_file is None else {}
+    return cfg.env.to_env_kwargs(gamma=cfg.ppo.gamma, exclude=_ENV_FIELDS_NOT_FORWARDED, **generated_map)
 
 
 def _run_record(args, env_kwargs: dict[str, Any] | None = None, resume: dict[str, Any] | None = None) -> dict:
@@ -145,14 +164,16 @@ def _make_training_state(
     last_eval_step,
     last_ckpt_step,
     last_snapshot_step=0,
+    reward_settings: dict[str, float] | None = None,
 ):
     """Pack the resumeable counters/best-metric state into a checkpoint dict.
 
     Including ``last_snapshot_step`` lets self-play resume cleanly: the
     snapshot cadence picks up where it left off rather than firing
-    immediately on the first post-resume update.
+    immediately on the first post-resume update. ``reward_settings`` (the
+    run's :data:`REWARD_SETTINGS`) is what a ``--resume`` keeps.
     """
-    return {
+    state: dict[str, Any] = {
         "total_timesteps": int(total_timesteps),
         "best_eval_reward": float(best_eval_reward),
         "best_eval_win_rate": float(best_eval_win_rate),
@@ -160,6 +181,88 @@ def _make_training_state(
         "last_ckpt_step": int(last_ckpt_step),
         "last_snapshot_step": int(last_snapshot_step),
     }
+    if reward_settings is not None:
+        state["reward_settings"] = {key: float(value) for key, value in reward_settings.items()}
+    return state
+
+
+def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], str] | None:
+    """The :data:`REWARD_SETTINGS` a feudal checkpoint was trained with, and the file they were read from; None if unrecorded.
+
+    A checkpoint this trainer saves carries them in its ``training_state``.
+    An older one (or a self-play snapshot) is read through the
+    ``config.json`` of its run directory, where every run of this trainer
+    has recorded them at the top level.
+    """
+    import torch
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True).get("training_state") or {}
+    settings = state.get("reward_settings")
+    if isinstance(settings, dict):
+        return {key: float(settings[key]) for key in REWARD_SETTINGS if key in settings}, str(checkpoint)
+    found = checkpoint_run_record(checkpoint)
+    if found is not None:
+        record, path = found
+        values = {
+            key: float(record[key])
+            for key in REWARD_SETTINGS
+            if isinstance(record.get(key), (int, float)) and not isinstance(record.get(key), bool)
+        }
+        if values:
+            return values, str(path)
+    return None
+
+
+def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume`` with the :data:`REWARD_SETTINGS` its checkpoint was trained with.
+
+    A flag on the command line wins, with a warning when it differs; a
+    default or a ``--config`` value gives way to the recorded value
+    (:func:`reinforcetactics.experiments.run_context.resume_settings`).
+    Sets ``args`` and ``args._cfg``, ``args._resume_reward_settings`` (what
+    ``config.json`` records under ``resume``) and ``args._resume_notes`` (what
+    the run logs once its log is open). A file that does not load leaves
+    the settings as they are, with a warning: the run's own load of the
+    checkpoint reports what is wrong with it.
+    """
+    current = {key: getattr(args, key) for key in REWARD_SETTINGS}
+    settings = ", ".join(f"{key}={value}" for key, value in current.items())
+    args._resume_reward_settings = None
+    try:
+        found = recorded_reward_settings(args.resume)
+    except Exception as exc:  # torch.load's errors for a file that is not a checkpoint have no common base
+        args._resume_notes = [
+            (
+                logging.WARNING,
+                f"--resume: could not read the reward settings {args.resume} was trained with ({exc}): "
+                f"continuing with {settings}",
+            )
+        ]
+        return
+    if found is None:
+        args._resume_notes = [
+            (
+                logging.WARNING,
+                f"--resume: {args.resume} does not record the reward settings it was trained with (no "
+                f"training_state entry, no config.json in its run directory): continuing with {settings}. If the "
+                "run used other values, pass them",
+            )
+        ]
+        return
+    recorded, source = found
+    kept, args._resume_notes = resume_settings(
+        recorded,
+        current,
+        on_command_line=resolved.explicit,
+        options={key: "--" + key.replace("_", "-") for key in REWARD_SETTINGS},
+        source=f"recorded in {source}",
+        in_config_file=[key for key in REWARD_SETTINGS if resolved.given(key) and key not in resolved.explicit],
+    )
+    for key, value in kept.items():
+        setattr(args, key, value)
+    if kept:
+        args._cfg = apply_overrides(args._cfg, {_ARG_TO_CONFIG_PATH[key]: value for key, value in kept.items()})
+    args._resume_reward_settings = {"source": source, **recorded}
 
 
 class SnapshotPool:
@@ -287,6 +390,8 @@ def run_feudal_rl(args, *, argv: Sequence[str] | None = None) -> RunContext:
     with run:
         # Before any env or model exists, so a run that dies building them still says what it was.
         run.write_config(_run_record(args, env_kwargs))
+        for level, message in getattr(args, "_resume_notes", ()):
+            logger.log(level, "%s", message)
         _train(args, env_kwargs, run)
     return run
 
@@ -358,7 +463,12 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
         if not resume_state:
             print("  (no training_state in checkpoint — starting counters from 0)")
         # The record again, now that the checkpoint's step count is known.
-        resume = {"from": str(args.resume), "start_timesteps": int(resume_state.get("total_timesteps", 0))}
+        resume = {
+            "from": str(args.resume),
+            "start_timesteps": int(resume_state.get("total_timesteps", 0)),
+            # What the checkpoint was trained with (parse_args kept these unless a flag differs).
+            "recorded_reward_settings": getattr(args, "_resume_reward_settings", None),
+        }
         run.write_config(_run_record(args, env_kwargs, resume))
     # Every checkpoint (the self-play snapshots first of all) records the
     # settings of the env this run trains in, not a resumed checkpoint's.
@@ -442,7 +552,13 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
 
     def _training_state() -> dict:
         return _make_training_state(
-            total_timesteps, best_eval_reward, best_eval_win_rate, last_eval_step, last_ckpt_step, last_snapshot_step
+            total_timesteps,
+            best_eval_reward,
+            best_eval_win_rate,
+            last_eval_step,
+            last_ckpt_step,
+            last_snapshot_step,
+            reward_settings={key: getattr(args, key) for key in REWARD_SETTINGS},
         )
 
     def stop_requested() -> bool:
@@ -744,7 +860,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--map-file",
         type=str,
-        help="Path to map CSV. None = random map. YAML ``env.map_file`` is the more flexible knob.",
+        help="Path to map CSV. None = one random 20x20 map drawn from --seed. "
+        "YAML ``env.map_file`` is the more flexible knob.",
     )
     parser.add_argument(
         "--max-turns",
@@ -784,7 +901,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="Weight of the env (extrinsic) reward in the worker's reward, which is "
         "intrinsic_reward_scale * intrinsic + alpha * reward_scale * extrinsic: "
-        "0 = the goal (intrinsic) reward alone, 1 = the goal reward plus the whole env reward",
+        "0 = the goal (intrinsic) reward alone, 1 = the goal reward plus the whole env reward "
+        "(with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument("--manager-lr-scale", type=float, help="Manager learning rate multiplier relative to base LR")
     parser.add_argument("--worker-lr-scale", type=float, help="Worker learning rate multiplier relative to base LR")
@@ -792,13 +910,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--reward-scale",
         type=float,
         help="Multiplier applied to the env (extrinsic) reward inside collect_rollout. The env pays +/-1000 at "
-        "the end of a game; at 1.0 the value losses blow up and the policy collapses within two updates",
+        "the end of a game; at 1.0 the value losses blow up and the policy collapses within two updates "
+        "(with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument(
         "--intrinsic-reward-scale",
         type=float,
         help="Multiplier applied to the worker's goal (intrinsic) reward inside collect_rollout, which is paid "
-        "every step and runs from -10 to about +15 unscaled",
+        "every step and runs from -10 to about +15 unscaled (with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument(
         "--lr-schedule",
@@ -812,7 +931,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Path to a checkpoint to resume from (restores weights, optimizers, and total_timesteps / "
-        "best-metric counters). The run continues in a new run directory",
+        "best-metric counters, and keeps the reward settings it was trained with unless a flag names them). "
+        "The run continues in a new run directory",
     )
     parser.add_argument(
         "--opponent-snapshot-freq",
@@ -856,9 +976,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     Usage errors: a flag the run would never read (the self-play flags
     without ``--opponent self``), a ``--resume`` path that does not exist,
-    and an ``env.action_space_type`` other than ``multi_discrete`` (the
-    worker emits 6-vector actions only; it used to fail on the first env
-    step, after the run directory existed).
+    and an ``env.action_space_type`` other than
+    ``multi_discrete`` (the worker emits 6-vector actions only; it used to
+    fail on the first env step, after the run directory existed).
+
+    With ``--resume`` the reward settings are the checkpoint's
+    (:func:`follow_resume_reward_settings`) unless a flag names them.
     """
     parser = build_parser()
 
@@ -893,6 +1016,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         algorithms=CONSUMED_ALGORITHMS,
         hints=IGNORED_FIELD_HINTS,
         check_args=check_args,
+        validate_as="feudal",
     )
     args = resolved.args
     if resolved.config.env.action_space_type != "multi_discrete":
@@ -905,6 +1029,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # ``algorithm`` is a label; this script trains one thing.
     args._cfg = apply_overrides(resolved.config, {"algorithm": "feudal"})
     args._ignored_config_fields = resolved.ignored
+    if args.resume:
+        follow_resume_reward_settings(args, resolved)
     return args
 
 

@@ -41,7 +41,7 @@ Usage:
 import inspect
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping
-from typing import Any, TypeVar, cast
+from typing import Any, cast
 
 import gymnasium as gym
 import numpy as np
@@ -67,8 +67,6 @@ _ACTION_TYPE_NAMES: dict[int, str] = {5: "end_turn"}
 for _key, (_idx, _src, _tgt) in ACTION_KEY_MAP.items():
     _ACTION_TYPE_NAMES.setdefault(_idx, _key)
 _MASK_DIMENSIONS = ("action_type", "unit_type", "from_x", "from_y", "to_x", "to_y")
-
-_F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def check_env_kwargs(env_kwargs: Mapping[str, Any], *, where: str, reserved: Collection[str] = ()) -> dict[str, Any]:
@@ -97,15 +95,6 @@ def check_env_kwargs(env_kwargs: Mapping[str, Any], *, where: str, reserved: Col
     if taken:
         raise TypeError(f"{where}() sets {taken} itself and does not accept {'it' if len(taken) == 1 else 'them'}")
     return {k: v for k, v in env_kwargs.items() if not (v is None and k in _NONE_MEANS_ENV_DEFAULT)}
-
-
-def _documents_env_kwargs(func: _F) -> _F:
-    """Give ``func``'s ``**env_kwargs`` StrategyGameEnv's parameter list in ``inspect.signature`` and ``help()``."""
-    own = [p for p in inspect.signature(func).parameters.values() if p.kind is not inspect.Parameter.VAR_KEYWORD]
-    names = {p.name for p in own}
-    forwarded = [p.replace(kind=inspect.Parameter.KEYWORD_ONLY) for name, p in _ENV_PARAMETERS.items() if name not in names]
-    func.__signature__ = inspect.Signature(own + forwarded)  # type: ignore[attr-defined]
-    return func
 
 
 class ActionMaskedEnv(gym.Wrapper):
@@ -289,7 +278,6 @@ def build_vec_env(env_fns: Iterable[Callable[[], gym.Env]], *, use_subprocess: b
     return DummyVecEnv(fns)
 
 
-@_documents_env_kwargs
 def make_maskable_env(*, seed: int | None = None, **env_kwargs: Any) -> ActionMaskedEnv:
     """
     Create a single environment ready for use with MaskablePPO.
@@ -300,7 +288,9 @@ def make_maskable_env(*, seed: int | None = None, **env_kwargs: Any) -> ActionMa
             random opponent's RNG) are seeded.
         **env_kwargs: ``StrategyGameEnv`` keywords (``map_file``,
             ``opponent``, ``max_steps``, ``action_space_type``,
-            ``agent_seat``, ``render_mode``, ...; see that class). ``None``
+            ``agent_seat``, ``render_mode``, ...; see that class for the
+            list and defaults, or :data:`ENV_KWARG_NAMES`); any other
+            keyword is a ``TypeError``. ``None``
             for ``gold_scale`` / ``turn_scale`` / ``unit_count_scale`` /
             ``flat_action_version`` keeps the env's default. Without a
             ``map_file`` the env generates one random map; pass
@@ -325,7 +315,6 @@ def make_maskable_env(*, seed: int | None = None, **env_kwargs: Any) -> ActionMa
     return cast(ActionMaskedEnv, build_env(seed=seed, **env_kwargs))
 
 
-@_documents_env_kwargs
 def make_maskable_vec_env(n_envs: int = 4, *, seed: int = 0, use_subprocess: bool = True, **env_kwargs: Any) -> Any:
     """
     Create vectorized environments for parallel training with MaskablePPO.

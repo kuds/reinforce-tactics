@@ -1413,6 +1413,11 @@ def plot_bc_training_curves(
     right. action_type_acc is the easier metric (10-way); full_action_acc
     requires all 6 dims to match and is structurally much lower -- both
     are plotted so trend (rising) and ceiling are visible.
+
+    When BC was given held-out episodes, their ``val_*`` metrics are drawn
+    dashed in the colour of the training metric they repeat (and the
+    end_turn recall dotted), so a widening gap reads as over-fitting. An
+    epoch without a value is left out of that series.
     """
     if not bc_stats:
         fig, ax = plt.subplots(figsize=(8, 4))
@@ -1438,12 +1443,32 @@ def plot_bc_training_curves(
     ax_acc.tick_params(axis="y", labelcolor="#1565c0")
     ax_acc.set_ylim(0.0, 1.0)
 
+    held_out = False
+    for ax, attr, color, linestyle, marker, label in (
+        (ax_loss, "val_loss", "#d32f2f", "--", "o", "val loss"),
+        (ax_acc, "val_accuracy_action_type", "#2e7d32", "--", "s", "val action_type acc"),
+        (ax_acc, "val_accuracy_full", "#1565c0", "--", "^", "val full_action acc"),
+        (ax_acc, "val_end_turn_recall", "#6a1b9a", ":", "d", "val end_turn recall"),
+    ):
+        points = [(s.epoch, value) for s in bc_stats if (value := getattr(s, attr, None)) is not None]
+        if points:
+            held_out = True
+            ax.plot(
+                [e for e, _ in points],
+                [v for _, v in points],
+                color=color,
+                linestyle=linestyle,
+                marker=marker,
+                markerfacecolor="none",
+                label=label,
+            )
+
     # Combined legend across both axes so the panel reads cleanly.
     lines_loss, labels_loss = ax_loss.get_legend_handles_labels()
     lines_acc, labels_acc = ax_acc.get_legend_handles_labels()
     ax_loss.legend(lines_loss + lines_acc, labels_loss + labels_acc, loc="center right")
 
-    ax_loss.set_title(f"BC training -- {len(bc_stats)} epochs")
+    ax_loss.set_title(f"BC training -- {len(bc_stats)} epochs" + (" (dashed: held-out episodes)" if held_out else ""))
     fig.tight_layout()
     return _save_and_return(fig, charts_dir, name)
 

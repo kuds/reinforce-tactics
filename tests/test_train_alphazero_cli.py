@@ -295,6 +295,16 @@ class TestResume:
         overrides = script.parse_args([*argv, "--map-file", BEGINNER_MAP])._resume_overrides
         assert overrides == {"num_iterations": 3, "num_res_blocks": 1, "channels": 8, "map_file": BEGINNER_MAP}
 
+    def test_the_resume_map_check_finds_the_map_the_trainer_plays(self, script, finished_run, monkeypatch, capsys):
+        """The size check starts the game like the trainer (core.setup), which finds a repo map from any directory."""
+        _, run_dir = finished_run
+        monkeypatch.chdir(run_dir.parent)
+        argv = ["--resume", str(run_dir / FINAL_CHECKPOINT), "--iterations", "3"]
+        assert script.parse_args([*argv, "--map-file", BEGINNER_MAP])._resume_overrides["map_file"] == BEGINNER_MAP
+        assert "map file not found: maps/1v1/nowhere.csv" in _usage_error(
+            script, [*argv, "--map-file", "maps/1v1/nowhere.csv"], capsys
+        )
+
     @pytest.mark.parametrize(
         ("extra", "message"),
         [

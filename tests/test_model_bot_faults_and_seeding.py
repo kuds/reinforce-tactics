@@ -25,10 +25,10 @@ from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game import alphazero_bot, model_bot
 from reinforcetactics.game.alphazero_bot import AlphaZeroBot
 from reinforcetactics.game.model_bot import (
-    LEGACY_MAX_ACTIONS_PER_TURN,
     UNCAPPED_ACTIONS_PER_UNIT,
     ModelBot,
     board_mismatches,
+    env_default_max_actions_per_turn,
 )
 from reinforcetactics.rl.observation import GLOBAL_FEATURES_DIM, GRID_CHANNELS, UNIT_CHANNELS
 from reinforcetactics.utils.file_io import FileIO
@@ -425,11 +425,11 @@ class TestModelBotChecksTheBoard:
 
 
 class TestActionBudget:
-    def test_a_checkpoint_that_records_no_cap_is_not_capped_at_the_legacy_fallback(self, flat_ckpt):
+    def test_a_checkpoint_trained_without_a_cap_gets_the_safety_bound(self, flat_ckpt):
         gs = _trained_game()
         bot = ModelBot(gs, player=1, model_path=str(flat_ckpt))
         assert bot.model.action_space.policy_env_settings["max_actions_per_turn"] is None
-        assert bot._max_actions_per_turn == UNCAPPED_ACTIONS_PER_UNIT * gs.max_units_per_player > LEGACY_MAX_ACTIONS_PER_TURN
+        assert bot._max_actions_per_turn == UNCAPPED_ACTIONS_PER_UNIT * gs.max_units_per_player == 500
 
     def test_the_safety_bound_follows_the_games_unit_cap(self, flat_ckpt):
         gs = _trained_game(engine_overrides={"max_units_per_player": 7})
@@ -439,13 +439,30 @@ class TestActionBudget:
         ckpt = save_tiny_maskable_ppo(tmp_path, max_actions_per_turn=9)
         assert ModelBot(_trained_game(), player=1, model_path=str(ckpt))._max_actions_per_turn == 9
 
-    def test_a_checkpoint_with_no_record_keeps_the_legacy_fallback(self):
+    def test_a_checkpoint_with_no_record_plays_under_the_envs_default(self):
+        """A learner's env has no cap unless one is set, so neither has a snapshot of it that records none."""
+        from reinforcetactics.rl.config import EnvConfig
+        from reinforcetactics.rl.gym_env import StrategyGameEnv
+
+        env = StrategyGameEnv(map_file=BEGINNER_MAP, opponent=None)
+        try:
+            assert env.max_actions_per_turn is None
+        finally:
+            env.close()
+        assert env_default_max_actions_per_turn() is None is EnvConfig().max_actions_per_turn
         stub = _Stub(lambda: np.array([5, 0, 0, 0, 0, 0]))
-        assert ModelBot(_game(), player=1, preloaded_model=stub)._max_actions_per_turn == LEGACY_MAX_ACTIONS_PER_TURN == 50
+        assert ModelBot(_game(), player=1, preloaded_model=stub)._max_actions_per_turn == 500
+
+    def test_the_no_record_budget_follows_the_env_default(self, monkeypatch):
+        monkeypatch.setattr(model_bot, "env_default_max_actions_per_turn", lambda: 12)
+        stub = _Stub(lambda: np.array([5, 0, 0, 0, 0, 0]))
+        assert ModelBot(_game(), player=1, preloaded_model=stub)._max_actions_per_turn == 12
+        # A bot that has no checkpoint yet starts from the same default.
+        assert ModelBot(_game(), player=1)._max_actions_per_turn == 12
 
     @pytest.mark.parametrize(
         ("stamp", "expected"),
-        [({"max_actions_per_turn": None}, 500), ({"max_actions_per_turn": 60}, 60), ({"gold_scale": 500.0}, 50)],
+        [({"max_actions_per_turn": None}, 500), ({"max_actions_per_turn": 60}, 60), ({"gold_scale": 500.0}, 500)],
     )
     def test_the_turn_runs_to_the_budget(self, monkeypatch, stamp, expected):
         gs = _game()
@@ -474,4 +491,5 @@ class TestActionBudget:
         for key in ("gold_scale", "turn_scale", "unit_count_scale"):
             blob["hyperparams"].pop(key)
         bare = copy.deepcopy(blob)
-        assert ModelBot(_game(), player=2, preloaded_feudal_ckpt=bare)._max_actions_per_turn == 50
+        # No record either: the env's default, which is no cap, like the learner's.
+        assert ModelBot(_game(), player=2, preloaded_feudal_ckpt=bare)._max_actions_per_turn == 500

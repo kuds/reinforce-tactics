@@ -117,8 +117,10 @@ from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.core.game_state import GameState  # noqa: E402
 from reinforcetactics.core.setup import GameSetup, load_map_file, new_game, resolve_map_path  # noqa: E402
 from reinforcetactics.game.bot_registry import (  # noqa: E402
+    build_model_bot,
     build_scripted,
     canonical_name,
+    load_model_file,
     resolve_scripted,
     validate_scripted_kwargs,
 )
@@ -184,23 +186,8 @@ def _resolve_model_path(path_text: str) -> Path:
 
 @lru_cache(maxsize=16)
 def _load_model_artifact(resolved_path: str) -> tuple[str, Any]:
-    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process."""
-    path = Path(resolved_path)
-    if path.suffix == ".pt":
-        from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
-
-        kind, ckpt = inspect_pt_checkpoint(path)
-        if kind == "alphazero":
-            from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-            net, _ = AlphaZeroBot.load_network_from_checkpoint(ckpt, device="cpu")
-            return ("alphazero", net)
-        if kind == "feudal":
-            return ("feudal", ckpt)
-        raise ValueError(f"Unrecognized .pt checkpoint format: {path}")
-    from reinforcetactics.rl.saved_policy import load_saved_policy
-
-    return ("sb3", load_saved_policy(path, device="cpu"))
+    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process (``load_model_file``)."""
+    return load_model_file(resolved_path)
 
 
 @dataclass(frozen=True)
@@ -339,60 +326,34 @@ class OpponentSpec:
         return bool(inner & _SLOW_BOTS)
 
     def build(self, game: GameState, player: int, rng: random.Random) -> Any:
+        if self.name not in ("alphazero", "model"):
+            return build_scripted(self.name, game, player=player, rng=rng, **self.kwargs)
+        kw = self.kwargs
+        resolved = str(_resolve_model_path(kw["path"]).resolve())
+        kind, artifact = _load_model_artifact(resolved)
+        # Which class plays the file is bot_registry.build_model_bot's to
+        # decide; what the spec says is put in the terms of that class.
         if self.name == "alphazero":
-            from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-            kw = self.kwargs
-            resolved = str(_resolve_model_path(kw["path"]).resolve())
-            kind, artifact = _load_model_artifact(resolved)
             if kind != "alphazero":
                 raise ValueError(f"Expected an AlphaZero .pt checkpoint for {self.label!r}, got {kind!r}")
-            return AlphaZeroBot(
-                game,
-                player=player,
-                model_path=resolved,
-                num_simulations=kw.get("num_simulations", _ALPHAZERO_SPEC_DEFAULTS["num_simulations"]),
-                c_puct=kw.get("c_puct", _ALPHAZERO_SPEC_DEFAULTS["c_puct"]),
-                temperature=kw.get("temperature", _ALPHAZERO_SPEC_DEFAULTS["temperature"]),
-                eval_batch_size=kw.get("eval_batch_size", _ALPHAZERO_SPEC_DEFAULTS["eval_batch_size"]),
-                reuse_tree=kw.get("reuse_tree", _ALPHAZERO_SPEC_DEFAULTS["reuse_tree"]),
-                strict=kw.get("strict", False),
-                seed=rng.getrandbits(64),
-                preloaded_network=artifact,
-            )
-        if self.name == "model":
-            kw = self.kwargs
-            resolved = str(_resolve_model_path(kw["path"]).resolve())
-            kind, artifact = _load_model_artifact(resolved)
-            if kind == "alphazero":
-                from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-                return AlphaZeroBot(
-                    game,
-                    player=player,
-                    model_path=resolved,
-                    num_simulations=_ALPHAZERO_SPEC_DEFAULTS["num_simulations"],
-                    temperature=0.0 if kw.get("deterministic", True) else 1.0,
-                    strict=kw.get("strict", False),
-                    seed=rng.getrandbits(64),
-                    preloaded_network=artifact,
-                )
-            from reinforcetactics.game.model_bot import ModelBot
-
             bot_kwargs: dict[str, Any] = {
-                "model_path": resolved,
+                key: kw.get(key, _ALPHAZERO_SPEC_DEFAULTS[key])
+                for key in ("num_simulations", "c_puct", "temperature", "eval_batch_size", "reuse_tree")
+            }
+        elif kind == "alphazero":
+            bot_kwargs = {
+                "num_simulations": _ALPHAZERO_SPEC_DEFAULTS["num_simulations"],
+                "temperature": 0.0 if kw.get("deterministic", True) else 1.0,
+            }
+        else:
+            bot_kwargs = {
                 "deterministic": kw.get("deterministic", True),
                 "max_invalid_actions_per_turn": kw.get("max_invalid_actions_per_turn", 3),
-                "strict": kw.get("strict", False),
-                # The stochastic policy samples from its own stream (see Seeding).
-                "seed": rng.getrandbits(64),
             }
-            if kind == "feudal":
-                bot_kwargs["preloaded_feudal_ckpt"] = artifact
-            else:
-                bot_kwargs["preloaded_model"] = artifact
-            return ModelBot(game, player=player, **bot_kwargs)
-        return build_scripted(self.name, game, player=player, rng=rng, **self.kwargs)
+        bot_kwargs["strict"] = kw.get("strict", False)
+        # A stochastic policy or search samples from its own stream (see Seeding).
+        bot_kwargs["seed"] = rng.getrandbits(64)
+        return build_model_bot(game, player, resolved, preloaded=(kind, artifact), **bot_kwargs)
 
 
 def _label(name: str, kwargs: Mapping[str, Any]) -> str:

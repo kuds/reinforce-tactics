@@ -157,11 +157,19 @@ def _final_stage_name(run_dir: Path, stage_names: list[str]) -> str:
     )
 
 
+# Folders a trainer writes checkpoints into, one level below the run directory
+# that holds the training record: bootstrap stages' best_model/, the trainers'
+# checkpoints/, notebooks' models/, self-play's opponent_pool/ and the feudal
+# trainer's self-play snapshots/. Only these look one level up, so a file in
+# any other folder is never paired with an unrelated config.json above it.
+CHECKPOINT_FOLDERS = frozenset({"best_model", "checkpoints", "models", "opponent_pool", "snapshots"})
+
+
 def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
     """Read environment settings from a stage, notebook, or self-play training record."""
     directory = Path(path).parent
     directories = [directory]
-    if directory.name in {"best_model", "checkpoints", "models", "opponent_pool"}:
+    if directory.name in CHECKPOINT_FOLDERS:
         directories.append(directory.parent)
     for folder in directories:
         record_path = folder / "config.json"
@@ -246,7 +254,9 @@ def resolve_saved_policy_env(
     if map_file is not None:
         kwargs["map_file"] = map_file
     if not kwargs.get("map_file") and seed is not None:
-        kwargs["map_seed"] = seed
+        # The generated map the checkpoint recorded (its env's map_seed) is the
+        # one it trained on; the eval seed only picks a map when none is recorded.
+        kwargs.setdefault("map_seed", seed)
     if opponent is not None and opponent != kwargs.get("opponent"):
         kwargs["opponent"] = opponent
         kwargs.pop("opponent_kwargs", None)
