@@ -265,7 +265,13 @@ The saved model will be automatically discovered and used in tournaments.
 
 ### Action Translation
 
-For a Stable-Baselines3 checkpoint, ModelBot reads the saved action space. A `MultiDiscrete` policy returns `[action_type, unit_type, from_x, from_y, to_x, to_y]`. A `flat_discrete` policy returns an index into the current position's action table. ModelBot uses the checkpoint's saved table version to look up that index. Older checkpoints without a version use the original v1 ordering.
+For a Stable-Baselines3 checkpoint, ModelBot reads the saved action space. A `MultiDiscrete` policy returns `[action_type, unit_type, from_x, from_y, to_x, to_y]`. A `flat_discrete` policy returns an index into the current position's action table. ModelBot uses the checkpoint's saved table version to look up that index. Older checkpoints without a version use the original v1 ordering. The action is then carried out by the same function the training environment's `step` uses (`gym_env.execute_game_action`).
+
+### Faults and Mismatched Settings
+
+- If a model bot raises during its turn, it logs the exception and ends the turn, so a game someone is playing goes on. A tournament does not count such a game: it is recorded with an `error` and left out of the standings and Elo, like a game whose bot raised.
+- ModelBot compares the roster (`enabled_units`), the turn limit (`max_turns`) and the rules (`engine_overrides`) the checkpoint's training recorded with the game it is asked to play, and logs one warning per difference. The record is the `config.json` or `resolved_config.yaml` next to the checkpoint; a checkpoint copied away from its run directory has none, and nothing is compared.
+- `ModelBot(..., strict=True)` raises instead in both cases. `scripts/eval/bot_ladder.py` takes it per opponent: `model:<path>,strict=true`.
 
 ## Troubleshooting
 

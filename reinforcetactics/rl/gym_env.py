@@ -1,12 +1,10 @@
 """
 Gymnasium environment for Reinforce Tactics
-Supports both flat and hierarchical RL training
 """
 
 import logging
 import random
 import time
-import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from operator import itemgetter
@@ -736,6 +734,11 @@ def build_flat_actions(
 
 ACTION_DESCRIPTOR_DIM = 6
 
+# The reward_config weights of the shaping potential Phi(s), i.e. the keys
+# ``StrategyGameEnv._compute_potential`` reads. With all of them 0 the env
+# pays no potential-based shaping, and ``per_turn_potential`` changes nothing.
+POTENTIAL_REWARD_KEYS: tuple[str, ...] = ("income_diff", "unit_diff", "structure_control", "seize_progress_potential")
+
 
 def pack_action_descriptors(actions: list[np.ndarray] | tuple[np.ndarray, ...], max_flat_actions: int) -> np.ndarray:
     """Pack a flat_discrete legal-action list into a fixed ``(max_flat_actions, 6)`` int16 array.
@@ -749,6 +752,143 @@ def pack_action_descriptors(actions: list[np.ndarray] | tuple[np.ndarray, ...], 
     if n > 0:
         out[:n] = np.asarray(actions[:n], dtype=np.int16)
     return out
+
+
+def encode_action_vector(action: Any) -> dict[str, Any]:
+    """
+    Encode an action 6-vector as the dict :func:`execute_game_action` takes.
+
+    Args:
+        action: [action_type, unit_type, from_x, from_y, to_x, to_y]
+
+    Returns:
+        Dict with action details
+    """
+    action_type = int(action[0])
+    unit_type_idx = int(action[1])
+    from_x, from_y = int(action[2]), int(action[3])
+    to_x, to_y = int(action[4]), int(action[5])
+
+    unit_types = ["W", "M", "C", "A", "K", "R", "S", "B"]
+    unit_type = unit_types[unit_type_idx % 8]
+
+    return {"action_type": action_type, "unit_type": unit_type, "from_pos": (from_x, from_y), "to_pos": (to_x, to_y)}
+
+
+def execute_game_action(game_state: GameState, action_dict: dict[str, Any], player: int) -> tuple[dict[str, Any], bool]:
+    """
+    Execute an encoded action for the given player on ``game_state``.
+
+    This is the single dispatch point for all game actions: the env's agent
+    and opponent actions (:meth:`StrategyGameEnv.execute_game_action`) and
+    a checkpoint played outside an env (``ModelBot``) all flow through here.
+
+    Args:
+        game_state: The game the action is carried out in.
+        action_dict: Encoded action with keys action_type, unit_type,
+            from_pos, to_pos.
+        player: The player number (1 or 2) performing the action.
+
+    Returns:
+        (result_info, is_valid) where result_info contains action-specific
+        data (e.g. damage dealt, heal amount). ``is_valid`` is False for
+        an action the engine refuses (it changes nothing then) and for an
+        ``action_type`` that names no action.
+
+    Raises:
+        Whatever the engine raises. It refuses an illegal action by
+        returning, never by raising, so an exception here is an engine
+        bug and is not turned into an invalid action.
+    """
+    action_type = action_dict["action_type"]
+    from_pos = action_dict["from_pos"]
+    to_pos = action_dict["to_pos"]
+    result_info: dict[str, Any] = {"action_type": action_type}
+    is_valid = True
+    gs = game_state
+
+    if action_type == 0:  # Create unit
+        create = {"unit_type": action_dict["unit_type"], "x": to_pos[0], "y": to_pos[1], "player": player}
+        is_valid = gs.apply_action("create_unit", create).accepted
+
+    elif action_type == 1:  # Move
+        unit = gs.get_unit_at_position(*from_pos)
+        if unit and unit.player == player and unit.can_move:
+            is_valid = gs.apply_action("move", {"unit": unit, "to_x": to_pos[0], "to_y": to_pos[1]}).accepted
+        else:
+            is_valid = False
+
+    elif action_type == 3:  # Seize
+        unit = gs.get_unit_at_position(*from_pos)
+        if unit and unit.player == player:
+            seized = gs.apply_action("seize", {"unit": unit})
+            result_info["seize_damage"] = seized.result.get("damage", 0)
+            result_info["captured"] = seized.result.get("captured", False)
+            # Forward structure_type so the reward path can break
+            # captures down by tile type (tower / building / HQ).
+            result_info["structure_type"] = seized.result.get("structure_type")
+            is_valid = seized.accepted
+        else:
+            is_valid = False
+
+    elif action_type == 4:  # Heal/Cure (Cleric): cure a paralyzed target, else heal it
+        unit = gs.get_unit_at_position(*from_pos)
+        target = gs.get_unit_at_position(*to_pos)
+        if unit and target and unit.type == "C" and unit.player == player:
+            if target.is_paralyzed() and gs.apply_action("cure", {"curer": unit, "target": target}).accepted:
+                result_info["cured"] = True
+            else:
+                healed = gs.apply_action("heal", {"healer": unit, "target": target})
+                if healed.accepted:
+                    result_info["heal_amount"] = healed.result
+                else:
+                    is_valid = False
+        else:
+            is_valid = False
+
+    elif action_type == 5:  # End turn
+        gs.apply_action("end_turn", {})
+
+    elif action_type in _TARGETED_ACTION_TYPES:  # Attack, paralyze, haste, the buffs
+        kind, env_check = _TARGETED_ACTION_TYPES[action_type]
+        unit = gs.get_unit_at_position(*from_pos)
+        target = gs.get_unit_at_position(*to_pos)
+        if unit and target and env_check(unit, target, player):
+            attacker_hp_before, target_hp_before = unit.health, target.health
+            outcome = gs.apply_action(kind, {ACTOR_KEYS[kind]: unit, "target": target})
+            if kind == "attack":
+                result_info["damage"] = outcome.result["damage"]
+                result_info["target_alive"] = outcome.result["target_alive"]
+                # The counter-attack's cost to the attacker (review
+                # rlenv-9): combat shaping charges it on this step.
+                result_info["counter_damage"] = outcome.result["counter_damage"]
+                result_info["attacker_alive"] = outcome.result["attacker_alive"]
+                # The HP each side actually lost. ``damage`` and
+                # ``counter_damage`` are the nominal hits, overkill
+                # included: a 7-damage blow on a 1-HP unit removes
+                # 1 HP, which is what the opponent-turn window (an
+                # HP delta, and the attack records' *_hp_before -
+                # *_hp_after) measures for the same blow. Combat
+                # shaping pays and charges these, so an exchange
+                # scores the same whichever side swings first.
+                # Unit.take_damage clamps health at 0, so they are
+                # exact either way.
+                result_info["target_hp_lost"] = target_hp_before - target.health
+                result_info["attacker_hp_lost"] = attacker_hp_before - unit.health
+            # The engine refuses an illegal action (spent or paralyzed
+            # unit, out of range, hidden by fog, wrong turn) and
+            # changes nothing. multi_discrete per-dimension masks
+            # over-approximate the legal set, so such combinations are
+            # sampled and must be penalised, not rewarded (review
+            # rlenv-2).
+            is_valid = outcome.accepted
+        else:
+            is_valid = False
+
+    else:  # No such action type: nothing ran
+        is_valid = False
+
+    return result_info, is_valid
 
 
 class StrategyGameEnv(gym.Env):
@@ -767,8 +907,11 @@ class StrategyGameEnv(gym.Env):
         Action masks are pulled separately via ``env.action_masks()`` for
         MaskablePPO and are not part of the policy observation.
 
-    Action Space:
-        MultiDiscrete with 6 dimensions:
+    Action Space (``action_space_type``):
+        ``'multi_discrete'`` (the constructor default): MultiDiscrete with 6
+        dimensions. The per-dimension masks over-approximate the legal set,
+        so a masked sample can still be refused by the engine (an invalid
+        action).
         - action_type: [0=create_unit, 1=move, 2=attack, 3=seize, 4=heal, 5=end_turn,
                         6=paralyze, 7=haste, 8=defence_buff, 9=attack_buff]
         - unit_type: [0=W, 1=M, 2=C, 3=A, 4=K, 5=R, 6=S, 7=B] (for create_unit)
@@ -776,6 +919,11 @@ class StrategyGameEnv(gym.Env):
         - from_y: [0, grid_height)
         - to_x: [0, grid_width)
         - to_y: [0, grid_height)
+
+        ``'flat_discrete'``: Discrete(max_flat_actions), an index into the
+        table of legal actions at the current decision point (each entry one
+        6-vector as above). The mask is exact: every masked-in index is a
+        legal action. The curriculum and self-play configs use this mode.
     """
 
     metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 4}
@@ -794,8 +942,6 @@ class StrategyGameEnv(gym.Env):
         max_steps: int = 200,
         max_turns: int | None = None,
         reward_config: dict[str, float] | None = None,
-        hierarchical: bool = False,  # Enable for HRL
-        goal_space_size: int = 64,  # For HRL goal space
         enabled_units: list[str] | None = None,  # List of enabled unit types
         fog_of_war: bool = False,  # Enable fog of war
         action_space_type: str = "multi_discrete",  # 'multi_discrete' or 'flat_discrete'
@@ -818,8 +964,16 @@ class StrategyGameEnv(gym.Env):
         Initialize environment.
 
         Args:
-            map_file: Path to map CSV. If None, generates random map
-            map_seed: Optional seed for generating the terrain once, at construction.
+            map_file: Path to map CSV. If None, one random 20x20 map is
+                generated at construction and kept for every episode of this
+                env.
+            map_seed: Seed of that generated map (ignored with ``map_file``).
+                ``reset(seed=...)`` does not choose the map, so envs that
+                must share a generated map (a pool's workers, the eval env)
+                need the same ``map_seed``; ``masking.make_env_fn`` passes
+                the pool's seed. ``None`` draws the terrain from NumPy's
+                global RNG: not reproducible. Recorded in the action
+                space's ``policy_env_settings``, so it is saved with a model.
             opponent: ``None`` (manual: the caller plays the other seat),
                 ``'self'`` (self-play; see ``set_self_play_opponent_factory``)
                 or a scripted bot from the bot registry
@@ -838,12 +992,11 @@ class StrategyGameEnv(gym.Env):
                 :data:`DEFAULT_REWARD_CONFIG`. Keys outside
                 :data:`KNOWN_REWARD_KEYS` and non-numeric values raise (see
                 :func:`validate_reward_config`).
-            hierarchical: Whether to use hierarchical action space
-            goal_space_size: Size of goal space for HRL
             enabled_units: List of enabled unit types (default all)
             fog_of_war: Enable fog of war for partial observability (default False)
-            action_space_type: 'multi_discrete' (per-dimension masks) or
-                'flat_discrete' (exact per-action masks, eliminates invalid actions)
+            action_space_type: 'multi_discrete' (the default; per-dimension
+                masks that over-approximate, so masked samples can be invalid)
+                or 'flat_discrete' (exact per-action masks, no invalid actions)
             max_flat_actions: Upper bound on legal actions per step for flat_discrete
                 (the Discrete action-space size, >= 1).
             flat_action_version: The flat_discrete policy encoding
@@ -904,14 +1057,20 @@ class StrategyGameEnv(gym.Env):
         validate_opponent_kwargs(opponent, opponent_kwargs)
         validate_reward_config(reward_config)
         self.flat_action_version = _check_flat_action_version(flat_action_version)
+        if action_space_type not in ("multi_discrete", "flat_discrete"):
+            raise ValueError(f"action_space_type must be 'multi_discrete' or 'flat_discrete', got {action_space_type!r}")
         if isinstance(max_flat_actions, bool) or not isinstance(max_flat_actions, (int, np.integer)) or max_flat_actions < 1:
             raise ValueError(f"max_flat_actions must be an integer >= 1, got {max_flat_actions!r}")
 
         # Load or generate map
+        # The seed of a generated map; None for a map file, and for a map
+        # drawn from the global RNG.
+        self.map_seed: int | None = None
         if map_file:
             map_data = FileIO.load_map(map_file)
         else:
-            map_data = FileIO.generate_random_map(20, 20, num_players=2, seed=map_seed)
+            self.map_seed = None if map_seed is None else int(map_seed)
+            map_data = FileIO.generate_random_map(20, 20, num_players=2, seed=self.map_seed)
 
         self.initial_map_data = map_data
         # Store enabled units (default to all if not specified). An unknown
@@ -973,8 +1132,6 @@ class StrategyGameEnv(gym.Env):
         self.max_actions_per_turn = max_actions_per_turn
         self._actions_this_turn = 0
         self._valid_non_end_actions_this_turn = 0
-        self.hierarchical = hierarchical
-        self.goal_space_size = goal_space_size
 
         # Which player the RL agent controls (1 or 2). Change it with
         # ``set_agent_seat`` (or by assigning ``env.unwrapped.agent_player``)
@@ -1100,24 +1257,7 @@ class StrategyGameEnv(gym.Env):
         self.observation_space = spaces.Dict(obs_dict)
 
         # Define action space
-        if hierarchical:
-            # HRL: Manager outputs goals, worker outputs primitive actions
-            self.action_space = spaces.Dict(
-                {
-                    "goal": spaces.Discrete(goal_space_size),  # Manager action
-                    "primitive": spaces.MultiDiscrete(
-                        [
-                            10,  # action_type (0-9)
-                            8,  # unit_type (for create): W, M, C, A, K, R, S, B
-                            self.grid_width,  # from_x
-                            self.grid_height,  # from_y
-                            self.grid_width,  # to_x
-                            self.grid_height,  # to_y
-                        ]
-                    ),
-                }
-            )
-        elif action_space_type == "flat_discrete":
+        if action_space_type == "flat_discrete":
             # Flat Discrete: each index maps to a specific legal action.
             # Exact masking eliminates invalid actions entirely. The table
             # layout version rides on the space so it is saved with a model.
@@ -1138,27 +1278,38 @@ class StrategyGameEnv(gym.Env):
 
         # SB3 serializes the action space with the weights, including these
         # values that cannot be inferred from a policy's tensor shapes.
-        setattr(
-            self.action_space,
-            "policy_env_settings",
-            {
-                "gold_scale": self.gold_scale,
-                "turn_scale": self.turn_scale,
-                "unit_count_scale": self.unit_count_scale,
-                "max_actions_per_turn": self.max_actions_per_turn,
-            },
-        )
+        policy_env_settings: dict[str, Any] = {
+            "gold_scale": self.gold_scale,
+            "turn_scale": self.turn_scale,
+            "unit_count_scale": self.unit_count_scale,
+            "max_actions_per_turn": self.max_actions_per_turn,
+        }
+        if self.map_seed is not None:
+            # The generated map the policy trained on is recorded nowhere
+            # else; with it, an evaluation env can rebuild that map.
+            policy_env_settings["map_seed"] = self.map_seed
+        setattr(self.action_space, "policy_env_settings", policy_env_settings)
 
         # Rendering
+        if render_mode not in (None, *self.metadata["render_modes"]):
+            raise ValueError(f"render_mode must be None or one of {self.metadata['render_modes']}, got {render_mode!r}")
         self.render_mode = render_mode
-        self.renderer = None
-        if render_mode in ("human", "rgb_array"):
-            from reinforcetactics.ui.renderer import Renderer
-
-            self.renderer = Renderer(self.game_state)
+        self.renderer = self._make_renderer()
 
         # Episode statistics
         self.episode_stats: dict[str, Any] = self._new_episode_stats()
+
+    def _make_renderer(self) -> Any | None:
+        """A Renderer bound to the current ``game_state``, or None without a ``render_mode``.
+
+        ``rgb_array`` draws off-screen (``headless``: the board alone, no
+        window and no HUD panel); ``human`` opens the game window.
+        """
+        if self.render_mode is None:
+            return None
+        from reinforcetactics.ui.renderer import Renderer
+
+        return Renderer(self.game_state, headless=self.render_mode == "rgb_array")
 
     def _new_episode_stats(self) -> dict[str, Any]:
         return {
@@ -1555,138 +1706,12 @@ class StrategyGameEnv(gym.Env):
         return self._get_action_mask()
 
     def _encode_action(self, action: np.ndarray) -> dict[str, Any]:
-        """
-        Encode action array into game action.
-
-        Args:
-            action: [action_type, unit_type, from_x, from_y, to_x, to_y]
-
-        Returns:
-            Dict with action details
-        """
-        action_type = int(action[0])
-        unit_type_idx = int(action[1])
-        from_x, from_y = int(action[2]), int(action[3])
-        to_x, to_y = int(action[4]), int(action[5])
-
-        unit_types = ["W", "M", "C", "A", "K", "R", "S", "B"]
-        unit_type = unit_types[unit_type_idx % 8]
-
-        return {"action_type": action_type, "unit_type": unit_type, "from_pos": (from_x, from_y), "to_pos": (to_x, to_y)}
+        """Encode an action 6-vector (see :func:`encode_action_vector`)."""
+        return encode_action_vector(action)
 
     def execute_game_action(self, action_dict: dict[str, Any], player: int) -> tuple[dict[str, Any], bool]:
-        """
-        Execute an encoded action for the given player.
-
-        This is the single dispatch point for all game actions. Both agent
-        and opponent action execution flow through here.
-
-        Args:
-            action_dict: Encoded action with keys action_type, unit_type,
-                from_pos, to_pos.
-            player: The player number (1 or 2) performing the action.
-
-        Returns:
-            (result_info, is_valid) where result_info contains action-specific
-            data (e.g. damage dealt, heal amount).
-        """
-        action_type = action_dict["action_type"]
-        from_pos = action_dict["from_pos"]
-        to_pos = action_dict["to_pos"]
-        result_info: dict[str, Any] = {"action_type": action_type}
-        is_valid = True
-        gs = self.game_state
-
-        try:
-            if action_type == 0:  # Create unit
-                create = {"unit_type": action_dict["unit_type"], "x": to_pos[0], "y": to_pos[1], "player": player}
-                is_valid = gs.apply_action("create_unit", create).accepted
-
-            elif action_type == 1:  # Move
-                unit = gs.get_unit_at_position(*from_pos)
-                if unit and unit.player == player and unit.can_move:
-                    is_valid = gs.apply_action("move", {"unit": unit, "to_x": to_pos[0], "to_y": to_pos[1]}).accepted
-                else:
-                    is_valid = False
-
-            elif action_type == 3:  # Seize
-                unit = gs.get_unit_at_position(*from_pos)
-                if unit and unit.player == player:
-                    seized = gs.apply_action("seize", {"unit": unit})
-                    result_info["seize_damage"] = seized.result.get("damage", 0)
-                    result_info["captured"] = seized.result.get("captured", False)
-                    # Forward structure_type so the reward path can break
-                    # captures down by tile type (tower / building / HQ).
-                    result_info["structure_type"] = seized.result.get("structure_type")
-                    is_valid = seized.accepted
-                else:
-                    is_valid = False
-
-            elif action_type == 4:  # Heal/Cure (Cleric): cure a paralyzed target, else heal it
-                unit = gs.get_unit_at_position(*from_pos)
-                target = gs.get_unit_at_position(*to_pos)
-                if unit and target and unit.type == "C" and unit.player == player:
-                    if target.is_paralyzed() and gs.apply_action("cure", {"curer": unit, "target": target}).accepted:
-                        result_info["cured"] = True
-                    else:
-                        healed = gs.apply_action("heal", {"healer": unit, "target": target})
-                        if healed.accepted:
-                            result_info["heal_amount"] = healed.result
-                        else:
-                            is_valid = False
-                else:
-                    is_valid = False
-
-            elif action_type == 5:  # End turn
-                gs.apply_action("end_turn", {})
-
-            elif action_type in _TARGETED_ACTION_TYPES:  # Attack, paralyze, haste, the buffs
-                kind, env_check = _TARGETED_ACTION_TYPES[action_type]
-                unit = gs.get_unit_at_position(*from_pos)
-                target = gs.get_unit_at_position(*to_pos)
-                if unit and target and env_check(unit, target, player):
-                    attacker_hp_before, target_hp_before = unit.health, target.health
-                    outcome = gs.apply_action(kind, {ACTOR_KEYS[kind]: unit, "target": target})
-                    if kind == "attack":
-                        result_info["damage"] = outcome.result["damage"]
-                        result_info["target_alive"] = outcome.result["target_alive"]
-                        # The counter-attack's cost to the attacker (review
-                        # rlenv-9): combat shaping charges it on this step.
-                        result_info["counter_damage"] = outcome.result["counter_damage"]
-                        result_info["attacker_alive"] = outcome.result["attacker_alive"]
-                        # The HP each side actually lost. ``damage`` and
-                        # ``counter_damage`` are the nominal hits, overkill
-                        # included: a 7-damage blow on a 1-HP unit removes
-                        # 1 HP, which is what the opponent-turn window (an
-                        # HP delta, and the attack records' *_hp_before -
-                        # *_hp_after) measures for the same blow. Combat
-                        # shaping pays and charges these, so an exchange
-                        # scores the same whichever side swings first.
-                        # Unit.take_damage clamps health at 0, so they are
-                        # exact either way.
-                        result_info["target_hp_lost"] = target_hp_before - target.health
-                        result_info["attacker_hp_lost"] = attacker_hp_before - unit.health
-                    # The engine refuses an illegal action (spent or paralyzed
-                    # unit, out of range, hidden by fog, wrong turn) and
-                    # changes nothing. multi_discrete per-dimension masks
-                    # over-approximate the legal set, so such combinations are
-                    # sampled and must be penalised, not rewarded (review
-                    # rlenv-2).
-                    is_valid = outcome.accepted
-                else:
-                    is_valid = False
-
-        except (ValueError, KeyError, IndexError) as e:
-            logger.debug("Game action failed (type=%s): %s", action_type, e)
-            is_valid = False
-        except (TypeError, AttributeError):
-            # Programming errors should propagate so they are not silently ignored
-            raise
-        except Exception as e:
-            logger.error("Unexpected error executing action (type=%s): %s\n%s", action_type, e, traceback.format_exc())
-            is_valid = False
-
-        return result_info, is_valid
+        """Execute an encoded action for ``player`` on this env's game (see :func:`execute_game_action`)."""
+        return execute_game_action(self.game_state, action_dict, player)
 
     def _execute_action(self, action_dict: dict[str, Any]) -> tuple[float, bool]:
         """
@@ -2077,12 +2102,22 @@ class StrategyGameEnv(gym.Env):
         nothing is executed and the ``invalid_action`` penalty applies
         (it used to execute end_turn for free).
 
+        For ``multi_discrete``, ``action`` is the 6-vector ``[action_type,
+        unit_type, from_x, from_y, to_x, to_y]``. One the engine refuses,
+        or whose ``action_type`` names no action, is an invalid action.
+
         Returns:
             observation, reward, terminated, truncated, info
+
+        Raises:
+            ValueError: ``action`` does not have the action space's shape
+                (one index for ``flat_discrete``, six integers otherwise).
         """
-        # In hierarchical mode, extract the primitive action from the Dict
-        if self.hierarchical and isinstance(action, dict):
-            action = action["primitive"]
+        given_shape = np.shape(action)
+        action = np.asarray(action).reshape(-1)
+        expected_size = 1 if self.action_space_type == "flat_discrete" else 6
+        if action.size != expected_size:
+            raise ValueError(f"{self.action_space_type} action must hold {expected_size} integer(s), got shape {given_shape}")
 
         # For flat_discrete, map the integer index to the actual action array.
         # The table must describe *this* decision point (review rlenv-6):
@@ -2091,7 +2126,7 @@ class StrategyGameEnv(gym.Env):
         if self.action_space_type == "flat_discrete":
             if self._flat_actions_key != self._flat_state_key():
                 self._build_flat_actions()
-            action_idx = int(action)
+            action_idx = int(action[0])
             if 0 <= action_idx < len(self._current_actions):
                 action = self._current_actions[action_idx]
             else:
@@ -2379,13 +2414,10 @@ class StrategyGameEnv(gym.Env):
             # Self-play: the training script supplies a callable that builds
             # an opponent bot bound to the freshly-reset game_state. Without
             # one we leave the slot empty — _opponent_turn safely no-ops if
-            # ``self.opponent is None``.
+            # ``self.opponent is None``. A factory that raises is not
+            # caught: the episode would run against a seat that never moves.
             if self._self_play_opponent_factory is not None:
-                try:
-                    self.opponent = self._self_play_opponent_factory(self.game_state, opponent_player)
-                except Exception as exc:  # pragma: no cover — defensive
-                    logger.warning("self-play opponent factory raised %s; running with no opponent", exc)
-                    self.opponent = None
+                self.opponent = self._self_play_opponent_factory(self.game_state, opponent_player)
             else:
                 self.opponent = None
         else:
@@ -2412,11 +2444,9 @@ class StrategyGameEnv(gym.Env):
         # agent observes, not the pre-opening board.
         self._prev_potential = self._compute_potential()
 
-        # Reset renderer
-        if self.render_mode in ("human", "rgb_array") and self.renderer:
-            from reinforcetactics.ui.renderer import Renderer
-
-            self.renderer = Renderer(self.game_state)
+        # reset() built a new GameState: bind the renderer to it.
+        if self.renderer:
+            self.renderer = self._make_renderer()
 
         # Reset episode stats
         self.episode_stats = self._new_episode_stats()
@@ -2427,13 +2457,19 @@ class StrategyGameEnv(gym.Env):
         return obs, info
 
     def render(self):
-        """Render the environment."""
-        if self.render_mode == "human":
-            if self.renderer:
-                self.renderer.render()
-        elif self.render_mode == "rgb_array":
-            if self.renderer:
-                return self.renderer.get_rgb_array()
+        """Draw the current state.
+
+        ``rgb_array``: returns the board as an ``(H, W, 3)`` uint8 frame.
+        ``human``: draws to the game window and shows it. ``None``: nothing.
+        """
+        if not self.renderer:
+            return None
+        self.renderer.render()
+        if self.render_mode == "rgb_array":
+            return self.renderer.get_rgb_array()
+        # Renderer.render() leaves showing the frame to its caller.
+        self.renderer.present()
+        return None
 
     def close(self):
         """Clean up."""

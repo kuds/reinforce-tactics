@@ -2,23 +2,79 @@
 Model-based bot that uses trained Stable-Baselines3 models.
 """
 
+import contextlib
+import dataclasses
 import logging
+import traceback
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from reinforcetactics.core.engine_config import EngineConfig
 from reinforcetactics.game.bot_base import BaseBot
 from reinforcetactics.rules import ALL_UNIT_TYPES
 
 # Configure logging
 logger = logging.getLogger(__name__)
 
+# Turn budget for a checkpoint that records none (one saved before the env
+# stamped its settings on the action space, with no training record).
+LEGACY_MAX_ACTIONS_PER_TURN = 50
+# A checkpoint that records "no cap" plays with this many actions per unit
+# the engine allows a player. A turn cannot legally hold that many, so it
+# only stops a loop that would not end.
+UNCAPPED_ACTIONS_PER_UNIT = 10
+
+# (checkpoint, difference) pairs already logged by this process: a ladder or
+# tournament builds a bot per game, and one warning per difference is enough.
+_reported_mismatches: set[tuple[str, str]] = set()
+
+
+def _rules_of(config: EngineConfig) -> EngineConfig:
+    """``config`` without the overlay it was built from: two spellings of the same rules compare equal."""
+    return dataclasses.replace(config, overrides={})
+
+
+def board_mismatches(recorded: Mapping[str, Any], game_state) -> list[str]:
+    """How ``game_state`` differs from the env settings a checkpoint was trained with: one sentence per difference.
+
+    ``recorded`` is what the checkpoint's training recorded: the settings
+    stamped on its action space and the record next to it
+    (``saved_policy.recorded_env_kwargs``). Three settings are compared,
+    each only when ``recorded`` has the key: the roster (``enabled_units``),
+    the turn clock (``max_turns``) and the rules (``engine_overrides``).
+    Board size, fog of war and the action space are not listed here: a
+    checkpoint does not load on a game that differs in those.
+    """
+    found: list[str] = []
+    if "max_turns" in recorded and recorded["max_turns"] != game_state.max_turns:
+        found.append(f"max_turns: the checkpoint trained with {recorded['max_turns']}, this game has {game_state.max_turns}")
+    if "enabled_units" in recorded:
+        trained = sorted(recorded["enabled_units"] or ALL_UNIT_TYPES)
+        live = sorted(game_state.enabled_units)
+        if trained != live:
+            found.append(f"enabled_units: the checkpoint trained with {','.join(trained)}, this game has {','.join(live)}")
+    if "engine_overrides" in recorded:
+        trained_overlay = dict(recorded["engine_overrides"] or {})
+        live_overlay = dict(game_state.engine_overrides or {})
+        try:
+            same = _rules_of(EngineConfig.from_overrides(trained_overlay)) == _rules_of(game_state.engine_config)
+        except (KeyError, TypeError, ValueError) as exc:
+            found.append(f"engine_overrides: the recorded overlay {trained_overlay} is not valid in this build ({exc})")
+        else:
+            if not same:
+                keys = sorted(k for k in {*trained_overlay, *live_overlay} if trained_overlay.get(k) != live_overlay.get(k))
+                found.append(
+                    f"engine_overrides: the checkpoint trained with { {k: trained_overlay.get(k) for k in keys} }, "
+                    f"this game has { {k: live_overlay.get(k) for k in keys} }"
+                )
+    return found
+
 
 class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
     """Bot that uses a trained Stable-Baselines3 model for decision-making."""
-
-    ALL_UNIT_TYPES = ALL_UNIT_TYPES
 
     def __init__(
         self,
@@ -28,6 +84,8 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         *,
         deterministic: bool = True,
         max_invalid_actions_per_turn: int = 3,
+        strict: bool = False,
+        seed: int | None = None,
         preloaded_model: Any | None = None,
         preloaded_feudal_ckpt: dict[str, Any] | None = None,
     ):
@@ -43,6 +101,18 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
                 (default True) or samples stochastically.
             max_invalid_actions_per_turn: Consecutive invalid action retries
                 permitted before ending the turn (default 3).
+            strict: What to do about a fault. False (default, for a game
+                someone is playing): an exception in a turn is logged and
+                counted in ``turn_errors`` and the turn is ended, and a
+                checkpoint trained on other board settings
+                (``board_mismatches``) is played with a warning. True (for a
+                measurement): the exception is raised out of ``take_turn``,
+                and such a checkpoint is refused with ``ValueError``.
+            seed: Seed of this bot's own action-sampling stream, used when
+                ``deterministic`` is False. With it, the actions sampled in
+                a game depend only on the seed and the states seen, not on
+                what else drew from torch's global generator. None
+                (default) samples from the global streams.
             preloaded_model: Optional already-loaded SB3 model instance to
                 reuse across games without re-reading disk.
             preloaded_feudal_ckpt: Optional already-loaded feudal checkpoint
@@ -54,9 +124,23 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         self.model_path = model_path
         self.deterministic: bool = bool(deterministic)
         self._max_invalid_actions_per_turn: int = max(1, int(max_invalid_actions_per_turn))
+        self.strict: bool = bool(strict)
+        # Turns given up on an exception, and the last such exception. A
+        # caller that records results must check these after a game: the
+        # bot has ended its turn, so the game itself looks clean.
         self.turn_errors: int = 0
+        self.last_turn_error: str | None = None
         self.invalid_actions: int = 0
-        self._max_actions_per_turn = 50  # Fallback for checkpoints without a recorded limit.
+        # Differences between the checkpoint's recorded board settings and
+        # this game (see board_mismatches), and the record they came from.
+        self.board_mismatches: list[str] = []
+        self.training_record: str | None = None
+        self._mismatches_reported = False
+        self._max_actions_per_turn = LEGACY_MAX_ACTIONS_PER_TURN
+        self._sampling_seed: int | None = None
+        if seed is not None and not self.deterministic:
+            self._sampling_seed = int(seed) & 0xFFFF_FFFF_FFFF_FFFF  # the range torch.Generator.manual_seed takes
+        self._generator: Any | None = None  # built on first use: torch stays a lazy import
         self._observation_scales: dict[str, float] = {}
         self.model: Any | None = None
         # Set when loading a .pt feudal checkpoint. Take-turn flow branches on this.
@@ -106,22 +190,78 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         """True if this bot was loaded from a feudal ``.pt`` checkpoint."""
         return self.feudal_agent is not None
 
-    def _apply_env_settings(self, settings: dict[str, Any] | None, path: Path | None) -> None:
-        """Populate ``_max_actions_per_turn`` and ``_observation_scales`` from metadata or sidecar."""
-        resolved: dict[str, Any] = dict(settings) if isinstance(settings, dict) else {}
-        if not resolved and path is not None and path.exists():
-            from reinforcetactics.rl.saved_policy import recorded_env_kwargs
+    def _read_training_record(self, path: Path | None, *, required: bool) -> dict[str, Any]:
+        """The env settings recorded next to the checkpoint (``saved_policy.recorded_env_kwargs``); {} if none.
 
-            sidecar, _ = recorded_env_kwargs(path)
-            if isinstance(sidecar, dict):
-                resolved = dict(sidecar)
-        if resolved.get("max_actions_per_turn") is not None:
+        ``required``: the checkpoint carries no settings of its own, so a
+        record that cannot be read is an error. Otherwise the record is only
+        compared with the game, and an unreadable one is a warning (an error
+        in ``strict`` mode).
+        """
+        if path is None or not path.exists():
+            return {}
+        from reinforcetactics.rl.saved_policy import recorded_env_kwargs
+
+        try:
+            record, source = recorded_env_kwargs(path)
+        except Exception as exc:
+            if required or self.strict:
+                raise
+            logger.warning(
+                "Could not read the training record of %s (%s); its settings are not compared with this game", path, exc
+            )
+            return {}
+        self.training_record = str(source) if source is not None else None
+        return dict(record) if isinstance(record, dict) else {}
+
+    def _apply_env_settings(self, settings: dict[str, Any] | None, path: Path | None) -> None:
+        """Take the checkpoint's turn budget and observation scales, and compare its board settings with the game.
+
+        ``settings`` is what the checkpoint itself carries (the env's stamp
+        on an SB3 action space, a feudal checkpoint's hyperparams). The
+        training record next to ``path`` supplies the budget and the scales
+        only when the checkpoint carries none, and the board settings
+        (:func:`board_mismatches`) either way.
+
+        Raises:
+            ValueError: ``strict`` and the game differs from those settings.
+        """
+        stamp: dict[str, Any] = dict(settings) if isinstance(settings, dict) else {}
+        record = self._read_training_record(path, required=not stamp)
+        resolved = stamp or record
+        name = str(path) if path is not None else "<preloaded>"
+        if "max_actions_per_turn" not in resolved:
+            self._max_actions_per_turn = LEGACY_MAX_ACTIONS_PER_TURN
+            source = "the checkpoint records no limit; fallback"
+        elif resolved["max_actions_per_turn"] is None:
+            # Trained without a cap: the env let the policy act until it ended its turn.
+            self._max_actions_per_turn = UNCAPPED_ACTIONS_PER_UNIT * int(self.game_state.max_units_per_player)
+            source = "the checkpoint was trained without a cap; safety bound"
+        else:
             self._max_actions_per_turn = int(resolved["max_actions_per_turn"])
+            source = "recorded by the checkpoint"
+        logger.info("%s: at most %d actions per turn (%s)", name, self._max_actions_per_turn, source)
         self._observation_scales = {
             key: float(resolved[key])
             for key in ("gold_scale", "turn_scale", "unit_count_scale")
             if resolved.get(key) is not None
         }
+        self.board_mismatches = board_mismatches({**record, **stamp}, self.game_state)
+        if self.board_mismatches and self.strict:
+            raise ValueError(f"{name} was trained on other settings than this game: " + "; ".join(self.board_mismatches))
+
+    def _report_board_mismatches(self) -> None:
+        """Log each board mismatch once per process, the first time the bot plays.
+
+        Not at load time: a checkpoint is also loaded against a placeholder
+        game just to see that it loads.
+        """
+        self._mismatches_reported = True
+        name = self.model_path or "<preloaded>"
+        for difference in self.board_mismatches:
+            if (name, difference) not in _reported_mismatches:
+                _reported_mismatches.add((name, difference))
+                logger.warning("%s was trained on other settings than this game: %s", name, difference)
 
     def _load_model(self, model_path: str) -> None:
         """Load either an SB3 ``.zip`` or a feudal ``.pt`` checkpoint.
@@ -363,6 +503,11 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         env_settings = {
             k: hp[k] for k in ("max_actions_per_turn", "gold_scale", "turn_scale", "unit_count_scale") if hp.get(k) is not None
         }
+        if env_settings:
+            # The checkpoint lists only the settings its env set to a number
+            # (feudal_rl.env_settings_of), and an env always has its scales:
+            # scales without a cap mean the env had none.
+            env_settings.setdefault("max_actions_per_turn", None)
         self._apply_env_settings(env_settings or None, path)
         # Inference mode — no dropout / batchnorm twiddling.
         self.feudal_agent.feature_extractor.eval()
@@ -380,6 +525,11 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         check for end_turn) but route action selection through
         ``FeudalRLAgent.select_action`` with stage-conditional masks built
         from the live ``self.game_state`` rather than an env's.
+
+        An exception in the turn is counted in ``turn_errors`` (and kept in
+        ``last_turn_error``). Unless ``strict``, it is then logged and the
+        turn ended, so the game goes on and looks clean from outside:
+        whoever records the result must read ``turn_errors``.
         """
         if self.game_state.game_over or self.game_state.current_player != self.bot_player:
             return
@@ -388,6 +538,9 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             logger.warning("No model loaded, ending turn")
             self.game_state.end_turn()
             return
+
+        if not self._mismatches_reported:
+            self._report_board_mismatches()
 
         try:
             # Keep taking actions until we decide to end turn or exceed invalid retries
@@ -442,6 +595,9 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
 
         except Exception as e:
             self.turn_errors += 1
+            self.last_turn_error = "".join(traceback.format_exception_only(type(e), e)).strip()
+            if self.strict:
+                raise
             logger.exception("Error during model bot turn: %s", e)
             # Fallback: just end turn
             if not self.game_state.game_over and self.game_state.current_player == self.bot_player:
@@ -473,7 +629,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         # mypy and for any direct callers.
         assert self.model is not None
 
-        predict_kwargs: dict = {"deterministic": self.deterministic}
+        mask: np.ndarray | None = None
 
         if self._action_mode == "flat":
             self._flat_actions = build_flat_actions(
@@ -485,8 +641,7 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             if self._accepts_action_masks:
                 mask = np.zeros(self._max_flat_actions, dtype=bool)
                 mask[: len(self._flat_actions)] = True
-                predict_kwargs["action_masks"] = mask
-            raw_action, _states = self.model.predict(obs, **predict_kwargs)
+            raw_action = self._choose(obs, mask)
             idx = int(np.asarray(raw_action).reshape(-1)[0])
             if 0 <= idx < len(self._flat_actions):
                 return self._flat_actions[idx]
@@ -503,11 +658,68 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
                 enabled_units=getattr(self.game_state, "enabled_units", None),
                 player=self.bot_player,
             )
-            predict_kwargs["action_masks"] = np.concatenate(
-                [m.astype(np.bool_) for m in (at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask)]
+            mask = np.concatenate([m.astype(np.bool_) for m in (at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask)])
+        return np.asarray(self._choose(obs, mask))
+
+    def _sampling_generator(self) -> Any | None:
+        """This bot's own sampling stream: a CPU ``torch.Generator``, or None when greedy or unseeded."""
+        if self._sampling_seed is None:
+            return None
+        if self._generator is None:
+            import torch  # pylint: disable=import-outside-toplevel
+
+            self._generator = torch.Generator(device="cpu")
+            self._generator.manual_seed(self._sampling_seed)
+        return self._generator
+
+    @contextlib.contextmanager
+    def _own_global_streams(self, model: Any) -> Iterator[None]:
+        """Inside, the global random streams are this bot's: seeded from its generator, restored on exit.
+
+        For a sampler that takes no generator and draws from torch's global
+        stream (``FeudalRLAgent``; an SB3 ``predict``, for DQN with NumPy
+        and the action space's stream as well). Does nothing when the bot
+        is greedy or unseeded.
+        """
+        generator = self._sampling_generator()
+        if generator is None:
+            yield
+            return
+        import torch  # pylint: disable=import-outside-toplevel
+
+        from reinforcetactics.rl.evaluation import _isolated_policy_rng
+
+        with _isolated_policy_rng(model, True) as reseed:
+            assert reseed is not None
+            # 31 bits: NumPy's legacy seed (DQN's epsilon draw) takes 32.
+            reseed(int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item()))
+            yield
+
+    def _choose(self, obs, mask: np.ndarray | None) -> Any:
+        """The model's raw action for ``obs``: the argmax, or a sample when not ``deterministic``.
+
+        Goes through the evaluator's ``_predict_step``. Greedy and unseeded
+        play is ``model.predict``, as it always was. A seeded sample is
+        drawn from the policy's distribution with this bot's generator, the
+        way ``evaluate_model`` draws it; where ``_predict_step`` falls back
+        to ``model.predict`` (no actor-critic distribution, as for DQN, or
+        one it does not read), that samples from the global streams, which
+        are this bot's for the call.
+        """
+        from reinforcetactics.rl.evaluation import _predict_step
+
+        generator = self._sampling_generator()
+        with self._own_global_streams(self.model):
+            action, _ = _predict_step(
+                self.model,
+                obs,
+                action_masks=mask,
+                has_action_masks=self._accepts_action_masks,
+                deterministic=self.deterministic,
+                batched=False,
+                generators=[generator] if generator is not None else None,
             )
-        raw_action, _states = self.model.predict(obs, **predict_kwargs)
-        return np.asarray(raw_action)
+        return action
 
     def _predict_feudal(self, obs):
         """Sample an action from the loaded ``FeudalRLAgent``.
@@ -522,7 +734,8 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         gw = self.game_state.grid.width
         gh = self.game_state.grid.height
         structured = build_structured_masks(self.game_state, gw, gh, player=self.bot_player)
-        action, _goal = self.feudal_agent.select_action(obs, deterministic=self.deterministic, structured_masks=structured)
+        with self._own_global_streams(self.feudal_agent):
+            action, _goal = self.feudal_agent.select_action(obs, deterministic=self.deterministic, structured_masks=structured)
         return action
 
     def _get_observation(self) -> Any:
@@ -557,211 +770,45 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             flat_policy_version=self._flat_action_version if self._action_mode == "flat" else None,
         )
 
-    def _execute_action(self, action) -> bool:  # pylint: disable=too-many-return-statements
+    def _execute_action(self, action) -> bool:
         """
-        Execute a model action in the game.
+        Carry out a model action in the game, through the training env's executor.
+
+        :func:`reinforcetactics.rl.gym_env.execute_game_action` is what
+        ``StrategyGameEnv.step`` runs, so an action does here exactly what it
+        did in training (an end_turn action ends the turn).
 
         Args:
-            action: Action from the model (MultiDiscrete format)
+            action: ``[action_type, unit_type, from_x, from_y, to_x, to_y]``
 
         Returns:
-            True if action was valid and executed, False otherwise
+            True if the engine carried the action out. False if it refused
+            it (nothing changed then) or ``action`` is not such a 6-vector.
+
+        Raises:
+            Whatever the engine raises: it refuses an illegal action by
+            returning, so an exception is a fault, not an invalid action
+            (``take_turn`` counts it in ``turn_errors``).
         """
+        # Lazy import: mirrors _get_observation (reinforcetactics.game loads
+        # before reinforcetactics.rl during package init).
+        from reinforcetactics.rl.gym_env import encode_action_vector, execute_game_action
+
+        if isinstance(action, np.ndarray):
+            action = action.tolist()
+        if not isinstance(action, (list, tuple)) or len(action) < 6:
+            logger.warning("Invalid action format: %s", action)
+            return False
         try:
-            # Action format: [action_type, unit_type, from_x, from_y, to_x, to_y]
-            if isinstance(action, np.ndarray):
-                action = action.tolist()
-
-            if not isinstance(action, (list, tuple)) or len(action) < 6:
-                logger.warning("Invalid action format: %s", action)
-                return False
-
-            action_type, unit_type, from_x, from_y, to_x, to_y = action[:6]
-
-            # Map action types: 0=create, 1=move, 2=attack, 3=seize, 4=heal/cure,
-            # 5=end_turn, 6=paralyze, 7=haste, 8=defence_buff, 9=attack_buff
-            if action_type == 0:  # Create unit
-                return self._create_unit(unit_type, to_x, to_y)
-            if action_type == 1:  # Move
-                return self._move_unit(from_x, from_y, to_x, to_y)
-            if action_type == 2:  # Attack
-                return self._attack(from_x, from_y, to_x, to_y)
-            if action_type == 3:  # Seize
-                return self._seize(from_x, from_y)
-            if action_type == 4:  # Heal/Cure
-                return self._heal(from_x, from_y, to_x, to_y)
-            if action_type == 5:  # End turn
-                return True  # Will be handled by caller
-            if action_type == 6:  # Paralyze (Mage/Sorcerer)
-                return self._paralyze(from_x, from_y, to_x, to_y)
-            if action_type == 7:  # Haste (Sorcerer)
-                return self._buff(from_x, from_y, to_x, to_y, "haste")
-            if action_type == 8:  # Defence Buff (Sorcerer)
-                return self._buff(from_x, from_y, to_x, to_y, "defence_buff")
-            if action_type == 9:  # Attack Buff (Sorcerer)
-                return self._buff(from_x, from_y, to_x, to_y, "attack_buff")
-
-            logger.warning("Unknown action type: %s", action_type)
+            action_dict = encode_action_vector(action)
+        except (TypeError, ValueError):
+            logger.warning("Invalid action format: %s", action)
             return False
-
-        except Exception as e:
-            logger.warning("Error executing action: %s", e)
+        # The env's action space cannot name a unit type outside the table
+        # (the encoder wraps the index); a vector from elsewhere can.
+        if action_dict["action_type"] == 0 and not 0 <= int(action[1]) < len(ALL_UNIT_TYPES):
             return False
-
-    def _create_unit(self, unit_type: int, x: int, y: int) -> bool:  # pylint: disable=too-many-return-statements
-        """Create a unit at the specified location."""
-        try:
-            # Map unit_type index to unit code using canonical ordering
-            if unit_type < 0 or unit_type >= len(self.ALL_UNIT_TYPES):
-                return False
-
-            unit_code = self.ALL_UNIT_TYPES[unit_type]
-
-            # Check if this unit type is enabled in the current game
-            if hasattr(self.game_state, "is_unit_type_enabled"):
-                if not self.game_state.is_unit_type_enabled(unit_code):
-                    return False
-
-            # Check if location is valid for creation
-            if not (0 <= x < self.game_state.grid.width and 0 <= y < self.game_state.grid.height):
-                return False
-
-            tile = self.game_state.grid.get_tile(x, y)
-            if tile.player != self.bot_player or tile.type != "b":
-                return False
-
-            # Check if location is occupied
-            if self.game_state.get_unit_at_position(x, y):
-                return False
-
-            # Create the unit. The engine has the last word (turn, unit cap,
-            # game over): report its refusal so take_turn stops instead of
-            # re-predicting the same no-op action.
-            create = {"unit_type": unit_code, "x": x, "y": y, "player": self.bot_player}
-            return self.game_state.apply_action("create_unit", create).accepted
-
-        except Exception as e:
-            logger.debug("Failed to create unit: %s", e)
-            return False
-
-    def _move_unit(self, from_x: int, from_y: int, to_x: int, to_y: int) -> bool:
-        """Move a unit from one location to another."""
-        try:
-            unit = self.game_state.get_unit_at_position(from_x, from_y)
-            if not unit or unit.player != self.bot_player or not unit.can_move:
-                return False
-
-            return self.game_state.apply_action("move", {"unit": unit, "to_x": to_x, "to_y": to_y}).accepted
-
-        except Exception as e:
-            logger.debug("Failed to move unit: %s", e)
-            return False
-
-    def _attack(self, from_x: int, from_y: int, to_x: int, to_y: int) -> bool:
-        """Attack with a unit."""
-        try:
-            attacker = self.game_state.get_unit_at_position(from_x, from_y)
-            target = self.game_state.get_unit_at_position(to_x, to_y)
-
-            if not attacker or not target:
-                return False
-
-            if attacker.player != self.bot_player or target.player == self.bot_player:
-                return False
-
-            if not attacker.can_attack:
-                return False
-
-            # The engine has the last word (out of range, fog of war, ...).
-            return self.game_state.apply_action("attack", {"attacker": attacker, "target": target}).accepted
-
-        except Exception as e:
-            logger.debug("Failed to attack: %s", e)
-            return False
-
-    def _seize(self, x: int, y: int) -> bool:
-        """Seize a structure."""
-        try:
-            unit = self.game_state.get_unit_at_position(x, y)
-            if not unit or unit.player != self.bot_player:
-                return False
-
-            tile = self.game_state.grid.get_tile(x, y)
-            if not tile.is_capturable() or tile.player == self.bot_player:
-                return False
-
-            # Refused if, e.g., the unit already acted this turn.
-            return self.game_state.apply_action("seize", {"unit": unit}).accepted
-
-        except Exception as e:
-            logger.debug("Failed to seize: %s", e)
-            return False
-
-    def _heal(self, from_x: int, from_y: int, to_x: int, to_y: int) -> bool:
-        """Heal or cure a unit (Cleric only). Prioritizes cure if target is paralyzed."""
-        try:
-            healer = self.game_state.get_unit_at_position(from_x, from_y)
-            target = self.game_state.get_unit_at_position(to_x, to_y)
-
-            if not healer or not target:
-                return False
-
-            if healer.player != self.bot_player or target.player != self.bot_player:
-                return False
-
-            if healer.type != "C":  # Only clerics can heal/cure
-                return False
-
-            # Priority: cure if paralyzed, otherwise heal (matches gym_env logic)
-            if target.is_paralyzed() and self.game_state.apply_action("cure", {"curer": healer, "target": target}).accepted:
-                return True
-            return self.game_state.apply_action("heal", {"healer": healer, "target": target}).accepted
-
-        except Exception as e:
-            logger.debug("Failed to heal: %s", e)
-            return False
-
-    def _paralyze(self, from_x: int, from_y: int, to_x: int, to_y: int) -> bool:
-        """Paralyze an enemy unit (Mage/Sorcerer)."""
-        try:
-            unit = self.game_state.get_unit_at_position(from_x, from_y)
-            target = self.game_state.get_unit_at_position(to_x, to_y)
-
-            if not unit or not target:
-                return False
-
-            if unit.player != self.bot_player or target.player == self.bot_player:
-                return False
-
-            if unit.type != "M":  # Only Mages can paralyze
-                return False
-
-            return self.game_state.apply_action("paralyze", {"paralyzer": unit, "target": target}).accepted
-
-        except Exception as e:
-            logger.debug("Failed to paralyze: %s", e)
-            return False
-
-    def _buff(self, from_x: int, from_y: int, to_x: int, to_y: int, buff_type: str) -> bool:
-        """Apply a Sorcerer buff (haste, defence_buff, or attack_buff) to a friendly unit."""
-        try:
-            unit = self.game_state.get_unit_at_position(from_x, from_y)
-            target = self.game_state.get_unit_at_position(to_x, to_y)
-
-            if not unit or not target:
-                return False
-
-            if unit.player != self.bot_player or target.player != self.bot_player:
-                return False
-
-            if unit.type != "S":  # Only Sorcerers can buff
-                return False
-
-            return self.game_state.apply_action(buff_type, {"sorcerer": unit, "target": target}).accepted
-
-        except Exception as e:
-            logger.debug("Failed to apply %s: %s", buff_type, e)
-            return False
+        return execute_game_action(self.game_state, action_dict, self.bot_player)[1]
 
     def _is_end_turn_action(self, action) -> bool:
         """Check if the action is an end turn action."""

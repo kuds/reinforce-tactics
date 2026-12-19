@@ -279,25 +279,19 @@ class TestModelBotActionTranslation:
 
         bot = ModelBot(game_state, player=2, model_path=None)
 
-        # Action: create Warrior (0) at player 2's building location
-        # In 6x6 map, player 2 has building at (4, 4) and (4, 5)
-        # But map gets padded, so we need to find actual building positions
-        buildings_p2 = [
-            (tile.x, tile.y) for row in game_state.grid.tiles for tile in row if tile.type in ["b", "h"] and tile.player == 2
-        ]
+        # Action: create Warrior (unit type 0) on one of player 2's buildings.
+        bx, by = next(
+            (tile.x, tile.y) for row in game_state.grid.tiles for tile in row if tile.type == "b" and tile.player == 2
+        )
+        initial_gold = game_state.player_gold[2]
 
-        if buildings_p2:
-            bx, by = buildings_p2[0]
-            initial_gold = game_state.player_gold[2]
-
-            # Try to create a unit
-            success = bot._create_unit(0, bx, by)  # 0 = Warrior
-
-            if success:
-                assert game_state.player_gold[2] < initial_gold
-                unit = game_state.get_unit_at_position(bx, by)
-                assert unit is not None
-                assert unit.type == "W"
+        assert bot._execute_action([0, 0, 0, 0, bx, by]) is True
+        assert game_state.player_gold[2] < initial_gold
+        unit = game_state.get_unit_at_position(bx, by)
+        assert unit is not None
+        assert unit.type == "W"
+        # The tile is occupied now: the engine refuses a second unit there.
+        assert bot._execute_action([0, 0, 0, 0, bx, by]) is False
 
     def test_end_turn_action_detection(self):
         """Test that ModelBot detects end turn actions."""

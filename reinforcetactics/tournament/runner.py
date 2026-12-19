@@ -399,6 +399,15 @@ class TournamentRunner:
                 logsetup.update_context(turn=turn_before, player=current_player)
                 current_bot = bots[current_player]
                 current_bot.take_turn()
+                if getattr(current_bot, "turn_errors", 0):
+                    # ModelBot and AlphaZeroBot end their turn on an exception
+                    # instead of raising it, so the game would go on and be
+                    # recorded as a clean result. It is an errored game.
+                    failed_name = bot1_desc.name if current_player == 1 else bot2_desc.name
+                    raise RuntimeError(
+                        f"bot '{failed_name}' (player {current_player}) gave up its turn on an exception: "
+                        f"{getattr(current_bot, 'last_turn_error', None)}"
+                    )
                 if (
                     not game_state.game_over
                     and game_state.current_player == current_player

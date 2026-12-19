@@ -6,6 +6,7 @@ tournaments, human-vs-AI games, bot ladders, and evaluation.
 """
 
 import logging
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ class AlphaZeroBot(BaseBot):
         eval_batch_size: int = 8,
         reuse_tree: bool = True,
         max_actions_per_turn: int = 50,
+        strict: bool = False,
         seed: int | None = None,
         preloaded_network: AlphaZeroNet | None = None,
         preloaded_ckpt: dict[str, Any] | None = None,
@@ -55,6 +57,11 @@ class AlphaZeroBot(BaseBot):
             eval_batch_size: Batched leaf evaluation width for MCTS.
             reuse_tree: Reuse the MCTS subtree across consecutive actions in a turn.
             max_actions_per_turn: Safety cap on actions executed in one turn.
+            strict: False (default, for a game someone is playing): an
+                exception while carrying out the chosen action is logged and
+                counted in ``turn_errors`` and the turn is ended. True (for a
+                measurement): it is raised out of ``take_turn``. A failure
+                of the search or the network is raised either way.
             seed: Optional seed for MCTS search RNG.
             preloaded_network: Optional preloaded ``AlphaZeroNet`` (shared across
                 games in eval workers while keeping per-game MCTS state isolated).
@@ -68,7 +75,12 @@ class AlphaZeroBot(BaseBot):
         self.device = device
         self.num_simulations = num_simulations
         self._max_actions_per_turn = max(1, int(max_actions_per_turn))
+        self.strict = bool(strict)
+        # Turns given up on an exception, and the last such exception. A
+        # caller that records results must check these after a game: the
+        # bot has ended its turn, so the game itself looks clean.
         self.turn_errors: int = 0
+        self.last_turn_error: str | None = None
         self.invalid_actions: int = 0
 
         grid_width = game_state.grid.width
@@ -274,8 +286,11 @@ class AlphaZeroBot(BaseBot):
                     action_info["action"],
                 )
             except Exception as e:
-                logger.debug("AlphaZero action failed: %s, ending turn", e)
                 self.turn_errors += 1
+                self.last_turn_error = "".join(traceback.format_exception_only(type(e), e)).strip()
+                if self.strict:
+                    raise
+                logger.exception("AlphaZero action failed: %s, ending turn", e)
                 self.game_state.end_turn()
                 break
 

@@ -1,0 +1,253 @@
+"""scripts/eval/bot_ladder.py with trained checkpoints among the opponents.
+
+* eval-r01: a model that raises in its turn is an errored game, not a draw;
+* eval-r06: a stochastic model's games are reproducible from the ladder seed;
+* eval-v01: boards that differ from the checkpoint's training settings are
+  recorded (and refused by a ``strict=true`` spec);
+* eval-v02: ``ladder.json`` records which checkpoint bytes were played.
+
+The scripted-bot ladder is covered by ``test_bot_ladder.py``.
+"""
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+from reinforcetactics.game.model_bot import ModelBot
+from tests.helpers.model_checkpoints import BEGINNER_MAP, TRAINED_ENV, save_tiny_maskable_ppo
+
+pytest.importorskip("sb3_contrib")
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "eval" / "bot_ladder.py"
+
+
+@pytest.fixture(scope="module")
+def ladder():
+    spec = importlib.util.spec_from_file_location("bot_ladder_models", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # Registered before exec: dataclasses look their module up in sys.modules.
+    sys.modules["bot_ladder_models"] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        sys.modules.pop("bot_ladder_models", None)
+
+
+@pytest.fixture(scope="module")
+def ckpt(tmp_path_factory):
+    return save_tiny_maskable_ppo(tmp_path_factory.mktemp("run"))
+
+
+@pytest.fixture
+def trained_board(ladder):
+    """The board the checkpoint records: same roster, same turn clock."""
+    return ladder.Board(BEGINNER_MAP, TRAINED_ENV["max_turns"], enabled_units=tuple(TRAINED_ENV["enabled_units"]))
+
+
+def _boom(self, obs):
+    raise RuntimeError("boom")
+
+
+# --------------------------------------------------------------------------
+# eval-r01
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_model_that_raises_in_its_turn_is_an_errored_game(ladder, ckpt, trained_board, monkeypatch, strict):
+    """Unless strict, the bot ends its own turn on the exception: the game used to finish as a clean draw."""
+    monkeypatch.setattr(ModelBot, "_predict_sb3", _boom)
+    model = ladder.OpponentSpec.parse(f"model:{ckpt},label=ppo" + (",strict=true" if strict else ""))
+    noop = ladder.OpponentSpec.create("noop")
+    pairing = ladder.Pairing(model, noop)
+    for seed in (0, 1):
+        for a_seat in (1, 2):
+            record = ladder.play_game(trained_board, model, noop, seed, a_seat)
+            assert record.end_reason == "error" and record.winner is None
+            assert "RuntimeError: boom" in record.error
+            if not strict:
+                assert record.error.startswith(f"{model.label} gave up its turn on an exception")
+            # The game stops at the model's first turn (which, unless strict, it has ended itself).
+            assert record.turns <= 1 and record.forced_end_turns == 0
+            pairing.records.append(record)
+    assert pairing.total.n == 0 and len(pairing.errors) == 4
+
+
+def test_a_working_model_plays_to_a_result(ladder, ckpt, trained_board):
+    model = ladder.OpponentSpec.parse(f"model:{ckpt}")
+    record = ladder.play_game(trained_board, model, ladder.OpponentSpec.create("noop"), 0, 1)
+    assert record.error is None and record.end_reason in ("max_turns_draw", "hq_capture", "elimination")
+
+
+def test_strict_is_an_opt_in_spec_setting(ladder, ckpt):
+    assert "strict" not in ladder.OpponentSpec.parse(f"model:{ckpt}").kwargs
+    assert ladder.OpponentSpec.parse(f"model:{ckpt},strict=false") == ladder.OpponentSpec.parse(f"model:{ckpt}")
+    assert ladder.OpponentSpec.parse(f"model:{ckpt},strict=true").kwargs["strict"] is True
+    assert ladder.OpponentSpec.parse("alphazero:az.pt,strict=true").kwargs["strict"] is True
+    for text in (f"model:{ckpt},strict=maybe", "alphazero:az.pt,strict=1"):
+        with pytest.raises(ValueError, match="'strict' must be a bool"):
+            ladder.OpponentSpec.parse(text)
+
+
+# --------------------------------------------------------------------------
+# eval-r06
+# --------------------------------------------------------------------------
+
+
+def _games(ladder, board, model, other, global_seed, monkeypatch):
+    """The records of six games and every action the model executed in them."""
+    executed = []
+    execute = ModelBot._execute_action
+
+    def recording(self, action):
+        executed.append([int(v) for v in action])
+        return execute(self, action)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ModelBot, "_execute_action", recording)
+        torch.manual_seed(global_seed)
+        torch.rand(global_seed)  # workers differ in how much they drew before a given game
+        records = [ladder.play_game(board, model, other, seed, a_seat) for seed in (0, 1, 2) for a_seat in (1, 2)]
+    return records, executed
+
+
+@pytest.mark.parametrize("deterministic", ["true", "false"])
+def test_a_models_games_depend_on_the_ladder_seed_only(ladder, ckpt, trained_board, monkeypatch, deterministic):
+    """``deterministic=false`` sampled from torch's global stream: results changed with --workers and --chunk.
+
+    The untrained policy draws most of these short games whatever it does,
+    so the comparison is on the actions it took, not only on the records.
+    """
+    model = ladder.OpponentSpec.parse(f"model:{ckpt},deterministic={deterministic}")
+    other = ladder.OpponentSpec.create("random")
+    records, executed = _games(ladder, trained_board, model, other, 1, monkeypatch)
+    assert all(r.error is None for r in records) and len(executed) > 20
+    assert (records, executed) == _games(ladder, trained_board, model, other, 5, monkeypatch)
+
+
+def test_the_stochastic_models_sampling_seed_comes_from_the_bots_rng(ladder, ckpt, trained_board):
+    model = ladder.OpponentSpec.parse(f"model:{ckpt},deterministic=false")
+    other = ladder.OpponentSpec.create("noop")
+    game = ladder._new_game(trained_board, seed=0)
+
+    def seed_of(ladder_seed):
+        return model.build(game, 1, ladder.bot_rng(ladder_seed, model, other))._sampling_seed
+
+    assert seed_of(3) == seed_of(3) is not None
+    assert seed_of(3) != seed_of(4)
+
+
+# --------------------------------------------------------------------------
+# eval-v01 / eval-v02
+# --------------------------------------------------------------------------
+
+
+def test_model_identity_names_the_bytes_and_the_boards_that_differ(ladder, ckpt, trained_board):
+    other_board = ladder.Board(BEGINNER_MAP, 30)
+    model = ladder.OpponentSpec.parse(f"model:{ckpt},label=ppo")
+    identity = ladder.model_identity(model, [trained_board, other_board])
+
+    assert identity["path"] == str(ckpt.resolve())
+    assert identity["sha256"] == hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    assert identity["kind"] == "sb3"
+    assert identity["training"]["num_timesteps"] == 0 and identity["training"]["seed"] == 0
+    assert identity["training"]["policy_env_settings"]["max_actions_per_turn"] is None
+    assert identity["training_record"] == str(ckpt.parent / "config.json")
+    assert identity["board_mismatches"] == {
+        "beginner@30": [
+            "max_turns: the checkpoint trained with 8, this game has 30",
+            "enabled_units: the checkpoint trained with A,W, this game has A,B,C,K,M,R,S,W",
+        ]
+    }
+    json.dumps(identity)
+
+    scripted = [ladder.OpponentSpec.create("noop"), ladder.OpponentSpec.create("simple")]
+    assert ladder.model_identities([*scripted, model], [trained_board]) == {
+        "ppo": {**identity, "board_mismatches": {}},
+    }
+    assert ladder.model_identities(scripted, [trained_board]) == {}
+
+
+def test_model_identity_of_a_pt_checkpoint(ladder, tmp_path, trained_board):
+    from reinforcetactics.rl.feudal_rl import FeudalRLAgent
+    from reinforcetactics.rl.gym_env import StrategyGameEnv
+
+    env = StrategyGameEnv(map_file=BEGINNER_MAP, opponent="noop", max_steps=20)
+    agent = FeudalRLAgent(
+        observation_space=env.observation_space,
+        grid_width=env.grid_width,
+        grid_height=env.grid_height,
+        agent_player=1,
+        device="cpu",
+    )
+    path = tmp_path / "feudal.pt"
+    agent.save_checkpoint(str(path))
+    env.close()
+
+    identity = ladder.model_identity(ladder.OpponentSpec.parse(f"model:{path}"), [trained_board])
+    assert identity["kind"] == "feudal" and identity["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert identity["training"]["hyperparams"]["grid_width"] == 6
+    assert identity["training_record"] is None and identity["board_mismatches"] == {}
+    json.dumps(identity)
+
+
+def test_a_strict_model_refuses_a_board_it_was_not_trained_on(ladder, ckpt, trained_board):
+    other_board = ladder.Board(BEGINNER_MAP, 30)
+    noop = ladder.OpponentSpec.create("noop")
+    strict = ladder.OpponentSpec.parse(f"model:{ckpt},strict=true")
+    record = ladder.play_game(other_board, strict, noop, 0, 1)
+    assert record.end_reason == "error"
+    assert "was trained on other settings than this game" in record.error
+    assert "max_turns: the checkpoint trained with 8, this game has 30" in record.error
+    assert ladder.play_game(trained_board, strict, noop, 0, 1).error is None
+    # Without strict the mismatch is a warning: the game is played.
+    assert ladder.play_game(other_board, ladder.OpponentSpec.parse(f"model:{ckpt}"), noop, 0, 1).error is None
+
+
+def test_ladder_json_records_the_checkpoint_and_a_rerender_keeps_it(ladder, tmp_path, capsys):
+    ckpt = save_tiny_maskable_ppo(tmp_path / "run")
+    digest = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    out = tmp_path / "out"
+    argv = ["--maps", BEGINNER_MAP, "--max-turns", "8", "--seeds", "1", "--workers", "1", "--quiet"]
+    assert ladder.main([*argv, "--opponents", f"model:{ckpt},label=ppo", "noop", "--out-dir", str(out)]) == 0
+    # --maps without --config plays every unit type: not the roster the checkpoint recorded.
+    difference = "enabled_units: the checkpoint trained with A,W, this game has A,B,C,K,M,R,S,W"
+    assert f"bot_ladder: warning: ppo on beginner@8: {difference}" in capsys.readouterr().err
+
+    meta = json.loads((out / "ladder.json").read_text(encoding="utf-8"))["meta"]
+    assert set(meta["models"]) == {"ppo"}
+    recorded = meta["models"]["ppo"]
+    assert recorded["path"] == str(ckpt.resolve()) and recorded["sha256"] == digest
+    assert recorded["training"]["num_timesteps"] == 0
+    assert recorded["board_mismatches"] == {"beginner@8": [difference]}
+
+    # The file is overwritten (as best_model.zip is); re-rating the old games must not re-hash it.
+    ckpt.write_bytes(b"another policy")
+    rerendered = tmp_path / "rerendered"
+    assert ladder.main(["--from-json", str(out / "ladder.json"), "--quiet", "--out-dir", str(rerendered)]) == 0
+    assert json.loads((rerendered / "ladder.json").read_text(encoding="utf-8"))["meta"]["models"] == {"ppo": recorded}
+
+
+def test_a_scripted_ladder_records_no_models(ladder, tmp_path):
+    """The key appears only with checkpoint opponents: a scripted ladder's JSON is unchanged."""
+    out = tmp_path / "out"
+    argv = ["--maps", BEGINNER_MAP, "--max-turns", "4", "--seeds", "1", "--workers", "1", "--quiet"]
+    assert ladder.main([*argv, "--opponents", "noop", "simple", "--out-dir", str(out)]) == 0
+    data = json.loads((out / "ladder.json").read_text(encoding="utf-8"))
+    assert "models" not in data["meta"]
+    assert data["meta"]["game_record_fields"] == [
+        "seed",
+        "a_seat",
+        "winner",
+        "end_reason",
+        "turns",
+        "forced_end_turns",
+        "error",
+    ]
