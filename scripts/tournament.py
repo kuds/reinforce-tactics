@@ -45,7 +45,6 @@ logger = logsetup.script_logger(__file__)
 def main():
     """Main entry point for tournament script."""
     parser = argparse.ArgumentParser(description="Run a round-robin tournament between Reinforce Tactics bots")
-    parser.add_argument("--map", help="Path to single map file (for backward compatibility)")
     parser.add_argument("--maps", nargs="+", help="List of map file paths to use in evaluation")
     parser.add_argument("--map-dir", help="Directory to load all maps from (alternative to listing individual maps)")
     parser.add_argument(
@@ -99,11 +98,6 @@ def main():
         if not maps:
             logger.error(f"No .csv map files found in: {args.map_dir}")
             sys.exit(1)
-    elif args.map:
-        if not Path(args.map).exists():
-            logger.error(f"Map file not found: {args.map}")
-            sys.exit(1)
-        maps = [args.map]
     else:
         maps = ["maps/1v1/beginner.csv"]
 

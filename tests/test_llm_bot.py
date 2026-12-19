@@ -8,9 +8,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from reinforcetactics.constants import MIN_MAP_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.llm_bot import LLMBot
+from reinforcetactics.rules import MIN_MAP_SIZE
 from reinforcetactics.utils.file_io import FileIO
 
 
@@ -815,8 +815,8 @@ class TestStatefulConversation:
 class TestLLMCoordinatesAreTheGrids:
     """The LLM sees and answers in the game's own grid coordinates.
 
-    A legacy GUI save can contain a UI-padded map (FileIO.load_map(for_ui=True)),
-    so its prompt coordinates include that padding; map_width/map_height
+    A save can record a UI-padded map (FileIO.pad_for_display; the bundled
+    scenario saves do), so its prompt coordinates include that padding; map_width/map_height
     describe the same padded grid, and whatever the LLM sends back is read on
     it. There is no second coordinate frame to convert to or from.
     """

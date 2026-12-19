@@ -10,7 +10,6 @@ import logging
 import os
 import random
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +51,7 @@ class TournamentRunner:
 
     Example usage:
         config = TournamentConfig(
-            maps=["maps/1v1/6x6_beginner.csv"],
+            maps=["maps/1v1/beginner.csv"],
             games_per_side=2
         )
         runner = TournamentRunner(config)
@@ -83,9 +82,6 @@ class TournamentRunner:
         # For concurrent execution
         self._results_lock = Lock()
 
-        # Progress callback
-        self._progress_callback: Callable[[int, int, GameResult], None] | None = None
-
         # Completed matches for resume support
         self._completed_matches: dict[str, list[CompletedMatchInfo]] | None = None
 
@@ -101,15 +97,6 @@ class TournamentRunner:
 
         if self.config.log_conversations and self.config.conversation_log_dir:
             os.makedirs(self.config.conversation_log_dir, exist_ok=True)
-
-    def set_progress_callback(self, callback: Callable[[int, int, GameResult], None]) -> None:
-        """
-        Set a callback for progress updates.
-
-        Args:
-            callback: Function(completed, total, last_result) called after each game
-        """
-        self._progress_callback = callback
 
     def set_completed_matches(self, completed: dict[str, list[CompletedMatchInfo]]) -> None:
         """
@@ -208,9 +195,6 @@ class TournamentRunner:
 
                 logger.info(f"    Result: {result.winner_name} ({result.turns} turns)")
 
-                if self._progress_callback:
-                    self._progress_callback(completed_count, total_games, result)
-
         return completed_count
 
     def _run_round_concurrent(
@@ -241,8 +225,6 @@ class TournamentRunner:
                                 f"{game.bot1.name} vs {game.bot2.name}: "
                                 f"{result.winner_name} ({result.turns} turns)"
                             )
-                            if self._progress_callback:
-                                self._progress_callback(completed_count, total_games, result)
                     except Exception as e:
                         logger.error(f"  Error in game {game.game_id}: {e}")
                         completed_count += 1
@@ -522,7 +504,7 @@ class TournamentRunner:
         # workaround can be retired for replays produced from here on.
         initial_map = None
         try:
-            initial_map = FileIO.load_map_with_metadata(map_config.path)["original_map_data"]
+            initial_map = FileIO.load_map(map_config.path).values.tolist()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not inline initial_map from %s: %s", map_config.path, exc)
 

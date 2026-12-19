@@ -211,7 +211,7 @@ class MapPreviewGenerator:
         # Load the raw (unpadded) map: UI padding inflates small maps to
         # the 20x20 minimum, which made the metadata report padded
         # dimensions/difficulty and left thumbnails mostly ocean.
-        map_data = FileIO.load_map(map_path, for_ui=False)
+        map_data = FileIO.load_map(map_path)
         if map_data is None:
             return None, {}
 
@@ -360,10 +360,6 @@ class MapPreviewGenerator:
             fallback.fill((0, 0, 0))
             return fallback
         return preview
-
-    def _get_tile_color(self, tile: str) -> tuple[int, int, int]:
-        """Get the color for a tile type."""
-        return get_tile_color(tile)
 
     def clear_cache(self):
         """Clear the preview cache."""

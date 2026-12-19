@@ -45,7 +45,6 @@ python3 scripts/tournament.py [OPTIONS]
 
 ### Options
 
-- `--map PATH`: Path to single map file (for backward compatibility)
 - `--maps PATH [PATH ...]`: List of map file paths to use in evaluation
 - `--map-dir PATH`: Directory to load all maps from (alternative to listing individual maps)
 - `--map-pool-mode {cycle,random,all}`: How to select maps: `cycle` (default), `random`, or `all`
@@ -64,7 +63,7 @@ python3 scripts/tournament.py [OPTIONS]
 
 Run a tournament on a specific map:
 ```bash
-python3 scripts/tournament.py --map maps/1v1/beginner.csv
+python3 scripts/tournament.py --maps maps/1v1/beginner.csv
 ```
 
 Run a tournament across multiple maps:

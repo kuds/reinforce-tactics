@@ -39,88 +39,6 @@ def _ensure_headless_pygame():
     return pygame
 
 
-def record_game_to_video(
-    game_states: list[Any],
-    output_path: str = "game_replay.mp4",
-    fps: int = 4,
-    map_file: str | None = None,
-    scale: int | None = None,
-    use_pixel_art: bool | None = False,
-    show_hud: bool = True,
-    progress_callback: Any = None,
-    viewing_player: int | None = None,
-) -> str:
-    """
-    Record a sequence of game state snapshots to an MP4 video.
-
-    Args:
-        game_states: List of game state snapshot dicts (from GameState.to_dict())
-        output_path: Path for the output video file
-        fps: Frames per second for the output video
-        map_file: Path to the map CSV file, used as the map fallback for
-               snapshots that don't embed their own ``map_data``
-        scale: Integer upscale factor (nearest-neighbour). ``None`` (default)
-               auto-picks the smallest factor that makes the short side at
-               least ~480 px so small boards stay readable.
-        use_pixel_art: True/False force pixel-art sprites on/off; ``None``
-               follows ``settings.json``.
-        show_hud: Stamp a compact turn/player badge onto each frame.
-        progress_callback: Optional ``callback(done, total)`` invoked after
-               each encoded snapshot.
-        viewing_player: Fog of War perspective for rendering (1..N, or
-               ``FOW_OMNISCIENT`` / ``None`` for omniscient view).
-
-    Returns:
-        Path to the saved video file
-    """
-    _ensure_headless_pygame()
-    from reinforcetactics.core.game_state import GameState
-    from reinforcetactics.ui.renderer import FOW_OMNISCIENT, Renderer
-
-    if not game_states:
-        raise ValueError("No game states to record")
-
-    effective_view = FOW_OMNISCIENT if viewing_player is None else viewing_player
-
-    map_df = None
-    if map_file:
-        from reinforcetactics.utils.file_io import FileIO
-
-        map_df = FileIO.load_map(map_file)
-
-    def _frames():
-        # One renderer reused across all frames: constructing a Renderer
-        # reloads every tile/unit sprite from disk, which used to happen
-        # once per snapshot.
-        renderer = None
-        total = len(game_states)
-        for i, state_dict in enumerate(game_states):
-            # to_dict() records the terrain under "map_data" (as a list of
-            # rows, which from_dict turns back into a grid), so snapshots of
-            # random-map games render on their own terrain; map_file only
-            # serves snapshots from before the terrain was recorded.
-            snapshot_map = GameState.saved_map_data(state_dict)
-            gs = GameState.from_dict(state_dict, snapshot_map if snapshot_map is not None else map_df)
-            if renderer is None:
-                renderer = Renderer(
-                    gs,
-                    replay_mode=True,
-                    viewing_player=effective_view,
-                    headless=True,
-                    pixel_art=use_pixel_art,
-                )
-            else:
-                renderer.game_state = gs
-            renderer.render()
-            if show_hud:
-                _draw_video_hud(renderer.screen, gs)
-            yield renderer.get_rgb_array()
-            if progress_callback is not None:
-                progress_callback(i + 1, total)
-
-    return _write_frames_to_video(_frames(), output_path, fps, scale=scale)
-
-
 def record_evaluation_to_video(
     env,
     model,
@@ -391,6 +309,9 @@ def record_replay_to_video(
 
     actions = replay_data.get("actions", [])
     game_info = replay_data.get("game_info", {})
+    # Refuse a replay in a schema playback no longer supports (ValueError
+    # with the reason) before a video file is started.
+    get_schema_version(game_info)
 
     # Same terrain source as the interactive ReplayPlayer: the recorded
     # initial_map, else the recorded map file; raises rather than guessing.
@@ -430,17 +351,12 @@ def record_replay_to_video(
         writer.write(last_frame)
 
         # Execute each action and capture frame. Stop the moment the game
-        # ends so we don't replay post-victory "cosmetic" actions that some
-        # older replays accumulated (bots that didn't break out of their
-        # per-unit loop on game_over -- now fixed, but old saved replays
-        # still carry the trailing actions). This also keeps end_turn()
-        # from advancing current_player/turn_number past the actual end,
-        # which would otherwise make the closing-frame overlay misreport
-        # the final turn number.
-        schema_version = get_schema_version(game_info)
+        # ends, so nothing recorded after it advances current_player or
+        # turn_number past the actual end (the closing-frame overlay would
+        # misreport the final turn number).
         total = len(actions)
         for i, action in enumerate(actions):
-            _execute_replay_action(game_state, action, _translate, schema_version)
+            _execute_replay_action(game_state, action, _translate)
             last_frame = _capture_frame()
             writer.write(last_frame)
             # Hold one extra frame at turn boundaries so the handover

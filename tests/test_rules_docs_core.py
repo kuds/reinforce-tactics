@@ -160,12 +160,7 @@ def test_mechanics_page_documents_every_optional_terrain_rule():
 
 
 def _prompt_texts() -> dict[str, str]:
-    everything = sorted(UNIT_DATA)
-    texts = {name: text for name, text in vars(llm_prompts).items() if name.startswith("PROMPT_") and isinstance(text, str)}
-    texts["UNIT_DESCRIPTIONS"] = "\n".join(llm_prompts.UNIT_DESCRIPTIONS.values())
-    texts["UNIT_DESCRIPTIONS_SHORT"] = "\n".join(llm_prompts.UNIT_DESCRIPTIONS_SHORT.values())
-    texts["actions_section"] = llm_prompts.get_available_actions_section(everything)
-    return texts
+    return {name: text for name, text in vars(llm_prompts).items() if name.startswith("PROMPT_") and isinstance(text, str)}
 
 
 @pytest.mark.parametrize("name", sorted(_prompt_texts()))

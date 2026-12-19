@@ -22,13 +22,13 @@ import random
 import numpy as np
 import pytest
 
-from reinforcetactics.constants import ALL_UNIT_TYPES
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.mechanics import GameMechanics
 from reinforcetactics.core.unit import Unit
 from reinforcetactics.game.bot import AdvancedBot, MediumBot, SimpleBot
 from reinforcetactics.game.model_bot import ModelBot
 from reinforcetactics.rl.gym_env import StrategyGameEnv
+from reinforcetactics.rules import ALL_UNIT_TYPES
 from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.replay_actions import execute_replay_action
 
@@ -768,43 +768,25 @@ class TestPlaceUnit:
 
 
 def test_replay_warns_when_the_engine_refuses_a_recorded_action(caplog):
-    """A v1 replay recorded before the engine enforced the rules (e.g. an LLM
-    SEIZE-spam) re-executes through the engine: the illegal repeat is
-    refused and the divergence is logged."""
+    """Paralyze, cure, the buffs and haste carry no recorded outcome, so
+    playback re-executes them through the engine. A record the engine
+    refuses (here a repeat from a Mage whose action is spent) means the
+    replay has diverged: it is logged, not silently dropped."""
     gs = _game()
-    gs.place_unit("W", 9, 9, 1)  # on player 2's HQ
-    seize = {"type": "seize", "player": 1, "unit_type": "W", "position": [9, 9]}
+    mage = gs.place_unit("M", 4, 4, 1)
+    target = gs.place_unit("W", 4, 6, 2)
+    paralyze = {
+        "type": "paralyze",
+        "player": 1,
+        "paralyzer_pos": [4, 4],
+        "target_pos": [4, 6],
+        "actor_unit_id": mage.unit_id,
+        "target_unit_id": target.unit_id,
+    }
     with caplog.at_level(logging.WARNING, logger="reinforcetactics.utils.replay_actions"):
-        execute_replay_action(gs, dict(seize), lambda x, y: (x, y), schema_version=1)
-        execute_replay_action(gs, dict(seize), lambda x, y: (x, y), schema_version=1)
+        execute_replay_action(gs, dict(paralyze), lambda x, y: (x, y))
+        assert target.is_paralyzed() and not mage.can_attack
+        execute_replay_action(gs, dict(paralyze), lambda x, y: (x, y))
     refused = [r for r in caplog.records if "refused" in r.getMessage()]
     assert len(refused) == 1
-    hq = gs.grid.get_tile(9, 9)
-    assert hq.health == hq.max_health - 15 and hq.player == 2
-
-
-def test_v1_replay_reproduces_a_hasted_units_second_attack(caplog):
-    """A v1 replay re-runs every attack through the engine. The haste
-    refresh between a hasted unit's two attacks (``end_unit_turn``) is not
-    in the log, so the replay has to reproduce it rather than have the
-    engine refuse the second attack as a spent unit's; a unit that is not
-    hasted still gets its repeat refused (see the test above)."""
-    gs = _game()
-    sorcerer = gs.place_unit("S", 4, 3, 1)
-    mage = gs.place_unit("M", 4, 4, 1)
-    first = gs.place_unit("W", 4, 6, 2)
-    second = gs.place_unit("W", 6, 4, 2)
-    initial = [(u.type, u.x, u.y, u.player) for u in gs.units]
-    assert gs.haste(sorcerer, mage)
-    assert gs.attack(mage, first)["damage"] > 0
-    assert gs.end_unit_turn(mage) is True
-    assert gs.attack(mage, second)["damage"] > 0
-
-    replay = _game()
-    for unit_type, x, y, player in initial:
-        replay.place_unit(unit_type, x, y, player)
-    with caplog.at_level(logging.WARNING, logger="reinforcetactics.utils.replay_actions"):
-        for action in gs.action_history:
-            execute_replay_action(replay, dict(action), lambda x, y: (x, y), schema_version=1)
-    assert not [r for r in caplog.records if "refused" in r.getMessage()]
-    assert sorted((u.x, u.y, u.health) for u in replay.units) == sorted((u.x, u.y, u.health) for u in gs.units)
+    assert "paralyze" in refused[0].getMessage() and "diverges" in refused[0].getMessage()

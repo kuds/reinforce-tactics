@@ -307,17 +307,9 @@ class BotUnitMixin:
         """Filter ``unit_types`` down to the ones currently enabled."""
         return [u for u in unit_types if self.is_unit_enabled(u)]
 
-    def get_enabled_melee_units(self) -> list[str]:
-        """Get enabled melee unit types (W, K, R, B)."""
-        return self.get_enabled_units_in(MELEE_UNITS)
-
     def get_enabled_ranged_units(self) -> list[str]:
         """Get enabled ranged unit types (A, M, S)."""
         return self.get_enabled_units_in(RANGED_UNITS)
-
-    def get_enabled_support_units(self) -> list[str]:
-        """Get enabled support unit types (C, S)."""
-        return self.get_enabled_units_in(SUPPORT_UNITS)
 
     # ------------------------------------------------------------------
     # Ability queries (data-driven via ABILITY_PROVIDERS)

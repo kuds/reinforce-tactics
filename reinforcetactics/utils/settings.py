@@ -5,7 +5,6 @@ Settings manager for game configuration
 import copy
 import json
 import os
-from pathlib import Path
 
 
 class Settings:
@@ -13,9 +12,7 @@ class Settings:
 
     DEFAULT_SETTINGS = {
         "language": "english",
-        "paths": {"maps": "maps", "videos": "videos", "replays": "replays", "saves": "saves", "models": "models"},
-        "video": {"fullscreen": False, "resolution": [900, 700], "fps": 60},
-        "audio": {"music_volume": 0.7, "sfx_volume": 0.8, "enabled": True},
+        "video": {"fullscreen": False, "fps": 60},
         "graphics": {
             # Master switch: False draws coloured tiles and unit letters
             # instead of sprites.
@@ -48,7 +45,12 @@ class Settings:
         self.settings = self.load()
 
     def load(self):
-        """Load settings from file or create defaults."""
+        """Load settings from the file, or return the defaults when there is none.
+
+        Reading never writes: the file is created by the first setter, so a
+        headless caller that only reads a setting leaves no ``settings.json``
+        in its working directory.
+        """
         if os.path.exists(self.settings_file):
             try:
                 with open(self.settings_file, encoding="utf-8") as f:
@@ -59,11 +61,7 @@ class Settings:
                 print(f"⚠️  Error loading settings: {e}")
                 print("Using default settings")
                 return copy.deepcopy(self.DEFAULT_SETTINGS)
-        else:
-            print("No settings file found, creating defaults...")
-            settings = copy.deepcopy(self.DEFAULT_SETTINGS)
-            self.save(settings)
-            return settings
+        return copy.deepcopy(self.DEFAULT_SETTINGS)
 
     def _merge_with_defaults(self, loaded):
         """Merge loaded settings with defaults to ensure all keys exist."""
@@ -151,17 +149,6 @@ class Settings:
         self.settings["language"] = language.lower()
         self.save()
 
-    def get_path(self, path_type):
-        """Get a configured path."""
-        return self.settings["paths"].get(path_type, path_type)
-
-    def set_path(self, path_type, path):
-        """Set a configured path."""
-        if "paths" not in self.settings:
-            self.settings["paths"] = {}
-        self.settings["paths"][path_type] = path
-        self.save()
-
     def get_sprites_path(self, category):
         """Resolve the effective directory for a sprite category.
 
@@ -200,18 +187,6 @@ class Settings:
                 return base
 
         return ""
-
-    def ensure_directories(self):
-        """Create all configured directories if they don't exist."""
-        for _path_type, path in self.settings["paths"].items():
-            Path(path).mkdir(parents=True, exist_ok=True)
-        print("✅ All configured directories created")
-
-    def reset_to_defaults(self):
-        """Reset all settings to defaults."""
-        self.settings = copy.deepcopy(self.DEFAULT_SETTINGS)
-        self.save()
-        print("✅ Settings reset to defaults")
 
     def get_api_key(self, provider):
         """

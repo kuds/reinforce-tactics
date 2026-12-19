@@ -2194,18 +2194,6 @@ class Renderer:
         # locked view that can silently block subsequent blits.
         return np.transpose(pygame.surfarray.array3d(self.screen), axes=(1, 0, 2))
 
-    def set_unit_animation_state(self, unit, state):
-        """
-        Set the animation state for a unit.
-
-        Args:
-            unit: Unit object
-            state: Animation state ('idle', 'move_down', 'move_up',
-                   'move_left', 'move_right')
-        """
-        if self.animator:
-            self.animator.set_unit_state(unit, state)
-
     def update_unit_animation_from_movement(self, unit, from_pos, to_pos):
         """
         Update unit animation based on movement direction.
@@ -2297,16 +2285,6 @@ class Renderer:
         for unit in gone.values():
             self.cleanup_unit_animation(unit)
         self._known_units = live
-
-    def set_viewing_player(self, player):
-        """
-        Set which player's perspective to render for fog of war.
-
-        Args:
-            player: Player number (1..num_players), ``FOW_OMNISCIENT`` (0) for
-                omniscient view, or None to follow ``game_state.current_player``.
-        """
-        self.viewing_player = player
 
     def toggle_fow_perspective(self):
         """Cycle between player perspectives and omniscient view (for replays/spectating)."""

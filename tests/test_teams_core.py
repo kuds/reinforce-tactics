@@ -14,10 +14,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from reinforcetactics.constants import SORCERER_BUFF_DURATION
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.bot import AdvancedBot, MasterBot, MediumBot, SimpleBot
 from reinforcetactics.game.llm_bot import LLMBot
+from reinforcetactics.rules import SORCERER_BUFF_DURATION
 from reinforcetactics.utils.file_io import FileIO
 
 MAPS_DIR = Path(__file__).resolve().parents[1] / "maps"

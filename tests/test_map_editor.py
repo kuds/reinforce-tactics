@@ -9,7 +9,7 @@ import pandas as pd
 import pygame
 import pytest
 
-from reinforcetactics.constants import MIN_MAP_SIZE, MIN_STRIP_SIZE
+from reinforcetactics.rules import MIN_MAP_SIZE, MIN_STRIP_SIZE
 from reinforcetactics.ui.menus.map_editor.editor_canvas import EditorCanvas
 from reinforcetactics.ui.menus.map_editor.map_editor import MapEditor
 from reinforcetactics.ui.menus.map_editor.map_editor_menu import MapEditorMenu
@@ -431,8 +431,8 @@ class TestWaterBorderStripping:
         save_path = tmp_path / "test_strip.csv"
         FileIO.save_map(map_data, str(save_path))
 
-        # Load it back (without UI borders)
-        loaded = FileIO.load_map(str(save_path), for_ui=False)
+        # Load it back (the loader adds no display padding)
+        loaded = FileIO.load_map(str(save_path))
 
         # Should be stripped to 20x20
         assert loaded.shape == (20, 20)
@@ -440,8 +440,8 @@ class TestWaterBorderStripping:
         assert loaded.iloc[1, 1] == "h_1"
         assert loaded.iloc[18, 18] == "h_2"
 
-    def test_load_map_for_ui(self, dummy_display, tmp_path):
-        """Test loading map with UI borders."""
+    def test_loaded_map_padded_for_display(self, dummy_display, tmp_path):
+        """Test framing a loaded map with UI borders."""
         # Create and save a map that's already at MIN_MAP_SIZE
         map_data = pd.DataFrame(np.full((20, 20), "p", dtype=object))
         map_data.iloc[1, 1] = "h_1"
@@ -451,8 +451,8 @@ class TestWaterBorderStripping:
         # Save directly without borders
         map_data.to_csv(save_path, header=False, index=False)
 
-        # Load for UI (should add borders)
-        loaded_ui = FileIO.load_map(str(save_path), for_ui=True, border_size=2)
+        # Load, then frame for the UI (should add borders)
+        loaded_ui, _, _ = FileIO.pad_for_display(FileIO.load_map(str(save_path)), border_size=2)
 
         # Should be 24x24 now (20 + 2*2)
         assert loaded_ui.shape == (24, 24)
@@ -481,8 +481,8 @@ class TestWaterBorderStripping:
         save_path = tmp_path / "test_round_trip.csv"
         FileIO.save_map(original, str(save_path))
 
-        # Load for UI (will add borders back)
-        loaded = FileIO.load_map(str(save_path), for_ui=True, border_size=2)
+        # Load and frame for the UI (adds the borders back)
+        loaded, _, _ = FileIO.pad_for_display(FileIO.load_map(str(save_path)), border_size=2)
 
         # Should have same dimensions
         assert loaded.shape == original.shape

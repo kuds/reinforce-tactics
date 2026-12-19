@@ -65,7 +65,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         self.option_bg_color = theme.OPTION_BG
         self.option_bg_hover_color = theme.OPTION_BG_HOVER
         self.option_bg_selected_color = theme.OPTION_BG_SELECTED
-        self.disabled_color = theme.DISABLED
 
         # Fonts
         self.title_font = get_display_font(theme.FONT_SIZE_TITLE)
@@ -93,7 +92,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
         # UI interaction tracking
         self.hover_element: dict[str, Any] | None = None
-        self.selected_element: dict[str, Any] | None = None
         self.interactive_elements: list[dict[str, Any]] = []
         # Keyboard focus into ``interactive_elements``. -1 means "nothing
         # focused", which keeps Enter meaning "start the game" until the

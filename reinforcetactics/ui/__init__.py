@@ -2,8 +2,7 @@
 User interface module.
 
 ``Renderer`` is imported on first use, so the pygame-free data modules here
-(``assets``, ``theme``) load without pygame -- ``reinforcetactics.constants``
-re-exports ``assets`` and must stay importable in headless installs.
+(``assets``, ``theme``) load without pygame in headless installs.
 """
 
 from typing import TYPE_CHECKING, Any

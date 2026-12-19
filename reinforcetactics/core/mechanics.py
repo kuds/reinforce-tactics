@@ -265,48 +265,6 @@ class GameMechanics:
         return GameMechanics._is_ally_in_ability_range("attack_buff", sorcerer, unit, teams) and not unit.has_attack_buff()
 
     @staticmethod
-    def get_hasteable_allies(sorcerer, units):
-        """
-        Get list of friendly units that can receive Haste from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units (excluding sorcerer) within the haste range that haven't been hasted
-        """
-        return [unit for unit in units if GameMechanics.is_hasteable_ally(sorcerer, unit)]
-
-    @staticmethod
-    def get_defence_buffable_allies(sorcerer, units, teams=None):
-        """
-        Get list of friendly units that can receive Defence Buff from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units within the buff range that don't have defence buff
-        """
-        return [unit for unit in units if GameMechanics.is_defence_buffable_ally(sorcerer, unit, teams)]
-
-    @staticmethod
-    def get_attack_buffable_allies(sorcerer, units, teams=None):
-        """
-        Get list of friendly units that can receive Attack Buff from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units within the buff range that don't have attack buff
-        """
-        return [unit for unit in units if GameMechanics.is_attack_buffable_ally(sorcerer, unit, teams)]
-
-    @staticmethod
     def apply_defence_reduction(base_damage, target_defence):
         """
         Apply defence reduction to damage using percentage reduction.

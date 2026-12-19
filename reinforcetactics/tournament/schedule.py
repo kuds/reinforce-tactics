@@ -379,33 +379,3 @@ def _get_pending_games(
     bot2_needed = max(0, games_per_side - bot2_as_p1_count)
 
     return bot1_needed, bot2_needed
-
-
-def calculate_total_games(
-    num_bots: int,
-    num_maps: int,
-    games_per_side: int,
-    map_pool_mode: str = "all",
-) -> int:
-    """
-    Calculate total games in a tournament.
-
-    Args:
-        num_bots: Number of bots
-        num_maps: Number of maps
-        games_per_side: Games per side per matchup
-        map_pool_mode: Map pool mode
-
-    Returns:
-        Total number of games
-    """
-    # Number of unique matchups in round-robin
-    num_matchups = num_bots * (num_bots - 1) // 2
-
-    # Games per matchup depends on mode
-    if map_pool_mode == "all" and num_maps > 1:
-        games_per_matchup = games_per_side * 2 * num_maps
-    else:
-        games_per_matchup = games_per_side * 2
-
-    return num_matchups * games_per_matchup

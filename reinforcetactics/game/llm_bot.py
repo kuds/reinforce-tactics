@@ -86,12 +86,6 @@ GEMINI_MODELS = [
 ]
 
 
-# Legacy alias - the actual prompt used by bots is DEFAULT_PROMPT from llm_prompts.py
-# which includes all 8 unit types (W, M, C, A, K, R, S, B) with correct stats.
-# See reinforcetactics/game/llm_prompts.py for the full prompt definitions.
-SYSTEM_PROMPT = DEFAULT_PROMPT
-
-
 # Seconds before one LLM request is abandoned (and retried as a timeout).
 # The SDK defaults (600 s for OpenAI/Anthropic, none for google-genai) let a
 # single stuck request freeze a GUI game or a tournament worker for ten

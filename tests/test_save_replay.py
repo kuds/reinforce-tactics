@@ -132,19 +132,6 @@ class TestPlayerConfigs:
         assert restored_game.player_configs[0]["type"] == "human"
         assert restored_game.player_configs[1]["type"] == "computer"
 
-    def test_backward_compatibility_no_player_configs(self, simple_map):
-        """Test that old saves without player_configs still load."""
-        game = GameState(simple_map, num_players=2)
-        save_data = game.to_dict()
-
-        # Remove player_configs to simulate old save
-        del save_data["player_configs"]
-
-        restored_game = GameState.from_dict(save_data, simple_map)
-
-        # Should have empty player_configs
-        assert restored_game.player_configs == []
-
     def test_player_configs_in_replay(self, game_with_actions):
         """Test that player_configs are included in replay."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -393,7 +380,7 @@ class TestFullSaveLoadCycle:
             save_path = game_with_actions.save_to_file(filepath=str(Path(tmpdir) / "test_save.json"))
 
             # Load the save data
-            save_data = FileIO.load_game(save_path)
+            save_data = json.loads(Path(save_path).read_text(encoding="utf-8"))
 
             # Restore game state (the tile codes, as rows; this used to pass
             # the RL encoding grid.to_numpy(), which built an all-ocean map)
@@ -422,7 +409,7 @@ class TestReplayPadding:
         """Test that ReplayPlayer adds padding to small maps."""
         import pandas as pd
 
-        from reinforcetactics.constants import MIN_MAP_SIZE
+        from reinforcetactics.rules import MIN_MAP_SIZE
         from reinforcetactics.utils.replay_player import REPLAY_BORDER_SIZE, ReplayPlayer
 
         game = GameState(simple_map, num_players=2)

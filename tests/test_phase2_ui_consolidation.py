@@ -499,6 +499,7 @@ class TestResponsiveLayoutsAndReplayPlayer:
             game.end_turn()
         replay_data = {
             "game_info": {
+                "replay_schema_version": 3,
                 "num_players": 2,
                 "fog_of_war": True,
                 "initial_map": game.initial_map_data,
@@ -577,3 +578,19 @@ class TestI18nCompleteness:
             assert lang.get("player_config.fog_of_war") == TRANSLATIONS[lang_name]["player_config.fog_of_war"]
             assert lang.get("map_editor.title") == TRANSLATIONS[lang_name]["map_editor.title"]
             assert get_language() is not None
+
+    def test_every_translation_key_is_used_by_the_package(self):
+        # A key nobody looks up is dead text that five tables keep in step.
+        # A key counts as used when it appears as a string literal anywhere
+        # in the package, or falls under a prefix that code completes at
+        # run time (``lang.get(f"player_config.{bot_type}", ...)``).
+        dynamic_prefixes = ("player_config.",)
+        literals: set[str] = set()
+        for py_file in (REPO_ROOT / "reinforcetactics").rglob("*.py"):
+            if py_file.name == "language.py":
+                continue
+            for node in ast.walk(ast.parse(py_file.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    literals.add(node.value)
+        unused = sorted(key for key in TRANSLATIONS["english"] if key not in literals and not key.startswith(dynamic_prefixes))
+        assert unused == []

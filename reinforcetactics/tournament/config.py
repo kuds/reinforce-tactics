@@ -257,26 +257,6 @@ class TournamentConfig:
         self.maps.append(MapConfig(path=path, max_turns=max_turns or self.max_turns))
         return self
 
-    def add_maps_from_directory(self, directory: str, max_turns: int | None = None) -> Self:
-        """
-        Add all CSV maps from a directory.
-
-        Args:
-            directory: Directory to scan for maps
-            max_turns: Optional max turns override
-
-        Returns:
-            self for chaining
-        """
-        dir_path = Path(directory)
-        if not dir_path.exists():
-            raise ValueError(f"Directory not found: {directory}")
-
-        for map_file in sorted(dir_path.glob("*.csv")):
-            self.add_map(str(map_file), max_turns)
-
-        return self
-
 
 def parse_bots_from_config(data: dict[str, Any]) -> list[BotDescriptor]:
     """

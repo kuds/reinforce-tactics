@@ -8,7 +8,7 @@ run_config provenance snapshot.
 import numpy as np
 import pytest
 
-from reinforcetactics import constants as C
+from reinforcetactics import rules as C
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.mechanics import GameMechanics
 from reinforcetactics.core.unit import Unit

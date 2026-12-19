@@ -8,7 +8,6 @@ This module contains the command implementations for different modes:
 - stats: Display training statistics
 """
 
-import sys
 import traceback
 from pathlib import Path
 
@@ -140,8 +139,6 @@ def play_mode(_args):
     print("\n🎮 Starting Interactive Play Mode...\n")
 
     try:
-        sys.path.insert(0, str(Path(__file__).parent.parent))
-
         # Import game components to validate they exist
         import pygame
 
@@ -176,15 +173,12 @@ def play_mode(_args):
                 if pending_new_game:
                     pending_new_game = False
                     main_menu = MainMenu()
-                    if hasattr(main_menu, "_new_game"):
-                        menu_result = main_menu._new_game()
-                        if menu_result is None:
-                            if pygame.event.peek(pygame.QUIT):
-                                menu_result = {"type": "exit"}
-                            else:
-                                menu_result = main_menu.run()
-                    else:
-                        menu_result = main_menu.run()
+                    menu_result = main_menu._new_game()
+                    if menu_result is None:
+                        if pygame.event.peek(pygame.QUIT):
+                            menu_result = {"type": "exit"}
+                        else:
+                            menu_result = main_menu.run()
                 else:
                     menu_result = MainMenu().run()
 
@@ -196,7 +190,7 @@ def play_mode(_args):
                 game_result = None
                 if menu_result["type"] == "new_game":
                     game_result = start_new_game(
-                        mode=menu_result.get("mode", "human_vs_computer"),
+                        mode=menu_result.get("mode", "1v1"),
                         selected_map=menu_result.get("map"),
                         player_configs=menu_result.get("players"),
                         fog_of_war=menu_result.get("fog_of_war", False),

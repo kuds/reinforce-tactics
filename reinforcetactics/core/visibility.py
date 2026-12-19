@@ -352,22 +352,6 @@ class VisibilityMap:
             return int(self.state[y, x])
         return UNEXPLORED
 
-    def get_visible_mask(self) -> np.ndarray:
-        """Get a boolean mask of currently visible tiles.
-
-        Returns:
-            2D numpy array where True = visible
-        """
-        return self.state == VISIBLE
-
-    def get_explored_mask(self) -> np.ndarray:
-        """Get a boolean mask of explored tiles.
-
-        Returns:
-            2D numpy array where True = explored (visible or shrouded)
-        """
-        return self.state >= SHROUDED
-
     def get_last_seen_structure(self, x: int, y: int) -> StructureSnapshot | None:
         """Get the last-seen structure info at a position.
 

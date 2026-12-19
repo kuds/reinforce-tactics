@@ -15,9 +15,9 @@ from reinforcetactics.app import game_loop
 from reinforcetactics.app.game_loop import GameSession
 from reinforcetactics.app.input_handler import InputHandler
 from reinforcetactics.cli import commands
-from reinforcetactics.constants import MIN_MAP_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE
+from reinforcetactics.rules import MIN_MAP_SIZE
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus.base import Menu
 from reinforcetactics.ui.menus.game_setup.map_selection_menu import MapSelectionMenu
@@ -707,7 +707,7 @@ class TestMapEditorFixes:
         assert any("1v1" in p and "1v1v1" not in p for p in picker.available_maps)
         assert any("2v2" in p for p in picker.available_maps)
 
-        # Verify MapEditorMenu._edit_map loads raw CSV (for_ui=False) without injecting borders
+        # Verify MapEditorMenu._edit_map loads the raw CSV without injecting borders
         csv_path = tmp_path / "raw_map.csv"
         raw_df = pd.DataFrame(np.full((MIN_MAP_SIZE, MIN_MAP_SIZE), "p", dtype=object))
         raw_df.iloc[0, 0] = "h_1"

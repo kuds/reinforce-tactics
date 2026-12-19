@@ -16,11 +16,12 @@ import pygame
 import pytest
 
 from reinforcetactics.app.input_handler import InputHandler
-from reinforcetactics.constants import BUILDING_MAX_HEALTH, TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
 from reinforcetactics.game.llm_bot import LLMBot
 from reinforcetactics.rl.observation import build_observation
+from reinforcetactics.rules import BUILDING_MAX_HEALTH
+from reinforcetactics.ui.assets import TILE_SIZE
 from reinforcetactics.ui.menus.in_game.unit_action_menu import UnitActionMenu
 from reinforcetactics.ui.renderer import Renderer
 from reinforcetactics.utils import settings as settings_module

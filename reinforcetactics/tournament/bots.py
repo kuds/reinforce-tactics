@@ -69,9 +69,6 @@ class BotDescriptor:
     api_key: str | None = None
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
 
-    # Class-level cache for bot classes
-    _bot_classes: dict[str, type] = field(default_factory=dict, repr=False)
-
     def __post_init__(self):
         """Validate the descriptor after initialization."""
         if isinstance(self.bot_type, str):
@@ -571,7 +568,9 @@ def _test_anthropic_key(api_key: str) -> bool:
     try:
         import anthropic
 
-        anthropic.Anthropic(api_key=api_key)
+        client = anthropic.Anthropic(api_key=api_key)
+        # Building the client sends nothing; list the models (free) so that a bad key fails here.
+        client.models.list()
         return True
     except Exception as e:
         logger.warning(f"Anthropic API key test failed: {e}")

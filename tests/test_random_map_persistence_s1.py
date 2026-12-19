@@ -83,6 +83,7 @@ def _load_via_gui(monkeypatch, save_data):
 
     def fake_run(session):
         captured["game"] = session.game
+        captured["bots"] = session.bots
         return "main_menu"
 
     monkeypatch.setattr(game_loop.GameSession, "run", fake_run)
@@ -165,7 +166,7 @@ class TestRandomMapSaveLoadThroughTheGui:
 
     def test_recorded_terrain_wins_over_an_edited_map_file(self, gui_env, monkeypatch):
         """A save must not silently move onto different terrain if its map file changes."""
-        game = GameState(FileIO.load_map(str(BEGINNER_MAP), for_ui=True, border_size=2), num_players=2)
+        game = GameState(FileIO.load_map(str(BEGINNER_MAP)), num_players=2)
         game.map_file_used = str(SKIRMISH_MAP)  # as if beginner.csv had since been replaced
         save_data = json.loads(json.dumps(game.to_dict()))
 
@@ -173,22 +174,40 @@ class TestRandomMapSaveLoadThroughTheGui:
 
         assert _terrain(loaded["game"]) == _terrain(game)
 
-    def test_saves_without_recorded_terrain_still_load_from_their_map_file(self, gui_env, monkeypatch):
-        """The shipped scenario saves predate the terrain field."""
+    def test_a_shipped_scenario_loads_from_any_directory_against_simplebot(self, gui_env, monkeypatch, capsys):
+        """The scenario saves record their terrain and seats, so Load Game needs neither the map file nor a fallback.
+
+        As format 1 files they named ``maps/1v1/...csv`` relative to the
+        working directory (here a temp dir, where that file is missing) and
+        got SimpleBot from a fallback for saves with no seats recorded.
+        """
         scenario = json.loads((REPO_ROOT / "saves" / "skirmish_scenario.json").read_text())
-        assert "map_data" not in scenario
-        scenario["map_file"] = str(REPO_ROOT / scenario["map_file"])
 
         loaded = _load_via_gui(monkeypatch, scenario)
 
-        expected = GameState(FileIO.load_map(scenario["map_file"], for_ui=True, border_size=2), num_players=2)
-        assert [[t.type for t in row] for row in loaded["game"].grid.tiles] == [
-            [t.type for t in row] for row in expected.grid.tiles
+        game = loaded["game"]
+        assert [[t.type for t in row] for row in game.grid.tiles] == [
+            [code.split("_")[0] for code in row] for row in scenario["map_data"]
         ]
+        assert len(game.units) == len(scenario["units"]) == 8
+        assert {player: type(bot).__name__ for player, bot in loaded["bots"].items()} == {2: "SimpleBot"}
+        assert "Map file not found" not in capsys.readouterr().out
 
-    def test_old_random_map_save_is_refused_not_rebuilt_on_new_terrain(self, gui_env, monkeypatch):
+    def test_a_format_1_save_is_refused_with_the_reason(self, gui_env, monkeypatch, capsys):
+        """A save from before format 2 (no version, no terrain) gets a clear message, not a guess at its map."""
+        save_data = json.loads(json.dumps(GameState(FileIO.load_map(str(BEGINNER_MAP)), num_players=2).to_dict()))
+        del save_data["save_format_version"], save_data["map_data"]
+        save_data["map_file"] = str(BEGINNER_MAP)  # the file a format 1 save was reloaded from
+
+        loaded = _load_via_gui(monkeypatch, save_data)
+
+        assert loaded["result"] == "main_menu"
+        assert "game" not in loaded
+        assert "save format v1 is no longer supported" in capsys.readouterr().out
+
+    def test_a_save_without_recorded_terrain_is_refused_not_rebuilt_on_new_terrain(self, gui_env, monkeypatch):
         save_data = json.loads(json.dumps(_random_game().to_dict()))
-        del save_data["map_data"]  # as written before the terrain was recorded
+        del save_data["map_data"]
 
         loaded = _load_via_gui(monkeypatch, save_data)
 
@@ -285,7 +304,9 @@ class TestRandomMapReplays:
     def test_replay_without_terrain_uses_its_map_file_not_a_random_map(self, gui_env, monkeypatch):
         replay_path = gui_env / "replay_no_terrain.json"
         replay_path.write_text(
-            json.dumps({"game_info": {"num_players": 2, "map_file": str(BEGINNER_MAP)}, "actions": []}),
+            json.dumps(
+                {"game_info": {"replay_schema_version": 3, "num_players": 2, "map_file": str(BEGINNER_MAP)}, "actions": []}
+            ),
         )
         captured = {}
 
@@ -303,32 +324,14 @@ class TestRandomMapReplays:
 
     def test_replay_with_no_map_at_all_is_refused(self, gui_env, monkeypatch):
         replay_path = gui_env / "replay_no_map.json"
-        replay_path.write_text(json.dumps({"game_info": {"num_players": 2, "map_file": None}, "actions": []}))
+        replay_path.write_text(
+            json.dumps({"game_info": {"replay_schema_version": 3, "num_players": 2, "map_file": None}, "actions": []})
+        )
         constructed = []
         monkeypatch.setattr(game_loop, "ReplayPlayer", lambda *args: constructed.append(args))
 
         assert game_loop.watch_replay(str(replay_path)) == "main_menu"
         assert constructed == [], "the replay must not be played on a made-up map"
-
-    def test_video_export_of_snapshots_uses_their_recorded_terrain(self, gui_env, monkeypatch):
-        game = _random_game()
-        game.create_unit("W", 1, 3, 1)
-        snapshots = [json.loads(json.dumps(game.to_dict()))]
-        rendered = []
-
-        def consume(frames, output_path, fps, scale=None):
-            for _ in frames:
-                pass
-            return output_path
-
-        monkeypatch.setattr(video, "_write_frames_to_video", consume)
-        monkeypatch.setattr(video, "_draw_video_hud", lambda screen, gs: rendered.append(gs))
-
-        video.record_game_to_video(snapshots, output_path=str(gui_env / "out.mp4"))
-
-        assert len(rendered) == 1
-        assert _terrain(rendered[0]) == _terrain(game)
-        assert _units(rendered[0]) == _units(game)
 
     def test_replay_video_export_falls_back_to_the_map_file(self, gui_env, monkeypatch):
         written = []
@@ -347,7 +350,7 @@ class TestRandomMapReplays:
                 written.append(frame.shape)
 
         monkeypatch.setattr(video, "_VideoWriter", FakeWriter)
-        replay = {"game_info": {"num_players": 2, "map_file": str(BEGINNER_MAP)}, "actions": []}
+        replay = {"game_info": {"replay_schema_version": 3, "num_players": 2, "map_file": str(BEGINNER_MAP)}, "actions": []}
 
         video.record_replay_to_video(replay, output_path=str(gui_env / "out.mp4"), fps=1)
 

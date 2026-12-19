@@ -38,7 +38,7 @@ from reinforcetactics.tournament import (
     TournamentConfig,
     TournamentRunner,
 )
-from reinforcetactics.tournament.bots import SCRIPTED_TOURNAMENT_TYPES
+from reinforcetactics.tournament.config import parse_bots_from_config
 from reinforcetactics.tournament.schedule import CompletedMatchInfo
 
 logger = logsetup.script_logger(__file__)
@@ -216,72 +216,31 @@ def load_config(config_path: str) -> dict[str, Any]:
     return config
 
 
+# The environment variable that carries each LLM provider's API key into the container.
+PROVIDER_KEY_VARIABLES = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY"}
+
+
 def create_bots_from_config(config: dict[str, Any]) -> list[BotDescriptor]:
-    """Create BotDescriptor instances from config."""
+    """The config's bots, without the ones this container cannot run.
+
+    The tournament library parses the entries, so an unknown bot type raises
+    ``ValueError`` here as it does everywhere else. An LLM bot whose provider
+    key is not in the environment, or a model bot whose file is missing, is
+    left out with a warning, so that one config serves every deployment.
+    """
     bots = []
-
-    for bot_config in config["bots"]:
-        name = bot_config["name"]
-        bot_type = bot_config["type"]
-
-        if bot_type in SCRIPTED_TOURNAMENT_TYPES:
-            bots.append(BotDescriptor(name=name, bot_type=BotType(bot_type)))
-        elif bot_type == "llm":
-            provider = bot_config.get("provider")
-            model = bot_config.get("model")
-            temperature = bot_config.get("temperature")
-            max_tokens = bot_config.get("max_tokens", 8000)
-
-            # Validate API keys
-            if provider == "openai":
-                if not os.environ.get("OPENAI_API_KEY"):
-                    logger.warning(f"Skipping {name}: OPENAI_API_KEY not set")
-                    continue
-            elif provider == "anthropic":
-                if not os.environ.get("ANTHROPIC_API_KEY"):
-                    logger.warning(f"Skipping {name}: ANTHROPIC_API_KEY not set")
-                    continue
-            elif provider == "google":
-                if not os.environ.get("GOOGLE_API_KEY"):
-                    logger.warning(f"Skipping {name}: GOOGLE_API_KEY not set")
-                    continue
-
-            bots.append(
-                BotDescriptor(
-                    name=name,
-                    bot_type=BotType.LLM,
-                    provider=provider,
-                    model=model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-            )
-        elif bot_type == "model":
-            model_path = bot_config.get("model_path")
-            if model_path and Path(model_path).exists():
-                bots.append(BotDescriptor(name=name, bot_type=BotType.MODEL, model_path=model_path))
-            else:
-                logger.warning(f"Skipping {name}: model file not found at {model_path}")
-        elif bot_type == "alphazero":
-            model_path = bot_config.get("model_path")
-            if model_path and Path(model_path).exists():
-                extra = {
-                    k: v
-                    for k, v in bot_config.items()
-                    if k in ("num_simulations", "c_puct", "eval_batch_size", "reuse_tree", "device") and v is not None
-                }
-                bots.append(
-                    BotDescriptor(
-                        name=name,
-                        bot_type=BotType.ALPHAZERO,
-                        model_path=model_path,
-                        temperature=bot_config.get("temperature"),
-                        extra_kwargs=extra,
-                    )
-                )
-            else:
-                logger.warning(f"Skipping {name}: AlphaZero model file not found at {model_path}")
-
+    for bot in parse_bots_from_config(config):
+        if bot.bot_type == BotType.LLM:
+            variable = PROVIDER_KEY_VARIABLES.get(bot.provider or "")
+            if variable and not os.environ.get(variable):
+                logger.warning("Skipping %s: %s not set", bot.name, variable)
+                continue
+        elif bot.bot_type in (BotType.MODEL, BotType.ALPHAZERO):
+            if not bot.model_path or not Path(bot.model_path).exists():
+                kind = "AlphaZero model" if bot.bot_type == BotType.ALPHAZERO else "model"
+                logger.warning("Skipping %s: %s file not found at %s", bot.name, kind, bot.model_path)
+                continue
+        bots.append(bot)
     return bots
 
 
@@ -305,7 +264,11 @@ def main():
         sys.exit(1)
 
     # Create bots
-    bots = create_bots_from_config(raw_config)
+    try:
+        bots = create_bots_from_config(raw_config)
+    except ValueError as e:
+        logger.error("Invalid bot in config: %s", e)
+        sys.exit(1)
     if len(bots) < 2:
         logger.error("Need at least 2 bots for a tournament. Check API keys and config.")
         sys.exit(1)

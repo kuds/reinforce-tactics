@@ -601,7 +601,7 @@ class TestMediumBotCounterRule:
             simple_game.place_unit("A", 3, y, 1)
 
         # Force the affordable list to include both K and W.
-        from reinforcetactics.constants import UNIT_DATA
+        from reinforcetactics.rules import UNIT_DATA
 
         priorities = []
         for unit_type in ("W", "K"):

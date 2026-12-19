@@ -33,20 +33,6 @@ LOG_DEFAULTS = {"train": "INFO", "evaluate": "WARNING", "play": "INFO", "stats":
 
 def main():
     """Main entry point."""
-    # Before the settings load, so what they log is formatted (and kept for the
-    # play log); set up again below once --mode and --log-level are known.
-    logsetup.configure_logging(default="INFO", console_level="WARNING")
-
-    # Initialize settings
-    from reinforcetactics.utils.language import get_language
-    from reinforcetactics.utils.settings import get_settings
-
-    settings = get_settings()
-    _ = get_language()  # Initialize language system
-
-    # Ensure all directories exist
-    settings.ensure_directories()
-
     parser = argparse.ArgumentParser(
         description="Reinforce Tactics - Play, train single-opponent baselines, and evaluate checkpoints",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -122,7 +108,10 @@ Examples:
     elif args.mode == "evaluate":
         evaluate_mode(args)
     elif args.mode == "play":
-        logsetup.add_log_file(settings.get_path("logs"), "play")  # logs/ unless settings.json names paths.logs
+        # Only play reads settings.json; the other modes never load it.
+        from reinforcetactics.utils.settings import get_settings
+
+        logsetup.add_log_file(get_settings().get("paths.logs", "logs"), "play")
         play_mode(args)
     elif args.mode == "stats":
         stats_mode(args)

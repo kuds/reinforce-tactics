@@ -2303,11 +2303,6 @@ class MasterBot(AdvancedBot):
     branch in ``act_with_unit_enhanced`` Priority 4.6).
     """
 
-    # Cap on the number of attackers to consider reordering per target.
-    # We don't permute all orderings (parent's biggest-hitter-first is
-    # usually optimal); we just check the reverse as a safety swap.
-    MAX_PERMUTE_ATTACKERS = 6
-
     def __init__(self, game_state, player=2, rng=None):
         super().__init__(game_state, player, rng=rng)
         # Per-turn cached threat map. Rebuilt in take_turn before any move

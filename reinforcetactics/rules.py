@@ -3,12 +3,10 @@ Game rules: tile types, unit stats, economy, combat and status effects.
 
 This is the data the headless engine (``core``, ``game``, ``rl``) plays by.
 Rendering data (colours, sprite files, animation layout) lives in
-:mod:`reinforcetactics.ui.assets`, and :mod:`reinforcetactics.constants`
-re-exports both for older imports.
+:mod:`reinforcetactics.ui.assets`.
 """
 
 from enum import Enum
-from typing import Self
 
 
 class TileType(Enum):
@@ -23,14 +21,6 @@ class TileType(Enum):
     HEADQUARTERS = "h"
     TOWER = "t"
     OCEAN = "o"
-
-    @classmethod
-    def from_code(cls, code: str) -> Self:
-        """Get TileType from single-letter code."""
-        for tile_type in cls:
-            if tile_type.value == code:
-                return tile_type
-        raise ValueError(f"Unknown tile code: {code}")
 
     def is_walkable(self) -> bool:
         """Check if this tile type can be walked on."""

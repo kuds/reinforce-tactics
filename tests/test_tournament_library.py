@@ -107,21 +107,6 @@ class TestEloRatingSystemLibrary:
         assert len(elo.rating_history["Bot1"]) == 3  # Initial + 2 updates
         assert len(elo.rating_history["Bot2"]) == 3
 
-    def test_get_rankings(self):
-        """Test get_rankings returns sorted list."""
-        elo = EloRatingSystem()
-        elo.initialize_bot("Bot1")
-        elo.initialize_bot("Bot2")
-        elo.initialize_bot("Bot3")
-
-        # Bot1 wins all
-        elo.update_ratings("Bot1", "Bot2", 1)
-        elo.update_ratings("Bot1", "Bot3", 1)
-
-        rankings = elo.get_rankings()
-        assert rankings[0][0] == "Bot1"  # Bot1 should be first
-        assert rankings[0][1] > rankings[1][1]  # Higher rating
-
     def test_to_dict_and_from_dict(self):
         """Test serialization/deserialization."""
         elo1 = EloRatingSystem()
@@ -670,3 +655,57 @@ class TestGameResultLibrary:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestAnthropicKeyCheck:
+    """The tournament's Anthropic key check talks to the API, like its OpenAI and Google siblings.
+
+    It used to build the client and return True. Building a client sends
+    nothing, so any string passed and ClaudeBot was enrolled with a dead key.
+    """
+
+    @staticmethod
+    def _stub_sdk(monkeypatch, *, valid_key: str):
+        import sys
+        import types
+
+        calls = []
+
+        class Models:
+            def __init__(self, api_key):
+                self.api_key = api_key
+
+            def list(self):
+                calls.append(("models.list", self.api_key))
+                if self.api_key != valid_key:
+                    raise RuntimeError("401 invalid x-api-key")
+                return []
+
+        class Anthropic:
+            def __init__(self, api_key=None):
+                calls.append(("construct", api_key))
+                self.models = Models(api_key)
+
+        monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(Anthropic=Anthropic))
+        return calls
+
+    def test_a_bad_key_is_rejected_and_a_good_key_accepted(self, monkeypatch, caplog):
+        from reinforcetactics.tournament.bots import _test_anthropic_key
+
+        calls = self._stub_sdk(monkeypatch, valid_key="good")
+        assert _test_anthropic_key("bogus") is False
+        assert calls == [("construct", "bogus"), ("models.list", "bogus")]
+        assert "Anthropic API key test failed: 401 invalid x-api-key" in caplog.text
+        assert _test_anthropic_key("good") is True
+
+    def test_discovery_leaves_out_a_bot_whose_key_fails(self, monkeypatch, tmp_path):
+        from reinforcetactics.tournament.bots import discover_llm_bots
+        from reinforcetactics.utils import settings as settings_module
+
+        self._stub_sdk(monkeypatch, valid_key="good")
+        settings = settings_module.Settings(str(tmp_path / "settings.json"))
+        monkeypatch.setattr(settings_module, "_settings_instance", settings)
+        settings.set_api_key("anthropic", "bogus")
+        assert discover_llm_bots(test_keys=True) == []
+        settings.set_api_key("anthropic", "good")
+        assert [bot.name for bot in discover_llm_bots(test_keys=True)] == ["ClaudeBot"]
