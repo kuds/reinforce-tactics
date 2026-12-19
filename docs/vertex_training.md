@@ -58,9 +58,9 @@ Everything after the script name is the training command run inside the
 container. The image entrypoint wraps it with GCS sync.
 
 ```bash
-# PPO via main.py
-BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
-  python3 main.py --mode train --algorithm ppo --timesteps 10000000 --opponent bot
+# No command: the starter curriculum, the image's default
+# (python3 scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml)
+BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh
 
 # Feudal RL via the advanced script
 BUCKET=YOUR_BUCKET \
@@ -74,7 +74,19 @@ BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
 ```
 
 `BUCKET` is required — it's where artifacts land. Outputs for a job go to
-`gs://BUCKET/jobs/<JOB_NAME>/{models,checkpoints,tensorboard,logs}/`.
+`gs://BUCKET/jobs/<JOB_NAME>/{models,checkpoints,tensorboard,logs}/`, and a
+`train_bootstrap.py` run to `gs://BUCKET/jobs/<JOB_NAME>/<run timestamp>/`.
+
+The default job is one curriculum stage (SimpleBot on the 6x6 starter map) of
+at most 500k steps, 1M if the stage spends its retry, on whatever device the
+machine has. It ends with exit code `0` when the stage promotes and `3` when
+it runs out of budget first (Vertex then shows the job as *Failed*; the run,
+with its `final_model.zip`, is in the bucket either way; see
+[Exit codes](#exit-codes)). An argument-less job starts a new run each time:
+to continue an interrupted one, see
+[Resuming an interrupted run](#resuming-an-interrupted-run), or launch seeds
+with `scripts/train/run_seeds.py --backend vertex`, which restores and resumes
+them.
 
 ### Choosing a config on the CLI
 
@@ -87,7 +99,6 @@ points accept `--config <yaml>`:
 | `scripts/train/train_feudal_rl.py` | ✅ |
 | `scripts/train/train_alphazero.py` | ✅ |
 | `scripts/train/train_self_play.py` | ✅ |
-| `main.py` (`--mode train`) | ❌ — individual flags only (`--algorithm`, `--timesteps`, …) |
 
 ### Curriculum bootstrap — charts & videos
 
@@ -107,6 +118,8 @@ BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
 
 # With a BC warm-start built first. The scenario maps must match the config's
 # stage maps: skirmish_bc_selfplay.yaml and bc_skirmish_warmstart.yaml are both 8x8.
+# The scenarios take the config's unit roster and the seats its agent_seat trains;
+# a tenth of the episodes is held out and reported per seat (charts/bc/).
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_bootstrap.py \
     --config configs/ppo/skirmish_bc_selfplay.yaml \
@@ -157,6 +170,18 @@ A `SIGTERM` that arrives once the run has ended, while its upload is in
 progress, is ignored so the upload can finish; the exit code then still reports
 how the run ended.
 
+The entrypoint (`scripts/cloud/vertex_train.py`) adds three endings of its own,
+each with an `ERROR` line in the job log that names the cause:
+
+| Code | Meaning |
+|---|---|
+| `2` | The output destination cannot be used (not a `gs://` URI, or the image has no `google-cloud-storage`). The command was not started: nothing it wrote could have been kept |
+| `1` | `RESTORE_DIRS` could not be downloaded. The command was not started, so a resubmitted seed never begins again from step 0 over its own history |
+| `74` | The command exited `0`, and the final sync and one retry still left files that are not in the bucket. `run_seeds.py` reports such a seed instead of calling it finished |
+
+A command that ended with its own non-zero code keeps that code whatever the
+upload did.
+
 #### Resuming an interrupted run
 
 A run that ended with `143` (or `130`, or was killed outright) can continue
@@ -191,7 +216,10 @@ resume point on; a different `ppo.policy` or `ppo.policy_kwargs` is refused
 even then, because the checkpoint's network is what continues.
 `--force` is also needed to resume a run whose records stop short of stages
 that already have output (resuming would overwrite them), a `--build-bc`
-run stopped before its warm start was built (it then resumes without one), or
+run stopped before its warm start was built (it then resumes without one;
+`--resume-if-exists --build-bc`, the command `run_seeds.py` repeats, builds
+the warm start again instead, and continues a run whose warm start is built
+with the checkpoint its record names), or
 a run directory whose `resolved_config.yaml` was lost (pass its config with
 `--config`). The warm-start checkpoint has to exist only when no checkpoint
 of the run was saved yet, so stage 1 starts over. A plain `--output-dir`
@@ -248,13 +276,15 @@ read the files.
 
 ```bash
 gcloud storage ls   gs://YOUR_BUCKET/jobs/JOB_NAME/
-gcloud storage cp -r gs://YOUR_BUCKET/jobs/JOB_NAME/models ./models
+gcloud storage cp -r gs://YOUR_BUCKET/jobs/JOB_NAME ./bootstrap_run
 ```
 
-Then evaluate locally:
+Then evaluate locally. A `train_bootstrap.py` run is the `<run timestamp>/`
+directory in there; its `final_model.zip` is played with the settings the run
+recorded:
 
 ```bash
-python main.py --mode evaluate --model models/ppo_final.zip --episodes 20
+python main.py --mode evaluate --model ./bootstrap_run/RUN_TIMESTAMP/final_model.zip --episodes 20
 ```
 
 ## How artifact persistence works
@@ -263,7 +293,7 @@ The container entrypoint is the wrapper, not the training command directly:
 
 ```dockerfile
 ENTRYPOINT ["python3", "scripts/cloud/vertex_train.py"]
-CMD ["python3", "main.py", "--mode", "train"]
+CMD ["python3", "scripts/train/train_bootstrap.py", "--config", "configs/ppo/maskable_ppo.yaml"]
 ```
 
 The wrapper:
@@ -280,7 +310,11 @@ The wrapper:
    directory under `benchmarks/bootstrap/` to `gs://.../jobs/<name>/<run>/` (the
    same place `train_bootstrap.py` uploads it to when run on its own), and any
    `GCS_SYNC_DIRS` entries. Unchanged files, and `*.partial` files still being
-   written, are skipped.
+   written, are skipped. A file the trainer removed after the job uploaded or
+   restored it (a promoted stage's `latest.zip`, the `bc_warmstart.pending`
+   marker of a `--build-bc` run) is deleted from the bucket by a later sync,
+   so a resubmitted job restores the run as it stood. Objects the job did not
+   upload or restore are never deleted.
 4. Forwards `SIGTERM`/`SIGINT` (Vertex sends `SIGTERM` on cancel/preemption) to
    the trainer so it can checkpoint, then performs a **final sync** before exit.
    `train_bootstrap.py` turns the `SIGTERM` into a clean exit (code 143); seeing
@@ -289,7 +323,15 @@ The wrapper:
 5. Exits with the trainer's exit code, or `128 + N` when the trainer was killed by
    signal `N`.
 
-Uploads are best-effort: a transient storage hiccup is logged, never fatal.
+A failed upload is logged and tried again by the next sync (a file is recorded
+as sent only once it is stored). An object that cannot be deleted (a service
+account that may create objects but not delete them) is logged as a warning
+and stays in the bucket; the job does not fail for it. `run_manifest.json` is uploaded last, and only
+when every other file of its run directory was stored, so the bucket never
+holds a manifest that is ahead of the `latest.zip` it describes. A restored run
+directory whose manifest is nevertheless ahead of its checkpoint is reported
+with an `ERROR` line before the command starts. What is still missing after the
+final sync and its retry fails the job (exit `74` above).
 
 ## IAM / permissions
 
@@ -308,7 +350,8 @@ gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET \
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `google-cloud-storage not installed; skipping GCS sync` | The image wasn't built with the `[cloud]` extra. Rebuild with `build_image.sh` (the `Dockerfile` installs it). |
+| Job fails at once with `Cannot sync outputs to ... not starting the command` (exit 2) | The destination is not a `gs://` URI, or the image wasn't built with the `[cloud]` extra. Rebuild with `build_image.sh` (the `Dockerfile` installs it). |
+| Job marked *Failed* with exit code 74 | The run finished but its upload did not: read the `Sync to ... is incomplete` line in the log (usually a permission or quota error on the bucket). |
 | Job runs but bucket stays empty | Service account lacks `storage.objectAdmin` on the bucket (see IAM above). |
 | Bootstrap job marked *Failed* with exit code 3 | The curriculum stalled (see [Exit codes](#exit-codes)); the partial run is in the bucket. |
 | `Quota exceeded` on submit | Request GPU quota for the region, or set `ACCELERATOR_COUNT=0` for a CPU smoke test. |

@@ -36,8 +36,12 @@ dependencies = [
     "tensorboard",
     "pandas",
     "PyYAML",
-    # SB3's model.learn(progress_bar=True) (the CLI's --mode train, the
-    # training scripts and the examples) raises ImportError at the start of
+    # The training charts (reinforcetactics/rl/viz.py): a default
+    # scripts/train/train_bootstrap.py run writes them, so the base install
+    # must be able to (--skip-plots runs without it).
+    "matplotlib",
+    # SB3's model.learn(progress_bar=True) (the training scripts and the
+    # examples) raises ImportError at the start of
     # training unless both are installed. stable-baselines3 lists them only in
     # its [extra], and scripts/eval_agent.py imports tqdm directly.
     "tqdm",
@@ -48,7 +52,6 @@ dependencies = [
 gui = [
     "pygame-ce",
     "opencv-python",
-    "matplotlib",
     # >=13.0.0 includes fixes for GHSA-5x8w-8jj5-q52h and GHSA-xcvg-w56q-r89m.
     "Pillow>=13.0.0",
     # Replay video export (reinforcetactics/utils/video.py) imports both.

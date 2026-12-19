@@ -2,9 +2,10 @@
 
 ``tqdm`` and ``rich`` were used but declared nowhere: SB3's
 ``model.learn(progress_bar=True)`` imports both, so the Docker image's
-default ``CMD`` (``main.py --mode train``), the Vertex submit script's default
-job and the training scripts built the env and the model and then died with
-``ImportError`` at the start of training. ``scripts/eval_agent.py`` imported
+default ``CMD`` (then the since-removed ``main.py --mode train``), the Vertex
+submit script's default job and the training scripts built the env and the
+model and then died with ``ImportError`` at the start of training.
+``scripts/eval_agent.py`` imported
 ``tqdm`` directly and failed on ``--help``. Nothing exercised those entry
 points, and ``test_packaging.py`` only diffs requirements.txt against
 pyproject, so CI stayed green.
@@ -279,9 +280,9 @@ def test_every_third_party_import_is_declared(sources, declared_distributions):
 def test_progress_bar_dependencies_are_core(sources, core_dependencies):
     """SB3 needs tqdm and rich for progress_bar=True; they must ship with the base install.
 
-    Core rather than an extra: ``reinforcetactics/cli/commands.py`` (the Docker
-    image's default command) passes ``progress_bar=True``, and the image
-    installs only requirements.txt plus ``[cloud]``.
+    Core rather than an extra: the examples pass ``progress_bar=True`` and
+    ``scripts/train/train_self_play.py --progress-bar`` asks for it, and the
+    training image installs only requirements.txt plus ``[cloud]``.
     """
     calls = [call for path, source in sources.items() for call in _progress_bar_calls(source, path)]
     if not calls:

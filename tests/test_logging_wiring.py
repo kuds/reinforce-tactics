@@ -160,8 +160,6 @@ ENTRY_POINTS = [
     ("benchmarks/ppo_advanced_bridge/reproduce.py", ["eval", "--checkpoint", "c.zip", "--out", "o"], "ERROR", False),
     ("benchmarks/ppo_advanced_bridge/reproduce.py", ["ablate", "--checkpoint", "c.zip", "--out", "o"], "ERROR", False),
     ("examples/llm_bot_demo.py", None, "INFO", False),
-    ("examples/train_with_action_masking.py", [], "INFO", False),
-    ("examples/train_with_bc_warmstart.py", [], "INFO", False),
 ]
 _ROWS_PER_SCRIPT = collections.Counter(script for script, *_ in ENTRY_POINTS)
 ENTRY_POINT_IDS = [
@@ -751,10 +749,11 @@ def _long_step(*args, **kwargs):
     raise _Stop
 
 
-def _alphazero_training():
+def _alphazero_training(trainer, should_stop=None):
+    """Stands in for AlphaZeroTrainer.train: no iteration is run."""
     _assert_run_log_open()
     logging.getLogger("reinforcetactics.tests").info("long step started")
-    return {"iteration": []}
+    return trainer.history
 
 
 # Each driver loads its trainer and returns run(log_dir, seed) -> the run's directory (the one holding logs/).
@@ -804,23 +803,23 @@ def _feudal_rl_trainer(monkeypatch) -> Callable[[Path, int], Path]:
 
 def _alphazero_trainer(monkeypatch) -> Callable[[Path, int], Path]:
     module = _load_script(monkeypatch, "scripts/train/train_alphazero.py")
-    monkeypatch.setattr(module, "build_trainer", lambda args: SimpleNamespace(train=_alphazero_training))
+    monkeypatch.setattr(module.AlphaZeroTrainer, "train", _alphazero_training)  # a real (small) trainer that does not train
+    network = ["--map-file", STARTER, "--res-blocks", "1", "--channels", "8"]
 
     def run(out: Path, seed: int) -> Path:
-        monkeypatch.setattr(sys, "argv", ["train_alphazero.py", "--checkpoint-dir", str(out), "--seed", str(seed)])
-        module.main()
-        return out
+        assert module.main([*network, "--checkpoint-dir", str(out), "--seed", str(seed)]) == 0
+        (run_dir,) = out.iterdir()
+        return run_dir
 
     return run
 
 
-# Trainer -> (driver, whether it names the run). train_alphazero has no run
-# directory yet, so it sets only the seed.
+# Trainer -> (driver, whether it names the run).
 TRAINERS = {
     "train_bootstrap": (_bootstrap_trainer, True),
     "train_self_play": (_self_play_trainer, True),
     "train_feudal_rl": (_feudal_rl_trainer, True),
-    "train_alphazero": (_alphazero_trainer, False),
+    "train_alphazero": (_alphazero_trainer, True),
 }
 
 
@@ -832,12 +831,14 @@ def test_train_self_play_writes_its_run_log_with_what_came_before(monkeypatch, t
     assert f"[pid={PID} run={run_dir.name} seed=3]: Env: " in text
 
 
-def test_train_alphazero_writes_its_run_log_under_the_checkpoint_dir(monkeypatch, tmp_path, files):
-    """Its configuration block lists the training options, not --log-level."""
-    checkpoints = _alphazero_trainer(monkeypatch)(tmp_path / "ckpt", 5)
+def test_train_alphazero_writes_its_run_log_in_its_run_directory(monkeypatch, tmp_path, files):
+    """Each run has a directory under --checkpoint-dir; its settings block lists the trainer's settings, not --log-level."""
+    run_dir = _alphazero_trainer(monkeypatch)(tmp_path / "ckpt", 5)
 
-    text = _read(_only_file(checkpoints / "logs", rf"train\.{STAMP}\.p{PID}\.log"))
-    assert f"INFO reinforcetactics.scripts.train_alphazero [pid={PID} seed=5]: AlphaZero Training Configuration:" in text
+    assert run_dir.parent == tmp_path / "ckpt" and run_dir.name.startswith("alphazero_")
+    text = _read(_only_file(run_dir / "logs", rf"train\.{STAMP}\.p{PID}\.log"))
+    header = f"AlphaZero training settings (also in {run_dir / 'config.json'}):"
+    assert f"INFO reinforcetactics.scripts.train_alphazero [pid={PID} run={run_dir.name} seed=5]: {header}" in text
     options = [message.strip().partition(":")[0] for context, message in _records(text) if message.startswith("  ")]
     assert "seed" in options and "checkpoint_dir" in options
     assert "log_level" not in options
@@ -1052,14 +1053,14 @@ def cli(monkeypatch, tmp_path):
         logging.getLogger("reinforcetactics.cli.commands").info("mode %s ran", args.mode)
         seen.update(described=logsetup.describe(), console=logsetup.worker_spec()["console_level"])
 
-    for name in ("train_mode", "evaluate_mode", "play_mode", "stats_mode"):
+    for name in ("evaluate_mode", "play_mode", "stats_mode"):
         monkeypatch.setattr(cli_main, name, mode)
     return cli_main, seen
 
 
 @pytest.mark.parametrize(
     ("mode", "level", "console"),
-    [("play", "INFO", "WARNING"), ("train", "INFO", None), ("evaluate", "WARNING", None), ("stats", "WARNING", None)],
+    [("play", "INFO", "WARNING"), ("evaluate", "WARNING", None), ("stats", "WARNING", None)],
 )
 def test_cli_mode_default_level_and_console(cli, mode, level, console, monkeypatch, files):
     cli_main, seen = cli

@@ -70,7 +70,14 @@ SHIPPED_PATHS = [
     "scripts/cloud/vertex_train.py",
     "scripts/train/train_bootstrap.py",
     "configs/ppo/bootstrap.yaml",
+    # The image's default command: train_bootstrap.py --config configs/ppo/maskable_ppo.yaml.
+    "configs/ppo/maskable_ppo.yaml",
+    "maps/1v1/starter.csv",
     "maps/1v1/beginner.csv",
+    # The renderer's sprites and fonts: without them a job's replay videos fall
+    # back to letter tiles, unlike the same run's videos made locally.
+    "assets/sprites/tiles/city.png",
+    "assets/fonts/NotoSans-Regular.ttf",
 ]
 
 

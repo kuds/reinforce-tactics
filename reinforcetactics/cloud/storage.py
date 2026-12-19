@@ -1,7 +1,7 @@
 """Google Cloud Storage helpers for persisting training artifacts.
 
-Training runs (whether ``main.py`` or the scripts under ``scripts/train/``)
-write models, checkpoints, and logs to the local filesystem. On an ephemeral
+Training runs (the scripts under ``scripts/train/``) write models,
+checkpoints, and logs to the local filesystem. On an ephemeral
 runner such as a Vertex AI custom job those files vanish when the job ends, so
 this module provides small, dependency-light helpers to sync the local output
 directories up to a ``gs://`` location, and (:func:`download_tree`) to bring a
@@ -17,7 +17,10 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 from collections.abc import Iterable, Mapping, MutableMapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +47,37 @@ PARTIAL_SUFFIX = ".partial"
 # training command it wraps which local directories its final sync uploads,
 # and where to (``wrapper_sync_env`` writes it, ``synced_by_wrapper`` reads it).
 WRAPPER_SYNC_ENV = "GCS_WRAPPER_SYNC"
+
+
+class GCSUnavailableError(RuntimeError):
+    """``google-cloud-storage`` is not installed, so nothing can be stored or fetched."""
+
+
+@dataclass
+class SyncResult:
+    """What one upload pass over a directory did.
+
+    ``failed`` counts files whose upload raised (they are retried by the next
+    pass); ``held_back`` counts record files (``GCSUploader._RECORD_FILENAMES``)
+    left for the next pass because a file of their directory was not stored;
+    ``first_error`` names the first failed file and why. ``deleted`` counts
+    objects removed because their local file was removed since it was stored,
+    ``delete_failed`` those that could not be (they stay in the bucket, as
+    every removed file did before the sync mirrored removals, and are tried
+    again by the next pass).
+    """
+
+    uploaded: int = 0
+    failed: int = 0
+    held_back: int = 0
+    first_error: str | None = None
+    deleted: int = 0
+    delete_failed: int = 0
+
+    @property
+    def complete(self) -> bool:
+        """Whether everything the pass found is now in the bucket (a leftover object does not count against it)."""
+        return not self.failed and not self.held_back
 
 
 def parse_gcs_uri(uri: str) -> tuple[str, str]:
@@ -100,13 +134,31 @@ def is_available() -> bool:
     return True
 
 
+def require_gcs(uri: str, client: Any = None) -> tuple[str, str]:
+    """``(bucket, prefix)`` of ``uri``, or raise when nothing could be stored there or read from it.
+
+    ``ValueError`` for anything but a ``gs://`` URI with a bucket,
+    :class:`GCSUnavailableError` when ``google-cloud-storage`` is missing and
+    no ``client`` is injected. For callers that were told where to sync and
+    must not carry on as if they had.
+    """
+    parsed = parse_gcs_uri(uri)
+    if client is None and not is_available():
+        raise GCSUnavailableError(
+            f"google-cloud-storage is not installed, so {uri} cannot be reached (pip install 'reinforcetactics[cloud]')"
+        )
+    return parsed
+
+
 class GCSUploader:
     """Uploads files and directory trees to a Google Cloud Storage bucket.
 
-    Uploads are best-effort: failures are logged and reported via return values
-    rather than raised, so a transient storage error never takes down a training
-    run. A pre-built ``client`` may be injected (used by the tests); otherwise a
-    client is created lazily on first use.
+    A failed upload is logged and reported in the return value rather than
+    raised, so a transient storage error never takes down a training run;
+    :meth:`upload_directory` counts the failures, and it is the caller that
+    decides what an incomplete sync means. A pre-built ``client`` may be
+    injected (used by the tests); otherwise a client is created lazily on
+    first use.
     """
 
     def __init__(
@@ -121,6 +173,7 @@ class GCSUploader:
         self.credentials_file = credentials_file
         self._client: Any = client
         self._bucket: Any = None
+        self.last_error: str | None = None  # why the last failed upload_file failed
 
     def _get_bucket(self) -> Any:
         """Lazily initialise the client/bucket and return the bucket handle."""
@@ -146,48 +199,179 @@ class GCSUploader:
             full_remote_path = f"{self.prefix}{remote_path}"
             bucket.blob(full_remote_path).upload_from_filename(local_path)
             return f"gs://{self.bucket_name}/{full_remote_path}"
-        except Exception as e:  # pragma: no cover - defensive, network dependent
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.warning("Failed to upload %s to GCS: %s", local_path, e)
             return None
 
+    def delete_file(self, remote_path: str) -> bool:
+        """Delete one object under the prefix; True when it is gone (one that was not there counts)."""
+        try:
+            self._get_bucket().blob(f"{self.prefix}{remote_path}").delete()
+        except Exception as e:
+            if getattr(e, "code", None) == 404:  # google.api_core.exceptions.NotFound
+                return True
+            self.last_error = f"{type(e).__name__}: {e}"
+            return False
+        return True
+
     # Local lockfiles that coordinate same-machine runs must not be mirrored to GCS.
-    _IGNORED_FILENAMES: frozenset[str] = frozenset({".train_bootstrap.lock"})
+    _IGNORED_FILENAMES: frozenset[str] = frozenset({".train_bootstrap.lock", ".launcher.lock"})
+
+    # Files that record the state of the other files of their directory:
+    # train_bootstrap's run_manifest.json names the step its <stage>/latest.zip
+    # holds, and the trainer saves the zip before it writes the manifest. A
+    # copy of such a file in the bucket must never be ahead of the files it
+    # describes (a resume would keep the evals of steps the restored
+    # checkpoint never took), so upload_directory copies it before anything
+    # else and uploads that copy after everything else, and only when every
+    # other file of its directory is stored.
+    _RECORD_FILENAMES: frozenset[str] = frozenset({"run_manifest.json"})
 
     def upload_directory(
         self,
         local_dir: str,
         remote_prefix: str | None = None,
         manifest: Manifest | None = None,
-    ) -> int:
-        """Recursively upload files under ``local_dir``; return the count uploaded.
+    ) -> SyncResult:
+        """Recursively upload the files under ``local_dir`` and report what happened.
 
         When ``manifest`` is provided, files whose ``(mtime, size)`` signature is
         unchanged since their last upload to the same destination are skipped —
         so a periodic sync does not re-upload gigabytes of unchanged checkpoints
         every cycle. Files still being written (``PARTIAL_SUFFIX``) and local
-        lockfiles are never uploaded.
+        lockfiles are never uploaded. Record files (``_RECORD_FILENAMES``) go
+        last, as they were when the pass began; one is held back for the next
+        pass when a file under its directory failed to upload or was removed
+        meanwhile, so a pass that is cut short or fails part-way leaves the
+        bucket's record at or behind the files, never ahead of them.
+
+        With a ``manifest`` the pass also mirrors removals: an object the
+        manifest says was stored from (or restored to) a file of this
+        directory is deleted once that file is gone, so a resubmitted job does
+        not restore what the run deleted on purpose (train_bootstrap's
+        ``bc_warmstart.pending`` marker, a promoted stage's ``latest.zip``, an
+        aborted attempt's ``best_model.zip``). Only files already gone when
+        the pass began are deleted, after everything else and only when the
+        pass stored everything, so the bucket's records are never older than a
+        removal. Objects the manifest does not name are never touched.
         """
+        result = SyncResult()
         local_path = Path(local_dir)
         if not local_path.is_dir():
-            return 0
+            return result
 
-        uploaded = 0
-        for file_path in sorted(local_path.rglob("*")):
-            if not file_path.is_file() or file_path.name.endswith(PARTIAL_SUFFIX) or file_path.name in self._IGNORED_FILENAMES:
-                continue
-
+        def destination(file_path: Path) -> tuple[str, tuple[str, str]]:
             relative = file_path.relative_to(local_path).as_posix()
             remote_path = f"{remote_prefix}/{relative}" if remote_prefix else relative
-            key = (str(file_path), f"gs://{self.bucket_name}/{self.prefix}{remote_path}")
-            signature = _file_signature(file_path)
-            if manifest is not None and signature is not None and manifest.get(key) == signature:
-                continue
+            return remote_path, (str(file_path), f"gs://{self.bucket_name}/{self.prefix}{remote_path}")
 
-            if self.upload_file(str(file_path), remote_path):
-                uploaded += 1
-                if manifest is not None and signature is not None:
+        def is_due(key: tuple[str, str], signature: tuple[float, int] | None) -> bool:
+            return manifest is None or signature is None or manifest.get(key) != signature
+
+        def store(source: Path, file_path: Path, remote_path: str) -> bool:
+            if self.upload_file(str(source), remote_path):
+                result.uploaded += 1
+                return True
+            if not source.is_file():  # removed while it was being sent: not a storage failure
+                return False
+            result.failed += 1
+            if result.first_error is None:
+                result.first_error = f"{file_path}: {self.last_error or 'upload failed'}"
+            return False
+
+        # Before the records are copied below: a record uploaded by this pass
+        # is then at least as new as every removal it is followed by.
+        removed: list[tuple[str, tuple[str, str]]] = []
+        for key in list(manifest or ()):
+            try:
+                Path(key[0]).relative_to(local_path)
+            except ValueError:
+                continue
+            remote_path, own_key = destination(Path(key[0]))
+            if own_key == key and not os.path.lexists(key[0]):
+                removed.append((remote_path, key))
+
+        files = [
+            file_path
+            for file_path in sorted(local_path.rglob("*"))
+            if file_path.is_file()
+            and not file_path.name.endswith(PARTIAL_SUFFIX)
+            and file_path.name not in self._IGNORED_FILENAMES
+        ]
+        scratch: str | None = None
+        try:
+            # The records first, as they are now: whatever a file below holds by
+            # the time it is uploaded, it is at least as new as this copy.
+            records: list[tuple[Path, Path, tuple[float, int] | None]] = []
+            for file_path in files:
+                if file_path.name not in self._RECORD_FILENAMES:
+                    continue
+                signature = _file_signature(file_path)
+                if not is_due(destination(file_path)[1], signature):
+                    continue
+                if scratch is None:
+                    scratch = tempfile.mkdtemp(prefix="rt-gcs-sync-")
+                copy = Path(scratch) / str(len(records))
+                try:
+                    shutil.copyfile(file_path, copy)
+                except OSError:  # gone since the listing: nothing to store
+                    continue
+                records.append((file_path, copy, signature))
+
+            not_stored: list[Path] = []
+            for file_path in files:
+                if file_path.name in self._RECORD_FILENAMES:
+                    continue
+                remote_path, key = destination(file_path)
+                signature = _file_signature(file_path)
+                if not is_due(key, signature):
+                    continue
+                if not file_path.is_file():
+                    # Removed while this pass ran (a promoted stage's latest.zip):
+                    # the record copied above may still name it.
+                    not_stored.append(file_path)
+                elif store(file_path, file_path, remote_path):
+                    if manifest is not None and signature is not None:
+                        manifest[key] = signature
+                else:
+                    not_stored.append(file_path)
+
+            for file_path, copy, signature in records:
+                remote_path, key = destination(file_path)
+                missing = [other for other in not_stored if other.is_relative_to(file_path.parent)]
+                if missing:
+                    result.held_back += 1
+                    logger.warning(
+                        "Not uploading %s yet: %d file(s) of its directory are not stored (first: %s)",
+                        file_path,
+                        len(missing),
+                        missing[0],
+                    )
+                elif store(copy, file_path, remote_path) and manifest is not None and signature is not None:
                     manifest[key] = signature
-        return uploaded
+        finally:
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+        if removed and manifest is not None and result.complete:
+            first_error: str | None = None
+            for remote_path, key in removed:
+                if os.path.lexists(key[0]):  # written again meanwhile: the next pass uploads it
+                    continue
+                if self.delete_file(remote_path):
+                    manifest.pop(key, None)
+                    result.deleted += 1
+                else:
+                    result.delete_failed += 1
+                    first_error = first_error or f"{key[1]}: {self.last_error or 'delete failed'}"
+            if result.delete_failed:
+                logger.warning(
+                    "%d file(s) removed from %s are still in the bucket: they could not be deleted (first: %s)",
+                    result.delete_failed,
+                    local_dir,
+                    first_error,
+                )
+        return result
 
 
 def seed_sync_manifest(
@@ -271,19 +455,18 @@ def _make_uploader(
 ) -> GCSUploader | None:
     """Build a :class:`GCSUploader` for ``base_uri`` or return ``None`` to skip.
 
-    Returns ``None`` (a no-op for callers) when ``base_uri`` is falsy, not a valid
-    ``gs://`` URI, or when ``google-cloud-storage`` is unavailable and no client
-    was injected.
+    Returns ``None`` (a no-op for callers) when ``base_uri`` is falsy. A
+    destination that was given but cannot be used (not a ``gs://`` URI, or
+    ``google-cloud-storage`` is missing and no client was injected) is logged
+    as an error and skipped as well: the training run this is called from
+    goes on. A caller that must not go on checks with :func:`require_gcs` first.
     """
     if not base_uri:
         return None
     try:
-        bucket, prefix = parse_gcs_uri(base_uri)
-    except ValueError as e:
-        logger.warning("Skipping GCS upload: %s", e)
-        return None
-    if client is None and not is_available():
-        logger.warning("google-cloud-storage not installed; skipping upload to %s", base_uri)
+        bucket, prefix = require_gcs(base_uri, client)
+    except (ValueError, GCSUnavailableError) as e:
+        logger.error("Nothing is uploaded to %r: %s", base_uri, e)
         return None
     return GCSUploader(bucket, prefix, credentials_file=credentials_file, client=client)
 
@@ -296,32 +479,35 @@ def sync_directories(
     client: Any = None,
     manifest: Manifest | None = None,
     remote_prefixes: Mapping[str, str] | None = None,
-) -> dict[str, int]:
+) -> dict[str, SyncResult]:
     """Upload local output directories to ``base_uri/<dir>/``.
 
     Each entry in ``dirs`` is uploaded (if it exists locally) to a same-named
     folder under ``base_uri``, or to ``remote_prefixes[dir]`` when given (``""``
     uploads the directory's contents straight under ``base_uri``). Returns a
-    mapping of directory name to the number of files uploaded. A no-op (empty
-    dict) when ``base_uri`` is falsy or the ``google-cloud-storage`` dependency
-    is missing — callers can treat this as "ran locally, nothing synced". Pass
-    a shared ``manifest`` across repeated calls to skip unchanged files; a file
-    under two overlapping entries is uploaded to both destinations.
+    mapping of directory name to its :class:`SyncResult`, for the directories
+    where a file was uploaded, failed, was held back or was deleted from the
+    bucket (so an empty dict means there was nothing to do). Also empty when ``base_uri`` is falsy or cannot
+    be used (see :func:`_make_uploader`; check with :func:`require_gcs` first
+    to tell the two apart). Pass a shared ``manifest`` across repeated calls
+    to skip unchanged files and to mirror removals (see
+    :meth:`GCSUploader.upload_directory`); a file under two overlapping
+    entries is uploaded to both destinations.
     """
     uploader = _make_uploader(base_uri, credentials_file, client)
     if uploader is None:
         return {}
 
     prefixes = remote_prefixes or {}
-    results: dict[str, int] = {}
+    results: dict[str, SyncResult] = {}
     for name in dirs:
         local_dir = os.path.join(root, name)
         if not os.path.isdir(local_dir):
             continue
         remote_prefix = prefixes.get(name, name)
-        count = uploader.upload_directory(local_dir, remote_prefix=remote_prefix, manifest=manifest)
-        if count:
-            results[name] = count
+        result = uploader.upload_directory(local_dir, remote_prefix=remote_prefix, manifest=manifest)
+        if result.uploaded or not result.complete or result.deleted or result.delete_failed:
+            results[name] = result
     return results
 
 
@@ -336,18 +522,29 @@ def upload_tree(
     Unlike :func:`sync_directories` (which maps several named top-level dirs),
     this uploads everything under ``local_dir`` to ``dest_uri``, preserving the
     relative layout. Returns the number of files uploaded — ``0`` when
-    ``dest_uri`` is falsy, the directory is missing, or ``google-cloud-storage``
-    is unavailable. Used to persist a bootstrap run directory (charts/, videos/,
-    checkpoints/, …) to GCS.
+    ``dest_uri`` is falsy, the directory is missing, or the destination cannot
+    be used (logged as an error). Files that failed to upload are logged as
+    one error naming how many and the first. Used to persist a bootstrap run
+    directory (charts/, videos/, checkpoints/, …) to GCS.
     """
     uploader = _make_uploader(dest_uri, credentials_file, client)
     if uploader is None:
         return 0
-    return uploader.upload_directory(local_dir)
+    result = uploader.upload_directory(local_dir)
+    if not result.complete:
+        logger.error(
+            "Upload of %s to %s is incomplete: %d file(s) failed, %d held back (first: %s)",
+            local_dir,
+            dest_uri,
+            result.failed,
+            result.held_back,
+            result.first_error,
+        )
+    return result.uploaded
 
 
 def download_tree(
-    src_uri: str | None,
+    src_uri: str,
     local_dir: str | os.PathLike[str],
     *,
     exclude: re.Pattern[str] | None = None,
@@ -361,20 +558,14 @@ def download_tree(
     are skipped, and so is every relative path ``exclude`` matches (``search``).
     Each file is written to a ``.partial`` sibling and renamed into place, so
     a kill never leaves a truncated file behind. Returns the number of files
-    downloaded: 0 for an empty prefix, a bad URI, or a missing
-    ``google-cloud-storage`` (with no ``client`` injected).
+    downloaded, 0 only when nothing is stored under ``src_uri``. Raises
+    ``ValueError`` for anything but a ``gs://`` URI and
+    :class:`GCSUnavailableError` without ``google-cloud-storage`` (and no
+    ``client`` injected): "there is nothing there" and "could not look" must
+    not read the same to a job deciding whether to start a run over.
     """
-    if not src_uri:
-        return 0
-    try:
-        bucket_name, prefix = parse_gcs_uri(src_uri)
-    except ValueError as e:
-        logger.warning("Skipping GCS download: %s", e)
-        return 0
+    bucket_name, prefix = require_gcs(src_uri, client)
     if client is None:
-        if not is_available():
-            logger.warning("google-cloud-storage not installed; skipping download from %s", src_uri)
-            return 0
         from google.cloud import storage
 
         if credentials_file and os.path.exists(credentials_file):

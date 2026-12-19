@@ -64,7 +64,7 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 - [x] `reinforcetactics/experiments/` - Experiment run summaries, multi-seed tracking, and statistics
 
 ### Training & Documentation
-- [x] `main.py` - Complete CLI entry point with train/evaluate/play modes
+- [x] `main.py` - CLI entry point with play/evaluate/stats modes (training lives in `scripts/train/`)
 - [x] `scripts/train/train_bootstrap.py` - MaskablePPO curriculum training (`configs/ppo/maskable_ppo.yaml` is the one-stage starter)
 - [x] `scripts/train/train_self_play.py` - Self-play training with opponent pool
 - [x] `scripts/train/train_feudal_rl.py` - Feudal RL training
@@ -145,7 +145,8 @@ print("Episode completed successfully!")
 ### Test Training (Quick)
 
 ```bash
-python main.py --mode train --algorithm ppo --timesteps 1000
+# Validate the starter config and print its stage table without training
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml --strict --check-only
 ```
 
 ### Test GUI Mode
@@ -167,7 +168,7 @@ By default, the Gymnasium environment uses a six-dimensional `MultiDiscrete` act
 | `to_x` | Target X coordinate | 0 to grid_width-1 |
 | `to_y` | Target Y coordinate | 0 to grid_height-1 |
 
-With `action_space_type="flat_discrete"`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. The CLI uses this format for DQN. [Tournament checkpoint decoding](./tournament-system.md#action-translation).
+With `action_space_type="flat_discrete"`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. Its action mask is exact, so a masked policy never plays an invalid action; the per-dimension `MultiDiscrete` masks still admit combinations the engine refuses. The shipped curriculum and self-play configs train with `flat_discrete`. [Tournament checkpoint decoding](./tournament-system.md#action-translation).
 
 ## 🔮 Future Enhancements
 

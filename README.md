@@ -3,7 +3,6 @@
 [![GitHub Stars](https://img.shields.io/github/stars/kuds/reinforce-tactics)](https://github.com/kuds/reinforce-tactics/stargazers)
 [![GitHub License](https://img.shields.io/github/license/kuds/reinforce-tactics)](https://github.com/kuds/reinforce-tactics/blob/main/LICENSE)
 [![Tests](https://img.shields.io/github/actions/workflow/status/kuds/reinforce-tactics/python-package.yml?label=tests)](https://github.com/kuds/reinforce-tactics/actions/workflows/python-package.yml)
-[![Lint](https://img.shields.io/github/actions/workflow/status/kuds/reinforce-tactics/lint.yml?label=lint)](https://github.com/kuds/reinforce-tactics/actions/workflows/lint.yml)
 [![Docs](https://img.shields.io/github/actions/workflow/status/kuds/reinforce-tactics/deploy-docusaurus.yml?label=docs)](https://github.com/kuds/reinforce-tactics/actions/workflows/deploy-docusaurus.yml)
 [![Documentation](https://img.shields.io/badge/docs-reinforcetactics.com-blue)](https://reinforcetactics.com)
 
@@ -19,7 +18,7 @@ A turn-based strategy game built with Pygame and Gymnasium for reinforcement lea
 - **Tactical Gameplay**: 8 unit types (Warrior, Mage, Cleric, Archer, Knight, Rogue, Sorcerer, Barbarian) with unique abilities
 - **Gymnasium Integration**: Standard RL environment with observation/action spaces and reward shaping
 - **AI opponents** include Beginner, Medium, Advanced and Master scripted difficulties, plus GPT, Claude and Gemini. [Difficulty tiers and matchup results](docs/scripted_difficulty.md)
-- **Training Algorithms**: PPO/A2C/DQN via Stable-Baselines3, AlphaZero with MCTS, and Feudal RL (hierarchical manager-worker)
+- **Training Algorithms**: a MaskablePPO curriculum (Stable-Baselines3 / sb3-contrib), AlphaZero with MCTS, and Feudal RL (hierarchical manager-worker)
 - **Action Masking**: MaskablePPO and legal-action masking across all bot types
 - **Self-Play**: Train agents against copies of themselves with safe weight swapping
 - **Tournament System**: Round-robin tournaments with ELO ratings, Docker support, and result tracking
@@ -40,7 +39,7 @@ A turn-based strategy game built with Pygame and Gymnasium for reinforcement lea
 git clone https://github.com/kuds/reinforce-tactics.git
 cd reinforce-tactics
 
-# Install base package (RL training, headless mode)
+# Install base package (RL training with charts, headless mode; replay videos need [gui])
 pip install -e .
 
 # Install with GUI support
@@ -58,8 +57,8 @@ pip install -e ".[all]"
 
 | Extra | Packages |
 |-------|----------|
-| *(base)* | gymnasium, stable-baselines3, sb3-contrib, numpy, torch, tensorboard, pandas, PyYAML, tqdm, rich |
-| `[gui]` | pygame-ce, opencv-python, matplotlib, Pillow, imageio, imageio-ffmpeg |
+| *(base)* | gymnasium, stable-baselines3, sb3-contrib, numpy, torch, tensorboard, pandas, PyYAML, matplotlib, tqdm, rich |
+| `[gui]` | pygame-ce, opencv-python, Pillow, imageio, imageio-ffmpeg |
 | `[llm]` | openai, anthropic, google-genai |
 | `[cloud]` | google-cloud-storage |
 | `[dev]` | pytest, pytest-cov, pre-commit, ruff, mypy, pip-audit |
@@ -94,22 +93,10 @@ python main.py --mode evaluate --model runs/bootstrap/final_model.zip --episodes
 
 For multi-seed runs, promotion criteria, and the reporting commands, see the [validation runbook](docs/validation_run.md).
 
-For a single-opponent baseline, `main.py` supports PPO, A2C and DQN. The default output is `models/<algorithm>_final.zip`.
+`main.py` has no train mode: every training run goes through a script under `scripts/train/`. A single-opponent baseline is a one-stage curriculum, like the starter config above; copy it and change the stage's `map_file`, `opponent` and `max_timesteps`, or the `env.reward_config` weights. `main.py --mode evaluate` plays a checkpoint with the map, opponent and env settings its run recorded (`--map-file` and `--opponent` replace them); `scripts/eval/evaluate_checkpoint.py` measures it the way the promotion gate does.
 
 ```bash
-python main.py --mode train --algorithm ppo --timesteps 1000000 --opponent bot
-python main.py --mode evaluate --model models/ppo_final.zip --episodes 10
-
-# Train a DQN baseline on a fixed map and evaluate that matchup
-python main.py --mode train --algorithm dqn --map-file maps/1v1/beginner.csv --timesteps 100000 --opponent random
-python main.py --mode evaluate --model models/dqn_final.zip --episodes 10
-
-# Adjust reward shaping for a baseline
-python main.py --mode train --algorithm ppo --timesteps 500000 \
-    --reward-income 0.1 --reward-units 0.05 --reward-structures 0.1
-
-# View training stats
-python main.py --mode stats
+python main.py --mode evaluate --model runs/maskable_ppo_starter/final_model.zip --episodes 10 --opponent random
 ```
 
 ### Advanced Training
@@ -155,7 +142,7 @@ game = GameState(map_data, num_players=2)
 bot = ClaudeBot(game, player=2, model="claude-sonnet-4-5-20250929")
 ```
 
-See the `examples/` directory for more, including an action-masking training demo.
+See the `examples/` directory for the LLM bot demo.
 
 ## Game Rules
 
@@ -209,11 +196,11 @@ These numbers are the defaults in `reinforcetactics/rules.py` (`tests/test_rules
 
 ```
 reinforce-tactics/
-├── main.py                    # CLI entry point (train/evaluate/play/stats)
+├── main.py                    # CLI entry point (play/evaluate/stats)
 ├── pyproject.toml             # Package config and dependencies
 ├── reinforcetactics/          # Main package
 │   ├── app/                   # Game loop, input handler, action executor, bot factory
-│   ├── cli/                   # CLI command implementations (train/evaluate/play/stats)
+│   ├── cli/                   # CLI command implementations (play/evaluate/stats)
 │   ├── core/                  # Game state, units, grid, visibility
 │   ├── game/                  # Mechanics, bots (rule-based, LLM, model, AlphaZero)
 │   ├── rl/                    # Gymnasium env, AlphaZero, Feudal RL, MCTS, self-play
@@ -222,7 +209,7 @@ reinforce-tactics/
 │   ├── utils/                 # File I/O, replay, settings, language, fonts, deps
 │   └── rules.py               # Unit stats, economy, combat and status-effect rules
 ├── scripts/                   # Standalone scripts (training, eval, tournaments, asset gen)
-│   └── train/                 # Training entry points (self-play, AlphaZero, Feudal RL)
+│   └── train/                 # Training entry points (curriculum bootstrap, self-play, AlphaZero, Feudal RL)
 ├── maps/                      # CSV map files (1v1, 1v1v1, 2v2)
 ├── configs/                   # YAML configs for training scripts
 ├── tests/                     # Test suite
@@ -266,17 +253,17 @@ synced to Google Cloud Storage automatically (the job's machine is ephemeral).
 # Build + push the training image to Artifact Registry (via Cloud Build)
 PROJECT_ID=your-project REGION=us-central1 ./scripts/cloud/build_image.sh
 
-# Submit a job — anything after the script is the training command
-BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh \
-  python3 main.py --mode train --algorithm ppo --timesteps 10000000
+# Submit a job. With no command it runs the starter curriculum
+# (train_bootstrap.py --config configs/ppo/maskable_ppo.yaml, at most 1M steps)
+BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh
 
-# ...or run the full curriculum bootstrap headlessly (charts + replay videos),
-# a CLI mirror of notebooks/ppo_bootstrap.ipynb:
+# ...or name the command after the script: the full curriculum bootstrap
+# (charts + replay videos), a CLI mirror of notebooks/ppo_bootstrap.ipynb:
 BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_bootstrap.py --config configs/ppo/bootstrap.yaml --device cuda
 
-# Fetch the trained model when it's done
-gcloud storage cp -r gs://your-bucket/jobs/JOB_NAME/models ./models
+# Fetch the run (final_model.zip, checkpoints, charts) when it's done
+gcloud storage cp -r gs://your-bucket/jobs/JOB_NAME ./bootstrap_run
 ```
 
 See [`docs/vertex_training.md`](docs/vertex_training.md) for prerequisites, GPU

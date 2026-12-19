@@ -63,9 +63,16 @@ The script will:
 - The bot has built-in retry logic with exponential backoff
 - If you hit rate limits frequently, consider upgrading your API tier
 
+## Training
+
+Training has one maintained entry point, `scripts/train/train_bootstrap.py`
+(start with `--config configs/ppo/maskable_ppo.yaml`; see the main README).
+A behaviour-cloning warm start for a curriculum config is built with
+`scripts/build_bc_warmstart.py --curriculum-config <config> --scenarios <scenarios>`
+(or in the same run, with `train_bootstrap.py --build-bc`).
+
 ## More Examples Coming Soon
 
-- Headless training script
 - Custom bot implementation tutorial
 - Multi-player game setup
 - Replay analysis tool

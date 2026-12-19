@@ -25,7 +25,7 @@ Reinforce Tactics is a 2D turn-based strategy game featuring:
 - **AI opponents**: SimpleBot, MediumBot, AdvancedBot, MasterBot, and LLM-powered bots (GPT, Claude, Gemini)
 - **Full Gymnasium integration** for RL training
 - **Headless mode** for fast training without rendering
-- **Multiple training algorithms**: PPO, A2C, DQN via Stable-Baselines3, AlphaZero with MCTS, Feudal RL, and Behavior Cloning warm-start (for MaskablePPO)
+- **Multiple training algorithms**: a MaskablePPO curriculum via Stable-Baselines3 (sb3-contrib), AlphaZero with MCTS, Feudal RL, and Behavior Cloning warm-start (for MaskablePPO)
 - **Curriculum training**: MixedBot bridges scripted-bot difficulty tiers (e.g. simple → medium → advanced) for staged opponent progression
 - **Action masking**: MaskablePPO and legal-action masking across all bot types
 - **Self-play**: Train agents against copies of themselves
@@ -84,9 +84,11 @@ To save and leave a match, open the pause menu, choose **Quit**, then **Save & Q
 # MaskablePPO starter: one curriculum stage (SimpleBot on the 6x6 starter map)
 python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml --strict --output-dir runs/maskable_ppo_starter
 
-# Single-opponent baseline
-python main.py --mode train --algorithm ppo --timesteps 1000000 --opponent bot
+# Play the trained policy against the opponent its run recorded
+python main.py --mode evaluate --model runs/maskable_ppo_starter/final_model.zip --episodes 10
 ```
+
+`main.py` has no train mode. For a different single opponent or map, copy the starter config and change its stage.
 
 ### Use as Gymnasium Environment
 
