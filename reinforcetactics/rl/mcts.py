@@ -785,14 +785,15 @@ class MCTS:
         edge chosen by MCTS (exact unit type on ``create_unit``, ``cure`` vs
         ``heal``, and exact source unit), resolved against the live
         ``game_state``. ``flat_action`` is that edge's policy index: it alone
-        cannot say which unit acts, and it need not be
-        ``argmax(action_probs)``, which sums the visits of every edge on an
-        index.
+        cannot say which unit acts.
 
         Args:
             game_state: Current GameState.
             temperature: >0 samples an edge in proportion to visit counts
-                (sharpened by ``1 / temperature``); 0 takes the most-visited edge.
+                (sharpened by ``1 / temperature``). 0 is greedy: the policy
+                index with the most visits summed over its edges,
+                ``argmax(action_probs)`` (ties: the lower index), then the
+                most-visited edge on that index (ties: the higher prior).
             add_noise: Whether to add Dirichlet noise at root.
         """
         action_probs, _ = self.search(game_state, add_noise=add_noise)
@@ -808,11 +809,21 @@ class MCTS:
         chosen_child: MCTSNode
 
         if temperature == 0:
-            # The most-visited edge (ties: the higher prior). Not the policy
-            # index with the most visits: several edges can share an index
-            # (two units that can reach one cell), and their summed visits
-            # could outvote the single best edge.
-            chosen_key, chosen_child = max(children_items, key=lambda item: (item[1].visit_count, item[1].prior))
+            # The policy index with the most visits over its edges -- the
+            # distribution ``action_probs`` holds and the policy head is
+            # trained on -- then that index's most-visited edge. Not the
+            # single most-visited edge: expansion splits an index's prior
+            # among the edges that share it (two units that can reach one
+            # cell), so each collects only part of the index's visits and a
+            # lone edge, end_turn above all, would win far too often. Index
+            # ties go to the lower index, so end_turn (the last plane) loses
+            # them; breaking them by prior instead measured clearly weaker.
+            best_flat = int(np.argmax(action_probs))
+            matching = [(k, c) for k, c in children_items if c.action == best_flat]
+            if matching:
+                chosen_key, chosen_child = max(matching, key=lambda item: (item[1].visit_count, item[1].prior))
+            else:
+                chosen_key, chosen_child = max(children_items, key=lambda item: (item[1].visit_count, item[1].prior))
         else:
             visits = np.array([c.visit_count for _k, c in children_items], dtype=np.float64)
             if visits.sum() <= 0:

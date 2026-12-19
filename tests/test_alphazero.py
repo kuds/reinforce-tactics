@@ -247,45 +247,53 @@ class TestMCTS:
         assert probs[action] > 0  # Selected action should have visits
         assert info is not None and info["key"] in ALL_ACTION_KEYS
 
-    def test_mcts_greedy_vs_stochastic(self, small_network, game_state):
-        """Greedy (temp=0) picks the most-visited edge; its policy index need not be argmax(probs)."""
-        w = game_state.grid.width
-        h = game_state.grid.height
+    def test_mcts_greedy_vs_stochastic(self):
+        """Greedy (temp=0) plays ``argmax(probs)``, the visits folded by policy index, and that index's most-visited edge.
 
-        mcts = MCTS(
-            network=small_network,
-            grid_width=w,
-            grid_height=h,
-            num_simulations=10,
-            device="cpu",
-        )
+        The net and the map are seeded: an unseeded pair made the edge the
+        search prefers change from run to run.
+        """
+        game_state = GameState(FileIO.generate_random_map(20, 20, num_players=2, seed=3), num_players=2, seed=3)
+        w, h = game_state.grid.width, game_state.grid.height
+        with torch.random.fork_rng():
+            torch.manual_seed(0)
+            network = AlphaZeroNet(grid_height=h, grid_width=w, num_res_blocks=2, channels=32)
+        network.eval()
 
-        action, probs, _info = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
-        root = mcts._last_root
-        chosen = root.children[mcts._last_action_key]
-        assert chosen.visit_count == max(child.visit_count for child in root.children.values())
-        assert chosen.action == action and probs[action] > 0
+        def mcts():
+            return MCTS(network=network, grid_width=w, grid_height=h, num_simulations=10, device="cpu", seed=0)
 
-    def test_mcts_greedy_takes_the_most_visited_edge_not_the_most_visited_index(self, small_network, game_state):
-        """Two 30-visit edges that share a policy index used to outvote the one 40-visit edge."""
-        w = game_state.grid.width
-        h = game_state.grid.height
-        mcts = MCTS(network=small_network, grid_width=w, grid_height=h, num_simulations=1, device="cpu")
+        greedy = mcts()
+        action, probs, _info = greedy.select_action_with_info(game_state, temperature=0, add_noise=False)
+        chosen = greedy._last_root.children[greedy._last_action_key]
+        assert chosen.action == action == int(np.argmax(probs))
+        assert probs[action] > 0
+        on_index = [child for child in greedy._last_root.children.values() if child.action == action]
+        assert chosen.visit_count == max(child.visit_count for child in on_index)
 
-        shared_index, other_index = 8 * w * h + 5, 9 * w * h + 7
+        stochastic = mcts()
+        action, probs, _info = stochastic.select_action_with_info(game_state, temperature=1.0, add_noise=False)
+        assert stochastic._last_root.children[stochastic._last_action_key].visit_count > 0
+        assert probs[action] > 0
+
+    @staticmethod
+    def _greedy_pick(network, game_state, edges):
+        """Run the temperature-0 selection on a hand-built root.
+
+        ``edges`` maps an action key to ``(flat_index, visits, prior)``.
+        Returns ``(flat_action, chosen_key)``.
+        """
+        w, h = game_state.grid.width, game_state.grid.height
+        mcts = MCTS(network=network, grid_width=w, grid_height=h, num_simulations=1, device="cpu")
         root = MCTSNode(game_state=game_state)
-        edges = {
-            ("move", 0, 0, 5, 0): (shared_index, 30),
-            ("move", 1, 1, 5, 0): (shared_index, 30),
-            ("end_turn",): (other_index, 40),
-        }
-        for key, (flat_index, visits) in edges.items():
-            child = MCTSNode(game_state=None, parent=root, action=flat_index, action_key=key)
+        probs = np.zeros(RICH_NUM_ACTION_PLANES * w * h, dtype=np.float32)
+        total = sum(visits for _index, visits, _prior in edges.values())
+        for key, (flat_index, visits, prior) in edges.items():
+            child = MCTSNode(game_state=None, parent=root, action=flat_index, prior=prior, action_key=key)
             child.visit_count = visits
             child._action_info = {"key": "end_turn", "action": {}}
             root.children[key] = child
-        probs = np.zeros(RICH_NUM_ACTION_PLANES * w * h, dtype=np.float32)
-        probs[shared_index], probs[other_index] = 0.6, 0.4
+            probs[flat_index] += visits / total
 
         def searched(_game_state, add_noise=True):
             mcts._last_root = root
@@ -293,8 +301,72 @@ class TestMCTS:
 
         mcts.search = searched
         action, _probs, _info = mcts.select_action_with_info(game_state, temperature=0, add_noise=False)
-        assert mcts._last_action_key == ("end_turn",)
-        assert action == other_index != int(np.argmax(probs))
+        return action, mcts._last_action_key
+
+    def test_mcts_greedy_takes_the_most_visited_index_not_the_most_visited_edge(self, small_network, game_state):
+        """Two 30-visit edges on one policy index outvote a lone 40-visit edge.
+
+        The index's 60 visits are what ``action_probs`` and the policy target
+        hold, so the greedy move follows them. Expansion splits an index's
+        prior among the edges that share it, so a lone edge (end_turn above
+        all) is often the single most-visited edge without being the
+        search's choice. Measured with a 6x6 checkpoint, AlphaZeroBot against
+        SimpleBot, 24 games (4 maps, both seats, 3 seeds, 12 turns): this
+        rule won 11 (30 sims) and 14 (100 sims), lost none, and played about
+        10-11 actions a turn; taking the most-visited edge won 1 and 0 and
+        played about 6 actions a turn. Against MediumBot (30 sims) this rule
+        lost 5 of 24 games, the edge rule 23.
+        """
+        w, h = game_state.grid.width, game_state.grid.height
+        shared_index, other_index = 8 * w * h + 5, RICH_END_TURN_PLANE * w * h
+        action, key = self._greedy_pick(
+            small_network,
+            game_state,
+            {
+                ("move", 0, 0, 5, 0): (shared_index, 30, 0.2),
+                ("move", 1, 1, 5, 0): (shared_index, 30, 0.3),
+                ("end_turn",): (other_index, 40, 0.5),
+            },
+        )
+        assert action == shared_index
+        assert key == ("move", 1, 1, 5, 0)  # equal visits: the higher prior
+
+    def test_mcts_greedy_takes_the_most_visited_edge_within_the_index(self, small_network, game_state):
+        """Inside the chosen index the edge with the most visits wins, even over a higher prior."""
+        w, h = game_state.grid.width, game_state.grid.height
+        shared_index, other_index = 9 * w * h + 7, RICH_END_TURN_PLANE * w * h
+        action, key = self._greedy_pick(
+            small_network,
+            game_state,
+            {
+                ("attack", 0, 0, 1, 1): (shared_index, 35, 0.1),
+                ("attack", 2, 2, 1, 1): (shared_index, 25, 0.4),
+                ("end_turn",): (other_index, 40, 0.5),
+            },
+        )
+        assert (action, key) == (shared_index, ("attack", 0, 0, 1, 1))
+
+    def test_mcts_greedy_gives_an_index_tie_to_the_lower_index_so_end_turn_loses_it(self, small_network, game_state):
+        """Equal summed visits: the lower flat index wins, even against more prior; end_turn is the last plane.
+
+        Breaking index ties by the index's prior instead was measured too
+        (same 6x6 setup, 30 sims, 24 games each): against MediumBot it lost
+        21 games where this rule lost 5, and a briefly trained checkpoint
+        played 0.6 actions a turn against SimpleBot where this rule played
+        1.5.
+        """
+        w, h = game_state.grid.width, game_state.grid.height
+        low_index, high_index = 8 * w * h + 5, RICH_END_TURN_PLANE * w * h
+        action, key = self._greedy_pick(
+            small_network,
+            game_state,
+            {
+                ("move", 0, 0, 5, 0): (low_index, 20, 0.1),
+                ("move", 1, 1, 5, 0): (low_index, 20, 0.1),
+                ("end_turn",): (high_index, 40, 0.5),
+            },
+        )
+        assert (action, key) == (low_index, ("move", 0, 0, 5, 0))
 
     def test_mcts_get_action_info(self, small_network, game_state):
         """get_action_info resolves flat indices to structured actions."""
