@@ -2309,6 +2309,16 @@ class Renderer:
         self._forecast_cache = None
         self._letter_cache.clear()
 
+    def present(self):
+        """Show the frame ``render()`` drew, for a caller with no event loop of its own.
+
+        The game loop flips the display itself, after drawing its overlays,
+        and handles the events; a Gymnasium env in ``human`` mode does
+        neither. Pumping the event queue keeps the window responsive.
+        """
+        pygame.event.pump()
+        pygame.display.flip()
+
     def close(self):
         """Close the renderer."""
         pygame.quit()

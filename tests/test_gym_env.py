@@ -44,12 +44,6 @@ def env_no_opponent():
 
 
 @pytest.fixture
-def env_hierarchical():
-    """Create environment with hierarchical action space."""
-    return StrategyGameEnv(map_file=None, opponent="bot", render_mode=None, hierarchical=True)
-
-
-@pytest.fixture
 def custom_reward_config():
     """Custom reward configuration for testing."""
     return {
@@ -82,7 +76,6 @@ class TestEnvironmentCreation:
         assert env.opponent_type == "bot"
         assert env.max_steps == 200
         assert env.current_step == 0
-        assert env.hierarchical is False
         assert env.render_mode is None
         env.close()
 
@@ -152,14 +145,6 @@ class TestEnvironmentCreation:
         assert env.reward_config["loss"] == -500.0
         assert env.reward_config["invalid_action"] == -5.0
         env.close()
-
-    def test_initialization_hierarchical_mode(self, env_hierarchical):
-        """Test initialization with hierarchical=True for HRL mode."""
-        assert env_hierarchical.hierarchical is True
-        assert isinstance(env_hierarchical.action_space, spaces.Dict)
-        assert "goal" in env_hierarchical.action_space.spaces
-        assert "primitive" in env_hierarchical.action_space.spaces
-        env_hierarchical.close()
 
     def test_render_mode_none_no_pygame(self):
         """Test that render_mode=None does not import pygame (headless mode verification)."""
@@ -275,20 +260,6 @@ class TestActionSpace:
         assert isinstance(env_default.action_space, spaces.MultiDiscrete)
         assert len(env_default.action_space.nvec) == 6
         env_default.close()
-
-    def test_action_space_dict_hierarchical_mode(self, env_hierarchical):
-        """Verify action space is gymnasium.spaces.Dict for hierarchical mode."""
-        assert isinstance(env_hierarchical.action_space, spaces.Dict)
-        assert "goal" in env_hierarchical.action_space.spaces
-        assert "primitive" in env_hierarchical.action_space.spaces
-
-        # Check goal space
-        assert isinstance(env_hierarchical.action_space.spaces["goal"], spaces.Discrete)
-
-        # Check primitive space
-        assert isinstance(env_hierarchical.action_space.spaces["primitive"], spaces.MultiDiscrete)
-
-        env_hierarchical.close()
 
     def test_encode_action_create_unit(self, env_default):
         """Test _encode_action() for create_unit action (type 0)."""

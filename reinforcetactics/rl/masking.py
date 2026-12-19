@@ -7,7 +7,8 @@ seeding. The public factories are thin wrappers over it:
 
 - :func:`make_maskable_env`: one env for ``MaskablePPO`` (evaluation, replays);
 - :func:`make_maskable_vec_env`: ``n_envs`` Monitor-wrapped workers, seeded
-  ``seed + rank``;
+  ``seed + rank`` (a generated map, ``map_file=None``, comes from ``seed``
+  and is the same for every worker);
 - ``self_play.make_self_play_env`` / ``make_self_play_vec_env``: the same
   stack with a ``SelfPlayEnv`` on top.
 
@@ -20,11 +21,16 @@ from a config.
 Usage:
     from reinforcetactics.rl.masking import make_maskable_env, make_maskable_vec_env
 
+    # flat_discrete: every masked-in action is legal (what the curriculum
+    # and self-play configs train with). The env's own default is
+    # multi_discrete, whose per-dimension masks still admit invalid actions.
+    env_kwargs = dict(map_file="maps/1v1/beginner.csv", opponent="bot", action_space_type="flat_discrete")
+
     # Single environment
-    env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="bot", seed=0)
+    env = make_maskable_env(seed=0, **env_kwargs)
 
     # Vectorized environments for faster training
-    vec_env = make_maskable_vec_env(n_envs=4, map_file="maps/1v1/beginner.csv", opponent="bot")
+    vec_env = make_maskable_vec_env(n_envs=4, seed=0, **env_kwargs)
 
     # Train with MaskablePPO
     from sb3_contrib import MaskablePPO
@@ -249,10 +255,19 @@ def make_env_fn(
 ) -> Callable[[], gym.Env]:
     """A VecEnv worker's constructor: :func:`build_env` seeded ``seed + rank``, Monitor-wrapped by default.
 
+    A generated map (``map_file=None``) is drawn from ``seed``, not from
+    ``seed + rank``, unless ``map_seed`` is given: every worker of a pool
+    trains on the same terrain, and the run seed decides which. An env
+    built outside the pool for the same run (evaluation, replays) needs
+    ``map_seed=seed`` to get that map; its own ``seed`` only seeds
+    ``reset``.
+
     ``env_kwargs`` are checked here, in the caller's process: inside a
     ``SubprocVecEnv`` worker a bad keyword only surfaces as a broken pipe.
     """
     check_env_kwargs(env_kwargs, where="make_env_fn")
+    if env_kwargs.get("map_file") is None and env_kwargs.get("map_seed") is None:
+        env_kwargs["map_seed"] = seed
 
     def _init() -> gym.Env:
         return build_env(seed=seed + rank, mask=mask, monitor=monitor, wrapper=wrapper, **env_kwargs)
@@ -287,20 +302,24 @@ def make_maskable_env(*, seed: int | None = None, **env_kwargs: Any) -> ActionMa
             ``opponent``, ``max_steps``, ``action_space_type``,
             ``agent_seat``, ``render_mode``, ...; see that class). ``None``
             for ``gold_scale`` / ``turn_scale`` / ``unit_count_scale`` /
-            ``flat_action_version`` keeps the env's default.
+            ``flat_action_version`` keeps the env's default. Without a
+            ``map_file`` the env generates one random map; pass
+            ``map_seed`` (the run seed) to choose it, ``seed`` does not.
 
     Returns:
         ``ActionMaskedEnv(StrategyGameEnv)``, without a Monitor.
 
     Example:
-        # MultiDiscrete (default, per-dimension masks):
-        env = make_maskable_env(opponent="bot")
+        # flat_discrete: exact per-action masks, no invalid actions.
+        env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="bot",
+                                action_space_type="flat_discrete")
 
-        # Flat Discrete (exact per-action masks, recommended):
-        env = make_maskable_env(opponent="bot", action_space_type="flat_discrete")
+        # multi_discrete (the env's default): per-dimension masks, which
+        # still admit combinations the engine refuses.
+        env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="bot")
 
         # Reproducible eval against a random opponent:
-        env = make_maskable_env(opponent="random", seed=42)
+        env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="random", seed=42)
     """
     check_env_kwargs(env_kwargs, where="make_maskable_env")
     return cast(ActionMaskedEnv, build_env(seed=seed, **env_kwargs))
@@ -316,7 +335,9 @@ def make_maskable_vec_env(n_envs: int = 4, *, seed: int = 0, use_subprocess: boo
 
     Args:
         n_envs: Number of parallel environments
-        seed: Random seed (each env gets seed + rank)
+        seed: Random seed (each env gets seed + rank). Without a
+            ``map_file`` it is also the ``map_seed``: all workers share one
+            random 20x20 map drawn from it (see :func:`make_env_fn`).
         use_subprocess: Use SubprocVecEnv (True) or DummyVecEnv (False); one
             env always runs in-process.
         **env_kwargs: ``StrategyGameEnv`` keywords, the same for every
@@ -327,7 +348,7 @@ def make_maskable_vec_env(n_envs: int = 4, *, seed: int = 0, use_subprocess: boo
         Vectorized environment ready for MaskablePPO
 
     Example:
-        vec_env = make_maskable_vec_env(n_envs=8, opponent="bot",
+        vec_env = make_maskable_vec_env(n_envs=8, map_file="maps/1v1/beginner.csv", opponent="bot",
                                          action_space_type="flat_discrete")
         model = MaskablePPO("MultiInputPolicy", vec_env)
         model.learn(total_timesteps=1000000)
