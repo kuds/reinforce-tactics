@@ -12,7 +12,6 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 
 ### Core Game Logic (Headless-Compatible)
 - [x] `reinforcetactics/rules.py` - Game rules: unit stats (8 unit types), terrain types, structures, economy, abilities
-- [x] `reinforcetactics/constants.py` - Compatibility re-export of `rules.py` and the UI's `ui/assets.py`
 - [x] `reinforcetactics/core/tile.py` - Tile class with ownership and HP
 - [x] `reinforcetactics/core/unit.py` - Unit class with all 8 unit types and abilities
 - [x] `reinforcetactics/core/grid.py` - Grid management with numpy conversion
@@ -47,7 +46,6 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 - [x] `reinforcetactics/rl/evaluation.py` - RL evaluation utilities
 - [x] `reinforcetactics/rl/imitation.py` - Behavior cloning warm-start for MaskablePPO (uses MediumBot/AdvancedBot as the expert source)
 - [x] `reinforcetactics/rl/bootstrap.py` - End-to-end bootstrap pipeline (BC → PPO fine-tuning) with config-driven training
-- [x] `reinforcetactics/rl/purchase_exploration.py` - Exploration bonus that encourages diverse unit purchases during training
 - [x] `reinforcetactics/rl/viz.py` - Training visualisations (loss curves, scenario stats, evaluation plots)
 
 ### Tournament System
@@ -67,6 +65,7 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 
 ### Training & Documentation
 - [x] `main.py` - Complete CLI entry point with train/evaluate/play modes
+- [x] `scripts/train/train_bootstrap.py` - MaskablePPO curriculum training (`configs/ppo/maskable_ppo.yaml` is the one-stage starter)
 - [x] `scripts/train/train_self_play.py` - Self-play training with opponent pool
 - [x] `scripts/train/train_feudal_rl.py` - Feudal RL training
 - [x] `scripts/train/train_alphazero.py` - AlphaZero training

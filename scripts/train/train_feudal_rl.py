@@ -1,17 +1,20 @@
 """
-Training script for Feudal RL agent on GCP.
-Supports distributed training with multiple seeds.
-
-Supports both regular PPO and MaskablePPO (sb3-contrib) for action masking.
-Action masking significantly improves training efficiency by preventing
-the agent from wasting samples on invalid actions.
+Train the feudal (manager-worker) agent.
 
 Usage:
-    # Train with action masking (recommended)
-    python train_feudal_rl.py --mode flat --use-action-masking
+    # The shipped config
+    python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml
 
-    # Train without action masking (baseline)
-    python train_feudal_rl.py --mode flat
+    # Flags only, against the scripted bot on one map
+    python scripts/train/train_feudal_rl.py --map-file maps/1v1/beginner.csv --total-timesteps 1000000
+
+    # Self-play against snapshots of the agent, then continue the run
+    python scripts/train/train_feudal_rl.py --opponent self --map-file maps/1v1/beginner.csv
+    python scripts/train/train_feudal_rl.py --opponent self --resume logs/feudal_rl_<ts>/final_model.pt
+
+This script trains the feudal agent only. Flat MaskablePPO is trained by
+scripts/train/train_bootstrap.py (configs/ppo/maskable_ppo.yaml is a
+one-stage starter config for it).
 """
 
 import argparse
@@ -21,20 +24,20 @@ from datetime import datetime
 from pathlib import Path
 
 import torch
-from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import EvalCallback
-from stable_baselines3.common.utils import set_random_seed
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
 # Local imports
 from reinforcetactics import logsetup
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.rl.config import EnvConfig
 from reinforcetactics.rl.gym_env import StrategyGameEnv, accepted_opponents
-from reinforcetactics.rl.masking import ActionMaskedEnv, make_maskable_env, make_maskable_vec_env
+
+_FLAT_PPO_POINTER = (
+    "This script trains the feudal agent only. For flat MaskablePPO use scripts/train/train_bootstrap.py "
+    "(configs/ppo/maskable_ppo.yaml is a one-stage starter config for it)."
+)
 
 
-def _env_kwargs_from_cfg(cfg_env: "EnvConfig | None", args, *, include_render: bool = True) -> dict:
+def _env_kwargs_from_cfg(cfg_env: "EnvConfig | None", args) -> dict:
     """Resolve env constructor kwargs from argparse + a loaded ``cfg.env``.
 
     Scalar kwargs (``opponent``, ``max_steps``, ``map_file``, ``max_turns``)
@@ -44,11 +47,6 @@ def _env_kwargs_from_cfg(cfg_env: "EnvConfig | None", args, *, include_render: b
     ``engine_overrides``, ``enabled_units``, ``opponent_kwargs``, the
     observation-scale knobs, ``pad_to_size``) come from ``cfg_env`` because
     they can't be passed cleanly through argparse.
-
-    ``include_render`` adds ``render_mode``, which ``StrategyGameEnv``
-    accepts but the maskable factories don't. (``fog_of_war`` used to be
-    left out for the maskable factories too, so ``--use-action-masking``
-    runs trained with full information whatever the config said.)
 
     ``gamma`` is the trainer's discount (``--gamma`` / ``ppo.gamma``): the
     env's potential-based shaping ``gamma * Phi(s') - Phi(s)`` is only
@@ -60,11 +58,10 @@ def _env_kwargs_from_cfg(cfg_env: "EnvConfig | None", args, *, include_render: b
         "max_steps": args.max_steps,
         "map_file": getattr(args, "map_file", None),
         "max_turns": getattr(args, "max_turns", None),
+        "render_mode": None,
     }
     if getattr(args, "gamma", None) is not None:
         kwargs["gamma"] = args.gamma
-    if include_render:
-        kwargs["render_mode"] = None
     if cfg_env is not None:
         kwargs.update(
             {
@@ -93,13 +90,15 @@ def _env_kwargs_from_cfg(cfg_env: "EnvConfig | None", args, *, include_render: b
 def _run_record(args) -> dict:
     """``vars(args)`` as JSON-safe data for ``config.json``.
 
-    ``args._cfg`` (the loaded TrainingConfig) is not JSON-serializable; it is
-    recorded as ``config`` (its plain dict) instead. Dumping ``vars(args)``
-    with it raised at the very end of every ``--config`` run.
+    ``config`` is the effective config as a plain dict (``args._cfg``: the
+    ``--config`` file with every flag written in, so it agrees with the
+    top-level values) and ``config_path`` is the ``--config`` path. The
+    record used to hold the file as loaded under ``config``, in place of the
+    path, so ``max_steps`` and ``config.env.max_steps`` could disagree.
     """
-    record = {k: v for k, v in vars(args).items() if k != "_cfg"}
-    cfg = getattr(args, "_cfg", None)
-    record["config"] = cfg.to_dict() if cfg is not None else None
+    record = {k: v for k, v in vars(args).items() if k not in ("_cfg", "config")}
+    record["config_path"] = args.config
+    record["config"] = args._cfg.to_dict()
     return record
 
 
@@ -115,29 +114,10 @@ def _make_strategy_env(args, *, seed: int | None = None):
     """
     cfg = getattr(args, "_cfg", None)
     cfg_env = cfg.env if cfg is not None else None
-    env = StrategyGameEnv(**_env_kwargs_from_cfg(cfg_env, args, include_render=True))
+    env = StrategyGameEnv(**_env_kwargs_from_cfg(cfg_env, args))
     if seed is not None:
         env.reset(seed=seed)
     return env
-
-
-def make_env(rank: int, seed: int = 0, args=None, use_masking: bool = False):
-    """Utility function for multiprocessed env.
-
-    Honors ``args._cfg.env`` (set by ``main()`` when ``--config`` is
-    supplied) so reward shaping, engine overrides, enabled units, and
-    the other :class:`EnvConfig` fields propagate into the SubprocVecEnv
-    workers used by the flat baseline.
-    """
-
-    def _init():
-        env = _make_strategy_env(args, seed=seed + rank)
-        if use_masking:
-            env = ActionMaskedEnv(env)
-        return env
-
-    set_random_seed(seed)
-    return _init
 
 
 def _start_run_log(args, log_dir: Path) -> None:
@@ -145,144 +125,6 @@ def _start_run_log(args, log_dir: Path) -> None:
     parent = logsetup.inherited_context()  # a launcher's run and seed win
     logsetup.set_context(run=parent.get("run", log_dir.name), seed=parent.get("seed", args.seed))
     logsetup.add_log_file(log_dir / "logs", "train")
-
-
-def train_flat_baseline(args):
-    """Train flat PPO baseline for comparison."""
-    use_masking = getattr(args, "use_action_masking", False)
-
-    print("\n" + "=" * 60)
-    if use_masking:
-        print("Training Flat MaskablePPO (with Action Masking)")
-    else:
-        print("Training Flat PPO Baseline")
-    print("=" * 60 + "\n")
-
-    # Create output directories
-    model_name = "maskable_ppo" if use_masking else "flat_ppo"
-    log_dir = Path(args.log_dir) / f"{model_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    _start_run_log(args, log_dir)
-
-    checkpoint_dir = log_dir / "checkpoints"
-    checkpoint_dir.mkdir(exist_ok=True)
-
-    # Create vectorized environments. ``_maskable_env_kwargs_from_cfg`` /
-    # ``_env_kwargs_from_cfg`` forward every field on ``cfg.env`` (when
-    # ``--config`` was supplied), so reward_config / engine_overrides /
-    # enabled_units land in the flat-baseline envs the same way they
-    # land in the bootstrap curriculum factories.
-    cfg = getattr(args, "_cfg", None)
-    cfg_env = cfg.env if cfg is not None else None
-    if use_masking:
-        env = make_maskable_vec_env(
-            n_envs=args.n_envs,
-            seed=args.seed,
-            use_subprocess=(args.n_envs > 1),
-            **_env_kwargs_from_cfg(cfg_env, args, include_render=False),
-        )
-        eval_env = make_maskable_env(render_mode=None, **_env_kwargs_from_cfg(cfg_env, args, include_render=False))
-    else:
-        if args.n_envs > 1:
-            env_fns = [make_env(i, args.seed, args, use_masking=False) for i in range(args.n_envs)]
-            env_fns = logsetup.wrap_worker_fns(env_fns, kind="env")
-            env = SubprocVecEnv(env_fns)
-        else:
-            env = DummyVecEnv([make_env(0, args.seed, args, use_masking=False)])
-        eval_env = _make_strategy_env(args)
-
-    # Create model - use MaskablePPO if action masking is enabled
-    if use_masking:
-        try:
-            from sb3_contrib import MaskablePPO
-
-            print("Using MaskablePPO from sb3-contrib")
-        except ImportError:
-            raise ImportError("sb3-contrib is required for action masking. Install with: pip install sb3-contrib")
-
-        model = MaskablePPO(
-            "MultiInputPolicy",
-            env,
-            learning_rate=args.learning_rate,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            clip_range=args.clip_range,
-            ent_coef=args.ent_coef,
-            vf_coef=args.vf_coef,
-            max_grad_norm=args.max_grad_norm,
-            verbose=1,
-            tensorboard_log=str(log_dir / "tensorboard"),
-            device=args.device,
-        )
-    else:
-        model = PPO(
-            "MultiInputPolicy",
-            env,
-            learning_rate=args.learning_rate,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            clip_range=args.clip_range,
-            ent_coef=args.ent_coef,
-            vf_coef=args.vf_coef,
-            max_grad_norm=args.max_grad_norm,
-            verbose=1,
-            tensorboard_log=str(log_dir / "tensorboard"),
-            device=args.device,
-        )
-
-    # Callbacks. With action masking, use MaskableEvalCallback so masks are
-    # applied during evaluation — plain EvalCallback would let the policy
-    # pick invalid actions at eval time.
-    if use_masking:
-        from sb3_contrib.common.maskable.callbacks import MaskableEvalCallback
-
-        eval_callback = MaskableEvalCallback(
-            eval_env,
-            best_model_save_path=str(log_dir / "best_model"),
-            log_path=str(log_dir / "eval"),
-            eval_freq=args.eval_freq,
-            n_eval_episodes=args.n_eval_episodes,
-            deterministic=True,
-            use_masking=True,
-        )
-    else:
-        eval_callback = EvalCallback(
-            eval_env,
-            best_model_save_path=str(log_dir / "best_model"),
-            log_path=str(log_dir / "eval"),
-            eval_freq=args.eval_freq,
-            n_eval_episodes=args.n_eval_episodes,
-            deterministic=True,
-        )
-
-    from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, save_model_atomically
-
-    checkpoint_callback = AtomicCheckpointCallback(
-        save_freq=args.checkpoint_freq, save_path=str(checkpoint_dir), name_prefix="flat_ppo"
-    )
-
-    # Train
-    print(f"Training for {args.total_timesteps} timesteps...")
-    model.learn(total_timesteps=args.total_timesteps, callback=[eval_callback, checkpoint_callback], progress_bar=True)
-
-    # Save final model atomically
-    final_path = log_dir / "final_model.zip"
-    save_model_atomically(model, final_path)
-    print(f"\n✅ Training complete! Model saved to {final_path}")
-
-    # Save training config
-    config = _run_record(args)
-    config_path = log_dir / "config.json"
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-
-    return log_dir
 
 
 def _make_training_state(
@@ -360,7 +202,6 @@ def train_feudal_rl(args):
         grid_height=env.grid_height,
         agent_player=getattr(env, "agent_player", 1),
         device=args.device,
-        autoregressive_worker=args.autoregressive_worker,
     )
     agent.manager_horizon = args.manager_horizon
 
@@ -514,7 +355,6 @@ def train_feudal_rl(args):
     print(f"Worker reward alpha:    {args.worker_reward_alpha}")
     print(f"Reward scale:           {args.reward_scale}")
     print(f"Intrinsic reward scale: {intrinsic_reward_scale}")
-    print(f"Autoregressive worker:  {args.autoregressive_worker}")
     print(f"LR schedule:            {args.lr_schedule}")
     print(f"Updates to run:         {num_updates}  (starting at {total_timesteps} transitions)")
     print(f"Steps per full update:  {steps_per_update}\n")
@@ -723,17 +563,14 @@ _ARG_TO_CONFIG_PATH = {
     "ent_coef": "ppo.ent_coef",
     "vf_coef": "ppo.vf_coef",
     "max_grad_norm": "ppo.max_grad_norm",
-    "use_action_masking": "ppo.use_action_masking",
     "manager_horizon": "feudal.manager_horizon",
     "worker_reward_alpha": "feudal.worker_reward_alpha",
     "manager_lr_scale": "feudal.manager_lr_scale",
     "worker_lr_scale": "feudal.worker_lr_scale",
-    "autoregressive_worker": "feudal.autoregressive_worker",
     "reward_scale": "feudal.reward_scale",
     "intrinsic_reward_scale": "feudal.intrinsic_reward_scale",
     "lr_schedule": "ppo.lr_schedule",
     "max_steps": "env.max_steps",
-    "resume": "resume",
     "opponent_snapshot_freq": "self_play.snapshot_freq",
     "opponent_pool_size": "self_play.pool_size",
     "eval_opponent": "self_play.eval_opponent",
@@ -743,10 +580,9 @@ _ARG_TO_CONFIG_PATH = {
     "log_dir": "logging.log_dir",
 }
 
-# Config fields read by both modes: the argparse-mapped ones (minus the
-# mode-specific ones below) and the env fields ``_env_kwargs_from_cfg``
-# forwards. Anything else a --config sets away from its default is reported
-# (an error with --strict).
+# Config fields the run reads: the argparse-mapped ones and the env fields
+# ``_env_kwargs_from_cfg`` forwards. Anything else a --config sets away from
+# its default is reported (an error with --strict).
 _ENV_FIELDS_FROM_CFG = frozenset(
     {
         "env.reward_config",
@@ -765,53 +601,32 @@ _ENV_FIELDS_FROM_CFG = frozenset(
         "env.agent_seat",
     }
 )
-_FLAT_ONLY_FIELDS = frozenset({"ppo.use_action_masking"})
-_FEUDAL_ONLY_FIELDS = frozenset({"feudal.*", "ppo.lr_schedule"})
-# Read only when --mode feudal runs self-play (--opponent self): the
-# snapshot cadence, the snapshot pool and the fixed eval opponent. With a
-# scripted training opponent they used to count as read, so --strict passed
-# a config whose self_play section did nothing.
+# Read only in self-play (--opponent self): the snapshot cadence, the
+# snapshot pool and the fixed eval opponent. With a scripted training
+# opponent they used to count as read, so --strict passed a config whose
+# self_play section did nothing.
 _SELF_PLAY_FIELDS = frozenset({"self_play.snapshot_freq", "self_play.pool_size", "self_play.eval_opponent"})
-_COMMON_FIELDS = (
-    frozenset(p for p in _ARG_TO_CONFIG_PATH.values() if not p.startswith("feudal."))
-    - _FLAT_ONLY_FIELDS
-    - _FEUDAL_ONLY_FIELDS
-    - _SELF_PLAY_FIELDS
-) | _ENV_FIELDS_FROM_CFG
+_COMMON_FIELDS = (frozenset(_ARG_TO_CONFIG_PATH.values()) - _SELF_PLAY_FIELDS) | _ENV_FIELDS_FROM_CFG | {"feudal.*"}
 
 
-def consumed_config_fields(mode: str, opponent: str | None = None) -> frozenset[str]:
-    """The config fields a run in ``mode`` (``'flat'`` / ``'feudal'``) against ``opponent`` reads."""
-    if mode == "flat":
-        return _COMMON_FIELDS | _FLAT_ONLY_FIELDS
-    consumed = _COMMON_FIELDS | _FEUDAL_ONLY_FIELDS
-    if opponent == "self":
-        consumed |= _SELF_PLAY_FIELDS
-    return consumed
+def consumed_config_fields(opponent: str | None = None) -> frozenset[str]:
+    """The config fields a run against ``opponent`` reads."""
+    return _COMMON_FIELDS | _SELF_PLAY_FIELDS if opponent == "self" else _COMMON_FIELDS
 
 
-# The widest set each mode reads (feudal: with --opponent self);
-# :func:`consumed_config_fields` gives a run's own.
-CONSUMED_CONFIG_FIELDS: dict[str, frozenset[str]] = {
-    "flat": consumed_config_fields("flat"),
-    "feudal": consumed_config_fields("feudal", "self"),
-}
-CONSUMED_ALGORITHMS: dict[str, tuple[str, ...]] = {"flat": ("ppo", "maskable_ppo"), "feudal": ("feudal",)}
+# The widest set a run reads (with --opponent self); :func:`consumed_config_fields` gives a run's own.
+CONSUMED_CONFIG_FIELDS: frozenset[str] = consumed_config_fields("self")
+CONSUMED_ALGORITHMS: tuple[str, ...] = ("feudal",)
 IGNORED_FIELD_HINTS: dict[str, str] = {
-    "algorithm": "selected via --mode (algorithm: feudal defaults to --mode feudal unless --mode overrides it)",
-    "warm_start_path": "use --resume (feudal mode) to continue a checkpoint",
+    "algorithm": "this script trains the feudal agent whatever the label; flat MaskablePPO is train_bootstrap.py",
+    "warm_start_path": "use --resume to continue a feudal checkpoint",
     "curriculum.*": "read only by train_bootstrap.py",
-    "env.use_subprocess": "the flat baseline uses SubprocVecEnv whenever n_envs > 1",
-    "ppo.use_action_masking": "only the flat baseline (--mode flat) chooses PPO vs MaskablePPO",
-    "ppo.lr_schedule": "only --mode feudal applies an LR schedule",
+    "env.use_subprocess": "the feudal trainer steps its envs in this process",
     "ppo.policy_kwargs": "not forwarded by this script",
-    "ppo.purchase_explore_eps": "only the curriculum runner installs the purchase-exploration hook",
-    "feudal.*": "only --mode feudal trains the feudal agent",
-    "self_play.*": "only --mode feudal with --opponent self runs self-play here",
+    "self_play.*": "read only with --opponent self (snapshot_freq, pool_size, eval_opponent)",
     "eval.seed_offset": "read only by train_bootstrap.py",
     "eval.resample_eval_seeds": "read only by train_bootstrap.py",
     "eval.best_eligible_after": "read only by train_bootstrap.py",
-    "logging.tensorboard": "TensorBoard logs always go to <log-dir>/tensorboard",
     "alphazero.*": "read only by train_alphazero.py",
 }
 
@@ -819,10 +634,13 @@ IGNORED_FIELD_HINTS: dict[str, str] = {
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line (``argv``, default ``sys.argv``) into the training args.
 
-    With ``--config``, the config's values become the defaults, the loaded
-    config rides along as ``args._cfg``, and the fields the chosen ``--mode``
-    does not read are reported (an ``IgnoredConfigFieldError`` with
-    ``--strict``).
+    With ``--config``, the config's values become the defaults and the
+    fields the run does not read are reported (an ``IgnoredConfigFieldError``
+    with ``--strict``). The effective config (the file with every flag
+    written in) rides along as ``args._cfg``.
+
+    A flag the run would never read is a usage error: the self-play flags
+    without ``--opponent self``, and a ``--resume`` path that does not exist.
     """
     # Pre-parse --config so YAML values become the parser's defaults; CLI
     # flags still override because argparse prefers user-supplied values.
@@ -831,19 +649,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pre_args, _ = pre_parser.parse_known_args(argv)
 
     parser = argparse.ArgumentParser(
-        description="Train RL agents for Reinforce Tactics",
+        description="Train the feudal (manager-worker) agent for Reinforce Tactics",
+        epilog=_FLAT_PPO_POINTER,
         parents=[pre_parser],
-    )
-
-    # Training mode
-    parser.add_argument(
-        "--mode", type=str, default="flat", choices=["flat", "feudal"], help="Training mode: flat baseline or feudal RL"
     )
 
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Make config fields this mode does not read an error (default: a warning)",
+        help="Make config fields this run does not read an error (default: a warning)",
     )
 
     # Environment args
@@ -852,7 +666,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default="bot",
         choices=accepted_opponents(),
-        help="Opponent: a scripted bot from the registry, or 'self' (self-play, --mode feudal only)",
+        help="Opponent: a scripted bot from the registry, or 'self' (self-play against snapshots of the agent)",
     )
     parser.add_argument(
         "--map-file",
@@ -867,11 +681,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Max game turns before auto-draw. None = unlimited. YAML ``env.max_turns`` is the more flexible knob.",
     )
     parser.add_argument("--n-envs", type=int, default=4, help="Number of parallel environments")
-    parser.add_argument(
-        "--use-action-masking",
-        action="store_true",
-        help="Use MaskablePPO with action masking (recommended for faster training)",
-    )
 
     # Training args
     parser.add_argument("--total-timesteps", type=int, default=10000000, help="Total training timesteps")
@@ -903,12 +712,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--worker-lr-scale", type=float, default=1.0, help="Worker learning rate multiplier relative to base LR"
-    )
-    parser.add_argument(
-        "--autoregressive-worker",
-        action="store_true",
-        help="Use AlphaStar-style autoregressive worker head with stage-conditional masks "
-        "(requires env.structured_action_masks(); falls back to unmasked otherwise)",
     )
     parser.add_argument(
         "--reward-scale",
@@ -975,38 +778,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
         loaded_cfg = load_config(pre_args.config)
         defaults = config_to_argparse_defaults(loaded_cfg, _ARG_TO_CONFIG_PATH)
-        if loaded_cfg.algorithm == "feudal":
-            defaults["mode"] = "feudal"
         parser.set_defaults(**defaults)
 
     args = parser.parse_args(argv)
-    # An opponent='self' env without the feudal trainer's snapshot factory
-    # has no opponent at all: the flat baseline would train against nothing.
-    if args.opponent == "self" and args.mode != "feudal":
-        parser.error("--opponent self is only supported with --mode feudal (the flat baseline has no self-play opponent)")
-    from reinforcetactics.rl.config import check_ignored_config_fields, effective_config
+    from reinforcetactics.rl.cli_config import explicit_dests
+    from reinforcetactics.rl.config import apply_overrides, check_ignored_config_fields, effective_config
+
+    # A flag the run never reads is a usage error, as a config field it never
+    # reads is reported: these used to be accepted and dropped without a word.
+    if args.opponent != "self":
+        given = explicit_dests(parser, argv)
+        unread = sorted(
+            option
+            for action in parser._actions
+            if action.dest in given and _ARG_TO_CONFIG_PATH.get(action.dest) in _SELF_PLAY_FIELDS
+            for option in action.option_strings[:1]
+        )
+        if unread:
+            parser.error(
+                f"{', '.join(unread)}: read only in self-play (--opponent self); this run trains against "
+                f"--opponent {args.opponent}"
+            )
+    if args.resume and not Path(args.resume).is_file():
+        parser.error(f"--resume: checkpoint not found: {args.resume}")
 
     if loaded_cfg is not None:
         check_ignored_config_fields(
             loaded_cfg,
-            consumed_config_fields(args.mode, args.opponent),
-            entry_point=f"train_feudal_rl.py --mode {args.mode}",
+            consumed_config_fields(args.opponent),
+            entry_point="train_feudal_rl.py",
             strict=args.strict,
-            algorithms=CONSUMED_ALGORITHMS[args.mode],
+            algorithms=CONSUMED_ALGORITHMS,
             hints=IGNORED_FIELD_HINTS,
         )
     # The flags override the validated config's values: validate what the
     # run will actually use (a bad value is a usage error), and run with the
     # validated values as coerced (write_back).
     try:
-        effective_config(loaded_cfg, args, _ARG_TO_CONFIG_PATH, write_back=True)
+        effective = effective_config(loaded_cfg, args, _ARG_TO_CONFIG_PATH, write_back=True)
     except (TypeError, ValueError) as exc:
         parser.error(str(exc))
-    # Carry the typed cfg through so env constructors can read non-scalar
-    # fields (reward_config, engine_overrides, enabled_units, opponent_kwargs)
-    # that argparse can't easily express. ``_make_strategy_env`` and the
-    # maskable factories both consult ``args._cfg.env`` when present.
-    args._cfg = loaded_cfg
+    # Carry the effective config (the file, or the defaults, with every flag
+    # written in) so the env constructors can read the non-scalar fields
+    # argparse cannot express (reward_config, engine_overrides, enabled_units,
+    # opponent_kwargs) and config.json records what ran. The loaded file used
+    # to be carried instead, so the record held the file's value next to the
+    # flag's. ``algorithm`` is a label; this script trains one thing.
+    args._cfg = apply_overrides(effective, {"algorithm": "feudal"})
     return args
 
 
@@ -1018,18 +836,13 @@ def main(argv: list[str] | None = None):
     # Set device
     if args.device == "auto":
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
+        args._cfg.ppo.device = args.device  # config.json records the device that ran
 
-    print(f"\n🚀 Starting training on {args.device}")
-    print(f"Mode: {args.mode}")
-    print(f"Action masking: {'enabled (MaskablePPO)' if args.use_action_masking else 'disabled (standard PPO)'}")
+    print(f"\n🚀 Starting feudal training on {args.device}")
     print(f"Total timesteps: {args.total_timesteps:,}")
     print(f"Parallel envs: {args.n_envs}")
 
-    # Train
-    if args.mode == "flat":
-        log_dir = train_flat_baseline(args)
-    elif args.mode == "feudal":
-        log_dir = train_feudal_rl(args)
+    log_dir = train_feudal_rl(args)
 
     print("\n✅ Training complete!")
     print(f"Logs saved to: {log_dir}")

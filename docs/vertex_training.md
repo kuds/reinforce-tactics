@@ -15,9 +15,6 @@ being preempted/cancelled). A preempted or cancelled job keeps everything up to
 its last periodic sync (every `SYNC_INTERVAL` seconds) plus whatever the final
 upload manages in Vertex's shutdown grace period.
 
-> Prefer the managed approach below over the legacy GCE-VM launcher
-> (`scripts/gcp_launch.sh`), which manages raw Compute Engine instances by hand.
-
 ## Prerequisites
 
 - A GCP project with billing enabled.
@@ -68,7 +65,7 @@ BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
 # Feudal RL via the advanced script
 BUCKET=YOUR_BUCKET \
   ./scripts/cloud/submit_vertex_job.sh \
-  python3 scripts/train/train_feudal_rl.py --mode feudal --total-timesteps 20000000 \
+  python3 scripts/train/train_feudal_rl.py --total-timesteps 20000000 \
     --n-envs 8 --device cuda
 
 # Use a YAML config from configs/
@@ -108,11 +105,12 @@ BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_bootstrap.py \
     --config configs/ppo/bootstrap.yaml --device cuda
 
-# With a BC warm-start (needs a multi_discrete config), e.g. the v33 sweep config
+# With a BC warm-start built first. The scenario maps must match the config's
+# stage maps: skirmish_bc_selfplay.yaml and bc_skirmish_warmstart.yaml are both 8x8.
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_bootstrap.py \
-    --config configs/ppo/bootstrap_sweep/v33_production_bc_warmstart.yaml \
-    --build-bc --device cuda
+    --config configs/ppo/skirmish_bc_selfplay.yaml \
+    --build-bc --bc-scenarios configs/imitation/bc_skirmish_warmstart.yaml --device cuda
 ```
 
 The script writes everything under one run directory
@@ -188,9 +186,16 @@ TensorBoard curves continue. Without `--config` the run's own
 keeps its greedy gate, greedy-only evals, no stall retries and a constant
 learning rate, since `ppo.lr_schedule` was not applied then); a config that
 differs from it in what is trained or measured is refused unless `--force`.
+With `--force` the edited PPO hyperparameters and the seed apply from the
+resume point on; a different `ppo.policy` or `ppo.policy_kwargs` is refused
+even then, because the checkpoint's network is what continues.
 `--force` is also needed to resume a run whose records stop short of stages
-that already have output (resuming would overwrite them), or a `--build-bc`
-run stopped before its warm start was built (it then resumes without one). A
+that already have output (resuming would overwrite them), a `--build-bc`
+run stopped before its warm start was built (it then resumes without one), or
+a run directory whose `resolved_config.yaml` was lost (pass its config with
+`--config`). The warm-start checkpoint has to exist only when no checkpoint
+of the run was saved yet, so stage 1 starts over. A plain `--output-dir`
+that already holds a run is refused rather than started over in place. A
 stalled run (`run_status.json` says `curriculum_stalled`) is not resumed: start
 a new run with `warm_start_path` set to the stalled stage's `best_model.zip`.
 `metadata_write_failures` in `run_status.json` counts the best-effort writes

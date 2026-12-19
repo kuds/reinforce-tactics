@@ -63,9 +63,45 @@ class RetiredKey:
         return any(value == v and isinstance(value, bool) == isinstance(v, bool) for v in self.inert)
 
 
+_PURCHASE_EXPLORE_HINT = (
+    "The feature was removed because it was unsound (it replaced the sampled unit type without correcting the "
+    "stored log-probability, which biases the PPO gradient) and unused. Delete the key; a run that trained with "
+    "it can only be resumed from the commit recorded in its run directory."
+)
+
 # scope -> key -> RetiredKey. Keep entries for as long as run directories
 # written before the removal may still be resumed, evaluated or summarized.
-RETIRED_CONFIG_KEYS: dict[str, dict[str, RetiredKey]] = {}
+RETIRED_CONFIG_KEYS: dict[str, dict[str, RetiredKey]] = {
+    "ppo": {
+        "purchase_explore_eps": RetiredKey(inert=(0.0,), removed="purchase exploration", hint=_PURCHASE_EXPLORE_HINT),
+        # Only train_feudal_rl.py's flat baseline (removed) chose PPO or MaskablePPO by it. The trainers that
+        # remain always mask and never read it, yet every config dump they wrote carries it (``true`` by default,
+        # ``false`` where a file said so and got an ignored-field warning), so any value is dropped.
+        "use_action_masking": RetiredKey(
+            inert=ANY_VALUE,
+            removed="the unmasked PPO baseline; every trainer uses action masks",
+            hint="Delete the key.",
+        ),
+    },
+    STAGE_SCOPE: {
+        # ``None`` inherited ``ppo.purchase_explore_eps``; a non-zero value there is rejected on its own.
+        "purchase_explore_eps": RetiredKey(inert=(None, 0.0), removed="purchase exploration", hint=_PURCHASE_EXPLORE_HINT),
+    },
+    "feudal": {
+        # The 6-head worker it switched off is gone, so the autoregressive worker is the only one. Any value is
+        # dropped: every config dump recorded the old default ``False``, bootstrap runs (which never read the
+        # section) included. A 6-head feudal checkpoint is refused where it is loaded (rl/feudal_rl.py).
+        "autoregressive_worker": RetiredKey(
+            inert=ANY_VALUE,
+            removed="the legacy 6-head feudal worker; the autoregressive worker is the only worker",
+            hint="Delete the key.",
+        ),
+    },
+    "logging": {
+        # No entry point ever read it: TensorBoard logging followed the tensorboard_log directory, not this flag.
+        "tensorboard": RetiredKey(inert=ANY_VALUE, removed="the unread logging.tensorboard flag", hint="Delete the key."),
+    },
+}
 
 
 def retired_keys(scope: str) -> Mapping[str, RetiredKey]:
