@@ -15,6 +15,7 @@ and checks the process exit status, which is what Vertex and vertex_train.py see
 
 import importlib.util
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -453,6 +454,205 @@ class TestSeedAndCheckOnly:
             torch.set_num_threads(before)
         with pytest.raises(SystemExit, match="--torch-threads"):
             train_bootstrap.main(["--config", config, "--torch-threads", "0", *_COMMON])
+
+
+# ---------------------------------------------------------------------------
+# What is refused before anything is written, and --check-only agreeing with the real command
+# ---------------------------------------------------------------------------
+
+
+def _listing(path: Path) -> list[str]:
+    """Every path under ``path`` but the run lock (taken, and left, whenever an existing directory is read)."""
+    return sorted(str(p.relative_to(path)) for p in path.rglob("*") if p.name != ".train_bootstrap.lock")
+
+
+class TestRefusedBeforeAnyOutput:
+    @pytest.mark.parametrize(
+        ("override", "message"),
+        [
+            ("ppo.device=gpu", "ppo.device 'gpu' is not a torch device"),
+            ("ppo.policy=MlpPolicy", "ppo.policy 'MlpPolicy' cannot read"),
+            ("ppo.policy_kwargs={features_extractor_class: nope.X}", "features_extractor_class cannot be imported"),
+            ("seed=4294967296", "seed must be at most"),
+        ],
+    )
+    def test_a_config_that_would_crash_at_run_start(self, train_bootstrap, fake_curriculum, tmp_path, override, message):
+        """cfg-6: --check-only said "Config OK", and the real run failed after its directory existed."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        argv = ["--config", str(config), "--output-dir", str(out), "--set", override]
+        with pytest.raises(SystemExit, match=message):
+            train_bootstrap.main([*argv, "--check-only"])
+        with pytest.raises(SystemExit, match=message):
+            train_bootstrap.main([*argv, "--resume-if-exists", "--no-gcs"])
+        assert not out.exists() and calls == []
+
+    def test_a_config_without_stages(self, train_bootstrap, fake_curriculum, tmp_path):
+        calls, _ = fake_curriculum
+        config = tmp_path / "flat.yaml"
+        config.write_text("env: {n_envs: 1}\n", encoding="utf-8")
+        out = tmp_path / "run"
+        for extra in (["--check-only"], []):
+            with pytest.raises(SystemExit, match="curriculum.stages is empty"):
+                train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON, *extra])
+        assert not out.exists() and calls == []
+
+    def test_check_only_gives_the_real_answer_for_a_stalled_run(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """boot-5: "Config OK" for a run whose real --resume exited 1 after creating charts/."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        shutil.rmtree(out / "charts")
+        _status(out, "curriculum_stalled")
+        before = _listing(out)
+        for extra in (["--check-only"], []):
+            with pytest.raises(SystemExit, match="stalled at stage 's'.*--resume continues interrupted runs"):
+                train_bootstrap.main(["--resume", str(out), *_COMMON, *extra])
+        # ...and the exit code of the real --resume-if-exists command.
+        argv = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        assert train_bootstrap.main([*argv, "--check-only"]) == 3
+        assert "stalled at stage 's'" in capsys.readouterr().out
+        _status(out, "completed_curriculum", final_model=True)
+        assert train_bootstrap.main([*argv, "--check-only"]) == 0
+        assert "already complete" in capsys.readouterr().out
+        (out / "run_status.json").unlink()
+        (out / "final_model.zip").unlink()
+        # Nothing was written by any of them, and the curriculum ran once (the first start).
+        assert _listing(out) == [name for name in before if name != "run_status.json"] and len(calls) == 1
+        # An interrupted run passes the same check.
+        assert train_bootstrap.main(["--resume", str(out), *_COMMON, "--check-only"]) == 0
+        assert "Config OK" in capsys.readouterr().out and len(calls) == 1
+
+    def test_a_fresh_start_inside_an_existing_run_is_refused(self, train_bootstrap, fake_curriculum, tmp_path):
+        """boot-v1: it reset the manifest and appended to the old run's metrics and TensorBoard curve."""
+        import reinforcetactics.rl.bootstrap as bootstrap
+        from reinforcetactics.rl.config import load_config
+
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        (out / "s2").mkdir(parents=True)
+        (out / "s2" / "best_model.zip").write_bytes(b"zip")
+        (out / "run_manifest.json").write_text("{}")
+        cfg = load_config(config)
+        cfg.ppo.device = "cpu"
+        bootstrap.write_run_record(bootstrap.resolve_config(cfg), out)
+        before = _listing(out)
+        argv = ["--config", str(config), "--output-dir", str(out), *_COMMON]
+        for extra in ([], ["--check-only"]):
+            with pytest.raises(SystemExit, match=r"already holds a training run \(run_manifest.json, s2/\).*--resume"):
+                train_bootstrap.main([*argv, *extra])
+        assert calls == [] and _listing(out) == before
+        # The same directory through --resume-if-exists is a resume, as before.
+        assert train_bootstrap.main([*argv, "--resume-if-exists"]) == 0 and calls[-1]["resume"] is True
+        # A directory that only holds what other tools create is still a fresh start.
+        launched = tmp_path / "launched"
+        (launched / "logs").mkdir(parents=True)
+        (launched / "logs" / "launcher.log").write_text("session\n")
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(launched), *_COMMON]) == 0
+        assert "resume" not in calls[-1]
+
+    def test_a_record_that_cannot_be_written_ends_the_run(self, train_bootstrap, fake_curriculum, tmp_path, monkeypatch):
+        """boot-3: training went on without the record, and the run could then not be resumed."""
+        import reinforcetactics.rl.bootstrap as bootstrap
+
+        calls, config = fake_curriculum
+
+        def refuse(cfg, output_dir):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(bootstrap, "write_run_record", refuse)
+        out = tmp_path / "run"
+        with pytest.raises(SystemExit, match=r"could not write .*resolved_config\.yaml \(disk full\); not training"):
+            train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON])
+        assert calls == [] and not (out / "resolved_config.yaml").exists()
+        # The directory holds no training output, so the same command starts it once the disk is back.
+        monkeypatch.undo()
+        monkeypatch.setattr(bootstrap, "run_curriculum", lambda cfg, output_dir, **kw: calls.append(kw) or {"history": []})
+        monkeypatch.setattr(train_bootstrap, "_maybe_upload", lambda output_dir, args: None)
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        assert calls == [{}] and (out / "resolved_config.yaml").is_file()
+
+    def test_a_run_whose_record_was_lost_resumes_with_its_config_and_force(self, train_bootstrap, fake_curriculum, tmp_path):
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        (out / "resolved_config.yaml").unlink()
+        for argv in (
+            ["--resume", str(out)],
+            ["--resume", str(out), "--config", str(config)],
+            ["--resume", str(out), "--force"],
+        ):
+            with pytest.raises(SystemExit, match=r"no resolved_config\.yaml there.*--config and --force"):
+                train_bootstrap.main([*argv, *_COMMON])
+        assert len(calls) == 1
+        assert train_bootstrap.main(["--resume", str(out), "--config", str(config), "--force", *_COMMON]) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["force"] is True
+
+    def test_a_different_network_is_refused_even_with_force(self, train_bootstrap, fake_curriculum, tmp_path):
+        """boot-1: --force used to accept it and continue the checkpoint's network under the new record."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        base = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        assert train_bootstrap.main(base) == 0
+        record = (out / "resolved_config.yaml").read_text()
+        with pytest.raises(SystemExit, match=r"differs from the run's at ppo\.policy_kwargs, which .* even with --force"):
+            train_bootstrap.main([*base, "--force", "--set", "ppo.policy_kwargs={net_arch: [8]}"])
+        assert len(calls) == 1 and (out / "resolved_config.yaml").read_text() == record
+        assert not list(out.glob("resolved_config.before_resume_*"))
+        # A hyperparameter the resume can apply is still accepted with --force.
+        assert train_bootstrap.main([*base, "--force", "--set", "ppo.gamma=0.9"]) == 0
+        assert calls[-1]["cfg"].ppo.gamma == 0.9 and len(list(out.glob("resolved_config.before_resume_*"))) == 1
+
+
+class TestStallMessageAndStageTable:
+    def test_a_stalled_run_is_reported_with_its_recorded_verdict(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """rep-10: a Wilson stall read "peak gate WR 62.0%, threshold 0.6", as if it had cleared the bar."""
+        import json
+
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        out.mkdir()
+        status = {
+            "status": "curriculum_stalled",
+            "stalled_stage": "S3",
+            "peak_win_rate": 0.62,
+            "threshold": 0.6,
+            "patience": 2,
+            "retries_used": 1,
+            "gate": {"criterion": "wilson", "confidence": 0.95, "peak_gate_value": 0.48, "passes": 0, "evals_judged": 5},
+        }
+        argv = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        # A record from before the verdict was written: derived from its gate record.
+        (out / "run_status.json").write_text(json.dumps(status))
+        assert train_bootstrap.main(argv) == 3
+        printed = capsys.readouterr().out
+        derived = "peak Wilson 95% lower bound of win_rate 48.0% did not reach threshold 60.0% (win_rate peaked at 62.0%)"
+        assert f"stalled at stage 'S3' ({derived}; 1 retry/retries)" in printed and "peak gate WR" not in printed
+        # A current record: the sentence the runner wrote.
+        (out / "run_status.json").write_text(json.dumps({**status, "verdict": "the recorded verdict"}))
+        assert train_bootstrap.main(argv) == 3
+        assert "stalled at stage 'S3' (the recorded verdict; 1 retry/retries)" in capsys.readouterr().out
+        # A record with neither still gets a line and the exit code.
+        (out / "run_status.json").write_text(json.dumps({"status": "curriculum_stalled", "stalled_stage": "S3"}))
+        assert train_bootstrap.main(argv) == 3
+        assert "stalled at stage 'S3' (no verdict recorded; 0 retry/retries)" in capsys.readouterr().out
+        assert calls == []
+
+    def test_the_stage_table_shows_gate_evals_and_warns_without_failing(self, train_bootstrap, capsys, sigterm_guard):
+        """boot-2: warn only -- the pilot is unpromotable on purpose and its documented command passes --strict."""
+        pilot = REPO_ROOT / "configs" / "ppo" / "advanced_bridge_pilot.yaml"
+        assert train_bootstrap.main(["--config", str(pilot), "--check-only", "--strict", "--device", "cpu"]) == 0
+        printed = capsys.readouterr().out
+        assert "gate_evals=0-1 (needs 2)" in printed
+        assert "[warn] stage 'beginner_public_advanced_bridge_25' cannot promote: at most 1 eval(s)" in printed
+        # The production config has no such stage; the finding's override gives it three.
+        argv = ["--config", str(CONFIG), "--check-only", "--strict", "--device", "cpu"]
+        assert train_bootstrap.main(argv) == 0
+        printed = capsys.readouterr().out
+        assert "[warn]" not in printed and "starter_simple" in printed and "gate_evals=4-5 (needs 2)" in printed
+        assert train_bootstrap.main([*argv, "--set", "eval.eval_freq=400000"]) == 0
+        printed = capsys.readouterr().out
+        assert printed.count("[warn] stage") == 3 and "[warn] stage 'starter_simple' cannot promote" in printed
 
 
 @pytest.mark.slow

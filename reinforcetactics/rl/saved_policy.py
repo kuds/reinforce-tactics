@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import zipfile
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from io import BufferedIOBase
 from pathlib import Path
 from typing import Any
 
 from gymnasium import spaces
+
+logger = logging.getLogger(__name__)
+
+# The settings that decide which game an evaluation plays. When neither the
+# training record, the checkpoint nor the caller supplies one, the env's
+# default applies and the settings report says so.
+MATCH_SETTINGS = ("map_file", "opponent", "max_steps", "max_turns", "agent_seat")
 
 
 def inspect_pt_checkpoint(path_or_ckpt: str | Path | dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -168,13 +177,11 @@ def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
                     settings.setdefault("gamma", data["hyperparams"]["gamma"])
                 return settings, record_path
             if data.get("mode") == "flat":
-                # train_feudal_rl.py's flat PPO baseline records its resolved CLI
-                # flags and, when supplied, the full TrainingConfig.
-                settings = dict((data.get("config") or {}).get("env", {}))
-                for key in ("map_file", "opponent", "max_steps", "max_turns", "gamma"):
-                    if key in data:
-                        settings[key] = data[key]
-                return settings, record_path
+                raise ValueError(
+                    f"{record_path} was written by the flat-PPO baseline mode of train_feudal_rl.py, "
+                    "which has been removed; its environment settings are no longer read. "
+                    "To evaluate the checkpoint anyway, copy it out of that directory and supply --map-file and --opponent."
+                )
         # An active or interrupted bootstrap stage may have only the run-wide YAML.
         final = Path(path).stem == "final_model" and (folder / "resolved_config.yaml").is_file()
         resolved = (folder if final else folder.parent) / "resolved_config.yaml"
@@ -196,25 +203,41 @@ def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
     return {}, None
 
 
-def make_saved_policy_env(
+def resolve_saved_policy_env(
     model,
     *,
     env_kwargs: dict[str, Any],
+    source: str | Path | None = None,
     map_file: str | None = None,
     opponent: str | None = None,
-    render: bool = False,
     seed: int | None = None,
-):
-    """Rebuild the observation and action contracts before running a single episode."""
-    from stable_baselines3.common.utils import check_for_correct_spaces
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The env keywords a saved policy is evaluated with, and a report of where they came from.
 
-    from reinforcetactics.rl.gym_env import check_flat_action_version, flat_action_version_of
-    from reinforcetactics.rl.masking import make_maskable_env
+    ``env_kwargs`` / ``source`` are what :func:`recorded_env_kwargs` returned
+    for the checkpoint. The report says how far the evaluation env can be
+    trusted to be the one the policy was trained and gated on:
+
+    * ``source``: the training record the settings were read from, or None.
+    * ``effective_kwargs``: what the env is built with.
+    * ``dropped_keys``: recorded keys the env does not accept (``unknown_keys``
+      is the subset that is not a known training-only setting such as
+      ``n_envs``: a typo, or a setting this checkout no longer has).
+    * ``substitutions``: recorded values that were replaced, with the reason.
+    * ``defaulted_keys``: the :data:`MATCH_SETTINGS` nobody supplied, so the
+      env's own default applies.
+    """
+    from reinforcetactics.rl.gym_env import flat_action_version_of
+    from reinforcetactics.rl.masking import make_maskable_env, make_maskable_vec_env
 
     # Notebook env records can also carry training-only settings (e.g. n_envs).
-    env_params = inspect.signature(make_maskable_env).parameters.keys() - {"render_mode", "seed"}
+    parameters = inspect.signature(make_maskable_env).parameters
+    env_params = parameters.keys() - {"render_mode", "seed"}
+    training_only = inspect.signature(make_maskable_vec_env).parameters.keys() - env_params
     kwargs = {k: v for k, v in env_kwargs.items() if k in env_params}
+    dropped = sorted(k for k in env_kwargs if k not in env_params)
     kwargs.update(getattr(model.action_space, "policy_env_settings", {}))
+    substitutions: list[dict[str, Any]] = []
     if map_file is not None:
         kwargs["map_file"] = map_file
     if not kwargs.get("map_file") and seed is not None:
@@ -222,11 +245,25 @@ def make_saved_policy_env(
     if opponent is not None and opponent != kwargs.get("opponent"):
         kwargs["opponent"] = opponent
         kwargs.pop("opponent_kwargs", None)
-    if kwargs.get("opponent") in (None, "self"):
-        kwargs["opponent"] = "bot"  # Standalone evaluation needs a scripted opponent.
+    if "opponent" in kwargs and kwargs["opponent"] in (None, "self"):
+        # Standalone evaluation needs a scripted opponent.
+        substitutions.append(
+            {
+                "key": "opponent",
+                "recorded": kwargs["opponent"],
+                "used": "bot",
+                "reason": "standalone evaluation needs a scripted opponent",
+            }
+        )
+        kwargs["opponent"] = "bot"
         kwargs.pop("opponent_kwargs", None)
     if kwargs.get("map_file") and not Path(kwargs["map_file"]).is_file():
         raise FileNotFoundError(f"Evaluation map {kwargs['map_file']} is unavailable. Supply --map-file.")
+    # What nobody supplied, before the checkpoint-derived defaults below.
+    defaulted = [k for k in MATCH_SETTINGS if k not in kwargs]
+    if "opponent" in defaulted:
+        kwargs["opponent"] = "bot"
+        kwargs.pop("opponent_kwargs", None)
     obs = model.observation_space
     if not isinstance(obs, spaces.Dict) or "grid" not in obs.spaces:
         raise ValueError("Expected a StrategyGameEnv checkpoint with a grid observation")
@@ -249,14 +286,63 @@ def make_saved_policy_env(
         raise ValueError(f"Unsupported StrategyGameEnv action space {model.action_space}")
     if not kwargs.get("map_file") and min(grid_shape[:2]) < 20:
         raise ValueError("The checkpoint expects a smaller board than the default random map. Supply --map-file.")
+    effective = dict(kwargs)
+    for key in defaulted:
+        effective.setdefault(key, parameters[key].default)
+    report = {
+        "source": str(source) if source is not None else None,
+        "effective_kwargs": effective,
+        "dropped_keys": dropped,
+        "unknown_keys": [k for k in dropped if k not in training_only],
+        "substitutions": substitutions,
+        "defaulted_keys": defaulted,
+    }
+    return kwargs, report
+
+
+def settings_warnings(report: dict[str, Any]) -> list[str]:
+    """Why an evaluation built from ``report`` may not play the game the policy was trained on (empty: no reason)."""
+    problems = []
+    if report["source"] is None:
+        problems.append("no training record was found next to the checkpoint")
+    if report["unknown_keys"]:
+        problems.append(f"recorded settings the env does not accept were dropped: {', '.join(report['unknown_keys'])}")
+    for sub in report["substitutions"]:
+        problems.append(f"{sub['key']} {sub['recorded']!r} was replaced by {sub['used']!r} ({sub['reason']})")
+    if report["defaulted_keys"]:
+        defaults = ", ".join(f"{k}={report['effective_kwargs'].get(k)!r}" for k in report["defaulted_keys"])
+        problems.append(f"env defaults were used for {defaults}")
+    return problems
+
+
+def _build_saved_policy_env(model, kwargs: dict[str, Any], *, render: bool):
+    from stable_baselines3.common.utils import check_for_correct_spaces
+
+    from reinforcetactics.rl.gym_env import check_flat_action_version
+    from reinforcetactics.rl.masking import make_maskable_env
+
     env = make_maskable_env(**kwargs, render_mode="human" if render else None)
     try:
-        check_for_correct_spaces(env, obs, model.action_space)
+        check_for_correct_spaces(env, model.observation_space, model.action_space)
         check_flat_action_version(model, env, what="the evaluation env")
     except ValueError:
         env.close()
         raise
     return env
+
+
+def make_saved_policy_env(
+    model,
+    *,
+    env_kwargs: dict[str, Any],
+    map_file: str | None = None,
+    opponent: str | None = None,
+    render: bool = False,
+    seed: int | None = None,
+):
+    """Rebuild the observation and action contracts before running a single episode."""
+    kwargs, _ = resolve_saved_policy_env(model, env_kwargs=env_kwargs, map_file=map_file, opponent=opponent, seed=seed)
+    return _build_saved_policy_env(model, kwargs, render=render)
 
 
 def evaluate_saved_policy(
@@ -268,33 +354,64 @@ def evaluate_saved_policy(
     render: bool = False,
     save_replays: bool = False,
     seed: int | None = None,
+    deterministic: bool = True,
+    seats: Sequence[int] | None = None,
 ) -> dict:
-    """Evaluate exactly n_episodes using the recorded or explicitly requested match settings."""
+    """Evaluate ``n_episodes`` using the recorded or explicitly requested match settings.
+
+    ``deterministic=False`` samples from the policy (what the bootstrap gate
+    measures by default) and ``seats=[1, 2]`` plays ``n_episodes`` in each
+    seat; the defaults play the policy's argmax in the env's own seat.
+
+    The result's ``settings`` is :func:`resolve_saved_policy_env`'s report. A
+    WARNING is logged when it shows the evaluation may not be playing the
+    game the policy was trained on (no training record, dropped or replaced
+    settings, env defaults for the map, opponent, clock or seat).
+    """
     from reinforcetactics.rl.evaluation import evaluate_model
 
     if n_episodes < 1:
         raise ValueError("n_episodes must be positive")
     model = load_saved_policy(path)
     settings, source = recorded_env_kwargs(path)
-    env = make_saved_policy_env(model, env_kwargs=settings, map_file=map_file, opponent=opponent, render=render, seed=seed)
-    embedded = getattr(model.action_space, "policy_env_settings", {})
-    eval_map = map_file or embedded.get("map_file", settings.get("map_file")) or "random"
+    kwargs, report = resolve_saved_policy_env(
+        model, env_kwargs=settings, source=source, map_file=map_file, opponent=opponent, seed=seed
+    )
+    problems = settings_warnings(report)
+    if problems:
+        logger.warning(
+            "Evaluating %s with settings that may differ from the ones it was trained and gated on: %s",
+            path,
+            "; ".join(problems),
+        )
+    env = _build_saved_policy_env(model, kwargs, render=render)
+    eval_map = kwargs.get("map_file") or "random"
     print(
         f"Model: {type(model).__name__} | map: {eval_map} | "
         f"opponent: {env.opponent_type} | settings: {source or 'checkpoint and environment defaults'}"
     )
     try:
         result = evaluate_model(
-            model, env, n_episodes=n_episodes, seed=seed, render=render, replay_dir=Path("replays") if save_replays else None
+            model,
+            env,
+            n_episodes=n_episodes,
+            seed=seed,
+            deterministic=deterministic,
+            seats=seats,
+            render=render,
+            replay_dir=Path("replays") if save_replays else None,
         )
         return {
             **result,
             "model_path": str(path),
             "n_episodes": n_episodes,
+            "seed": seed,
+            "deterministic": deterministic,
             "map_file": eval_map,
             "opponent": env.opponent_type,
             "opponent_kwargs": env.opponent_kwargs,
-            "avg_invalid": sum(result["invalid_actions"]) / n_episodes,
+            "avg_invalid": sum(result["invalid_actions"]) / max(1, len(result["invalid_actions"])),
+            "settings": report,
         }
     finally:
         env.close()

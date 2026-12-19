@@ -42,16 +42,17 @@ import json
 import logging
 import math
 import multiprocessing as mp
+import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from statistics import NormalDist
 from typing import Any
 from uuid import uuid4
 
 import numpy as np
 
 from reinforcetactics import logsetup
+from reinforcetactics.experiments.stats import wilson_bounds, z_one_sided
 
 logger = logging.getLogger(__name__)
 
@@ -135,15 +136,14 @@ CAPTURE_STRUCTURE_TYPES = ("tower", "building", "hq")
 
 
 # ---------------------------------------------------------------------------
-# Wilson score bound (review rltrain-12 / prior-5)
+# Wilson score bound (review rltrain-12 / prior-5). The formula and the
+# quantile live in experiments/stats.py; these are the gate's names for them.
 # ---------------------------------------------------------------------------
 
 
 def z_for_confidence(confidence: float) -> float:
     """The one-sided standard-normal quantile for ``confidence`` (0.95 -> 1.645)."""
-    if not 0.0 < confidence < 1.0:
-        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
-    return float(NormalDist().inv_cdf(confidence))
+    return z_one_sided(confidence)
 
 
 def wilson_lower_bound(successes: float, n: int, z: float) -> float:
@@ -154,14 +154,7 @@ def wilson_lower_bound(successes: float, n: int, z: float) -> float:
     95% interval, :func:`z_for_confidence` a one-sided bound. ``n == 0``
     returns 0.0 (nothing measured, nothing proven).
     """
-    if n <= 0:
-        return 0.0
-    p = min(max(float(successes) / n, 0.0), 1.0)
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    centre = p + z2 / (2.0 * n)
-    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
-    return max(0.0, (centre - margin) / denom)
+    return wilson_bounds(successes, n, z)[0]
 
 
 def wilson_upper_bound(successes: float, n: int, z: float) -> float:
@@ -171,14 +164,7 @@ def wilson_upper_bound(successes: float, n: int, z: float) -> float:
     whether a fast screen block could plausibly clear the promotion gate
     without running the remaining episodes. ``n == 0`` returns 1.0.
     """
-    if n <= 0:
-        return 1.0
-    p = min(max(float(successes) / n, 0.0), 1.0)
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    centre = p + z2 / (2.0 * n)
-    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
-    return min(1.0, (centre + margin) / denom)
+    return wilson_bounds(successes, n, z)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -269,9 +255,24 @@ def _action_type_name(at: Any) -> str | None:
     return None
 
 
-def _can_use_policy_dist(model: Any) -> bool:
-    """Return True when ``model`` exposes an SB3 actor-critic ``policy.get_distribution``."""
+def _policy_of(model: Any) -> Any:
+    """The actor-critic policy of ``model``: its ``.policy``, or ``model`` itself when it is a bare policy.
+
+    The promotion confirmation evaluates a copy of the policy network loaded
+    with ``best_model.zip``'s weights, not an SB3 algorithm object. It must
+    take the same per-episode sampling path as a full model, or its result
+    would depend on the pool size and could not be reproduced from the
+    checkpoint and the recorded seed.
+    """
     policy = getattr(model, "policy", None)
+    if policy is None and callable(getattr(model, "get_distribution", None)):
+        policy = model
+    return policy
+
+
+def _can_use_policy_dist(model: Any) -> bool:
+    """Return True when ``model`` exposes an SB3 actor-critic ``get_distribution`` (see :func:`_policy_of`)."""
+    policy = _policy_of(model)
     return (
         policy is not None
         and callable(getattr(policy, "get_distribution", None))
@@ -333,7 +334,7 @@ def _predict_step(
 
     import torch
 
-    policy = model.policy
+    policy = _policy_of(model)
     was_training = bool(getattr(policy, "training", False))
     policy.set_training_mode(False)
     try:
@@ -502,6 +503,8 @@ class _EpisodeTracker:
         track_breakdown: bool,
         keep_trace: bool,
         track_policy_health: bool = False,
+        gamma: float | None = None,
+        turn_discounting: bool = False,
     ) -> None:
         self.index = index
         self.seed = seed
@@ -509,6 +512,13 @@ class _EpisodeTracker:
         self.agent_player = agent_player
         self.reward = 0.0
         self.length = 0
+        # The return the critic is trained to predict at the first state:
+        # discounted by ``gamma`` per step, or per turn end under turn
+        # discounting. None when the model's gamma is unknown.
+        self._gamma = gamma
+        self._turn_discounting = bool(turn_discounting)
+        self._discount = 1.0
+        self.discounted_return: float | None = 0.0 if gamma is not None else None
         self.action_counts = {name: 0 for name in ACTION_TYPE_NAMES} if track_breakdown else None
         self.reward_components = {name: 0.0 for name in REWARD_COMPONENTS} if track_breakdown else None
         self.trace: list[dict] | None = [] if keep_trace else None
@@ -535,6 +545,11 @@ class _EpisodeTracker:
     ) -> None:
         self.reward += float(reward)
         self.length += 1
+        if self._gamma is not None and self.discounted_return is not None:
+            self.discounted_return += self._discount * float(reward)
+            # ppo_extensions.TurnDiscountedMaskablePPO treats a step without the flag as a turn end.
+            if not self._turn_discounting or info.get("is_turn_end", True):
+                self._discount *= self._gamma
         if diag is not None:
             self.diag_steps += 1
             if diag.get("greedy_disagreed"):
@@ -617,6 +632,7 @@ class _EpisodeTracker:
                 header = {
                     "episode_index": self.index,
                     "seed": self.seed,
+                    "seat": self.seat,
                     "end_reason": reason,
                     "outcome": outcome,
                     "winner": winner,
@@ -640,6 +656,7 @@ class _EpisodeTracker:
                 "value_pred_sum": self.value_pred_sum,
                 "value_pred_steps": self.value_pred_steps,
                 "initial_value_pred": self.initial_value_pred,
+                "discounted_return": self.discounted_return,
             }
             if self.track_policy_health and self.diag_steps > 0
             else None
@@ -715,6 +732,15 @@ def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, An
     }
 
 
+def _value_target_name(n_discounted: int, n_episodes: int) -> str | None:
+    """What ``value_mae`` / ``value_bias`` compared V(s0) with, over the episodes that have a value."""
+    if n_episodes <= 0:
+        return None
+    if n_discounted == n_episodes:
+        return "discounted"
+    return "undiscounted" if n_discounted == 0 else "mixed"
+
+
 def _aggregate(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -776,6 +802,7 @@ def _aggregate(
     ph_init_vals: list[float] = []
     ph_init_abs_err: list[float] = []
     ph_init_err: list[float] = []
+    ph_discounted_targets = 0
 
     for rec in records:
         reason = rec["end_reason"]
@@ -869,10 +896,17 @@ def _aggregate(
             init_v = ph.get("initial_value_pred")
             if init_v is not None:
                 v0 = float(init_v)
-                ep_r = float(rec["reward"])
+                # V(s0) estimates the discounted return; the undiscounted
+                # episode reward is only the fallback for a model whose
+                # gamma is unknown (``value_target`` says which was used).
+                target = ph.get("discounted_return")
+                if target is not None:
+                    ph_discounted_targets += 1
+                else:
+                    target = rec["reward"]
                 ph_init_vals.append(v0)
-                ph_init_abs_err.append(abs(v0 - ep_r))
-                ph_init_err.append(v0 - ep_r)
+                ph_init_abs_err.append(abs(v0 - float(target)))
+                ph_init_err.append(v0 - float(target))
 
     rewards_arr = np.array([r["reward"] for r in records], dtype=float)
     lengths_arr = np.array([r["length"] for r in records], dtype=float)
@@ -955,6 +989,7 @@ def _aggregate(
             "mean_initial_value_pred": float(np.mean(ph_init_vals)) if n_val_eps > 0 else None,
             "value_mae": float(np.mean(ph_init_abs_err)) if n_val_eps > 0 else None,
             "value_bias": float(np.mean(ph_init_err)) if n_val_eps > 0 else None,
+            "value_target": _value_target_name(ph_discounted_targets, n_val_eps),
             "n_decision_steps_multi": int(ph_multi_steps),
             "n_steps": int(ph_diag_steps),
             "n_value_steps": int(ph_val_steps),
@@ -965,6 +1000,14 @@ def _aggregate(
     if replays is not None:
         result["replays"] = list(replays)
     return result
+
+
+def _merged_value_target(p1: Mapping[str, Any], n1: int, p2: Mapping[str, Any], n2: int) -> str | None:
+    """``value_target`` of two merged policy-health blocks (``n``: their episodes with a value)."""
+    targets = {p.get("value_target") for p, n in ((p1, n1), (p2, n2)) if n > 0}
+    if not targets:
+        return None
+    return targets.pop() if len(targets) == 1 else "mixed"
 
 
 def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> dict[str, Any]:
@@ -1213,6 +1256,7 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
             "mean_initial_value_pred": _wavg("mean_initial_value_pred", ve1, ve2, ve),
             "value_mae": _wavg("value_mae", ve1, ve2, ve),
             "value_bias": _wavg("value_bias", ve1, ve2, ve),
+            "value_target": _merged_value_target(p1, ve1, p2, ve2),
             "n_decision_steps_multi": ms,
             "n_steps": st,
             "n_value_steps": vs,
@@ -1246,6 +1290,18 @@ def _trace_settings(trace_dir: str | Path | None, trace_end_reasons: tuple | Non
     return Path(trace_dir), triggers
 
 
+def _value_discounting(model: Any) -> tuple[float | None, bool]:
+    """``(gamma, turn_discounting)`` of the return ``model``'s critic is trained on; gamma None when unknown."""
+    gamma = getattr(model, "gamma", None)
+    if isinstance(gamma, bool) or not isinstance(gamma, (int, float)):
+        return None, False
+    try:
+        from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+    except ImportError:  # sb3-contrib is optional
+        return float(gamma), False
+    return float(gamma), isinstance(model, TurnDiscountedMaskablePPO)
+
+
 def _agent_player_of(env: Any) -> Any:
     agent_player = getattr(env, "agent_player", None)
     if agent_player is None:
@@ -1270,6 +1326,7 @@ def evaluate_model(
     track_policy_health: bool = False,
     replay_end_reasons: tuple[str, ...] | None = None,
     max_replays: int | None = None,
+    index_offset: int = 0,
 ) -> dict[str, Any]:
     """
     Evaluate a trained model and return summary statistics.
@@ -1286,7 +1343,19 @@ def evaluate_model(
         max_replays: Optional cap on the number of replays written per eval.
         track_policy_health: When True, collect normalized entropy, top-1
             probability/margin, greedy disagreement, and value calibration
-            diagnostics under ``result["policy_health"]``.
+            diagnostics under ``result["policy_health"]``. ``value_mae`` /
+            ``value_bias`` compare V(s0) with the episode's return discounted
+            the way the critic's target is (``model.gamma`` per step, or per
+            turn end for a turn-discounted model; a truncated episode's
+            bootstrap term is not included); ``value_target`` is
+            ``"discounted"`` then, and ``"undiscounted"`` for a model
+            without a ``gamma``, where the plain reward sum is used.
+        index_offset: Added to every episode index used in trace and replay
+            file names (and the records' ``index``). A caller that splits
+            one evaluation over several calls sharing a ``trace_dir`` /
+            ``replay_dir`` (progressive screening) passes the number of
+            episodes already played, so a later block cannot overwrite an
+            earlier block's files.
         model: Trained SB3 model (PPO, MaskablePPO, etc.)
         env: Gymnasium environment (single, not vectorized).
         n_episodes: Number of evaluation episodes (per seat when ``seats``
@@ -1405,6 +1474,7 @@ def evaluate_model(
             replay_dir=replay_dir_path,
             replay_triggers=replay_triggers,
             max_replays=max_replays,
+            index_offset=int(index_offset),
         )
     return _aggregate(
         records,
@@ -1437,10 +1507,12 @@ def _evaluate_serial(
     replay_dir: Path | None,
     replay_triggers: set[str] | None,
     max_replays: int | None,
+    index_offset: int = 0,
 ) -> None:
     """:func:`evaluate_model`'s episode loop: plays ``plan`` and appends one record per episode."""
+    gamma, turn_discounting = _value_discounting(model) if track_policy_health else (None, False)
     try:
-        for index, (seat, i) in enumerate(plan):
+        for index, (seat, i) in enumerate(plan, start=index_offset):
             if seat is not None and set_seat is not None:
                 set_seat(seat)
             ep_seed = int(seed) + i if seed is not None else None
@@ -1456,6 +1528,8 @@ def _evaluate_serial(
                 track_breakdown=track_breakdown,
                 keep_trace=trace_dir_path is not None,
                 track_policy_health=track_policy_health,
+                gamma=gamma,
+                turn_discounting=turn_discounting,
             )
             done = False
             info: dict[str, Any] = {}
@@ -1570,6 +1644,26 @@ class _LocalEvalPool:
 
 _WORKER_ERROR = "__eval_pool_worker_error__"
 
+# How long the parent waits for the workers to answer one command (an env
+# reset or step, which includes the opponent's whole turn) before it gives up
+# on the pool. Generous on purpose: a healthy step takes seconds, and without
+# a limit a stuck worker hangs training forever with no message. ``None``
+# waits indefinitely.
+DEFAULT_EVAL_WORKER_TIMEOUT_S: float | None = 1800.0
+# While waiting, the parent checks that the workers are alive this often, and
+# logs which ones it is still waiting for at the longer interval.
+_WORKER_POLL_S = 1.0
+_WORKER_WAIT_LOG_S = 60.0
+
+
+class EvalWorkerError(RuntimeError):
+    """An eval pool worker raised, died or did not answer in time.
+
+    The message names the worker and carries what is known about the failure
+    (the worker's traceback, or its pid and exit code). The pool that raised
+    it is out of step with its workers and refuses further commands.
+    """
+
 
 def _pool_worker(remote: Any, parent_remote: Any, env_fn_wrapper: Any) -> None:
     parent_remote.close()
@@ -1619,8 +1713,21 @@ class _ProcessEvalPool:
     episodes, with the env's own (float64) rewards.
     """
 
-    def __init__(self, env_fns: Sequence[Callable[[], Any]], start_method: str | None = None) -> None:
+    def __init__(
+        self,
+        env_fns: Sequence[Callable[[], Any]],
+        start_method: str | None = None,
+        *,
+        worker_timeout: float | None = DEFAULT_EVAL_WORKER_TIMEOUT_S,
+    ) -> None:
         from stable_baselines3.common.vec_env.base_vec_env import CloudpickleWrapper
+
+        if worker_timeout is not None and worker_timeout <= 0:
+            raise ValueError(f"worker_timeout must be positive or None, got {worker_timeout}")
+        self.worker_timeout = worker_timeout
+        # The first failure; once set the workers may hold unread replies, so
+        # every later command is refused (see ``_call``).
+        self._failure: str | None = None
 
         if not env_fns:
             raise ValueError("an eval pool needs at least one env")
@@ -1640,17 +1747,64 @@ class _ProcessEvalPool:
         self._closed = False
 
     def _call(self, commands: Mapping[int, tuple[str, Any]]) -> dict[int, Any]:
-        # Send to every targeted worker first, then collect: the workers run
-        # their env step in parallel.
-        for j, command in commands.items():
-            self.remotes[j].send(command)
-        results: dict[int, Any] = {}
-        for j in commands:
-            res = self.remotes[j].recv()
-            if isinstance(res, tuple) and len(res) == 2 and res[0] == _WORKER_ERROR:
-                raise RuntimeError(f"Eval worker {j} failed:\n{res[1]}")
-            results[j] = res
-        return results
+        if self._failure is not None:
+            raise EvalWorkerError(f"The eval pool is unusable after an earlier failure: {self._failure}")
+        try:
+            # Send to every targeted worker first, then collect: the workers
+            # run their env step in parallel.
+            for j, command in commands.items():
+                try:
+                    self.remotes[j].send(command)
+                except (BrokenPipeError, OSError) as exc:
+                    raise EvalWorkerError(self._gone(j, command[0])) from exc
+            deadline = None if self.worker_timeout is None else time.monotonic() + self.worker_timeout
+            return {j: self._receive(j, command[0], deadline) for j, command in commands.items()}
+        except BaseException as exc:
+            # Also an interrupt: replies may be left unread in the pipes.
+            self._failure = str(exc) or type(exc).__name__
+            raise
+
+    def _gone(self, j: int, command: str) -> str:
+        process = self.processes[j]
+        process.join(timeout=1)  # let a worker that just closed its pipe report an exit code
+        return (
+            f"Eval worker {j} failed: its process (pid {process.pid}) is gone "
+            f"(exit code {process.exitcode}) and did not answer {command!r}"
+        )
+
+    def _receive(self, j: int, command: str, deadline: float | None) -> Any:
+        """Worker ``j``'s reply to ``command``; raises if it failed, died, or ``deadline`` passed."""
+        remote, process = self.remotes[j], self.processes[j]
+        started = time.monotonic()
+        next_log = started + _WORKER_WAIT_LOG_S
+        while not remote.poll(_WORKER_POLL_S):
+            now = time.monotonic()
+            # A dead worker normally closes its pipe (poll then returns and
+            # recv raises EOFError); another process holding the pipe's other
+            # end open would hide that, so check the process too.
+            if not process.is_alive() and not remote.poll(0):
+                raise EvalWorkerError(self._gone(j, command))
+            if deadline is not None and now >= deadline:
+                raise EvalWorkerError(
+                    f"Eval worker {j} failed: its process (pid {process.pid}) did not answer {command!r} "
+                    f"within {self.worker_timeout:g}s (worker_timeout)"
+                )
+            if now >= next_log:
+                next_log = now + _WORKER_WAIT_LOG_S
+                logger.warning(
+                    "Still waiting for eval worker %d (pid %s) to answer %r after %.0fs",
+                    j,
+                    process.pid,
+                    command,
+                    now - started,
+                )
+        try:
+            res = remote.recv()
+        except (EOFError, OSError) as exc:
+            raise EvalWorkerError(self._gone(j, command)) from exc
+        if isinstance(res, tuple) and len(res) == 2 and res[0] == _WORKER_ERROR:
+            raise EvalWorkerError(f"Eval worker {j} failed:\n{res[1]}")
+        return res
 
     def probe(self) -> list[dict[str, Any]]:
         out = self._call({j: ("probe", None) for j in range(self.num_envs)})
@@ -1677,8 +1831,11 @@ class _ProcessEvalPool:
                 remote.send(("close", None))
             except (BrokenPipeError, OSError):
                 pass
+        # After a failure a worker may be stuck in its env and never read the
+        # close command: do not wait for it.
+        grace = 5.0 if self._failure is None else 0.5
         for process in self.processes:
-            process.join(timeout=5)
+            process.join(timeout=grace)
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=2)
@@ -1696,14 +1853,25 @@ class EvalEnvPool:
     own worker process) or wrap existing in-process envs with
     :meth:`from_envs`. Close it when done.
 
+    With ``use_subprocess`` a worker that raises, dies, or takes longer than
+    ``worker_timeout`` seconds to answer one command (``None``: no limit)
+    ends the evaluation with an :class:`EvalWorkerError`; the pool is then
+    unusable and must be closed.
+
     It exposes enough of an env for the curriculum's checks
     (``action_space_type`` / ``flat_action_version`` of its envs, and
     ``close``).
     """
 
-    def __init__(self, env_fns: Sequence[Callable[[], Any]], *, use_subprocess: bool = False) -> None:
+    def __init__(
+        self,
+        env_fns: Sequence[Callable[[], Any]],
+        *,
+        use_subprocess: bool = False,
+        worker_timeout: float | None = DEFAULT_EVAL_WORKER_TIMEOUT_S,
+    ) -> None:
         if use_subprocess:
-            self._pool: Any = _ProcessEvalPool(env_fns)
+            self._pool: Any = _ProcessEvalPool(env_fns, worker_timeout=worker_timeout)
         else:
             self._pool = _LocalEvalPool([fn() for fn in env_fns])
         try:
@@ -1765,6 +1933,7 @@ def evaluate_model_vec(
     replay_end_reasons: tuple[str, ...] | None = None,
     max_replays: int | None = None,
     track_policy_health: bool = False,
+    index_offset: int = 0,
 ) -> dict[str, Any]:
     """:func:`evaluate_model` over the K envs of ``pool``, one batched ``predict`` per step.
 
@@ -1780,6 +1949,12 @@ def evaluate_model_vec(
 
     The envs' seats are set per episode when ``seats`` is given and
     restored afterwards. ``pool`` stays open (the caller owns it).
+
+    Raises:
+        EvalWorkerError: A subprocess worker raised, died or did not answer
+            in time. The message names the worker and carries its traceback
+            or exit code; a note on the exception lists the episodes that
+            were in play. The pool cannot be used again: close it.
     """
     from reinforcetactics.rl.gym_env import check_flat_action_version
 
@@ -1798,7 +1973,11 @@ def evaluate_model_vec(
 
     records: list[dict[str, Any] | None] = [None] * len(plan)
     saved_replays: list[str] = []
+    gamma, turn_discounting = _value_discounting(model) if track_policy_health else (None, False)
     trackers: list[_EpisodeTracker | None] = [None] * inner.num_envs
+    # Where each slot's episode goes in ``records`` (its position in the plan;
+    # the tracker's own index also carries ``index_offset``).
+    positions: list[int] = [0] * inner.num_envs
     generators: list[Any] = [None] * inner.num_envs
     obs: list[Any] = [None] * inner.num_envs
     masks: list[Any] = [None] * inner.num_envs
@@ -1819,18 +1998,34 @@ def evaluate_model_vec(
             planned[j] = (next_item, ep_seed, seat)
             next_item += 1
         for j, (ob, agent_player, mask) in inner.reset(requests).items():
-            index, ep_seed, seat = planned[j]
+            position, ep_seed, seat = planned[j]
             obs[j], masks[j] = ob, mask
             generators[j] = _make_episode_generator(ep_seed, seat) if (not deterministic and ep_seed is not None) else None
+            positions[j] = position
             trackers[j] = _EpisodeTracker(
-                index,
+                position + int(index_offset),
                 seed=ep_seed,
                 seat=seat,
                 agent_player=agent_player,
                 track_breakdown=track_breakdown,
                 keep_trace=trace_dir_path is not None,
                 track_policy_health=track_policy_health,
+                gamma=gamma,
+                turn_discounting=turn_discounting,
             )
+
+    def restore_seats(*, best_effort: bool) -> None:
+        if seats is None:
+            return
+        for j in range(inner.num_envs):
+            previous = probe[j]["agent_seat"]
+            if previous is None:
+                continue
+            if best_effort:
+                with contextlib.suppress(Exception):
+                    inner.set_seat(j, previous)
+            else:
+                inner.set_seat(j, previous)
 
     with _isolated_policy_rng(model, enabled=not deterministic and seed is not None) as reseed:
         if reseed is not None:
@@ -1878,18 +2073,26 @@ def evaluate_model_vec(
                             if not inner.save_replay(j, str(replay)):
                                 raise OSError(f"Could not save evaluation replay {replay}")
                             saved_replays.append(str(replay))
-                        records[tracker.index] = record
+                        records[positions[j]] = record
                         finished.append(j)
                     else:
                         obs[j], masks[j] = ob, mask
                 if finished:
                     assign(finished)
-        finally:
-            if seats is not None:
-                for j in range(inner.num_envs):
-                    previous = probe[j]["agent_seat"]
-                    if previous is not None:
-                        inner.set_seat(j, previous)
+        except BaseException as exc:
+            in_play = [
+                f"env {j}: episode {t.index} (seed {t.seed}, seat {t.seat}) at step {t.length}"
+                for j, t in enumerate(trackers)
+                if t is not None
+            ]
+            if in_play:
+                exc.add_note("Episodes in play when the evaluation failed: " + "; ".join(in_play))
+            # Best effort: a failed restore must not replace the error that
+            # ended the evaluation (a pool whose worker failed refuses every
+            # further command).
+            restore_seats(best_effort=True)
+            raise
+        restore_seats(best_effort=False)
     done = [r for r in records if r is not None]
     assert len(done) == len(plan), "every planned episode must finish"
     return _aggregate(

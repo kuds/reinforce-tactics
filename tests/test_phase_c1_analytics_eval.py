@@ -369,8 +369,33 @@ class TestEvaluationPhaseC1:
                 "value_bias",
             ):
                 assert merged["policy_health"][k] == pytest.approx(combined["policy_health"][k], abs=1e-5), k
+            # The merge mirrors the aggregate key for key: a field added to one and not the other shows here.
+            assert set(merged) == set(combined)
+            assert set(merged["policy_health"]) == set(combined["policy_health"])
+            assert merged["policy_health"]["value_target"] == combined["policy_health"]["value_target"] == "discounted"
+            for k in ("wins", "losses", "draws", "episodes", "win_rate", "by_seat", "end_reasons", "outcome_reasons"):
+                if k == "by_seat":
+                    for seat in ("1", "2"):
+                        for count in ("wins", "losses", "draws", "episodes", "win_rate"):
+                            assert merged[k][seat][count] == combined[k][seat][count]
+                else:
+                    assert merged[k] == combined[k], k
         finally:
             env.close()
+
+    def test_merged_value_target_names_what_the_blocks_compared(self):
+        def block(target, n):
+            health = {"value_target": target, "n_episodes_with_value": n, "n_steps": 4, "value_mae": 1.0, "value_bias": 0.5}
+            return {"episodes": 2, "wins": 1, "losses": 1, "draws": 0, "lengths": [2, 2], "policy_health": health}
+
+        def merged_target(first, second):
+            return merge_eval_results(first, second)["policy_health"]["value_target"]
+
+        assert merged_target(block("discounted", 2), block("discounted", 2)) == "discounted"
+        assert merged_target(block("discounted", 2), block("undiscounted", 2)) == "mixed"
+        # A block with no value estimates has no say.
+        assert merged_target(block("discounted", 2), block(None, 0)) == "discounted"
+        assert merged_target(block(None, 0), block(None, 0)) is None
 
 
 # ---------------------------------------------------------------------------

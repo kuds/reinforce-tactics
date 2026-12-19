@@ -445,8 +445,7 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "env.include_action_descriptors",
         "env.n_envs",
         "env.use_subprocess",
-        # MaskablePPO's constructor kwargs (PPOConfig.as_sb3_kwargs) and the
-        # purchase-exploration hook.
+        # MaskablePPO's constructor kwargs (PPOConfig.as_sb3_kwargs).
         "ppo.learning_rate",
         "ppo.n_steps",
         "ppo.batch_size",
@@ -460,7 +459,6 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "ppo.device",
         "ppo.policy",
         "ppo.policy_kwargs",
-        "ppo.purchase_explore_eps",
         "ppo.turn_discounting",
         # Annealed per stage by LRScheduleCallback (review rltrain-8).
         "ppo.lr_schedule",
@@ -570,6 +568,126 @@ def _ppo_cls(cfg: TrainingConfig) -> Any:
     return MaskablePPO
 
 
+def preflight_config(cfg: TrainingConfig) -> None:
+    """Reject, before anything is written, a config that would crash when the run starts (review cfg-6).
+
+    ``TrainingConfig.validate`` accepts each of these, and the run then
+    failed after its directory and ``resolved_config.yaml`` existed (which
+    ``--resume-if-exists`` reads as an interrupted run), with --build-bc
+    after the whole BC build. Shared by ``train_bootstrap.py`` (so
+    ``--check-only`` gives the real run's answer) and :func:`run_curriculum`.
+
+    Raises:
+        ValueError: no curriculum stages; a seed numpy cannot take; a
+            ``ppo.device`` torch cannot parse; a ``ppo.policy`` that cannot
+            be imported or cannot read the game's dict observations; a
+            ``policy_kwargs.features_extractor_class`` that cannot be imported.
+    """
+    if not cfg.curriculum.stages:
+        raise ValueError("cfg.curriculum.stages is empty; nothing to run")
+    if cfg.seed > 2**32 - 1:
+        raise ValueError(f"seed must be at most 2**32 - 1 (numpy's limit), got {cfg.seed}")
+    if cfg.ppo.device != "auto":
+        import torch
+
+        try:
+            torch.device(cfg.ppo.device)
+        except (RuntimeError, TypeError, ValueError):
+            raise ValueError(
+                f"ppo.device {cfg.ppo.device!r} is not a torch device (expected auto, cpu, cuda, cuda:N or mps)"
+            ) from None
+    from reinforcetactics.rl.pointer_policy import resolve_policy_spec
+
+    try:
+        policy = resolve_policy_spec(cfg.ppo.policy)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"ppo.policy {cfg.ppo.policy!r} cannot be imported: {exc}") from None
+    if policy in ("MlpPolicy", "CnnPolicy"):
+        # SB3's own check, which otherwise fires when the first model is built.
+        raise ValueError(
+            f"ppo.policy {policy!r} cannot read the game's dict observation space; use 'MultiInputPolicy', "
+            "'SpatialPointerPolicy' or a dotted import path"
+        )
+    try:
+        resolve_policy_kwargs(cfg.ppo.policy_kwargs)
+    except (ImportError, AttributeError, ValueError) as exc:
+        raise ValueError(f"ppo.policy_kwargs.features_extractor_class cannot be imported: {exc}") from None
+
+
+def curriculum_feasibility(cfg: TrainingConfig) -> list[dict[str, Any]]:
+    """Per stage, how many evals the promotion gate can judge within one attempt's budget (review boot-2).
+
+    A stage promotes after ``patience`` consecutive passing evals (a rolling
+    gate first needs ``rolling_k`` of them to average), and only evals at
+    least ``min_timesteps_before_promotion`` into the attempt count. Evals
+    run when the run's cumulative step counter crosses a multiple of
+    ``eval.eval_freq``, plus one when the attempt starts, so how many fall
+    inside the window depends on where the attempt starts:
+
+    - ``gate_evals_aligned``: when it starts on an eval boundary -- the
+      first stage always does, and a stage entered by a promotion nearly
+      does (promotions happen at evals);
+    - ``gate_evals_min``: the fewest, over every start.
+
+    ``needed`` is the number the gate needs; ``feasible`` whether even the
+    aligned count reaches it. The counts are arithmetic on the config (the
+    last rollout may run a few steps past the budget and catch one more
+    eval). Informational: ``configs/ppo/advanced_bridge_pilot.yaml``
+    is unpromotable on purpose, so nothing here is an error.
+    """
+    eval_freq = int(cfg.eval.eval_freq)
+    report = []
+    for stage in cfg.curriculum.stages:
+        promotion = stage.resolve_promotion(cfg.curriculum)
+        needed = int(promotion["patience"])
+        if promotion["criterion"] == "rolling":
+            needed += int(promotion["rolling_k"]) - 1
+        budget = int(stage.max_timesteps)
+        window = int(stage.min_timesteps_before_promotion)
+        # The eval at the attempt's first step counts when the window is already open then.
+        entry = 1 if window <= int(cfg.env.n_envs) else 0
+        aligned = max(0, budget // eval_freq - max(1, -(-window // eval_freq)) + 1) + entry
+        # The first boundary comes at most eval_freq steps in, so an open window
+        # sees budget // eval_freq of them; a window that opens later may miss one.
+        fewest = budget // eval_freq + entry if entry else max(0, budget - window) // eval_freq
+        report.append(
+            {
+                "stage": stage.name,
+                "criterion": promotion["criterion"],
+                "needed": needed,
+                "gate_evals_aligned": aligned,
+                "gate_evals_min": min(fewest, aligned),
+                "feasible": aligned >= needed,
+            }
+        )
+    return report
+
+
+def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
+    """One sentence per stage whose budget may not, or cannot, reach the evals its gate needs."""
+    out = []
+    for row in curriculum_feasibility(cfg):
+        if row["gate_evals_min"] >= row["needed"]:
+            continue
+        need = f"its gate needs {row['needed']}" + (
+            " (patience plus the rolling window)" if row["criterion"] == "rolling" else " (patience)"
+        )
+        knobs = "max_timesteps, min_timesteps_before_promotion, patience and eval.eval_freq"
+        if not row["feasible"]:
+            out.append(
+                f"stage '{row['stage']}' cannot promote: at most {row['gate_evals_aligned']} eval(s) fall inside its "
+                f"budget after min_timesteps_before_promotion, and {need}. It will stall (exit 3) whatever the policy "
+                f"does; check {knobs}."
+            )
+        else:
+            out.append(
+                f"stage '{row['stage']}' may not be able to promote: as few as {row['gate_evals_min']} eval(s) fall "
+                f"inside its budget after min_timesteps_before_promotion (up to {row['gate_evals_aligned']} when it "
+                f"starts on an eval boundary), and {need}; check {knobs}."
+            )
+    return out
+
+
 def _default_model_factory(vec_env, cfg: TrainingConfig, output_dir: Path):
     from reinforcetactics.rl.pointer_policy import resolve_policy_spec
 
@@ -591,16 +709,70 @@ def _default_model_factory(vec_env, cfg: TrainingConfig, output_dir: Path):
     )
 
 
+# What a resume does with each ``cfg.ppo`` hyperparameter. A checkpoint stores
+# the values it was trained with and ``MaskablePPO.load`` restores them, so a
+# forced resume with an edited config used to train on with the old values
+# while resolved_config.yaml and every later config.json recorded the new
+# ones (review boot-1). An unforced resume is unaffected: the config must
+# equal the run's record, so the values given to ``load`` are the stored ones.
+#
+# - Re-applied from ``cfg.ppo`` when the checkpoint is loaded (the rollout
+#   buffer is rebuilt for ``n_steps`` / ``gamma`` / ``gae_lambda``):
+RESUME_APPLIED_PPO_FIELDS: tuple[str, ...] = (
+    "n_steps",
+    "batch_size",
+    "n_epochs",
+    "gamma",
+    "gae_lambda",
+    "clip_range",
+    "vf_coef",
+    "max_grad_norm",
+)
+# - Applied by other means: ``learning_rate`` / ``lr_schedule`` / ``ent_coef``
+#   are set at the start of every attempt, ``device`` is ``load``'s own
+#   argument, ``turn_discounting`` picks the algorithm class (:func:`_ppo_cls`),
+#   and ``cfg.seed`` is given to ``load`` so the model and its envs are seeded
+#   like the env factories and the eval seeds, which read ``cfg.seed``.
+# - Cannot change: the checkpoint's network is the one that continues, so a
+#   resume whose config names another policy class or other ``policy_kwargs``
+#   is refused even with ``force`` (:func:`fixed_resume_differences`).
+RESUME_FIXED_PATHS: tuple[str, ...] = ("ppo.policy", "ppo.policy_kwargs")
+
+
+def fixed_resume_differences(differences: Sequence[str]) -> list[str]:
+    """The entries of :func:`resume_config_differences` that no resume can apply, forced or not."""
+    return [d for d in differences if any(d == p or d.startswith((p + ".", p + " ")) for p in RESUME_FIXED_PATHS)]
+
+
+def fixed_resume_message(fixed: Sequence[str]) -> str:
+    """Why a resume that differs at ``fixed`` is refused, and what to do instead."""
+    return (
+        f"the config differs from the run's at {', '.join(fixed)}, which a resume cannot change even with --force "
+        "(force=True): it continues the checkpoint's own network. Resume with the run's policy settings, or start "
+        "a new run with warm_start_path set to a checkpoint of this one."
+    )
+
+
 def _default_model_loader(path: Path, vec_env: Any, cfg: TrainingConfig, output_dir: Path) -> Any:
     """Load a curriculum checkpoint to continue training it (``--resume``).
 
     ``MaskablePPO.load`` keeps what ``set_parameters`` would not:
     ``num_timesteps`` (so the timestep axis, TensorBoard and the eval
     timeline continue) along with the policy and optimizer state. Bound to
-    ``vec_env``, whose spaces must match the checkpoint's.
+    ``vec_env``, whose spaces must match the checkpoint's. The
+    hyperparameters in :data:`RESUME_APPLIED_PPO_FIELDS` and the seed come
+    from ``cfg``, not from the checkpoint.
     """
     algo_cls = _ppo_cls(cfg)
-    return algo_cls.load(str(path), env=vec_env, device=cfg.ppo.device, tensorboard_log=str(output_dir / "tensorboard"))
+    overrides = {name: getattr(cfg.ppo, name) for name in RESUME_APPLIED_PPO_FIELDS}
+    return algo_cls.load(
+        str(path),
+        env=vec_env,
+        device=cfg.ppo.device,
+        tensorboard_log=str(output_dir / "tensorboard"),
+        seed=cfg.seed,
+        **overrides,
+    )
 
 
 class _MetadataFailures:
@@ -804,6 +976,36 @@ def _write_json_atomically(path: Path, payload: Any, *, default: Callable[[Any],
         raise
 
 
+# The record of the config a run trains with. ``--resume`` checks its config
+# against it (:func:`resume_config_differences`); without it only the
+# curriculum's spine is checked, and a different seed, discount, gate or
+# reward was accepted (review boot-3).
+RUN_RECORD_NAME = "resolved_config.yaml"
+
+
+def write_run_record(cfg: TrainingConfig, output_dir: ConfigPath) -> Path:
+    """Write ``<output_dir>/resolved_config.yaml`` from ``cfg`` (pass it resolved: :func:`resolve_config`).
+
+    The same YAML ``config.save_config`` dumps, written through a
+    ``.partial`` sibling so a kill mid-write leaves the previous record or
+    the new one. Raises on failure: a run without this record cannot be
+    resumed with its config checked, so the caller stops before training.
+    """
+    import yaml
+
+    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
+
+    path = Path(output_dir) / RUN_RECORD_NAME
+    partial = path.with_name(path.name + PARTIAL_SUFFIX)
+    try:
+        partial.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return path
+
+
 def _stage_matchup(stage: CurriculumStage, cfg: TrainingConfig) -> dict[str, Any]:
     """Record the opponents used for rollouts and evals alongside the gate's effective seat rule."""
     measured = stage.for_evaluation()
@@ -849,13 +1051,6 @@ def _write_stage_config(
     ent_schedule = stage.resolve_ent_coef_schedule()
     if ent_schedule is not None:
         ppo_resolved["ent_coef_schedule"] = {**ent_schedule, "horizon": stage.resolve_horizon(ent_schedule)}
-    ppo_resolved["purchase_explore_eps"] = stage.resolve_purchase_explore_eps(cfg.ppo)
-    purchase_eps_schedule = stage.resolve_purchase_explore_eps_schedule()
-    if purchase_eps_schedule is not None:
-        ppo_resolved["purchase_explore_eps_schedule"] = {
-            **purchase_eps_schedule,
-            "horizon": stage.resolve_horizon(purchase_eps_schedule),
-        }
     ppo_resolved["learning_rate"] = stage.resolve_learning_rate(cfg.ppo)
     ppo_resolved["learning_rate_schedule"] = stage.resolve_learning_rate_schedule(cfg.ppo)
     promotion = stage.resolve_promotion(cfg.curriculum)
@@ -1176,6 +1371,21 @@ def resume_mismatches(cfg: TrainingConfig, run_dir: ConfigPath) -> list[str]:
     return problems
 
 
+def _forced_fixed_differences(cfg: TrainingConfig, run_dir: Path) -> list[str]:
+    """:func:`fixed_resume_differences` of ``cfg`` against the run's record, for a forced resume.
+
+    A record that can no longer be read is not a reason to stop a resume
+    the caller forced: it is reported and the check is skipped.
+    """
+    from yaml import YAMLError
+
+    try:
+        return fixed_resume_differences(resume_config_differences(cfg, run_dir))
+    except (OSError, TypeError, ValueError, YAMLError):
+        logger.warning("could not compare the config with %s/%s", run_dir, RUN_RECORD_NAME, exc_info=True)
+        return []
+
+
 def _history_entry_from_disk(
     stage: CurriculumStage, cfg: TrainingConfig, stage_dir: Path, extra: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1192,6 +1402,7 @@ def _history_entry_from_disk(
         "peak_win_rate": extra.get("peak_win_rate"),
         "best_checkpoint_timestep": extra.get("best_checkpoint_timestep"),
         "best_checkpoint_stage_steps": extra.get("best_checkpoint_stage_steps"),
+        "best_checkpoint_attempt": extra.get("best_checkpoint_attempt"),
         "retries": int(extra.get("retries_used", 0) or 0),
         "attempts": extra.get("attempts") or [],
         "regression_restores": extra.get("regression_restores") or [],
@@ -1518,6 +1729,26 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
     return plan
 
 
+def check_resume_warm_start(cfg: TrainingConfig, plan: _ResumePlan, output_dir: Path) -> None:
+    """Require ``cfg.warm_start_path`` to exist only when the resume reads it (review boot-v2).
+
+    A resume continues from a checkpoint of the run and never opens the warm
+    start, so a file that has since moved (a --build-bc run restored under
+    another path, say) must not stop it. The one exception: no checkpoint
+    was saved yet, so stage 1 starts over from the warm start.
+
+    Raises:
+        ResumeError: stage 1 starts over and the warm-start file is missing.
+    """
+    if plan.model_path is not None or plan.completed or not cfg.warm_start_path:
+        return
+    if not Path(cfg.warm_start_path).is_file():
+        raise ResumeError(
+            f"{output_dir} has no checkpoint to continue from, so stage 1 starts over from warm_start_path "
+            f"'{cfg.warm_start_path}', which does not exist. Restore that file, or start a new run."
+        )
+
+
 class _RunManifest:
     """``run_manifest.json``: a run's progress, rewritten atomically at every checkpoint."""
 
@@ -1719,6 +1950,7 @@ def _finish_completed_run(
                 "peak_win_rate",
                 "best_checkpoint_timestep",
                 "best_checkpoint_stage_steps",
+                "best_checkpoint_attempt",
                 "attempts",
                 "regression_restores",
                 "gate",
@@ -1750,6 +1982,25 @@ def _finish_completed_run(
         finished_on_resume=True,
     )
     return str(final)
+
+
+def _best_checkpoint_attempt(
+    best_timestep: int | None, rows: Sequence[Mapping[str, Any]], attempts: Sequence[Mapping[str, Any]]
+) -> int | None:
+    """The attempt (0-based) whose eval saved the stage's ``best_model.zip`` (None: no best was saved).
+
+    Read from the eval row that saved it; when that row is gone (an eval a
+    resume replayed), from the attempt whose step range holds the timestep.
+    """
+    if best_timestep is None:
+        return None
+    for row in reversed(rows):
+        if row.get("saved_best") and int(row.get("timesteps", -1)) == best_timestep:
+            return int(row.get("attempt", 0))
+    for entry in attempts:
+        if int(entry["start_timesteps"]) <= best_timestep <= int(entry["end_timesteps"]):
+            return int(entry["attempt"])
+    return None
 
 
 def _close_stage_env(env_obj: Any, stage_name: str) -> None:
@@ -1803,8 +2054,8 @@ def run_curriculum(
             curve), the stage's eval timeline up to the checkpoint, the
             promotion streak / rolling window, the best-model and peak
             bookkeeping, the attempt number, regression-guard restores, and
-            the position of the stage's entropy / LR / purchase-ε
-            schedules and min-timesteps window. Not restored: the rollout
+            the position of the stage's entropy / LR schedules and
+            min-timesteps window. Not restored: the rollout
             buffer and the envs' in-flight episodes (a new rollout starts),
             the RNG streams, and the in-memory train_metrics records (the
             CSV on disk keeps its rows). A run whose every stage promoted
@@ -1813,10 +2064,14 @@ def run_curriculum(
             now (:func:`_finish_completed_run`). ``cfg`` must match the
             run's: a material difference from its ``resolved_config.yaml``
             or its manifest's curriculum (:func:`resume_mismatches`) is
-            refused.
-        force: With ``resume``, continue despite such a difference, or
-            although later stages already have output (see
-            :func:`_plan_resume`). The CLI's ``--force``.
+            refused, and so is a run directory without that record (a fresh
+            start writes it: :func:`write_run_record`).
+        force: With ``resume``, continue despite such a difference (the PPO
+            hyperparameters in :data:`RESUME_APPLIED_PPO_FIELDS` then come
+            from ``cfg``; a different ``ppo.policy`` / ``ppo.policy_kwargs``
+            is still refused), without the record, or although later stages
+            already have output (see :func:`_plan_resume`). The CLI's
+            ``--force``.
 
     Returns:
         Dict with keys ``model``, ``history`` (list of per-stage dicts),
@@ -1825,6 +2080,7 @@ def run_curriculum(
     Raises:
         CurriculumStalled: if a stage's last attempt hits its
             ``max_timesteps`` without the promotion criterion.
+        ValueError: the config cannot start a run (:func:`preflight_config`).
         ResumeError: ``resume`` and the run cannot be continued (or, without
             ``force``, not with this ``cfg``).
     """
@@ -1874,16 +2130,13 @@ def _run_curriculum_body(
         set_learning_rate,
     )
     from reinforcetactics.rl.gym_env import sync_policy_env_settings
-    from reinforcetactics.rl.purchase_exploration import (
-        PurchaseExploreScheduleCallback,
-        install_purchase_explore_hook,
-    )
 
     # check_files: a missing warm_start_path fails here, before any env or
-    # model is built, rather than after the first stage's envs are up.
-    cfg.validate(check_files=True)
-    if not cfg.curriculum.stages:
-        raise ValueError("cfg.curriculum.stages is empty; nothing to run")
+    # model is built, rather than after the first stage's envs are up. Not on
+    # a resume, which reads the warm start only when stage 1 starts over
+    # (checked below, once the plan is known; review boot-v2).
+    cfg.validate(check_files=not resume)
+    preflight_config(cfg)
     # Say which config fields this runner does not read (a warning; the
     # train_bootstrap.py CLI reports them itself, before any output, and
     # makes them an error under --strict). Notebooks call run_curriculum
@@ -1899,7 +2152,16 @@ def _run_curriculum_body(
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    has_record = (output_dir / RUN_RECORD_NAME).is_file()
     if resume and not force:
+        if not has_record:
+            # Without the record only the curriculum's spine could be checked:
+            # a different seed, discount, gate or reward was accepted.
+            raise ResumeError(
+                f"cannot resume {output_dir}: it has no {RUN_RECORD_NAME}, the record of the config the run trains "
+                "with, so this config cannot be checked against it. If this is the run's config, pass force=True "
+                "(--force) to resume with it; it then becomes the run's record."
+            )
         # Mixing two curricula (or two gates) in one stage's timeline and
         # promotion streak is never what a resume means.
         mismatches = resume_mismatches(cfg, output_dir)
@@ -1909,6 +2171,13 @@ def _run_curriculum_body(
                 f"cannot resume {output_dir} with this config; it differs from the run's at:\n{listed}\n"
                 "Resume with the run's own config, or pass force=True (--force) to continue with this one."
             )
+    elif resume and has_record:
+        # Forced: every difference is accepted except the ones no resume can
+        # apply. (train_bootstrap.py makes this check itself, before it
+        # replaces the record with the forced config.)
+        fixed = _forced_fixed_differences(cfg, output_dir)
+        if fixed:
+            raise ResumeError(f"cannot resume {output_dir}: {fixed_resume_message(fixed)}")
 
     # Resolve cross-stage pad_to_size (required for the policy to be
     # reusable across stages when the curriculum mixes map sizes: set_env in
@@ -1951,7 +2220,18 @@ def _run_curriculum_body(
     warm_start_info: dict[str, Any] = {"used": False, "path": None, "sha256": None}
 
     plan = _plan_resume(cfg, output_dir, force=force) if resume else None
-    if plan is not None:
+    if plan is None:
+        # The runner's own record of what it trains (the CLI and the notebook
+        # used to be the only writers, each its own way). Not best effort:
+        # without it this run could not be resumed with its config checked.
+        write_run_record(resolved, output_dir)
+    else:
+        check_resume_warm_start(cfg, plan, output_dir)
+        if not has_record and not plan.completed:
+            # A forced resume of a run whose record was lost: from here on
+            # this config is the record. After the plan, which reads what is
+            # left of the old records.
+            write_run_record(resolved, output_dir)
         failures.carry_over(plan.manifest)
         history = list(plan.history)
         if plan.warm_start_info:
@@ -2039,16 +2319,6 @@ def _run_curriculum_body(
                     }
             manifest.data["warm_start"] = warm_start_info
             _print_policy_summary(model, output_dir, failures)
-            # Install the purchase-exploration hook once on the model.
-            # Wrapping is idempotent and the hook short-circuits when
-            # ``purchase_explore_eps <= 0``, so it's safe to install
-            # unconditionally; per-attempt code below sets the live ε
-            # attribute (and, optionally, attaches a schedule).
-            install_purchase_explore_hook(
-                model,
-                eps=cfg.ppo.purchase_explore_eps,
-                seed=cfg.seed,
-            )
         else:
             # Reusing the model across stages requires matching spaces. SB3's
             # ``set_env`` will accept the swap and only fail later at rollout
@@ -2078,14 +2348,12 @@ def _run_curriculum_body(
         sync_policy_env_settings(model, vec_env)
         ent_coef = stage.resolve_ent_coef(cfg.ppo)
         ent_schedule = stage.resolve_ent_coef_schedule()
-        purchase_eps = stage.resolve_purchase_explore_eps(cfg.ppo)
-        purchase_eps_schedule = stage.resolve_purchase_explore_eps_schedule()
         lr_schedule = stage.resolve_learning_rate_schedule(cfg.ppo)
         promotion = stage.resolve_promotion(cfg.curriculum)
         max_retries = stage.resolve_max_retries(cfg.curriculum)
         guard = stage.resolve_regression_guard(cfg.curriculum)
         eval_seats = cfg.eval.resolve_eval_seats(cfg.env)
-        _print_stage_banner(stage, cfg, ent_coef, ent_schedule, purchase_eps, purchase_eps_schedule, lr_schedule, promotion)
+        _print_stage_banner(stage, cfg, ent_coef, ent_schedule, lr_schedule, promotion)
 
         # Cumulative timestep entering the stage. ``num_timesteps`` is global
         # (reset_num_timesteps=False), so subtracting this from the best
@@ -2169,9 +2437,6 @@ def _run_curriculum_body(
             # start value.
             if hasattr(model, "ent_coef"):
                 model.ent_coef = ent_coef
-            # Per-stage purchase-exploration ε. Hook installation happened
-            # once, so this just updates the value the wrapper reads.
-            setattr(model, "purchase_explore_eps", purchase_eps)
             if lr_schedule is not None:
                 set_learning_rate(model, lr_schedule["start"])
                 lr_touched = True
@@ -2208,9 +2473,15 @@ def _run_curriculum_body(
                 # is derived from the cumulative counter), which measures the
                 # carry-in policy. Keep it out of the best-checkpoint race so
                 # restore_best_checkpoint_between_stages can't rewind this stage's
-                # own training. Defaults to one eval interval.
+                # own training. Defaults to one eval interval, or the stage's
+                # min_timesteps_before_promotion when that is longer: an eval
+                # the promotion gate was told to ignore must not claim the
+                # checkpoint the stage hands on either (review boot-7). An
+                # explicit eval.best_eligible_after, 0 included, is taken as given.
                 best_eligible_after=(
-                    cfg.eval.eval_freq if cfg.eval.best_eligible_after is None else cfg.eval.best_eligible_after
+                    max(int(cfg.eval.eval_freq), int(stage.min_timesteps_before_promotion))
+                    if cfg.eval.best_eligible_after is None
+                    else cfg.eval.best_eligible_after
                 ),
                 # What the gate measures (review rltrain-4, critic-gaps-2).
                 deterministic=cfg.eval.eval_deterministic,
@@ -2309,16 +2580,6 @@ def _run_curriculum_body(
                         end=ent_schedule["end"],
                         total_timesteps=stage.resolve_horizon(ent_schedule),
                         schedule=ent_schedule["schedule"],
-                        start_step=pinned_start,
-                    )
-                )
-            if purchase_eps_schedule is not None:
-                callbacks.append(
-                    PurchaseExploreScheduleCallback(
-                        start=purchase_eps_schedule["start"],
-                        end=purchase_eps_schedule["end"],
-                        total_timesteps=stage.resolve_horizon(purchase_eps_schedule),
-                        schedule=purchase_eps_schedule["schedule"],
                         start_step=pinned_start,
                     )
                 )
@@ -2473,6 +2734,9 @@ def _run_curriculum_body(
         raw_best_ts = int(final_state.get("best_timestep", -1) or -1)
         best_timestep = raw_best_ts if raw_best_ts >= 0 else None
         best_stage_steps = (best_timestep - stage_start_timesteps) if best_timestep is not None else None
+        # ``best_stage_steps`` counts from the stage's first attempt, so after
+        # a retry it can exceed the per-attempt budget: say which attempt.
+        best_attempt = _best_checkpoint_attempt(best_timestep, stage_results, attempts)
 
         stage_final = stage_dir / "stage_final.zip"
         save_model_atomically(model, stage_final)
@@ -2481,6 +2745,7 @@ def _run_curriculum_body(
             **matchup,
             "retries_used": attempt,
             "attempts": attempts,
+            "best_checkpoint_attempt": best_attempt,
             "regression_restores": guard_restores,
             "stage_start_timesteps": stage_start_timesteps,
             "stage_end_timesteps": int(model.num_timesteps),
@@ -2541,6 +2806,7 @@ def _run_curriculum_body(
                 "peak_win_rate": peak_win_rate,
                 "best_checkpoint_timestep": best_timestep,
                 "best_checkpoint_stage_steps": best_stage_steps,
+                "best_checkpoint_attempt": best_attempt,
                 "retries": attempt,
                 "attempts": attempts,
                 "regression_restores": guard_restores,
@@ -2610,7 +2876,13 @@ def _run_curriculum_body(
                 "curriculum_stalled",
                 stalled_stage=stage.name,
                 **matchup,
-                stages_completed=len(history),
+                # The stages that promoted. ``history`` ends with the stalled
+                # one, which used to be counted: a stall on the last stage
+                # read like a finished run (review boot-8).
+                stages_completed=sum(1 for h in history if h.get("promoted")),
+                # Why, in the gate's own terms (CurriculumStalled's message):
+                # readers of this file need not derive it again (review rep-10).
+                verdict=stall_verdict(peak_win_rate, stage.promotion_win_rate, stage.patience, gate_record),
                 achieved_win_rate=peak_win_rate,
                 best_win_rate=best_win_rate,
                 peak_win_rate=peak_win_rate,
@@ -2627,6 +2899,7 @@ def _run_curriculum_body(
                 best_model_path=stalled_best_path,
                 best_checkpoint_timestep=best_timestep,
                 best_checkpoint_stage_steps=best_stage_steps,
+                best_checkpoint_attempt=best_attempt,
                 last_eval=_eval_summary(stage_results[-1] if stage_results else None),
                 curriculum_hash=_curriculum_hash(cfg),
                 stage_count=len(cfg.curriculum.stages),
@@ -2654,7 +2927,16 @@ def _run_curriculum_body(
         # policy and optimizer only when the accepted weights reside in best_model.zip.
         chosen = _handoff_checkpoint(cfg, stage_dir, gate_record)
         if chosen.name == "best_model.zip":
-            when = f", peak @ {best_stage_steps:,}/{stage.max_timesteps:,} stage steps" if best_stage_steps is not None else ""
+            when = ""
+            if best_stage_steps is not None and attempt == 0:
+                when = f", peak @ {best_stage_steps:,}/{stage.max_timesteps:,} stage steps"
+            elif best_stage_steps is not None:
+                # Stage steps span every attempt; the budget is per attempt.
+                which = f" in attempt {best_attempt + 1}" if best_attempt is not None else ""
+                when = (
+                    f", peak @ {best_stage_steps:,} stage steps{which} "
+                    f"({attempt + 1} attempts of {stage.max_timesteps:,} steps each)"
+                )
             shown = "n/a" if best_win_rate is None else f"{best_win_rate:.1%}"
             print(f"  restoring best checkpoint of '{stage.name}' (WR={shown}{when}) before next stage")
             model.set_parameters(str(chosen), exact_match=True)
@@ -2704,8 +2986,6 @@ def _print_stage_banner(
     cfg: TrainingConfig,
     ent_coef: float,
     ent_schedule: dict[str, Any] | None,
-    purchase_eps: float,
-    purchase_eps_schedule: dict[str, Any] | None,
     lr_schedule: dict[str, Any] | None,
     promotion: dict[str, Any],
 ) -> None:
@@ -2717,15 +2997,6 @@ def _print_stage_banner(
         ent_note = f"ent_coef={ent_schedule['start']:.3f}->{ent_schedule['end']:.3f} ({ent_schedule['schedule']})"
     else:
         ent_note = f"ent_coef={ent_coef:.3f}"
-    if purchase_eps_schedule is not None:
-        purchase_note = (
-            f", purchase_eps={purchase_eps_schedule['start']:.3f}->"
-            f"{purchase_eps_schedule['end']:.3f} ({purchase_eps_schedule['schedule']})"
-        )
-    elif purchase_eps > 0:
-        purchase_note = f", purchase_eps={purchase_eps:.3f}"
-    else:
-        purchase_note = ""
     if lr_schedule is None:
         lr_note = ""
     elif lr_schedule["schedule"] == "constant":
@@ -2747,7 +3018,7 @@ def _print_stage_banner(
         f"{stage.promotion_win_rate:.0%} (patience={stage.patience}, {gate}, {mode} eval{seat_note}), "
         f"budget={stage.max_timesteps:,} steps, "
         f"max_steps={max_steps}, max_turns={max_turns}, "
-        f"{ent_note}{purchase_note}{lr_note}{reward_note} ==="
+        f"{ent_note}{lr_note}{reward_note} ==="
     )
 
 
@@ -3123,11 +3394,20 @@ def run_final_sanity_eval(
     cfg: TrainingConfig,
     *,
     episodes: int = 100,
+    output_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate the final checkpoint on the last reached stage (both modes when configured).
 
     Shared by :mod:`scripts.train.train_bootstrap` and ``notebooks/ppo_bootstrap.ipynb``.
-    Returns the list of per-mode evaluation dicts produced by :func:`evaluate_model`.
+    Returns one ``{"deterministic", "stage", "metrics"}`` dict per mode
+    (``metrics`` is :func:`evaluate_model`'s result); the gate mode's dict
+    also carries ``gate_score`` and ``below_threshold`` (None for a rolling
+    gate, which one block cannot decide).
+
+    With ``output_dir`` (the run directory) the eval is also written to
+    ``<output_dir>/sanity_eval.json`` in the held-out report's shape
+    (:func:`reinforcetactics.rl.checkpoint_eval.sanity_eval_record`), so the
+    numbers and the below-threshold verdict outlive the console.
     """
     if episodes <= 0 or not result.get("final_model_path") or not result.get("history"):
         return []
@@ -3138,7 +3418,8 @@ def run_final_sanity_eval(
     last_stage_name = result["history"][-1]["stage"]
     stage = next(s for s in cfg.curriculum.stages if s.name == last_stage_name)
     eval_stage = stage.for_evaluation()
-    env = make_stage_env(eval_stage, cfg.env, seed=cfg.seed + 9999, gamma=cfg.ppo.gamma)
+    seed = cfg.seed + 9999
+    env = make_stage_env(eval_stage, cfg.env, seed=seed, gamma=cfg.ppo.gamma)
     seats = cfg.eval.resolve_eval_seats(cfg.env)
     gate = stage.resolve_promotion(cfg.curriculum)
     aggregate = stage.resolve_seat_aggregate(cfg.eval)
@@ -3147,6 +3428,7 @@ def run_final_sanity_eval(
         modes.append(not cfg.eval.eval_deterministic)
 
     outputs: list[dict[str, Any]] = []
+    gate_record: dict[str, Any] = dict(gate)
     try:
         model = load_saved_policy(result["final_model_path"], device=cfg.ppo.device)
         for deterministic in modes:
@@ -3154,12 +3436,13 @@ def run_final_sanity_eval(
                 model,
                 env,
                 n_episodes=episodes,
-                seed=cfg.seed + 9999,
+                seed=seed,
                 deterministic=deterministic,
                 seats=seats,
                 pair_seat_seeds=cfg.eval.pair_seat_seeds,
             )
-            outputs.append({"deterministic": deterministic, "stage": stage.name, "metrics": metrics})
+            output: dict[str, Any] = {"deterministic": deterministic, "stage": stage.name, "metrics": metrics}
+            outputs.append(output)
             per_seat = ""
             if len(metrics.get("by_seat") or {}) > 1:
                 per_seat = "  " + " ".join(f"P{s}={v['win_rate']:.1%}" for s, v in metrics["by_seat"].items())
@@ -3177,16 +3460,45 @@ def run_final_sanity_eval(
                     z=z_for_confidence(gate["confidence"]) if gate["criterion"] == "wilson" else 0.0,
                     seat_aggregate=aggregate,
                 )
-                if gate["criterion"] == "rolling" and gate["rolling_k"] > 1:
+                rolling = gate["criterion"] == "rolling" and gate["rolling_k"] > 1
+                below_threshold = None if rolling else bool(score < gate["threshold"])
+                output["gate_score"] = score
+                output["below_threshold"] = below_threshold
+                gate_record.update(
+                    mode="greedy" if deterministic else "stochastic",
+                    seat_aggregate=aggregate,
+                    statistic=score,
+                    below_threshold=below_threshold,
+                )
+                if rolling:
                     print(
                         f"  Sanity block score {score:.1%}. The rolling gate compares the mean of "
                         f"{gate['rolling_k']} evaluation blocks with {gate['threshold']:.1%}."
                     )
-                elif score < gate["threshold"]:
+                elif below_threshold:
                     print(
                         f"  WARNING: Sanity block score {score:.1%} is below the stage threshold "
                         f"{gate['threshold']:.1%} ({gate['criterion']}, {gate['score']}, seat aggregate={aggregate})."
                     )
+        if output_dir is not None:
+            from reinforcetactics.rl.checkpoint_eval import SANITY_EVAL_NAME, sanity_eval_record, write_eval_report
+
+            report = write_eval_report(
+                Path(output_dir) / SANITY_EVAL_NAME,
+                sanity_eval_record(
+                    cfg,
+                    stage,
+                    result["final_model_path"],
+                    model,
+                    {o["deterministic"]: o["metrics"] for o in outputs},
+                    n_episodes=episodes,
+                    seed=seed,
+                    seats=seats,
+                    pair_seat_seeds=cfg.eval.pair_seat_seeds,
+                    gate=gate_record,
+                ),
+            )
+            logger.info("Sanity eval written to %s", report)
     finally:
         env.close()
     return outputs
