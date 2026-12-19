@@ -42,14 +42,14 @@ import copy
 import logging
 import random
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import gymnasium as gym
 import numpy as np
 
-from reinforcetactics import logsetup
 from reinforcetactics.rl.gym_env import (
     StrategyGameEnv,
     build_flat_actions,
@@ -233,13 +233,6 @@ class OpponentPool:
             logger.warning("Could not copy model params: %s", exc)
             return {}
 
-    def _load_model_params(self, model: Any, params: dict[str, np.ndarray]) -> None:
-        """Load parameters into a model's policy."""
-        try:
-            _load_numpy_state_dict(model.policy, params)
-        except Exception as exc:
-            logger.warning("Could not load model params: %s", exc)
-
     def _update_selection_weights(self) -> None:
         """Update selection weights based on strategy."""
         num_models = len(self.models)
@@ -318,17 +311,6 @@ class OpponentPool:
         if 0 <= model_idx < len(self.metadata):
             self.metadata[model_idx]["win_rate"] = float(new_win_rate)
             self._update_selection_weights()
-
-    def update_win_rate_by_timestep(self, timestep: int, new_win_rate: float) -> bool:
-        """Update a pool member's win rate keyed by its recorded timestep."""
-        updated = False
-        for meta in self.metadata:
-            if int(meta.get("timestep", -1)) == int(timestep):
-                meta["win_rate"] = float(new_win_rate)
-                updated = True
-        if updated:
-            self._update_selection_weights()
-        return updated
 
     def record_outcome_by_timestep(
         self,
@@ -581,9 +563,8 @@ class SelfPlayEnv(gym.Wrapper):
         """Set the model the opponent plays with (in-process only).
 
         The opponent uses the live model's policy until a frozen snapshot
-        is installed with :meth:`update_opponent_from_current` (or
-        :meth:`set_opponent_snapshot`, which is what SelfPlayCallback uses
-        and which also works across processes).
+        is installed with :meth:`set_opponent_snapshot` (which is what
+        SelfPlayCallback uses and which also works across processes).
 
         Raises:
             FlatActionVersionMismatch: A flat_discrete ``model`` whose
@@ -634,11 +615,6 @@ class SelfPlayEnv(gym.Wrapper):
         self._opponent_source = "latest"
         self._current_pool_timestep = None
         self._pending_snapshot = None
-
-    def update_opponent_from_current(self) -> None:
-        """Snapshot ``opponent_model``'s current weights as the opponent."""
-        if self.opponent_model is not None:
-            self.set_opponent_snapshot(policy_snapshot(self.opponent_model))
 
     def update_opponent_from_pool(self) -> bool:
         """
@@ -1387,132 +1363,42 @@ def _make_callback_class():
 SelfPlayCallback = _make_callback_class()
 
 
-def _env_kwargs(
-    *,
-    map_file: str | None,
-    max_steps: int,
-    max_turns: int | None,
-    reward_config: dict[str, float] | None,
-    enabled_units: list[str] | None,
-    action_space_type: str,
-    max_flat_actions: int,
-    max_actions_per_turn: int | None,
-    gamma: float,
-    pad_to_size: tuple[int, int] | None,
-    fog_of_war: bool,
-    engine_overrides: dict[str, Any] | None,
-    gold_scale: float | None,
-    turn_scale: float | None,
-    unit_count_scale: float | None,
-    flat_action_version: int | None,
-    agent_seat: int | str = 1,
-    per_turn_potential: bool = False,
-    include_action_descriptors: bool = False,
-) -> dict[str, Any]:
-    """The StrategyGameEnv construction kwargs shared by self-play and bot workers.
-
-    Every EnvConfig field a self-play run can honour. ``engine_overrides``,
-    the observation scales and ``fog_of_war`` used to be hard-coded to the
-    defaults here, so ``train_self_play.py --config`` with a balance overlay
-    or fog of war silently trained the default game. ``opponent_kwargs`` is
-    set per worker kind (self-play workers take none).
-    """
-    return {
-        "map_file": map_file,
-        "render_mode": None,
-        "max_steps": max_steps,
-        "max_turns": max_turns,
-        "reward_config": reward_config,
-        "enabled_units": enabled_units,
-        "action_space_type": action_space_type,
-        "max_flat_actions": max_flat_actions,
-        "max_actions_per_turn": max_actions_per_turn,
-        "opponent_kwargs": None,
-        "gamma": gamma,
-        "pad_to_size": tuple(pad_to_size) if pad_to_size is not None else None,
-        "engine_overrides": engine_overrides,
-        "gold_scale": gold_scale,
-        "turn_scale": turn_scale,
-        "unit_count_scale": unit_count_scale,
-        "fog_of_war": bool(fog_of_war),
-        "flat_action_version": flat_action_version,
-        # The bot workers' seat. A self-play worker's seat follows
-        # ``swap_players`` instead: SelfPlayEnv sets it on the base env.
-        "agent_seat": agent_seat,
-        "per_turn_potential": bool(per_turn_potential),
-        "include_action_descriptors": bool(include_action_descriptors),
-    }
-
-
-def _build_self_play_env(
-    env_kwargs: dict[str, Any],
-    opponent_pool: OpponentPool | None,
-    swap_players: bool,
-    latest_opponent_prob: float = 0.0,
-) -> SelfPlayEnv:
-    from reinforcetactics.rl.masking import ActionMaskedEnv, _build_strategy_env
-
-    base_env = _build_strategy_env(opponent="self", **env_kwargs)
-    return SelfPlayEnv(
-        ActionMaskedEnv(base_env),
-        opponent_pool=opponent_pool,
-        swap_players=swap_players,
-        latest_opponent_prob=latest_opponent_prob,
-    )
+# Env keywords the self-play factories set themselves: the base env plays
+# ``opponent='self'`` (SelfPlayEnv supplies the opponent), and the scripted
+# opponent of mixed training's bot workers is ``bot_opponent`` /
+# ``bot_opponent_kwargs``.
+_SELF_PLAY_RESERVED = ("opponent", "opponent_kwargs")
 
 
 def make_self_play_env(
-    map_file: str | None = None,
+    *,
     max_steps: int = 500,
-    reward_config: dict[str, float] | None = None,
     opponent_pool: OpponentPool | None = None,
     swap_players: bool = True,
-    enabled_units: list[str] | None = None,
-    action_space_type: str = "multi_discrete",
-    max_flat_actions: int = 512,
-    max_turns: int | None = None,
-    max_actions_per_turn: int | None = None,
-    gamma: float = 0.99,
-    pad_to_size: tuple[int, int] | None = None,
-    seed: int | None = None,
-    fog_of_war: bool = False,
-    engine_overrides: dict[str, Any] | None = None,
-    gold_scale: float | None = None,
-    turn_scale: float | None = None,
-    unit_count_scale: float | None = None,
-    flat_action_version: int | None = None,
     latest_opponent_prob: float = 0.0,
-    agent_seat: int | str = 1,
-    per_turn_potential: bool = False,
-    include_action_descriptors: bool = False,
+    seed: int | None = None,
+    **env_kwargs: Any,
 ) -> SelfPlayEnv:
     """
-    Create a single self-play environment.
+    Create a single self-play environment:
+    ``SelfPlayEnv(ActionMaskedEnv(StrategyGameEnv(opponent="self")))``.
 
     Args:
-        map_file: Path to map CSV file. None for random map.
-        max_steps: Maximum steps per episode
-        reward_config: Custom reward configuration
+        max_steps: Maximum steps per episode (500 here; the env's own
+            default is 200)
         opponent_pool: Pool of historical opponents
         swap_players: Whether to randomly swap player order
-        enabled_units: List of enabled unit types
-        action_space_type: 'multi_discrete' (default) or 'flat_discrete'
-        max_flat_actions: Max actions for flat_discrete mode (default 512)
-        max_turns: Game-turn limit before a draw (None = unlimited)
-        max_actions_per_turn: Optional per-turn action budget (both seats)
-        gamma: Discount for potential-based shaping; match the trainer's
-        pad_to_size: Optional ``(pad_h, pad_w)`` observation padding
-            (flat_discrete only)
-        seed: Optional seed for an initial ``reset(seed=...)``
-        fog_of_war: Partial observability (each seat sees its own view)
-        engine_overrides: Sparse overlay over the engine constants
-        gold_scale / turn_scale / unit_count_scale: Observation tanh
-            divisors (``None`` keeps the env defaults)
-        flat_action_version: flat_discrete decode-table layout (``None``
-            keeps the env default, the latest version)
         latest_opponent_prob: See :class:`SelfPlayEnv`.
-        agent_seat: Accepted for a uniform env-kwargs set and ignored: a
-            self-play env's seat follows ``swap_players``.
+        seed: Optional seed for an initial ``reset(seed=...)``, made through
+            the SelfPlayEnv so the seat draw is part of the seeded stream.
+        **env_kwargs: Any other ``StrategyGameEnv`` keyword (``map_file``,
+            ``max_turns``, ``reward_config``, ``action_space_type``,
+            ``gamma``, ``fog_of_war``, ``map_seed``, ...; see
+            :func:`reinforcetactics.rl.masking.build_env`) except
+            ``opponent`` / ``opponent_kwargs``. ``gamma`` is the discount of
+            the potential-based shaping: match the trainer's. ``agent_seat``
+            is accepted and has no effect: a self-play env's seat follows
+            ``swap_players``.
 
     Returns:
         SelfPlayEnv ready for training
@@ -1523,78 +1409,13 @@ def make_self_play_env(
         callback = SelfPlayCallback(env, update_freq=10000)
         model.learn(total_timesteps=1000000, callback=callback)
     """
-    env = _build_self_play_env(
-        _env_kwargs(
-            map_file=map_file,
-            max_steps=max_steps,
-            max_turns=max_turns,
-            reward_config=reward_config,
-            enabled_units=enabled_units,
-            action_space_type=action_space_type,
-            max_flat_actions=max_flat_actions,
-            max_actions_per_turn=max_actions_per_turn,
-            gamma=gamma,
-            pad_to_size=pad_to_size,
-            fog_of_war=fog_of_war,
-            engine_overrides=engine_overrides,
-            gold_scale=gold_scale,
-            turn_scale=turn_scale,
-            unit_count_scale=unit_count_scale,
-            flat_action_version=flat_action_version,
-            agent_seat=agent_seat,
-            per_turn_potential=per_turn_potential,
-            include_action_descriptors=include_action_descriptors,
-        ),
-        opponent_pool,
-        swap_players,
-        latest_opponent_prob,
+    from reinforcetactics.rl.masking import build_env, check_env_kwargs
+
+    check_env_kwargs(env_kwargs, where="make_self_play_env", reserved=_SELF_PLAY_RESERVED)
+    wrapper = partial(
+        SelfPlayEnv, opponent_pool=opponent_pool, swap_players=swap_players, latest_opponent_prob=latest_opponent_prob
     )
-    if seed is not None:
-        env.reset(seed=seed)
-    return env
-
-
-def _make_self_play_env_fn(
-    rank: int,
-    seed: int,
-    *,
-    env_kwargs: dict[str, Any],
-    opponent_pool: OpponentPool | None,
-    swap_players: bool,
-    latest_opponent_prob: float = 0.0,
-) -> Callable[[], SelfPlayEnv]:
-    """Create a function that creates a self-play environment."""
-
-    def _init() -> SelfPlayEnv:
-        env = _build_self_play_env(env_kwargs, opponent_pool, swap_players, latest_opponent_prob)
-        # Seed through the wrapper so the seat draw is part of the seeded
-        # stream too.
-        env.reset(seed=seed + rank)
-        return env
-
-    return _init
-
-
-def _make_bot_env_fn(
-    rank: int,
-    seed: int,
-    *,
-    env_kwargs: dict[str, Any],
-    opponent: str,
-    opponent_kwargs: dict[str, Any] | None = None,
-) -> Callable[[], gym.Env]:
-    """A scripted-bot worker for a mixed VecEnv (same spaces as the self-play workers)."""
-
-    def _init() -> gym.Env:
-        from reinforcetactics.rl.masking import ActionMaskedEnv, _build_strategy_env
-
-        env = _build_strategy_env(opponent=opponent, **{**env_kwargs, "opponent_kwargs": opponent_kwargs})
-        env.reset(seed=seed + rank)
-        # No Monitor here, matching the self-play workers: the caller wraps
-        # the whole VecEnv in VecMonitor.
-        return ActionMaskedEnv(env)
-
-    return _init
+    return cast(SelfPlayEnv, build_env(seed=seed, wrapper=wrapper, opponent="self", max_steps=max_steps, **env_kwargs))
 
 
 def check_worker_split(
@@ -1643,74 +1464,52 @@ def check_worker_split(
 
 def make_self_play_vec_env(
     n_envs: int = 4,
-    map_file: str | None = None,
+    *,
     max_steps: int = 500,
-    reward_config: dict[str, float] | None = None,
     seed: int = 0,
     use_subprocess: bool = True,
     opponent_pool: OpponentPool | None = None,
     swap_players: bool = True,
-    enabled_units: list[str] | None = None,
-    action_space_type: str = "multi_discrete",
-    max_flat_actions: int = 512,
-    max_turns: int | None = None,
-    max_actions_per_turn: int | None = None,
-    gamma: float = 0.99,
-    pad_to_size: tuple[int, int] | None = None,
     bot_ratio: float = 0.0,
     bot_opponent: str = "bot",
-    fog_of_war: bool = False,
-    engine_overrides: dict[str, Any] | None = None,
-    gold_scale: float | None = None,
-    turn_scale: float | None = None,
-    unit_count_scale: float | None = None,
-    flat_action_version: int | None = None,
     bot_opponent_kwargs: dict[str, Any] | None = None,
     latest_opponent_prob: float = 0.0,
-    agent_seat: int | str = 1,
-    per_turn_potential: bool = False,
-    include_action_descriptors: bool = False,
+    **env_kwargs: Any,
 ):
     """
     Create vectorized self-play environments for parallel training.
 
     Args:
         n_envs: Number of parallel environments
-        map_file: Path to map CSV file. None for random maps.
-        max_steps: Maximum steps per episode
-        reward_config: Custom reward configuration
+        max_steps: Maximum steps per episode (500 here; the env's own
+            default is 200)
         seed: Random seed (each env gets seed + rank)
         use_subprocess: Use SubprocVecEnv (True) or DummyVecEnv (False)
         opponent_pool: Shared opponent pool
         swap_players: Whether to randomly swap player order
-        enabled_units: List of enabled unit types
-        action_space_type: 'multi_discrete' (default) or 'flat_discrete'
-        max_flat_actions: Max actions for flat_discrete mode (default 512)
-        max_turns: Game-turn limit before a draw (None = unlimited)
-        max_actions_per_turn: Optional per-turn action budget (both seats)
-        gamma: Discount for potential-based shaping; match the trainer's
-        pad_to_size: Optional ``(pad_h, pad_w)`` observation padding
         bot_ratio: Fraction of workers that play a scripted bot instead of
             self-play (mixed training). ``round(n_envs * bot_ratio)``
             workers, which must leave at least one of each kind when > 0.
         bot_opponent: Opponent type for the bot workers: a scripted bot
             from the registry (``bot_registry.accepted_names()``).
-        fog_of_war, engine_overrides, gold_scale, turn_scale,
-            unit_count_scale, flat_action_version: Forwarded to every
-            worker's env (see :func:`make_self_play_env`).
         bot_opponent_kwargs: Constructor kwargs for the bot workers'
             opponent (validated against it).
         latest_opponent_prob: Per-episode probability that a self-play
             worker plays the latest snapshot rather than a pool sample once
             the pool has entries (see :class:`SelfPlayEnv`). The default 0.0
             keeps the long-standing pool-only behaviour.
-        agent_seat: The bot workers' seat (``1``, ``2`` or ``"random"``).
-            The self-play workers' seat follows ``swap_players``.
+        **env_kwargs: Any other ``StrategyGameEnv`` keyword, forwarded to
+            every worker's env (see :func:`make_self_play_env`), except
+            ``opponent`` / ``opponent_kwargs`` and ``render_mode``.
+            ``agent_seat`` is the bot workers' seat (``1``, ``2`` or
+            ``"random"``); the self-play workers' seat follows
+            ``swap_players``.
 
     Returns:
         Vectorized environment ready for MaskablePPO. Wrap it in
-        ``VecMonitor`` for episode statistics, and pass it (not a list of
-        envs) to :class:`SelfPlayCallback`.
+        ``VecMonitor`` for episode statistics (the workers carry no Monitor
+        of their own), and pass it (not a list of envs) to
+        :class:`SelfPlayCallback`.
 
     Example:
         pool = OpponentPool(max_size=10)
@@ -1719,8 +1518,9 @@ def make_self_play_vec_env(
         callback = SelfPlayCallback(vec_env, update_freq=1250, opponent_pool=pool)
         model.learn(total_timesteps=1000000, callback=callback)
     """
-    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+    from reinforcetactics.rl.masking import build_vec_env, check_env_kwargs, make_env_fn
 
+    check_env_kwargs(env_kwargs, where="make_self_play_vec_env", reserved=(*_SELF_PLAY_RESERVED, "render_mode"))
     n_bot = check_worker_split(
         n_envs,
         bot_ratio,
@@ -1729,47 +1529,18 @@ def make_self_play_vec_env(
         latest_opponent_prob=latest_opponent_prob,
     )
 
-    env_kwargs = _env_kwargs(
-        map_file=map_file,
-        max_steps=max_steps,
-        max_turns=max_turns,
-        reward_config=reward_config,
-        enabled_units=enabled_units,
-        action_space_type=action_space_type,
-        max_flat_actions=max_flat_actions,
-        max_actions_per_turn=max_actions_per_turn,
-        gamma=gamma,
-        pad_to_size=pad_to_size,
-        fog_of_war=fog_of_war,
-        engine_overrides=engine_overrides,
-        gold_scale=gold_scale,
-        turn_scale=turn_scale,
-        unit_count_scale=unit_count_scale,
-        flat_action_version=flat_action_version,
-        agent_seat=agent_seat,
-        per_turn_potential=per_turn_potential,
-        include_action_descriptors=include_action_descriptors,
+    wrapper = partial(
+        SelfPlayEnv, opponent_pool=opponent_pool, swap_players=swap_players, latest_opponent_prob=latest_opponent_prob
     )
-    env_fns: list[Callable[[], gym.Env]] = [
-        _make_self_play_env_fn(
-            i,
-            seed,
-            env_kwargs=env_kwargs,
-            opponent_pool=opponent_pool,
-            swap_players=swap_players,
-            latest_opponent_prob=latest_opponent_prob,
-        )
-        for i in range(n_envs - n_bot)
+    shared = {"max_steps": max_steps, **env_kwargs}
+    # No per-worker Monitor for either kind: the caller wraps the whole
+    # VecEnv in VecMonitor.
+    env_fns = [
+        make_env_fn(rank, seed, monitor=False, wrapper=wrapper, opponent="self", **shared) for rank in range(n_envs - n_bot)
     ]
+    # Scripted-bot workers for mixed training, with the same spaces.
     env_fns += [
-        _make_bot_env_fn(i, seed, env_kwargs=env_kwargs, opponent=bot_opponent, opponent_kwargs=bot_opponent_kwargs)
-        for i in range(n_envs - n_bot, n_envs)
+        make_env_fn(rank, seed, monitor=False, opponent=bot_opponent, opponent_kwargs=bot_opponent_kwargs, **shared)
+        for rank in range(n_envs - n_bot, n_envs)
     ]
-
-    if use_subprocess and n_envs > 1:
-        env_fns = logsetup.wrap_worker_fns(env_fns, kind="env")
-        vec_env = SubprocVecEnv(env_fns)
-    else:
-        vec_env = DummyVecEnv(env_fns)
-
-    return vec_env
+    return build_vec_env(env_fns, use_subprocess=use_subprocess)

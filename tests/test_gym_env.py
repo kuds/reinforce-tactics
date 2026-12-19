@@ -1256,28 +1256,6 @@ class TestActionMaskingWrapper:
 
         env.close()
 
-    def test_wrapper_with_stats_tracking(self):
-        """Test ActionMaskedEnv with stats tracking enabled."""
-        from reinforcetactics.rl.masking import ActionMaskedEnv
-
-        base_env = StrategyGameEnv(opponent="bot", render_mode=None)
-        wrapped_env = ActionMaskedEnv(base_env, track_stats=True)
-
-        wrapped_env.reset()
-
-        # Take a few actions
-        for _ in range(3):
-            action = np.array([5, 0, 0, 0, 0, 0])  # end_turn
-            wrapped_env.step(action)
-
-        stats = wrapped_env.get_masking_stats()
-
-        assert "total_actions" in stats
-        assert stats["total_actions"] == 3
-        assert "action_type_distribution" in stats
-
-        wrapped_env.close()
-
 
 # ==============================================================================
 # 11. MAX_TURNS, POTENTIAL-BASED SHAPING, AND TERMINAL HANDLING

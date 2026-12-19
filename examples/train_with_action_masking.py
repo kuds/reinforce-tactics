@@ -36,9 +36,11 @@ from reinforcetactics.rl import (
     make_maskable_vec_env,
     validate_action_mask,
 )
+from reinforcetactics.rl.config import PPOConfig
+from reinforcetactics.rl.runtime import build_ppo, seed_everything
 
 
-def train_basic(timesteps: int = 100000, save_path: str = "models/maskable_ppo_basic.zip"):
+def train_basic(timesteps: int = 100000, save_path: str = "models/maskable_ppo_basic.zip", seed: int = 0):
     """
     Basic training example with action masking.
 
@@ -49,11 +51,12 @@ def train_basic(timesteps: int = 100000, save_path: str = "models/maskable_ppo_b
     print("=" * 60)
 
     # Create a single environment with action masking
-    env = make_maskable_env(opponent="bot")
+    seed_everything(seed)
+    env = make_maskable_env(opponent="bot", seed=seed)
 
     # Validate that action masks are working correctly
     print("\nValidating action masks...")
-    validation = validate_action_mask(env.env)  # type: ignore[arg-type]
+    validation = validate_action_mask(env)
     if validation["valid"]:
         print("Action masks are valid!")
     else:
@@ -61,15 +64,9 @@ def train_basic(timesteps: int = 100000, save_path: str = "models/maskable_ppo_b
         for error in validation["errors"]:
             print(f"  - {error}")
 
-    # Create MaskablePPO model
-    model = MaskablePPO(
-        "MultiInputPolicy",
-        env,
-        learning_rate=3e-4,
-        n_steps=2048,
-        batch_size=64,
-        verbose=1,
-    )
+    # Create a MaskablePPO model with the project's default hyperparameters
+    # (PPOConfig; a YAML config's ``ppo`` section loads into the same class).
+    model = build_ppo(PPOConfig(), env, seed=seed, verbose=1)
 
     # Train
     print(f"\nTraining for {timesteps:,} timesteps...")
@@ -83,7 +80,9 @@ def train_basic(timesteps: int = 100000, save_path: str = "models/maskable_ppo_b
     return model
 
 
-def train_parallel(timesteps: int = 500000, n_envs: int = 4, save_path: str = "models/maskable_ppo_parallel.zip"):
+def train_parallel(
+    timesteps: int = 500000, n_envs: int = 4, save_path: str = "models/maskable_ppo_parallel.zip", seed: int = 0
+):
     """
     Parallel training with multiple environments.
 
@@ -94,22 +93,17 @@ def train_parallel(timesteps: int = 500000, n_envs: int = 4, save_path: str = "m
     print(f"Parallel Training with {n_envs} Environments")
     print("=" * 60)
 
-    # Create vectorized environments
+    # Create vectorized environments (worker i is seeded seed + i)
+    seed_everything(seed)
     vec_env = make_maskable_vec_env(
         n_envs=n_envs,
         opponent="bot",
+        seed=seed,
         use_subprocess=True,  # Use separate processes for true parallelism
     )
 
     # Create MaskablePPO model
-    model = MaskablePPO(
-        "MultiInputPolicy",
-        vec_env,
-        learning_rate=3e-4,
-        n_steps=2048,
-        batch_size=64,
-        verbose=1,
-    )
+    model = build_ppo(PPOConfig(), vec_env, seed=seed, verbose=1)
 
     # Train
     print(f"\nTraining for {timesteps:,} timesteps...")
@@ -224,16 +218,17 @@ def main():
     parser.add_argument("--n-envs", type=int, default=4, help="Number of parallel environments (for parallel mode)")
     parser.add_argument("--model-path", type=str, default="models/maskable_ppo_basic.zip", help="Path to save/load model")
     parser.add_argument("--episodes", type=int, default=10, help="Number of evaluation episodes")
+    parser.add_argument("--seed", type=int, default=0, help="Seed for the envs and the model (training modes)")
     logsetup.add_log_level_argument(parser)
 
     args = parser.parse_args()
     logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
     if args.mode == "basic":
-        train_basic(timesteps=args.timesteps, save_path=args.model_path)
+        train_basic(timesteps=args.timesteps, save_path=args.model_path, seed=args.seed)
 
     elif args.mode == "parallel":
-        train_parallel(timesteps=args.timesteps, n_envs=args.n_envs, save_path=args.model_path)
+        train_parallel(timesteps=args.timesteps, n_envs=args.n_envs, save_path=args.model_path, seed=args.seed)
 
     elif args.mode == "evaluate":
         evaluate_agent(model_path=args.model_path, num_episodes=args.episodes)

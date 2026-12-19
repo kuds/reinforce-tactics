@@ -4,13 +4,16 @@ import numpy as np
 import pytest
 
 from reinforcetactics.core.unit import Unit
-from reinforcetactics.rl.gym_env import StrategyGameEnv
+from reinforcetactics.rl.evaluation import ACTION_TYPE_NAMES
+from reinforcetactics.rl.gym_env import UNIT_TYPE_TO_IDX, StrategyGameEnv
 from reinforcetactics.rl.masking import (
     ActionMaskedEnv,
     make_maskable_env,
     make_maskable_vec_env,
     validate_action_mask,
 )
+
+MAP = "maps/1v1/beginner.csv"
 
 
 class TestActionMaskedEnvBasics:
@@ -22,26 +25,13 @@ class TestActionMaskedEnvBasics:
         assert wrapped.grid_height == base.grid_height
         wrapped.close()
 
-    def test_stats_disabled_returns_empty_dict(self):
-        base = StrategyGameEnv(opponent="random", render_mode=None)
-        wrapped = ActionMaskedEnv(base, track_stats=False)
-        wrapped.reset()
-        assert wrapped.get_masking_stats() == {}
-        wrapped.close()
-
-    def test_stats_track_percentages(self):
-        base = StrategyGameEnv(opponent="random", render_mode=None)
-        wrapped = ActionMaskedEnv(base, track_stats=True)
-        wrapped.reset()
-        # Send two end_turn actions (action_type=5)
-        for _ in range(2):
-            wrapped.step(np.array([5, 0, 0, 0, 0, 0]))
-        stats = wrapped.get_masking_stats()
-        assert stats["total_actions"] == 2
-        assert "action_type_percentages" in stats
-        # index 5 = end_turn => 100%
-        assert stats["action_type_percentages"][5] == pytest.approx(100.0)
-        wrapped.close()
+    def test_masking_stats_are_gone(self):
+        """The wrapper's stats never counted a masked action (review env-8); the env's ``episode_stats`` do."""
+        with pytest.raises(TypeError):
+            ActionMaskedEnv(StrategyGameEnv(opponent="random", render_mode=None), track_stats=True)
+        with pytest.raises(TypeError, match="track_stats"):
+            make_maskable_env(opponent="random", track_stats=True)
+        assert not hasattr(ActionMaskedEnv, "get_masking_stats")
 
 
 class TestMakeMaskableEnv:
@@ -112,36 +102,192 @@ class TestMakeMaskableVecEnv:
         vec.close()
 
 
+def _masked_action(env, rng):
+    """A random action the env's current mask allows."""
+    mask = env.get_wrapper_attr("action_masks")()
+    if env.unwrapped.action_space_type == "flat_discrete":
+        return int(rng.choice(np.flatnonzero(mask)))
+    action, offset = [], 0
+    for size in env.unwrapped.action_space.nvec:
+        action.append(int(rng.choice(np.flatnonzero(mask[offset : offset + size]))))
+        offset += size
+    return np.array(action)
+
+
 class TestValidateActionMask:
-    def test_fresh_game_is_valid(self):
-        env = StrategyGameEnv(opponent="random", render_mode=None)
-        env.reset()
+    """``validate_action_mask`` on what the factories return (review env-8).
+
+    It used to index the wrapper's concatenated mask as if it were the base
+    env's tuple, so it raised IndexError on every env ``make_maskable_env``
+    built, and it looked purchases up under ``create`` (the engine's key is
+    ``create_unit``), so they were never checked.
+    """
+
+    MODES = ("multi_discrete", "flat_discrete")
+
+    @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize("seat", [1, 2])
+    def test_factory_envs_validate(self, mode, seat):
+        env = make_maskable_env(map_file=MAP, opponent="simple", action_space_type=mode, agent_seat=seat, seed=0)
         result = validate_action_mask(env)
-        assert result["valid"] is True
+        assert result["valid"] is True, result["errors"]
         assert result["errors"] == []
-        assert "mask_summary" in result
-        # All named action types should appear
-        expected = {
-            "create",
-            "move",
-            "attack",
-            "seize",
-            "heal",
-            "end_turn",
-            "paralyze",
-            "haste",
-            "defence_buff",
-            "attack_buff",
+        # The opening position: purchases and end_turn, nothing else.
+        summary = result["mask_summary"]
+        assert set(summary) == set(ACTION_TYPE_NAMES)
+        assert summary["create_unit"] == {
+            "mask_enabled": True,
+            "has_legal_actions": True,
+            "n_legal": len(env.unwrapped.game_state.get_legal_actions(player=seat)["create_unit"]),
         }
-        assert set(result["mask_summary"].keys()) == expected
+        assert summary["end_turn"] == {"mask_enabled": True, "has_legal_actions": True, "n_legal": 1}
+        assert summary["move"] == {"mask_enabled": False, "has_legal_actions": False, "n_legal": 0}
         env.close()
 
-    def test_end_turn_always_has_legal_actions(self):
-        env = StrategyGameEnv(opponent="random", render_mode=None)
-        env.reset()
+    @pytest.mark.parametrize("mode", MODES)
+    def test_every_wrapper_depth(self, mode):
+        from reinforcetactics.rl.self_play import make_self_play_env
+
+        kwargs = {"map_file": MAP, "action_space_type": mode}
+        vec = make_maskable_vec_env(n_envs=1, opponent="simple", use_subprocess=False, **kwargs)
+        for env in (
+            StrategyGameEnv(opponent="simple", **kwargs),
+            make_maskable_env(opponent="simple", **kwargs),
+            vec.envs[0],  # Monitor(ActionMaskedEnv(StrategyGameEnv))
+            make_self_play_env(**kwargs),
+        ):
+            env.reset(seed=0)
+            assert validate_action_mask(env)["valid"] is True
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_stays_valid_through_play(self, mode):
+        """Moves, attacks and seizes come up as the game goes on; the mask keeps matching the engine."""
+        env = make_maskable_env(map_file=MAP, opponent="simple", action_space_type=mode, agent_seat="random", seed=3)
+        rng = np.random.default_rng(3)
+        seen = set()
+        for _ in range(150):
+            _, _, terminated, truncated, _ = env.step(_masked_action(env, rng))
+            if terminated or truncated:
+                env.reset()
+            result = validate_action_mask(env)
+            assert result["valid"] is True, result["errors"]
+            seen |= {name for name, entry in result["mask_summary"].items() if entry["has_legal_actions"]}
+        assert {"create_unit", "move", "end_turn"} <= seen
+
+    def test_multi_discrete_reports_the_over_approximation(self):
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
         result = validate_action_mask(env)
-        assert result["mask_summary"]["end_turn"]["has_legal_actions"] is True
-        env.close()
+        assert result["valid"] is True
+        assert len(result["warnings"]) == 1 and "over-approximate" in result["warnings"][0]
+        flat = make_maskable_env(map_file=MAP, opponent="simple", action_space_type="flat_discrete", seed=0)
+        assert validate_action_mask(flat)["warnings"] == []
+
+    def test_multi_discrete_detects_a_masked_out_purchase(self, monkeypatch):
+        """The check the ``create`` key used to skip."""
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        base = env.unwrapped
+        real = base.action_masks
+
+        def without_purchases():
+            masks = real()
+            masks[0][0] = False
+            return masks
+
+        monkeypatch.setattr(base, "action_masks", without_purchases)
+        result = validate_action_mask(env)
+        assert result["valid"] is False
+        assert any("masked out in dimension(s) ['action_type']" in error for error in result["errors"])
+        assert result["mask_summary"]["create_unit"]["mask_enabled"] is False
+
+    def test_multi_discrete_detects_a_masked_out_cell(self, monkeypatch):
+        """Action types alone were all it looked at; a legal target column masked out went unseen."""
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        base = env.unwrapped
+        target_x = base.game_state.get_legal_actions(player=1)["create_unit"][0]["x"]
+        real = base.action_masks
+
+        def without_column():
+            masks = real()
+            masks[4][target_x] = False
+            return masks
+
+        monkeypatch.setattr(base, "action_masks", without_column)
+        result = validate_action_mask(env)
+        assert result["valid"] is False
+        assert any("'to_x'" in error for error in result["errors"])
+
+    def test_multi_discrete_detects_an_enabled_type_without_actions(self, monkeypatch):
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        base = env.unwrapped
+        real = base.action_masks
+
+        def with_attack():
+            masks = real()
+            masks[0][2] = True
+            return masks
+
+        monkeypatch.setattr(base, "action_masks", with_attack)
+        result = validate_action_mask(env)
+        assert result["valid"] is False
+        assert "action type 'attack' is enabled in the mask but has no legal action" in result["errors"]
+
+    def test_flat_detects_missing_and_illegal_table_entries(self, monkeypatch):
+        env = make_maskable_env(map_file=MAP, opponent="simple", action_space_type="flat_discrete", seed=0)
+        base = env.unwrapped
+        real = base._build_flat_actions
+
+        def drop_first():
+            real()
+            base._current_actions = base._current_actions[1:]
+
+        monkeypatch.setattr(base, "_build_flat_actions", drop_first)
+        result = validate_action_mask(env)
+        assert result["valid"] is False
+        assert any("1 legal action(s) are not offered" in error for error in result["errors"])
+
+        def add_illegal():
+            real()
+            base._current_actions = [np.array([2, 0, 0, 0, 1, 1], dtype=np.int32), *base._current_actions]
+
+        monkeypatch.setattr(base, "_build_flat_actions", add_illegal)
+        result = validate_action_mask(env)
+        assert result["valid"] is False
+        assert any("1 offered action(s) are not legal, e.g. (2, 0, 0, 0, 1, 1)" in error for error in result["errors"])
+
+    def test_flat_truncation_is_a_warning(self):
+        """A table cut to ``max_flat_actions`` drops legal actions by design."""
+        env = make_maskable_env(map_file=MAP, opponent="simple", action_space_type="flat_discrete", max_flat_actions=4, seed=0)
+        result = validate_action_mask(env)
+        assert result["valid"] is True, result["errors"]
+        assert len(result["warnings"]) == 1 and "truncated to max_flat_actions=4" in result["warnings"][0]
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_spent_action_budget_leaves_end_turn_only(self, mode):
+        env = make_maskable_env(map_file=MAP, opponent="simple", action_space_type=mode, max_actions_per_turn=1, seed=0)
+        purchase = env.unwrapped.game_state.get_legal_actions(player=1)["create_unit"][0]
+        encoded = [0, UNIT_TYPE_TO_IDX[purchase["unit_type"]], purchase["x"], purchase["y"], purchase["x"], purchase["y"]]
+        if mode == "flat_discrete":
+            env.action_masks()
+            table = [tuple(int(v) for v in entry) for entry in env.unwrapped._current_actions]
+            env.step(table.index(tuple(encoded)))
+        else:
+            env.step(np.array(encoded))
+        result = validate_action_mask(env)
+        assert result["valid"] is True, result["errors"]
+        legal = {name for name, entry in result["mask_summary"].items() if entry["has_legal_actions"]}
+        assert legal == {"end_turn"}
+
+    def test_wrapper_mask_must_match_the_base_env(self, monkeypatch):
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        monkeypatch.setattr(ActionMaskedEnv, "action_masks", lambda self: np.ones(3, dtype=bool))
+        result = validate_action_mask(env)
+        assert result["errors"] == ["the wrapper's action_masks() is not the base env's masks concatenated"]
+
+    def test_needs_a_strategy_env(self):
+        import gymnasium as gym
+
+        with pytest.raises(TypeError, match="StrategyGameEnv"):
+            validate_action_mask(gym.make("CartPole-v1"))
 
 
 class TestMaskCacheAndCure:
