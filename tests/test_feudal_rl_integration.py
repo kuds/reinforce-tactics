@@ -17,12 +17,12 @@ import pytest
 import torch
 from gymnasium import spaces
 
+from reinforcetactics.rl.extractors import SpatialFeatureExtractor
 from reinforcetactics.rl.feudal_rl import (
+    AutoregressiveWorkerNetwork,
     FeudalRLAgent,
     FeudalRolloutBuffer,
     ManagerNetwork,
-    SpatialFeatureExtractor,
-    WorkerNetwork,
     _compute_gae,
     compute_intrinsic_reward,
 )
@@ -33,8 +33,12 @@ from reinforcetactics.rl.observation import (
     NUM_UNIT_TYPES,
     UNIT_CHANNELS,
 )
+from tests.helpers.feudal import all_legal_masks, end_turn_only_masks, step_masks
 
 GRID_H, GRID_W = 6, 6
+# Every action legal: what the mock envs below hand the worker.
+ALL_LEGAL = all_legal_masks(GRID_H, GRID_W)
+STEP_MASKS = step_masks(GRID_H, GRID_W)
 
 
 # ---------------------------------------------------------------------------
@@ -100,8 +104,8 @@ def _make_state(player_positions=None, opponent_positions=None, grid_val=0):
     }
 
 
-class MockEnv:
-    """Minimal environment mock for collect_rollout testing."""
+class UnmaskedMockEnv:
+    """Minimal environment mock; it cannot say which actions are legal."""
 
     def __init__(self, episode_length=50):
         self.episode_length = episode_length
@@ -128,6 +132,13 @@ class MockEnv:
         return obs, reward, terminated, truncated, info
 
 
+class MockEnv(UnmaskedMockEnv):
+    """The env the tests roll out on: ``UnmaskedMockEnv`` with every action legal."""
+
+    def structured_action_masks(self):
+        return ALL_LEGAL
+
+
 # ---------------------------------------------------------------------------
 # FeudalRLAgent: construction & select_action
 # ---------------------------------------------------------------------------
@@ -139,7 +150,7 @@ class TestFeudalRLAgentConstruction:
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         assert isinstance(agent.feature_extractor, SpatialFeatureExtractor)
         assert isinstance(agent.manager, ManagerNetwork)
-        assert isinstance(agent.worker, WorkerNetwork)
+        assert isinstance(agent.worker, AutoregressiveWorkerNetwork)
 
     def test_default_goal_state(self):
         obs_space = _make_obs_space()
@@ -151,7 +162,7 @@ class TestFeudalRLAgentConstruction:
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         obs = _make_obs()
-        action, goal = agent.select_action(obs, deterministic=False)
+        action, goal = agent.select_action(obs, deterministic=False, structured_masks=ALL_LEGAL)
         assert action.shape == (6,)
         assert goal.shape == (3,)
         assert agent.current_goal is not None
@@ -161,7 +172,7 @@ class TestFeudalRLAgentConstruction:
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         obs = _make_obs()
-        action, goal = agent.select_action(obs, deterministic=True)
+        action, goal = agent.select_action(obs, deterministic=True, structured_masks=ALL_LEGAL)
         assert action.shape == (6,)
         assert goal.shape == (3,)
 
@@ -172,10 +183,10 @@ class TestFeudalRLAgentConstruction:
         obs = _make_obs()
 
         # First action sets a goal
-        _, goal1 = agent.select_action(obs)
+        _, goal1 = agent.select_action(obs, structured_masks=ALL_LEGAL)
         # Subsequent actions within horizon keep same goal
         for _ in range(3):
-            _, goal_n = agent.select_action(obs)
+            _, goal_n = agent.select_action(obs, structured_masks=ALL_LEGAL)
             np.testing.assert_array_equal(goal1, goal_n)
 
     def test_goal_updates_after_horizon(self):
@@ -186,20 +197,20 @@ class TestFeudalRLAgentConstruction:
         obs = _make_obs()
 
         # Step through one full horizon
-        agent.select_action(obs)
+        agent.select_action(obs, structured_masks=ALL_LEGAL)
         for _ in range(2):
-            agent.select_action(obs)
+            agent.select_action(obs, structured_masks=ALL_LEGAL)
         assert agent.goal_step_counter == 3
 
         # Next call should trigger a new goal
-        agent.select_action(obs)
+        agent.select_action(obs, structured_masks=ALL_LEGAL)
         assert agent.goal_step_counter == 1  # reset after new goal
 
     def test_reset_goal(self):
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         obs = _make_obs()
-        agent.select_action(obs)
+        agent.select_action(obs, structured_masks=ALL_LEGAL)
         assert agent.current_goal is not None
         agent.reset_goal()
         assert agent.current_goal is None
@@ -258,14 +269,14 @@ class TestFeudalRLAgentTraining:
         agent, env = trained_setup
 
         # Snapshot initial weights
-        w_before = agent.worker.action_heads[0].weight.data.clone()
+        w_before = agent.worker.head.atype_logits.weight.data.clone()
         m_before = agent.manager.goal_x_head.weight.data.clone()
 
         buf = agent.collect_rollout(env, n_steps=20, gamma=0.99, gae_lambda=0.95)
         agent.update(buf, n_epochs=5, batch_size=10, clip_range=0.2, ent_coef=0.01, vf_coef=0.5, max_grad_norm=0.5)
 
         # At least one network should have updated
-        w_changed = not torch.allclose(w_before, agent.worker.action_heads[0].weight.data)
+        w_changed = not torch.allclose(w_before, agent.worker.head.atype_logits.weight.data)
         m_changed = not torch.allclose(m_before, agent.manager.goal_x_head.weight.data)
         assert w_changed or m_changed, "Neither worker nor manager weights changed after update"
 
@@ -282,17 +293,23 @@ class TestFeudalRLAgentTraining:
 
         assert not torch.allclose(fe_before, fe_after), "Feature extractor weights did not change"
 
-    def test_ar_worker_warns_without_structured_masks(self):
-        """AR sampling falls back to unmasked Categoricals when the env
-        doesn't expose ``structured_action_masks`` — warn loudly so the
-        misconfiguration isn't silent."""
+    @pytest.mark.parametrize("entry", ["collect_rollout", "collect_rollout_vec", "evaluate"])
+    def test_env_without_structured_masks_is_refused(self, entry):
+        """An env that cannot mask the worker is an error, not a silent
+        fall-back to unmasked sampling (which mostly produces illegal actions)."""
         obs_space = _make_obs_space()
-        agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu", autoregressive_worker=True)
+        agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         agent.manager_horizon = 5
         agent.setup_training(learning_rate=1e-3)
-        env = MockEnv(episode_length=20)  # MockEnv has no structured_action_masks()
-        with pytest.warns(RuntimeWarning, match="structured_action_masks"):
-            agent.collect_rollout(env, n_steps=4, gamma=0.99, gae_lambda=0.95)
+        env = UnmaskedMockEnv(episode_length=20)
+        with pytest.raises(TypeError, match="structured_action_masks"):
+            if entry == "collect_rollout":
+                agent.collect_rollout(env, n_steps=4, gamma=0.99, gae_lambda=0.95)
+            elif entry == "collect_rollout_vec":
+                agent.collect_rollout_vec([MockEnv(), env], n_steps=4, gamma=0.99, gae_lambda=0.95)
+            else:
+                agent.evaluate(env, n_episodes=1)
+        assert env.step_count == 0, "refused before the env is stepped"
 
     def test_collect_rollout_auto_initializes_last_obs(self):
         """First collect_rollout should reset the env on its own when
@@ -419,7 +436,7 @@ class TestFeudalRLAgentCheckpoint:
 
             # Should be able to select actions
             obs = _make_obs()
-            action, goal = agent2.select_action(obs)
+            action, goal = agent2.select_action(obs, structured_masks=ALL_LEGAL)
             assert action.shape == (6,)
 
     def test_checkpoint_restores_manager_horizon(self):
@@ -532,7 +549,7 @@ class TestFeudalRolloutBufferEdgeCases:
     def test_single_step_buffer(self):
         buf = FeudalRolloutBuffer()
         obs = _make_obs()
-        buf.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5)
+        buf.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5, masks=STEP_MASKS)
         buf.finalize()
         assert buf.w_rewards.shape == (1,)
 
@@ -540,7 +557,7 @@ class TestFeudalRolloutBufferEdgeCases:
         buf = FeudalRolloutBuffer()
         obs = _make_obs()
         for _ in range(3):
-            buf.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, True, 0.5)
+            buf.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, True, 0.5, masks=STEP_MASKS)
         buf.finalize()
         buf.compute_advantages(last_w_value=0.0, last_m_value=0.0, gamma=0.99, gae_lambda=0.95)
         assert buf.w_advantages.shape == (3,)
@@ -552,10 +569,10 @@ class TestFeudalRolloutBufferEdgeCases:
         buf = FeudalRolloutBuffer()
         obs = _make_obs()
         buf.add_manager_step(obs, np.array([1.0, 2.0, 0.0]), -0.5, 1.0)
-        buf.add_worker_step(obs, np.zeros(6), 0.0, 0.0, np.zeros(3), 1.0, 0.5, False, 0.5)
+        buf.add_worker_step(obs, np.zeros(6), 0.0, 0.0, np.zeros(3), 1.0, 0.5, False, 0.5, masks=STEP_MASKS)
         buf.end_manager_segment(5.0, False, 3)
         buf.add_manager_step(obs, np.array([3.0, 4.0, 1.0]), -0.3, 0.8)
-        buf.add_worker_step(obs, np.zeros(6), 0.0, 0.0, np.zeros(3), 2.0, 0.3, False, 0.5)
+        buf.add_worker_step(obs, np.zeros(6), 0.0, 0.0, np.zeros(3), 2.0, 0.3, False, 0.5, masks=STEP_MASKS)
         buf.end_manager_segment(10.0, True, 5)
         buf.finalize()
         assert len(buf.m_rewards) == 2
@@ -576,6 +593,7 @@ class TestFeudalRolloutBufferEdgeCases:
             intrinsic_reward=1.0,
             done=False,
             worker_reward_alpha=0.0,
+            masks=STEP_MASKS,
         )
         buf.add_worker_step(
             obs,
@@ -587,6 +605,7 @@ class TestFeudalRolloutBufferEdgeCases:
             intrinsic_reward=1.0,
             done=False,
             worker_reward_alpha=1.0,
+            masks=STEP_MASKS,
         )
         buf.finalize()
         # alpha=0: 1.0 + 0*10 = 1.0
@@ -695,9 +714,7 @@ class TestGradientFlow:
     def test_worker_gradients_flow_through_feature_extractor(self):
         obs_space = _make_obs_space()
         fe = SpatialFeatureExtractor(obs_space, features_dim=64)
-        worker = WorkerNetwork(
-            feature_dim=64, goal_embedding_dim=32, action_space_dims=[10, 8, GRID_W, GRID_H, GRID_W, GRID_H]
-        )
+        worker = AutoregressiveWorkerNetwork(feature_dim=64, goal_embedding_dim=32, grid_width=GRID_W, grid_height=GRID_H)
 
         obs = {
             "grid": torch.rand(2, GRID_H, GRID_W, GRID_CHANNELS),
@@ -787,7 +804,7 @@ class TestActionRanges:
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         obs = _make_obs()
         for _ in range(50):
-            action, goal = agent.select_action(obs)
+            action, goal = agent.select_action(obs, structured_masks=ALL_LEGAL)
             assert 0 <= action[0] < 10, f"action_type out of range: {action[0]}"
             assert 0 <= action[1] < 8, f"unit_type out of range: {action[1]}"
             assert 0 <= action[2] < GRID_W, f"from_x out of range: {action[2]}"
@@ -800,107 +817,77 @@ class TestActionRanges:
 
 
 # ---------------------------------------------------------------------------
-# Worker action masking (pass-2 parity with PPO)
+# Worker action masking
 # ---------------------------------------------------------------------------
 
 
-def _make_masks(legal_at, legal_ut, legal_fx, legal_fy, legal_tx, legal_ty):
-    """Build a 6-tuple of bool masks shaped like env.action_masks() for the
-    multi_discrete worker dims [10, 8, GRID_W, GRID_H, GRID_W, GRID_H]."""
-    at = np.zeros(10, dtype=bool)
-    ut = np.zeros(8, dtype=bool)
-    fx = np.zeros(GRID_W, dtype=bool)
-    fy = np.zeros(GRID_H, dtype=bool)
-    tx = np.zeros(GRID_W, dtype=bool)
-    ty = np.zeros(GRID_H, dtype=bool)
-    at[list(legal_at)] = True
-    ut[list(legal_ut)] = True
-    fx[list(legal_fx)] = True
-    fy[list(legal_fy)] = True
-    tx[list(legal_tx)] = True
-    ty[list(legal_ty)] = True
-    return (at, ut, fx, fy, tx, ty)
+class EndTurnOnlyMockEnv(MockEnv):
+    """MockEnv whose masks allow end_turn alone, so tests can pin down
+    exactly which action the worker is permitted to sample."""
+
+    def structured_action_masks(self):
+        return end_turn_only_masks(GRID_H, GRID_W)
 
 
-class MaskedMockEnv(MockEnv):
-    """MockEnv that also exposes ``action_masks()`` like StrategyGameEnv
-    (multi_discrete mode). Always allows action_type=5 (end_turn) plus the
-    extras passed at construction so tests can pin down exactly which
-    actions the worker is permitted to sample.
-    """
-
-    def __init__(self, episode_length=50, extra_legal_action_types=()):
-        super().__init__(episode_length=episode_length)
-        self._masks = _make_masks(
-            legal_at=(5,) + tuple(extra_legal_action_types),
-            legal_ut=(0,),
-            legal_fx=(0,),
-            legal_fy=(0,),
-            legal_tx=(0,),
-            legal_ty=(0,),
-        )
-
-    def action_masks(self):
-        return self._masks
+END_TURN_ACTION = [5, 0, 0, 0, 0, 0]
 
 
 class TestWorkerActionMasking:
-    def test_select_action_respects_masks(self):
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_select_action_respects_masks(self, deterministic):
         torch.manual_seed(0)
         np.random.seed(0)
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         obs = _make_obs()
-        # Only end_turn (action_type=5) is legal.
-        masks = _make_masks(legal_at=(5,), legal_ut=(0,), legal_fx=(0,), legal_fy=(0,), legal_tx=(0,), legal_ty=(0,))
-        # Sample many times; sampled action_type must always be 5.
+        masks = end_turn_only_masks(GRID_H, GRID_W)
+        # Sample many times; nothing but end_turn may come out.
         for _ in range(20):
-            action, _ = agent.select_action(obs, deterministic=False, action_masks=masks)
-            assert action[0] == 5, f"masked action_type leaked: {action[0]}"
+            action, _ = agent.select_action(obs, deterministic=deterministic, structured_masks=masks)
+            assert action.tolist() == END_TURN_ACTION, f"masked action leaked: {action}"
 
-    def test_select_action_deterministic_respects_masks(self):
+    def test_select_action_requires_masks(self):
+        """There is no unmasked way to pick an action."""
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
-        obs = _make_obs()
-        masks = _make_masks(legal_at=(5,), legal_ut=(0,), legal_fx=(0,), legal_fy=(0,), legal_tx=(0,), legal_ty=(0,))
-        action, _ = agent.select_action(obs, deterministic=True, action_masks=masks)
-        assert action[0] == 5
+        with pytest.raises(TypeError, match="structured_masks"):
+            agent.select_action(_make_obs())
 
     def test_collect_rollout_captures_masks(self):
-        """When env exposes action_masks(), the rollout buffer should store
-        per-dim masks aligned with worker.action_space_dims."""
+        """The rollout buffer stores the per-stage masks applied at every step."""
         torch.manual_seed(0)
         np.random.seed(0)
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         agent.setup_training()
-        env = MaskedMockEnv(episode_length=50)
+        env = EndTurnOnlyMockEnv(episode_length=50)
         obs, _ = env.reset()
         agent._last_obs = obs
         agent.reset_goal()
         buf = agent.collect_rollout(env, n_steps=20, gamma=0.99, gae_lambda=0.95)
-        assert buf.has_action_masks
-        # Six per-dim mask arrays, each shape (n_steps, dim_i).
-        assert len(buf.w_action_masks) == 6
-        assert buf.w_action_masks[0].shape == (20, 10)
-        assert buf.w_action_masks[1].shape == (20, 8)
+        assert buf.w_mask_atype.shape == (20, 10)
+        assert buf.w_mask_src.shape == (20, GRID_H * GRID_W)
+        assert buf.w_mask_unit_type.shape == (20, 8)
+        assert buf.w_mask_target.shape == (20, GRID_H * GRID_W)
+        assert buf.w_mask_atype.sum(axis=1).tolist() == [1] * 20
         # All sampled actions should be at the (single) legal end_turn slot.
-        assert (buf.w_actions[:, 0] == 5).all()
+        assert (buf.w_actions == np.array(END_TURN_ACTION)).all()
 
-    def test_collect_rollout_no_masks_when_env_unsupported(self):
-        """Plain MockEnv has no action_masks(); rollout still works (no masks)."""
+    def test_collect_rollout_vec_merges_masks(self):
+        """Per-env masks are concatenated in the same order as the actions they masked."""
         torch.manual_seed(0)
         np.random.seed(0)
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         agent.setup_training()
-        env = MockEnv(episode_length=50)
-        obs, _ = env.reset()
-        agent._last_obs = obs
-        agent.reset_goal()
-        buf = agent.collect_rollout(env, n_steps=10, gamma=0.99, gae_lambda=0.95)
-        assert not buf.has_action_masks
-        assert buf.w_action_masks == []
+        envs = [EndTurnOnlyMockEnv(episode_length=50), MockEnv(episode_length=50)]
+        buf = agent.collect_rollout_vec(envs, n_steps=6, gamma=0.99, gae_lambda=0.95)
+        assert buf.w_mask_atype.shape == (12, 10)
+        assert buf.w_mask_atype[:6].sum(axis=1).tolist() == [1] * 6
+        assert buf.w_mask_atype[6:].all()
+        assert (buf.w_actions[:6] == np.array(END_TURN_ACTION)).all()
+        metrics = agent.update(buf, n_epochs=1, batch_size=4, clip_range=0.2, ent_coef=0.01, vf_coef=0.5, max_grad_norm=0.5)
+        assert all(np.isfinite(v) for v in metrics.values())
 
     def test_update_runs_with_masks(self):
         """update() must complete and produce finite losses when masks are stored."""
@@ -909,7 +896,7 @@ class TestWorkerActionMasking:
         obs_space = _make_obs_space()
         agent = FeudalRLAgent(obs_space, grid_width=GRID_W, grid_height=GRID_H, device="cpu")
         agent.setup_training()
-        env = MaskedMockEnv(episode_length=50)
+        env = EndTurnOnlyMockEnv(episode_length=50)
         obs, _ = env.reset()
         agent._last_obs = obs
         agent.reset_goal()
@@ -917,21 +904,6 @@ class TestWorkerActionMasking:
         metrics = agent.update(buf, n_epochs=2, batch_size=8, clip_range=0.2, ent_coef=0.01, vf_coef=0.5, max_grad_norm=0.5)
         for k, v in metrics.items():
             assert np.isfinite(v), f"{k} not finite: {v}"
-
-    def test_evaluate_action_under_masks_matches_sample(self):
-        """sample_action and evaluate_action must produce the same log_prob
-        when given the same masks — otherwise PPO's ratio is biased."""
-        torch.manual_seed(7)
-        worker = WorkerNetwork(
-            feature_dim=64, goal_embedding_dim=32, action_space_dims=[10, 8, GRID_W, GRID_H, GRID_W, GRID_H]
-        )
-        features = torch.rand(1, 64)
-        goal = torch.rand(1, 3)
-        masks = _make_masks(legal_at=(5,), legal_ut=(0,), legal_fx=(0,), legal_fy=(0,), legal_tx=(0,), legal_ty=(0,))
-        mask_tensors = [torch.as_tensor(m) for m in masks]
-        action, sample_lp, _ = worker.sample_action(features, goal, action_masks=mask_tensors)
-        eval_lp, _, _ = worker.evaluate_action(features, goal, action, action_masks=mask_tensors)
-        assert torch.allclose(sample_lp, eval_lp, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------

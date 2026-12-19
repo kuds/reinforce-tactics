@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from reinforcetactics.rl.extractors import SpatialFeatureExtractor
 from reinforcetactics.rl.gym_env import StructuredActionMasks
 from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE_TYPE_ORDER
 
@@ -19,33 +20,6 @@ from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE
 # Visibility is included when present (fog_of_war=True); other keys
 # (action_mask, action_descriptors, etc.) are excluded.
 _OBS_KEYS = ("grid", "units", "global_features", "visibility")
-
-
-def _apply_action_masks(
-    action_logits: list[torch.Tensor],
-    action_masks: list[torch.Tensor],
-) -> list[torch.Tensor]:
-    """Set logits at masked-out (False) positions to -inf so Categorical
-    sampling can never pick them. Each mask is bool, shape (B, dim_i) or
-    (dim_i,); the latter is broadcast across the batch. Any row whose mask is
-    entirely False (no legal action in that dim) is left unmasked per-row —
-    setting every logit in a row to -inf would NaN the softmax.
-    """
-    if len(action_masks) != len(action_logits):
-        raise ValueError(f"Got {len(action_masks)} masks for {len(action_logits)} action heads")
-    masked = []
-    for logits, mask in zip(action_logits, action_masks):
-        if mask is None:
-            masked.append(logits)
-            continue
-        mask_t = mask.to(dtype=torch.bool, device=logits.device)
-        if mask_t.dim() == 1:
-            mask_t = mask_t.unsqueeze(0).expand_as(logits)
-        # Guard per-row so a single all-False row in a batch cannot NaN softmax.
-        has_any = mask_t.any(dim=-1, keepdim=True)
-        effective_mask = torch.where(has_any, mask_t, torch.ones_like(mask_t))
-        masked.append(logits.masked_fill(~effective_mask, float("-inf")))
-    return masked
 
 
 class StructuredMaskProvider:
@@ -108,13 +82,6 @@ class StructuredMaskProvider:
         if m is None:
             m = np.ones((self.H, self.W), dtype=bool)
         return self._to_tensor(m.reshape(-1))  # (1, H*W)
-
-
-# ``SpatialFeatureExtractor`` was lifted into ``reinforcetactics.rl.extractors``
-# so MaskablePPO (via ``policy_kwargs.features_extractor_class``) and the
-# feudal trainer share one implementation. Re-exported here for
-# backwards-compat with anything that imports it from this module.
-from reinforcetactics.rl.extractors import SpatialFeatureExtractor  # noqa: F401, E402
 
 
 class ManagerNetwork(nn.Module):
@@ -224,149 +191,6 @@ class ManagerNetwork(nn.Module):
         return log_prob, entropy, value
 
 
-class WorkerNetwork(nn.Module):
-    """
-    Worker network for low-level action execution.
-    Conditioned on manager's goal.
-    """
-
-    def __init__(
-        self,
-        feature_dim: int = 512,
-        goal_embedding_dim: int = 64,
-        action_space_dims: list[int] | None = None,
-    ):
-        super().__init__()
-
-        if action_space_dims is None:
-            action_space_dims = [10, 8, 20, 20, 20, 20]  # 10 action types, 8 unit types
-
-        self.action_space_dims = action_space_dims
-
-        # Goal embedding
-        self.goal_embedding = nn.Sequential(
-            nn.Linear(3, goal_embedding_dim),  # goal is (x, y, type)
-            nn.ReLU(),
-            nn.Linear(goal_embedding_dim, goal_embedding_dim),
-            nn.ReLU(),
-        )
-
-        # Combined processing
-        combined_dim = feature_dim + goal_embedding_dim
-        self.mlp = nn.Sequential(nn.Linear(combined_dim, 512), nn.ReLU(), nn.Linear(512, 256), nn.ReLU())
-
-        # Action heads (one for each dimension)
-        self.action_heads = nn.ModuleList([nn.Linear(256, dim) for dim in action_space_dims])
-
-        # Value head
-        self.value_head = nn.Linear(256, 1)
-
-    def forward(
-        self,
-        features: torch.Tensor,
-        goal: torch.Tensor,
-        action_masks: list[torch.Tensor] | None = None,
-    ) -> tuple[list, torch.Tensor]:
-        """
-        Forward pass.
-
-        Args:
-            features: (batch, feature_dim)
-            goal: (batch, 3) - [goal_x, goal_y, goal_type]
-            action_masks: Optional list of 6 boolean tensors aligned with
-                ``action_space_dims``. Each tensor has shape (batch, dim_i)
-                or (dim_i,) (broadcast). Disallowed actions get -inf logit
-                so Categorical sampling never picks them. End-turn (a single
-                always-legal action) is the safety net the env guarantees.
-
-        Returns:
-            action_logits: List of (batch, action_dim) tensors (post-mask)
-            value: (batch, 1)
-        """
-        # Embed goal
-        goal_emb = self.goal_embedding(goal.float())
-
-        # Combine features and goal
-        combined = torch.cat([features, goal_emb], dim=1)
-        x = self.mlp(combined)
-
-        # Compute action logits
-        action_logits = [head(x) for head in self.action_heads]
-
-        if action_masks is not None:
-            action_logits = _apply_action_masks(action_logits, action_masks)
-
-        # Compute value
-        value = self.value_head(x)
-
-        return action_logits, value
-
-    def sample_action(
-        self,
-        features: torch.Tensor,
-        goal: torch.Tensor,
-        action_masks: list[torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Sample an action. ``action_masks`` is forwarded to ``forward``.
-
-        Returns:
-            action: (batch, len(action_space_dims))
-            log_prob: (batch,)
-            value: (batch, 1)
-        """
-        action_logits, value = self.forward(features, goal, action_masks=action_masks)
-
-        # Sample from each dimension
-        actions = []
-        log_probs = []
-
-        for logits in action_logits:
-            dist = torch.distributions.Categorical(logits=logits)
-            a = dist.sample()
-            actions.append(a)
-            log_probs.append(dist.log_prob(a))
-
-        action = torch.stack(actions, dim=1)
-        log_prob = torch.stack(log_probs, dim=1).sum(dim=1)
-
-        return action, log_prob, value
-
-    def evaluate_action(
-        self,
-        features: torch.Tensor,
-        goal: torch.Tensor,
-        action: torch.Tensor,
-        action_masks: list[torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Evaluate a given action. When ``action_masks`` is provided it must
-        match the masks used at sample time — otherwise the new log_prob is
-        computed under a different distribution than the old one and PPO's
-        importance-sampling ratio is biased.
-
-        Returns:
-            log_prob: (batch,)
-            entropy: (batch,)
-            value: (batch, 1)
-        """
-        action_logits, value = self.forward(features, goal, action_masks=action_masks)
-
-        log_probs = []
-        entropies = []
-
-        for i, logits in enumerate(action_logits):
-            dist = torch.distributions.Categorical(logits=logits)
-            a = action[:, i].long()
-            log_probs.append(dist.log_prob(a))
-            entropies.append(dist.entropy())
-
-        log_prob = torch.stack(log_probs, dim=1).sum(dim=1)
-        entropy = torch.stack(entropies, dim=1).sum(dim=1)
-
-        return log_prob, entropy, value
-
-
 class AutoregressiveActionHead(nn.Module):
     """
     AlphaStar-style autoregressive head over the env's 6-tuple action
@@ -375,16 +199,13 @@ class AutoregressiveActionHead(nn.Module):
     Joint distribution factorizes as
         p(atype) * p(src_xy | atype) * p(unit_type | atype, src) * p(tgt_xy | atype, src).
 
-    Replaces the WorkerNetwork's product-of-marginals 6-head independent
-    Categoricals. The independent product cannot represent dependencies
+    A product of six independent Categoricals cannot represent dependencies
     between dimensions (e.g. "if action_type=move, source must be one of
-    *my* units"), which is exactly what the existing per-dimension mask
-    over-approximates.
+    *my* units"), and per-dimension masks over-approximate the legal joint
+    set; sampling stage by stage under the mask for that stage is exact.
 
     All sub-head masks are optional; when present they zero out illegal
-    logits prior to softmax. Mask plumbing into the rollout buffer is a
-    follow-up — at this stage the head is structurally autoregressive but
-    can be used unmasked.
+    logits prior to softmax.
 
     Mask shapes (all bool):
         atype:      (B, A)
@@ -621,12 +442,8 @@ class AutoregressiveActionHead(nn.Module):
 
 class AutoregressiveWorkerNetwork(nn.Module):
     """
-    Drop-in replacement for ``WorkerNetwork`` with an AlphaStar-style
-    autoregressive policy head.
-
-    Same external API as ``WorkerNetwork`` (``forward``, ``sample_action``,
-    ``evaluate_action``) so ``FeudalRLAgent`` can swap between the two via
-    a constructor flag without touching its rollout/update code.
+    Worker network for low-level action execution, conditioned on the
+    manager's goal, with an AlphaStar-style autoregressive policy head.
     """
 
     def __init__(
@@ -641,7 +458,7 @@ class AutoregressiveWorkerNetwork(nn.Module):
     ):
         super().__init__()
 
-        # Mirror WorkerNetwork's action_space_dims for diagnostic compatibility.
+        # The env's MultiDiscrete layout, for diagnostics.
         self.action_space_dims = [
             num_action_types,
             num_unit_types,
@@ -685,12 +502,11 @@ class AutoregressiveWorkerNetwork(nn.Module):
 
     def forward(self, features: torch.Tensor, goal: torch.Tensor) -> tuple[None, torch.Tensor]:
         """
-        Mirrors ``WorkerNetwork.forward`` for interface compatibility.
+        Value estimate for ``(features, goal)``; returns ``(None, value)``.
 
         The autoregressive head cannot expose a flat list of independent
-        per-dimension logits, so the first return value is None (the AR
-        head's ``sample`` / ``evaluate`` methods are the supported API).
-        Returns ``(None, value)``.
+        per-dimension logits, so the first return value is None (the
+        ``sample_action*`` / ``evaluate_action`` methods are the policy API).
         """
         h = self._shared(features, goal)
         return None, self.value_head(h)
@@ -759,14 +575,12 @@ def _compute_gae(rewards, values, dones, last_value, gamma, gae_lambda, segment_
 class FeudalRolloutBuffer:
     """Rollout buffer for feudal RL with separate manager and worker storage.
 
-    When ``store_masks`` is True (autoregressive worker mode), each worker
-    step also stores the four conditional AR masks that were applied at
-    sample time. The PPO update replays them through ``evaluate_action`` so
+    Each worker step also stores the four conditional masks that were applied
+    at sample time. The PPO update replays them through ``evaluate_action`` so
     new and old log-probs are computed under identical mask supports.
     """
 
-    def __init__(self, store_masks: bool = False):
-        self.store_masks = store_masks
+    def __init__(self):
         self.reset()
 
     def reset(self):
@@ -791,14 +605,8 @@ class FeudalRolloutBuffer:
         self.w_intrinsic = []
         self.w_extrinsic = []
         self.w_reached_goal = []
-        # Per-dim action masks for the legacy 6-head WorkerNetwork: list of
-        # 6-tuples (each entry a np.bool array sized to that worker dim), or
-        # an empty list if the env didn't provide masks. Stored so update()
-        # can re-apply the same masking and keep PPO ratios well-defined.
-        self.w_action_masks: list[tuple[np.ndarray, ...]] = []
-        # Conditional AR mask storage for AutoregressiveWorkerNetwork (only
-        # populated when store_masks=True). One per worker step; each holds
-        # the four conditional masks that were applied at sample time.
+        # The four stage-conditional masks applied at sample time, one entry
+        # per worker step.
         self.w_mask_atype: list[np.ndarray] = []
         self.w_mask_src: list[np.ndarray] = []
         self.w_mask_unit_type: list[np.ndarray] = []
@@ -827,17 +635,15 @@ class FeudalRolloutBuffer:
         intrinsic_reward,
         done,
         worker_reward_alpha,
-        action_masks=None,
-        masks: dict[str, np.ndarray] | None = None,
+        masks: dict[str, np.ndarray],
         bootstrap_value: float = 0.0,
         reached_goal: bool | None = None,
     ):
         """Add a single worker step to the buffer.
 
-        ``masks`` is required when ``store_masks`` is True and must contain the
-        four conditional AR masks (``atype``, ``src``, ``unit_type``, ``target``)
-        that were applied at sample time. Stored verbatim for replay during
-        the PPO update.
+        ``masks`` holds the four conditional masks (``atype``, ``src``,
+        ``unit_type``, ``target``) that were applied at sample time. Stored
+        verbatim for replay during the PPO update.
 
         ``bootstrap_value`` is added to the GAE reward target only (not
         ``w_intrinsic`` / ``w_extrinsic``) to support TimeLimit truncation
@@ -861,15 +667,10 @@ class FeudalRolloutBuffer:
         self.w_intrinsic.append(float(intrinsic_reward))
         self.w_extrinsic.append(float(extrinsic_reward))
         self.w_reached_goal.append(bool(intrinsic_reward >= 5.0) if reached_goal is None else bool(reached_goal))
-        if action_masks is not None:
-            self.w_action_masks.append(tuple(np.asarray(m, dtype=bool) for m in action_masks))
-        if self.store_masks:
-            if masks is None:
-                raise ValueError("FeudalRolloutBuffer(store_masks=True) requires masks per worker step")
-            self.w_mask_atype.append(masks["atype"])
-            self.w_mask_src.append(masks["src"])
-            self.w_mask_unit_type.append(masks["unit_type"])
-            self.w_mask_target.append(masks["target"])
+        self.w_mask_atype.append(masks["atype"])
+        self.w_mask_src.append(masks["src"])
+        self.w_mask_unit_type.append(masks["unit_type"])
+        self.w_mask_target.append(masks["target"])
 
     def add_manager_step(self, obs, goal, log_prob, value):
         """Record a goal-setting event (reward/done filled later)."""
@@ -893,18 +694,6 @@ class FeudalRolloutBuffer:
         """Check whether the buffer contains any finalized manager segments."""
         return len(self.m_rewards) > 0
 
-    @property
-    def has_action_masks(self) -> bool:
-        """True iff the rollout captured per-dim worker masks for every step.
-
-        Works both before and after ``finalize()``. Pre-finalize the field is
-        a list of per-step tuples (length matches w_rewards). Post-finalize
-        it is a tuple of stacked arrays (length 6, matching the action dims).
-        """
-        if isinstance(self.w_action_masks, tuple):
-            return len(self.w_action_masks) > 0
-        return len(self.w_action_masks) == len(self.w_rewards) and len(self.w_action_masks) > 0
-
     def finalize(self):
         """Convert all lists to numpy arrays."""
         self.w_obs_grid = np.stack(self.w_obs_grid)
@@ -921,19 +710,10 @@ class FeudalRolloutBuffer:
         self.w_intrinsic = np.array(self.w_intrinsic, dtype=np.float32)
         self.w_extrinsic = np.array(self.w_extrinsic, dtype=np.float32)
         self.w_reached_goal = np.array(self.w_reached_goal, dtype=bool)
-        # Pivot from list-of-tuples to tuple-of-arrays so each dim can be
-        # batch-indexed: w_action_masks[dim_i] is shape (N, dim_size_i).
-        # Skipped (left as []) when no masks were captured — update() then
-        # falls back to the un-masked code path.
-        if self.has_action_masks:
-            n_dims = len(self.w_action_masks[0])
-            self.w_action_masks = tuple(np.stack([step_masks[d] for step_masks in self.w_action_masks]) for d in range(n_dims))
-
-        if self.store_masks and len(self.w_mask_atype) > 0:
-            self.w_mask_atype = np.stack(self.w_mask_atype).astype(bool)
-            self.w_mask_src = np.stack(self.w_mask_src).astype(bool)
-            self.w_mask_unit_type = np.stack(self.w_mask_unit_type).astype(bool)
-            self.w_mask_target = np.stack(self.w_mask_target).astype(bool)
+        self.w_mask_atype = np.stack(self.w_mask_atype).astype(bool)
+        self.w_mask_src = np.stack(self.w_mask_src).astype(bool)
+        self.w_mask_unit_type = np.stack(self.w_mask_unit_type).astype(bool)
+        self.w_mask_target = np.stack(self.w_mask_target).astype(bool)
 
         if self.has_manager_data:
             self.m_obs_grid = np.stack(self.m_obs_grid)
@@ -994,7 +774,7 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
     """
     if not buffers:
         raise ValueError("merge_finalized_buffers needs at least one buffer")
-    merged = FeudalRolloutBuffer(store_masks=buffers[0].store_masks)
+    merged = FeudalRolloutBuffer()
 
     def _cat(field: str, src: list["FeudalRolloutBuffer"] = buffers, axis: int = 0):
         return np.concatenate([getattr(b, field) for b in src], axis=axis)
@@ -1015,6 +795,10 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
         "w_intrinsic",
         "w_extrinsic",
         "w_reached_goal",
+        "w_mask_atype",
+        "w_mask_src",
+        "w_mask_unit_type",
+        "w_mask_target",
     ):
         setattr(merged, f, _cat(f))
 
@@ -1022,21 +806,6 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
         merged.w_obs_vis = _cat("w_obs_vis")
     else:
         merged.w_obs_vis = None
-
-    # Per-dim worker masks (legacy 6-head): each env's buffer either has the
-    # tuple-of-stacked-arrays form or an empty list. Skip merge if any env
-    # didn't capture them — the update path's mask-aware branch only runs when
-    # all rollout steps have masks.
-    if all(isinstance(b.w_action_masks, tuple) and len(b.w_action_masks) > 0 for b in buffers):
-        n_dims = len(buffers[0].w_action_masks)
-        merged.w_action_masks = tuple(np.concatenate([b.w_action_masks[d] for b in buffers], axis=0) for d in range(n_dims))
-    else:
-        merged.w_action_masks = []
-
-    # AR conditional masks (only populated when store_masks=True).
-    if merged.store_masks and all(getattr(b, "w_mask_atype", None) is not None and len(b.w_mask_atype) > 0 for b in buffers):
-        for f in ("w_mask_atype", "w_mask_src", "w_mask_unit_type", "w_mask_target"):
-            setattr(merged, f, _cat(f))
 
     # Manager streams: filter to non-empty buffers so a mix of 0-segment and
     # non-empty buffers never fails concatenation even for legacy 1-D empties.
@@ -1087,6 +856,38 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
     return merged
 
 
+def _require_structured_masks(env) -> None:
+    """Refuse an env the worker cannot be masked on.
+
+    Without ``structured_action_masks()`` every stage would be sampled
+    unmasked, so the worker would mostly produce illegal actions.
+    """
+    if not hasattr(env, "structured_action_masks"):
+        raise TypeError(
+            f"{type(env).__name__} has no structured_action_masks(): the feudal worker samples each stage under "
+            "the env's mask for it and cannot run on an env that does not provide them (StrategyGameEnv does)."
+        )
+
+
+def _reject_legacy_worker_checkpoint(checkpoint: dict) -> None:
+    """Raise ``ValueError`` for a checkpoint of the removed 6-head worker.
+
+    Checkpoints written while both workers existed record which one they hold
+    under ``autoregressive_worker`` (top level and in ``hyperparams``). One
+    that carries no flag is recognised by the 6-head worker's
+    ``action_heads.*`` weights.
+    """
+    hp = checkpoint.get("hyperparams") or {}
+    flag = hp.get("autoregressive_worker", checkpoint.get("autoregressive_worker"))
+    worker_state = checkpoint.get("worker") or {}
+    if (flag is not None and not flag) or any(str(k).startswith("action_heads.") for k in worker_state):
+        raise ValueError(
+            "This feudal checkpoint was trained with the legacy 6-head worker (autoregressive_worker=False), which "
+            "has been removed; only autoregressive-worker checkpoints can be loaded. Retrain the agent, or load "
+            "the checkpoint with a commit from before the removal."
+        )
+
+
 @dataclass
 class _EnvRolloutState:
     """Per-env mutable rollout state threaded through ``_rollout_step``.
@@ -1119,13 +920,11 @@ class FeudalRLAgent:
         grid_height: int = 20,
         agent_player: int = 1,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
-        autoregressive_worker: bool = False,
     ):
         self.device = device
         self.grid_width = grid_width
         self.grid_height = grid_height
         self.agent_player = agent_player
-        self.autoregressive_worker = autoregressive_worker
 
         # Feature extractor (shared)
         self.feature_extractor = SpatialFeatureExtractor(observation_space, features_dim=512).to(device)
@@ -1135,23 +934,15 @@ class FeudalRLAgent:
             device
         )
 
-        # Worker network. The autoregressive variant samples action dimensions
-        # in dependency order p(atype) p(src|atype) p(ut|atype, src) p(tgt|atype, src),
-        # which is the AlphaStar factorization and a prerequisite for replacing
-        # the per-dimension over-approximation mask with a per-stage exact mask.
-        if autoregressive_worker:
-            self.worker = AutoregressiveWorkerNetwork(
-                feature_dim=512,
-                goal_embedding_dim=64,
-                grid_width=grid_width,
-                grid_height=grid_height,
-            ).to(device)
-        else:
-            self.worker = WorkerNetwork(
-                feature_dim=512,
-                goal_embedding_dim=64,
-                action_space_dims=[10, 8, grid_width, grid_height, grid_width, grid_height],
-            ).to(device)
+        # Worker network. Samples action dimensions in dependency order
+        # p(atype) p(src|atype) p(ut|atype, src) p(tgt|atype, src) (the
+        # AlphaStar factorization), so each stage is masked exactly.
+        self.worker = AutoregressiveWorkerNetwork(
+            feature_dim=512,
+            goal_embedding_dim=64,
+            grid_width=grid_width,
+            grid_height=grid_height,
+        ).to(device)
 
         # Current goal (maintained across steps)
         self.current_goal: torch.Tensor | None = None
@@ -1162,32 +953,26 @@ class FeudalRLAgent:
         self,
         observation: dict[str, np.ndarray],
         deterministic: bool = False,
-        action_masks: tuple[np.ndarray, ...] | None = None,
-        structured_masks: StructuredActionMasks | None = None,
+        *,
+        structured_masks: StructuredActionMasks,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """
         Select action using manager-worker hierarchy.
 
         Args:
-            action_masks: Optional 6-tuple of per-dimension bool numpy arrays
-                from ``env.action_masks()`` (multi_discrete mode). Applied to
-                the worker's logits when the worker is the legacy 6-head
-                ``WorkerNetwork`` so illegal actions cannot be sampled or
-                argmax'd. Manager goals are not masked (goal space is
-                unconstrained by env legality).
-            structured_masks: Optional ``StructuredActionMasks`` from
-                ``env.structured_action_masks()``. Required for exact masking
-                when the worker is the autoregressive variant — the per-stage
-                provider uses these to mask each stage of the AR factorization
-                at sample time. Without it the AR worker falls back to
-                unmasked sampling (legal only by chance).
+            structured_masks: ``StructuredActionMasks`` for the state that
+                ``observation`` describes (``env.structured_action_masks()``,
+                or ``build_structured_masks`` on a bare game state). Each
+                stage of the worker's factorization is masked with them, so
+                an illegal action cannot be sampled or argmax'd. Manager
+                goals are not masked (goal space is unconstrained by env
+                legality).
 
         Returns:
             action: Primitive action array
             goal: Current goal (for logging/debugging)
         """
         obs_tensor = self._obs_to_tensor(observation)
-        worker_masks = self._masks_to_tensors(action_masks)
 
         # Extract features
         with torch.no_grad():
@@ -1209,37 +994,19 @@ class FeudalRLAgent:
 
             # Worker selects action conditioned on goal
             assert self.current_goal is not None
-            if self.autoregressive_worker:
-                if structured_masks is not None:
-                    provider = StructuredMaskProvider(
-                        structured_masks,
-                        grid_height=self.grid_height,
-                        grid_width=self.grid_width,
-                        device=self.device,
-                    )
-                    action, _, _, _ = self.worker.sample_action_with_provider(
-                        features, self.current_goal, provider, deterministic=deterministic
-                    )
-                else:
-                    action, _, _ = self.worker.sample_action(features, self.current_goal, deterministic=deterministic)
-            elif deterministic:
-                action_logits, _ = self.worker(features, self.current_goal, action_masks=worker_masks)
-                action = torch.stack([logits.argmax(dim=1) for logits in action_logits], dim=1)
-            else:
-                action, _, _ = self.worker.sample_action(features, self.current_goal, action_masks=worker_masks)
+            provider = StructuredMaskProvider(
+                structured_masks,
+                grid_height=self.grid_height,
+                grid_width=self.grid_width,
+                device=self.device,
+            )
+            action, _, _, _ = self.worker.sample_action_with_provider(
+                features, self.current_goal, provider, deterministic=deterministic
+            )
 
             self.goal_step_counter += 1
 
         return action.cpu().numpy()[0], self.current_goal.cpu().numpy()[0]
-
-    def _masks_to_tensors(self, action_masks: tuple[np.ndarray, ...] | None) -> list[torch.Tensor] | None:
-        """Convert a tuple of per-dim numpy bool masks (from env.action_masks())
-        into a list of torch tensors on self.device, matching the worker's
-        action_space_dims. Returns None if no masks supplied.
-        """
-        if action_masks is None:
-            return None
-        return [torch.as_tensor(m, dtype=torch.bool, device=self.device) for m in action_masks]
 
     def reset_goal(self):
         """Reset current goal (call at episode start)."""
@@ -1314,9 +1081,9 @@ class FeudalRLAgent:
         """
         Collect n_steps of experience using the feudal hierarchy.
 
-        When the env exposes ``action_masks()`` (multi_discrete StrategyGameEnv),
-        per-dim masks are captured at each step, applied to the worker's
-        logits, and stashed in the buffer so ``update()`` re-applies the
+        The env must provide ``structured_action_masks()`` (StrategyGameEnv
+        does; ``TypeError`` otherwise). The stage-conditional masks applied at
+        each step are stashed in the buffer so ``update()`` re-applies the
         same masking — keeping PPO's importance-sampling ratio well-defined.
 
         End reasons and reward breakdowns from ``info`` are accumulated on
@@ -1324,24 +1091,8 @@ class FeudalRLAgent:
         so the training loop can surface diagnostics that mirror the
         PPO notebook's eval cards.
         """
-        # In autoregressive mode the buffer also stores per-step conditional
-        # masks so the PPO update can re-evaluate log-probs under the same
-        # mask supports that were applied at sample time.
-        use_ar_masks = self.autoregressive_worker and hasattr(env, "structured_action_masks")
-        if self.autoregressive_worker and not use_ar_masks:
-            # AR sampling without structured masks falls back to unmasked
-            # Categoricals at every stage, so the worker will spam invalid
-            # actions and waste training signal. Warn loudly once.
-            import warnings  # pylint: disable=import-outside-toplevel
-
-            warnings.warn(
-                "FeudalRLAgent(autoregressive_worker=True) is collecting rollouts on an env "
-                "without structured_action_masks(); AR sampling will run unmasked and the "
-                "worker will frequently sample illegal actions.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        buf = FeudalRolloutBuffer(store_masks=use_ar_masks)
+        _require_structured_masks(env)
+        buf = FeudalRolloutBuffer()
         # Auto-initialize the rolling obs on first call so callers don't have
         # to remember to set ``agent._last_obs`` after every env.reset().
         if self._last_obs is None:
@@ -1357,10 +1108,6 @@ class FeudalRLAgent:
             goal_counter=self.goal_step_counter,
         )
 
-        # When the AR worker captures stage-conditional masks we don't also
-        # need the per-dim 6-tuple — the PPO update path keys off store_masks.
-        env_supports_masks = hasattr(env, "action_masks") and not use_ar_masks
-
         self.feature_extractor.eval()
         self.manager.eval()
         self.worker.eval()
@@ -1375,8 +1122,6 @@ class FeudalRLAgent:
                 buf,
                 features,
                 gamma=gamma,
-                use_ar_masks=use_ar_masks,
-                env_supports_masks=env_supports_masks,
                 worker_reward_alpha=worker_reward_alpha,
                 reward_scale=reward_scale,
                 intrinsic_reward_scale=intrinsic_reward_scale,
@@ -1415,8 +1160,6 @@ class FeudalRLAgent:
         features: torch.Tensor,
         *,
         gamma: float = 0.99,
-        use_ar_masks: bool,
-        env_supports_masks: bool,
         worker_reward_alpha: float,
         reward_scale: float,
         intrinsic_reward_scale: float = 1.0,
@@ -1427,9 +1170,6 @@ class FeudalRLAgent:
         (shape ``(1, feat_dim)``), computed by the caller (batched across
         envs in the vec path). Mutates ``state`` and appends to ``buf``.
         """
-        step_masks_np = env.action_masks() if env_supports_masks else None
-        worker_mask_tensors = self._masks_to_tensors(step_masks_np)
-
         with torch.no_grad():
             # Check if manager needs to set a new goal
             need_new_goal = state.goal is None or state.goal_counter >= self.manager_horizon
@@ -1451,26 +1191,16 @@ class FeudalRLAgent:
                 state.goal_counter = 0
                 state.manager_open = True
 
-            # Worker selects action conditioned on goal. Three paths:
-            #   - AR worker + env supports structured masks: stage-conditional masking.
-            #   - AR worker, no structured masks: unmasked AR sampling (caller warned).
-            #   - Legacy 6-head worker: per-dim masks from env.action_masks() if present.
-            ar_step_masks_np: dict[str, np.ndarray] | None = None
-            if use_ar_masks:
-                provider = StructuredMaskProvider(
-                    env.structured_action_masks(),
-                    grid_height=self.grid_height,
-                    grid_width=self.grid_width,
-                    device=self.device,
-                )
-                action, w_log_prob, w_value, cond_masks = self.worker.sample_action_with_provider(
-                    features, state.goal, provider
-                )
-                ar_step_masks_np = {k: v.cpu().numpy().squeeze(0) for k, v in cond_masks.items()}
-            elif self.autoregressive_worker:
-                action, w_log_prob, w_value = self.worker.sample_action(features, state.goal)
-            else:
-                action, w_log_prob, w_value = self.worker.sample_action(features, state.goal, action_masks=worker_mask_tensors)
+            # Worker selects action conditioned on goal, each stage under the
+            # env's mask for it.
+            provider = StructuredMaskProvider(
+                env.structured_action_masks(),
+                grid_height=self.grid_height,
+                grid_width=self.grid_width,
+                device=self.device,
+            )
+            action, w_log_prob, w_value, cond_masks = self.worker.sample_action_with_provider(features, state.goal, provider)
+            step_masks_np = {k: v.cpu().numpy().squeeze(0) for k, v in cond_masks.items()}
 
         # Step environment
         action_np = action.cpu().numpy()[0]
@@ -1524,8 +1254,7 @@ class FeudalRLAgent:
             int_reward,
             done,
             worker_reward_alpha,
-            action_masks=step_masks_np,
-            masks=ar_step_masks_np,
+            masks=step_masks_np,
             bootstrap_value=w_bootstrap,
             reached_goal=reached_goal,
         )
@@ -1596,21 +1325,8 @@ class FeudalRLAgent:
         if n_envs == 0:
             raise ValueError("collect_rollout_vec needs at least one env")
 
-        # AR mode: every env must expose structured_action_masks for masks
-        # to be captured. If any env lacks it we fall back to unmasked AR
-        # (with a warning, mirroring single-env behavior).
-        use_ar_masks = self.autoregressive_worker and all(hasattr(e, "structured_action_masks") for e in envs)
-        if self.autoregressive_worker and not use_ar_masks:
-            import warnings  # pylint: disable=import-outside-toplevel
-
-            warnings.warn(
-                "FeudalRLAgent(autoregressive_worker=True) collect_rollout_vec called with envs "
-                "that don't all expose structured_action_masks(); AR sampling will run unmasked.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-
-        env_supports_masks = all(hasattr(e, "action_masks") for e in envs) and not use_ar_masks
+        for e in envs:
+            _require_structured_masks(e)
 
         # Per-env persistent state across rollouts.
         if not hasattr(self, "_last_obs_vec") or len(getattr(self, "_last_obs_vec", []) or []) != n_envs:
@@ -1625,7 +1341,7 @@ class FeudalRLAgent:
             _EnvRolloutState(obs=o, goal=g, goal_counter=c)
             for o, g, c in zip(self._last_obs_vec, self._vec_goals, self._vec_goal_counters)
         ]
-        bufs = [FeudalRolloutBuffer(store_masks=use_ar_masks) for _ in range(n_envs)]
+        bufs = [FeudalRolloutBuffer() for _ in range(n_envs)]
 
         def _batched_features() -> torch.Tensor:
             vis = np.stack([s.obs["visibility"] for s in states]) if "visibility" in states[0].obs else None
@@ -1653,8 +1369,6 @@ class FeudalRLAgent:
                     bufs[env_idx],
                     features[env_idx : env_idx + 1],
                     gamma=gamma,
-                    use_ar_masks=use_ar_masks,
-                    env_supports_masks=env_supports_masks,
                     worker_reward_alpha=worker_reward_alpha,
                     reward_scale=reward_scale,
                     intrinsic_reward_scale=intrinsic_reward_scale,
@@ -1729,15 +1443,6 @@ class FeudalRLAgent:
         w_adv = torch.as_tensor(buf.w_advantages).to(self.device)
         w_ret = torch.as_tensor(buf.w_returns).to(self.device)
         w_goals_t = torch.as_tensor(buf.w_goals).float().to(self.device)
-        # Per-dim worker masks: tuple of bool tensors (N, dim_i). These are
-        # only used inside the inner training loop where we slice by mini-
-        # batch index. None when collect_rollout couldn't capture masks
-        # (e.g. test envs without action_masks()).
-        if buf.has_action_masks:
-            w_masks_t = tuple(torch.as_tensor(m, dtype=torch.bool, device=self.device) for m in buf.w_action_masks)
-        else:
-            w_masks_t = None
-
         if n_manager > 0:
             m_goals_t = torch.as_tensor(buf.m_goals).float().to(self.device)
             m_old_lp = torch.as_tensor(buf.m_log_probs).to(self.device)
@@ -1834,24 +1539,15 @@ class FeudalRLAgent:
                 b_goals = w_goals_t[idx]
 
                 features = self.feature_extractor(b_obs)
-                if buf.store_masks:
-                    # Autoregressive worker: replay the conditional masks
-                    # actually applied at sample time so PPO ratios are
-                    # computed under identical mask supports.
-                    b_ar_masks = {
-                        "atype": torch.as_tensor(buf.w_mask_atype[idx]).to(self.device),
-                        "src": torch.as_tensor(buf.w_mask_src[idx]).to(self.device),
-                        "unit_type": torch.as_tensor(buf.w_mask_unit_type[idx]).to(self.device),
-                        "target": torch.as_tensor(buf.w_mask_target[idx]).to(self.device),
-                    }
-                    new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, masks=b_ar_masks)
-                elif self.autoregressive_worker:
-                    # Unmasked AR fallback (env lacked structured_action_masks):
-                    # AutoregressiveWorkerNetwork takes ``masks=``, not ``action_masks=``.
-                    new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, masks=None)
-                else:
-                    b_masks = [m[idx] for m in w_masks_t] if w_masks_t is not None else None
-                    new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, action_masks=b_masks)
+                # Replay the conditional masks actually applied at sample
+                # time so PPO ratios are computed under identical mask supports.
+                b_masks = {
+                    "atype": torch.as_tensor(buf.w_mask_atype[idx]).to(self.device),
+                    "src": torch.as_tensor(buf.w_mask_src[idx]).to(self.device),
+                    "unit_type": torch.as_tensor(buf.w_mask_unit_type[idx]).to(self.device),
+                    "target": torch.as_tensor(buf.w_mask_target[idx]).to(self.device),
+                }
+                new_lp, entropy, values = self.worker.evaluate_action(features, b_goals, b_actions, masks=b_masks)
 
                 ratio = torch.exp(new_lp - b_old_lp)
                 surr1 = ratio * b_adv
@@ -1897,8 +1593,8 @@ class FeudalRLAgent:
 
         ``hyperparams`` carries the constructor settings + ``manager_horizon``
         so a loader can reconstruct the agent in the same shape (grid size,
-        worker head, manager horizon, fog_of_war) without the caller having to
-        remember what the checkpoint was trained with.
+        manager horizon, fog_of_war) without the caller having to remember
+        what the checkpoint was trained with.
         """
         from reinforcetactics.cloud.storage import PARTIAL_SUFFIX  # pylint: disable=import-outside-toplevel
 
@@ -1910,12 +1606,10 @@ class FeudalRLAgent:
             "worker": self.worker.state_dict(),
             "worker_optimizer": self.worker_optimizer.state_dict() if hasattr(self, "worker_optimizer") else None,
             "manager_optimizer": self.manager_optimizer.state_dict() if hasattr(self, "manager_optimizer") else None,
-            "autoregressive_worker": self.autoregressive_worker,
             "hyperparams": {
                 "grid_width": self.grid_width,
                 "grid_height": self.grid_height,
                 "agent_player": self.agent_player,
-                "autoregressive_worker": self.autoregressive_worker,
                 "manager_horizon": self.manager_horizon,
                 "fog_of_war": bool(getattr(self.feature_extractor, "has_visibility", False)),
             },
@@ -1943,20 +1637,13 @@ class FeudalRLAgent:
         time (so the training script can pick up timesteps/best-metric where
         it left off), or ``None`` for older checkpoints.
 
-        Refuses to load if the checkpoint was trained with the opposite worker
-        head (autoregressive vs legacy 6-head); the state_dicts have
-        incompatible shapes and a silent mismatch would misconfigure the agent.
-        Restores ``manager_horizon`` (and verifies grid dimensions match) so
-        callers don't have to re-set runtime config after loading.
+        Refuses a checkpoint of the removed 6-head worker (``ValueError``; see
+        :func:`_reject_legacy_worker_checkpoint`). Restores ``manager_horizon``
+        (and verifies grid dimensions match) so callers don't have to re-set
+        runtime config after loading.
         """
         checkpoint = path if isinstance(path, dict) else torch.load(path, map_location=self.device, weights_only=True)
-        ckpt_ar = checkpoint.get("autoregressive_worker")
-        if ckpt_ar is not None and ckpt_ar != self.autoregressive_worker:
-            raise ValueError(
-                f"Checkpoint has autoregressive_worker={ckpt_ar} but agent was constructed "
-                f"with autoregressive_worker={self.autoregressive_worker}. Reconstruct the "
-                f"agent with the matching flag before loading."
-            )
+        _reject_legacy_worker_checkpoint(checkpoint)
         hp = checkpoint.get("hyperparams") or {}
         # Grid dims are baked into the feature-extractor's linear shape and
         # the AR head's per-cell logits — refuse rather than produce a
@@ -1987,8 +1674,10 @@ class FeudalRLAgent:
         """
         Evaluate the agent over n_episodes.
 
-        Returns dict with mean_reward, std_reward, win_rate.
+        The env must provide ``structured_action_masks()`` (``TypeError``
+        otherwise). Returns dict with mean_reward, std_reward, win_rate.
         """
+        _require_structured_masks(env)
         self.feature_extractor.eval()
         self.manager.eval()
         self.worker.eval()
@@ -2007,11 +1696,7 @@ class FeudalRLAgent:
             info: dict = {}
 
             while not done:
-                if self.autoregressive_worker and hasattr(env, "structured_action_masks"):
-                    action, _ = self.select_action(obs, deterministic=True, structured_masks=env.structured_action_masks())
-                else:
-                    masks = env.action_masks() if hasattr(env, "action_masks") else None
-                    action, _ = self.select_action(obs, deterministic=True, action_masks=masks)
+                action, _ = self.select_action(obs, deterministic=True, structured_masks=env.structured_action_masks())
                 obs, reward, terminated, truncated, info = env.step(action)
                 ep_reward += reward
                 done = terminated or truncated

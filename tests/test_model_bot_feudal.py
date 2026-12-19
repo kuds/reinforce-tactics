@@ -3,7 +3,8 @@
 The SB3 ``.zip`` branch is exercised via integration tests and the existing
 tournament smoke tests. This file focuses on the new feudal loader path:
 extension dispatch, hyperparam-driven construction, grid-mismatch guard,
-mask wiring (per-dim and AR), and inter-op with tournament discovery.
+the refusal of 6-head-worker checkpoints, mask wiring, and inter-op with
+tournament discovery.
 """
 
 import tempfile
@@ -23,7 +24,7 @@ from reinforcetactics.utils.file_io import FileIO
 MAP_FILE = "maps/1v1/beginner.csv"
 
 
-def _train_and_save(tmpdir: Path, *, autoregressive: bool = False, manager_horizon: int = 5) -> Path:
+def _train_and_save(tmpdir: Path, *, manager_horizon: int = 5) -> Path:
     """Train a tiny feudal agent against the beginner map, save a checkpoint."""
     torch.manual_seed(0)
     np.random.seed(0)
@@ -43,7 +44,6 @@ def _train_and_save(tmpdir: Path, *, autoregressive: bool = False, manager_horiz
         grid_height=env.grid_height,
         agent_player=1,
         device="cpu",
-        autoregressive_worker=autoregressive,
     )
     agent.manager_horizon = manager_horizon
     agent.setup_training(learning_rate=3e-4)
@@ -51,7 +51,7 @@ def _train_and_save(tmpdir: Path, *, autoregressive: bool = False, manager_horiz
     buf = agent.collect_rollout(env, n_steps=32, gamma=0.99, gae_lambda=0.95, reward_scale=0.001)
     agent.update(buf, n_epochs=1, batch_size=8, clip_range=0.2, ent_coef=0.05, vf_coef=0.5, max_grad_norm=0.5)
 
-    ckpt = tmpdir / ("feudal_ar.pt" if autoregressive else "feudal.pt")
+    ckpt = tmpdir / "feudal.pt"
     agent.save_checkpoint(str(ckpt))
     return ckpt
 
@@ -90,28 +90,61 @@ class TestFeudalLoaderDispatch:
             ModelBot(gs, player=2, model_path=str(ckpt))
 
 
-class TestFeudalTakeTurn:
-    def test_take_turn_runs_without_error(self, tmp_path):
-        ckpt = _train_and_save(tmp_path)
+class TestFeudalWorkerHead:
+    """Checkpoints written while the 6-head worker existed say which worker
+    they hold; only the autoregressive ones are loadable now."""
+
+    @staticmethod
+    def _resave(ckpt: Path, *, flag: bool) -> Path:
+        payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+        payload["autoregressive_worker"] = flag
+        payload["hyperparams"]["autoregressive_worker"] = flag
+        out = ckpt.with_name(f"flag_{flag}.pt")
+        torch.save(payload, out)
+        return out
+
+    def test_six_head_checkpoint_is_refused(self, tmp_path):
+        ckpt = self._resave(_train_and_save(tmp_path), flag=False)
+        with pytest.raises(ValueError, match="legacy 6-head worker.*has been removed"):
+            ModelBot(_make_game_state(), player=2, model_path=str(ckpt))
+
+    def test_checkpoint_flagged_autoregressive_plays(self, tmp_path):
+        ckpt = self._resave(_train_and_save(tmp_path), flag=True)
         gs = _make_game_state()
         bot = ModelBot(gs, player=2, model_path=str(ckpt))
+        assert bot.is_feudal
+        gs.end_turn()
+        bot.take_turn()
+        assert bot.invalid_actions == 0
+        assert gs.current_player == 1 or gs.game_over
+
+    def test_tournament_discovery_drops_six_head_checkpoint(self, tmp_path):
+        ckpt = _train_and_save(tmp_path)
+        self._resave(ckpt, flag=False)
+        ckpt.unlink()
+        assert discover_model_bots(str(tmp_path), test_models=True) == []
+
+
+class TestFeudalTakeTurn:
+    @pytest.mark.parametrize("deterministic", [True, False])
+    def test_take_turn_plays_only_legal_actions(self, tmp_path, deterministic):
+        ckpt = _train_and_save(tmp_path)
+        gs = _make_game_state()
+        bot = ModelBot(gs, player=2, model_path=str(ckpt), deterministic=deterministic)
         # The bot needs to be the current player to take its turn. The map
         # starts with player 1 to move; advance until it's player 2's turn.
         gs.end_turn()
         assert gs.current_player == 2
+        executed = []
+        execute = bot._execute_action
+        bot._execute_action = lambda action: executed.append(execute(action)) or executed[-1]
         bot.take_turn()
+        # Every stage is sampled under the mask for it, so nothing the bot
+        # tries is rejected (the 6-head worker's argmax was mostly illegal).
+        assert executed and all(executed)
+        assert bot.invalid_actions == 0
         # take_turn always ends with control returning to player 1.
-        assert gs.current_player in (1,) or gs.game_over
-
-    def test_take_turn_with_autoregressive_worker(self, tmp_path):
-        ckpt = _train_and_save(tmp_path, autoregressive=True)
-        gs = _make_game_state()
-        bot = ModelBot(gs, player=2, model_path=str(ckpt))
-        assert bot.is_feudal
-        assert bot.feudal_agent.autoregressive_worker is True
-        gs.end_turn()
-        bot.take_turn()
-        assert gs.current_player in (1,) or gs.game_over
+        assert gs.current_player == 1 or gs.game_over
 
 
 class TestSelfPlayOpponentFactory:

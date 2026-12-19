@@ -20,9 +20,6 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
 
     ALL_UNIT_TYPES = ALL_UNIT_TYPES
 
-    # Number of action types in the environment (0-9)
-    NUM_ACTION_TYPES = 10
-
     def __init__(
         self,
         game_state,
@@ -273,7 +270,8 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         """Load a ``FeudalRLAgent`` ``.pt`` checkpoint and stash it for inference.
 
         We construct the agent from the checkpoint's ``hyperparams`` blob so the
-        worker head, grid dims, and manager horizon match training. The
+        grid dims and manager horizon match training. A checkpoint of the
+        removed 6-head worker is refused (``ValueError``). The
         observation space is built directly from constants + the saved grid
         dims (no dummy env round-trip) — the live ``self.game_state`` is what
         observations and masks are built from at turn time.
@@ -348,14 +346,12 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         if ckpt_fow:
             obs_dict["visibility"] = spaces.Box(low=0, high=2, shape=(gh, gw), dtype=np.uint8)
         obs_space = spaces.Dict(obs_dict)
-        autoregressive = bool(hp.get("autoregressive_worker", ckpt.get("autoregressive_worker", False)))
         self.feudal_agent = FeudalRLAgent(
             observation_space=obs_space,
             grid_width=gw,
             grid_height=gh,
             agent_player=self.bot_player,
             device="cpu",
-            autoregressive_worker=autoregressive,
         )
         # Pass the already-loaded dict to avoid a second torch.load, and keep
         # ``agent_player`` pinned to ``self.bot_player`` rather than the seat
@@ -375,15 +371,15 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
         # Reset goal so we don't carry over any stale goal_step_counter from
         # training (load_checkpoint doesn't touch the in-memory goal).
         self.feudal_agent.reset_goal()
-        logger.info("Loaded feudal agent from %s (AR=%s, grid=%dx%d)", path or "<preloaded>", autoregressive, gw, gh)
+        logger.info("Loaded feudal agent from %s (grid=%dx%d)", path or "<preloaded>", gw, gh)
 
     def take_turn(self) -> None:
         """Execute the bot's turn using the trained model.
 
         Feudal agents share the SB3 take-turn loop (predict → execute →
         check for end_turn) but route action selection through
-        ``FeudalRLAgent.select_action`` with stage-conditional or per-dim
-        masks built from the live ``self.game_state`` rather than an env's.
+        ``FeudalRLAgent.select_action`` with stage-conditional masks built
+        from the live ``self.game_state`` rather than an env's.
         """
         if self.game_state.game_over or self.game_state.current_player != self.bot_player:
             return
@@ -516,34 +512,17 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
     def _predict_feudal(self, obs):
         """Sample an action from the loaded ``FeudalRLAgent``.
 
-        Builds either stage-conditional (``StructuredActionMasks``) or
-        per-dimension masks against the live ``self.game_state`` — same
-        canonical layout the env uses, just bypassing the env wrapper so
-        the bot can play in the GUI / tournament without one.
+        Builds stage-conditional masks (``StructuredActionMasks``) against
+        the live ``self.game_state`` — same canonical layout the env uses,
+        just bypassing the env wrapper so the bot can play in the GUI /
+        tournament without one.
         """
-        from reinforcetactics.rl.gym_env import (  # pylint: disable=import-outside-toplevel
-            build_per_dim_masks,
-            build_structured_masks,
-        )
+        from reinforcetactics.rl.gym_env import build_structured_masks  # pylint: disable=import-outside-toplevel
 
         gw = self.game_state.grid.width
         gh = self.game_state.grid.height
-        if self.feudal_agent.autoregressive_worker:
-            structured = build_structured_masks(self.game_state, gw, gh, player=self.bot_player)
-            action, _goal = self.feudal_agent.select_action(obs, deterministic=self.deterministic, structured_masks=structured)
-        else:
-            _, at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask = build_per_dim_masks(
-                self.game_state,
-                gw,
-                gh,
-                enabled_units=getattr(self.game_state, "enabled_units", None),
-                player=self.bot_player,
-            )
-            action, _goal = self.feudal_agent.select_action(
-                obs,
-                deterministic=self.deterministic,
-                action_masks=(at_mask, ut_mask, fx_mask, fy_mask, tx_mask, ty_mask),
-            )
+        structured = build_structured_masks(self.game_state, gw, gh, player=self.bot_player)
+        action, _goal = self.feudal_agent.select_action(obs, deterministic=self.deterministic, structured_masks=structured)
         return action
 
     def _get_observation(self) -> Any:
@@ -577,102 +556,6 @@ class ModelBot(BaseBot):  # pylint: disable=too-few-public-methods
             unit_count_scale=self._observation_scales.get("unit_count_scale", UNIT_COUNT_SCALE),
             flat_policy_version=self._flat_action_version if self._action_mode == "flat" else None,
         )
-
-    def _compute_action_mask(self) -> np.ndarray:
-        """Compute action mask from legal actions.
-
-        The mask uses the same flat layout as gym_env: action_type * W * H + y * W + x.
-        Each action type maps to a target position on the grid.
-        """
-        w = self.game_state.grid.width
-        h = self.game_state.grid.height
-        area = w * h
-        mask_size = self.NUM_ACTION_TYPES * area
-        mask = np.zeros(mask_size, dtype=np.float32)
-
-        try:
-            legal_actions = self.game_state.get_legal_actions(self.bot_player)
-
-            # End turn always valid at canonical position (0,0)
-            mask[5 * area] = 1.0
-
-            # Create unit actions (action_type=0): target is building position
-            for action in legal_actions.get("create_unit", []):
-                idx = 0 * area + action["y"] * w + action["x"]
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Move actions (action_type=1): target is destination
-            for action in legal_actions.get("move", []):
-                idx = 1 * area + action["to_y"] * w + action["to_x"]
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Attack actions (action_type=2): target is enemy unit position
-            for action in legal_actions.get("attack", []):
-                target = action["target"]
-                idx = 2 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Seize actions (action_type=3): target is tile position
-            for action in legal_actions.get("seize", []):
-                tile = action["tile"]
-                idx = 3 * area + tile.y * w + tile.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Heal actions (action_type=4): target is ally position
-            for action in legal_actions.get("heal", []):
-                target = action["target"]
-                idx = 4 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Cure actions (action_type=4): same slot as heal
-            for action in legal_actions.get("cure", []):
-                target = action["target"]
-                idx = 4 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Paralyze (action_type=6): target is enemy position
-            for action in legal_actions.get("paralyze", []):
-                target = action["target"]
-                idx = 6 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Haste (action_type=7): target is ally position
-            for action in legal_actions.get("haste", []):
-                target = action["target"]
-                idx = 7 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Defence buff (action_type=8): target is ally position
-            for action in legal_actions.get("defence_buff", []):
-                target = action["target"]
-                idx = 8 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-            # Attack buff (action_type=9): target is ally position
-            for action in legal_actions.get("attack_buff", []):
-                target = action["target"]
-                idx = 9 * area + target.y * w + target.x
-                if 0 <= idx < mask_size:
-                    mask[idx] = 1.0
-
-        except Exception as e:
-            logger.warning("Failed to compute action mask, using all-ones: %s", e)
-            mask[:] = 1.0
-
-        # Ensure at least end_turn is valid
-        if mask.sum() == 0:
-            mask[5 * area] = 1.0
-
-        return mask
 
     def _execute_action(self, action) -> bool:  # pylint: disable=too-many-return-statements
         """

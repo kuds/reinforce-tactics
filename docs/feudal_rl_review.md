@@ -98,6 +98,12 @@ range is immediately visible.
 
 ## Still open
 
+> Since this review: the legacy 6-head worker, the `autoregressive_worker` flag /
+> `--autoregressive-worker` and `scripts/ab_feudal_ar.py` were removed. The
+> autoregressive worker is the only worker, an env without
+> `structured_action_masks()` is an error rather than an unmasked fallback, and
+> item 1's A/B is moot.
+
 These are research / exploration items, not blockers. All system-integration
 gaps from the prior pass are closed.
 

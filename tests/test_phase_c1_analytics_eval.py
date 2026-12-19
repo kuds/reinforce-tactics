@@ -775,7 +775,6 @@ class TestModelBotPhaseC1:
             grid_height=env.grid_height,
             agent_player=1,
             device="cpu",
-            autoregressive_worker=False,
         )
         ckpt_path = tmp_path / "feudal_p1.pt"
         agent.save_checkpoint(str(ckpt_path))

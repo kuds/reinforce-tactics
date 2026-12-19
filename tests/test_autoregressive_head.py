@@ -12,6 +12,7 @@ from reinforcetactics.rl.feudal_rl import (
     AutoregressiveWorkerNetwork,
     FeudalRLAgent,
 )
+from tests.helpers.feudal import all_legal_masks
 
 # --------------------------------------------------------------------------- #
 # Fixtures
@@ -193,40 +194,23 @@ class TestAutoregressiveWorkerNetwork:
 # --------------------------------------------------------------------------- #
 
 
-class TestFeudalAgentAutoregressiveFlag:
-    def test_agent_uses_autoregressive_worker_when_flag_set(self, fake_obs_space):
-        agent = FeudalRLAgent(
-            fake_obs_space,
-            grid_width=10,
-            grid_height=8,
-            device="cpu",
-            autoregressive_worker=True,
-        )
-        assert isinstance(agent.worker, AutoregressiveWorkerNetwork)
-        assert agent.autoregressive_worker is True
-
-    def test_agent_default_uses_independent_worker(self, fake_obs_space):
+class TestFeudalAgentWorker:
+    def test_agent_worker_is_autoregressive(self, fake_obs_space):
         agent = FeudalRLAgent(fake_obs_space, grid_width=10, grid_height=8, device="cpu")
-        assert not isinstance(agent.worker, AutoregressiveWorkerNetwork)
-        assert agent.autoregressive_worker is False
+        assert isinstance(agent.worker, AutoregressiveWorkerNetwork)
 
-    def test_select_action_works_with_autoregressive_worker(self, fake_obs_space):
-        agent = FeudalRLAgent(
-            fake_obs_space,
-            grid_width=10,
-            grid_height=8,
-            device="cpu",
-            autoregressive_worker=True,
-        )
+    def test_select_action_shapes(self, fake_obs_space):
+        agent = FeudalRLAgent(fake_obs_space, grid_width=10, grid_height=8, device="cpu")
         obs = {
             "grid": np.zeros((8, 10, 3), dtype=np.float32),
             "units": np.zeros((8, 10, 3), dtype=np.float32),
             "global_features": np.zeros(6, dtype=np.float32),
         }
+        masks = all_legal_masks(8, 10)
         # Stochastic
-        action, goal = agent.select_action(obs, deterministic=False)
+        action, goal = agent.select_action(obs, deterministic=False, structured_masks=masks)
         assert action.shape == (6,)
         assert goal.shape == (3,)
         # Deterministic — should not raise even though forward returns None logits.
-        action_det, _ = agent.select_action(obs, deterministic=True)
+        action_det, _ = agent.select_action(obs, deterministic=True, structured_masks=masks)
         assert action_det.shape == (6,)
