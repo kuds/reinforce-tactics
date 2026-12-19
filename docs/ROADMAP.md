@@ -3,7 +3,7 @@
 A prioritized, phased plan for growing Reinforce Tactics from a solid alpha into a
 complete RL education platform. Each phase builds on the previous one.
 
-> **Last updated:** May 2026
+> **Last updated:** December 2026 (LLM bot items dropped; the phase progress figures were last reviewed in May 2026)
 > Status legend: ✅ Complete | 🟡 Partial | ⬚ Not Started
 
 ---

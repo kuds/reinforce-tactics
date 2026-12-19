@@ -464,7 +464,9 @@ Different maps favor different strategies:
 
 ## Tournament Archive
 
-All tournament replays are saved as JSON files and can be watched using the game's replay system:
+The archived 0.1.0 and 0.1.1 results above keep their standings and logs in `tournament_results/`, but not their replays: the two 0.1.1 replays that were committed used the first replay format, which the game no longer loads, and were removed.
+
+A tournament you run yourself saves a replay of every game as a JSON file under `<output-dir>/replays/<map>/`, and you can watch it with the game's replay system:
 
 ```bash
 # Start GUI mode, then choose "Watch Replay" from the main menu

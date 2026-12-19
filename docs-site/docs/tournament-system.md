@@ -53,7 +53,10 @@ python3 scripts/tournament.py [OPTIONS]
 - `--max-turns INT`: Maximum turns per game (default: 500)
 - `--test`: Test mode - adds duplicate SimpleBots for testing
 - `--concurrent INT`: Number of concurrent games (default: 1, sequential)
+- `--include-difficulty-tiers`: Add the Beginner through Master game levels to the roster
 - `--no-models`: Skip trained model bot discovery
+- `--rng-seed INT`: Seed for reproducible games and random maps
+- `--log-level SPEC`: Log level, `LEVEL` or `LEVEL,logger=LEVEL,...` (default: `$RT_LOG_LEVEL`, else the command's default); see [Logging](https://github.com/kuds/reinforce-tactics/blob/main/docs/logging.md)
 
 ### Examples
 
@@ -151,45 +154,52 @@ The tournament tracks ELO ratings for all bots:
 
 ## Output Files
 
-The tournament generates the following outputs:
+Every run writes its files into `--output-dir` (default `tournament_results/`), named with the run's start time (`<ts>` is `YYYYMMDD_HHMMSS`):
 
-### `tournament_results/tournament_results.json`
-Complete tournament data in JSON format:
+| File | Contents |
+|---|---|
+| `tournament_results_<ts>.json` | Everything below in one file |
+| `tournament_standings_<ts>.csv` | One row per bot: `Bot,Wins,Losses,Draws,Total Games,Win Rate,Elo,Elo Change` |
+| `tournament_matchups_<ts>.csv` | One row per pairing: `Bot 1,Bot 2,Bot 1 Wins,Bot 2 Wins,Draws` |
+| `tournament_matrix_<ts>.csv` | Head-to-head matrix; each cell is the row bot's `wins-losses-draws` against the column bot |
+| `replays/<map>/game_<ts>_id<NNNN>_<Bot1>_vs_<Bot2>_<map>.json` | One replay per game, which the game's replay viewer plays back |
+| `logs/tournament.<UTC time>.p<pid>.log` | The run's log |
+
+### `tournament_results_<ts>.json`
+
+Top-level keys:
+
+- `timestamp`, `start_time`, `end_time`
+- `maps_used`, `total_games`, `errored_games`
+- `end_reasons` and `end_reasons_by_map`: how games ended: `hq_capture`, `elimination`, `resign` or `max_turns_draw`
+- `seat_summary`: games, `p1_wins`, `p2_wins`, draws and each seat's win rate
+- `bradley_terry`: Bradley-Terry ratings, `overall` and `by_map`
+- `standings`: one entry per bot, sorted best first
+- `matchups`: per pairing, `bot1`, `bot2`, `bot1_wins`, `bot2_wins`, `draws`
+- `elo_history`: each bot's Elo after every game
+- `games`: per game, `game_id`, `bot1`, `bot2`, `winner`, `winner_name`, `turns`, `map`, `replay_path` and `end_reason`
+- `config`: the settings the run used (maps, map pool mode, games per side, max turns, concurrency, enabled units, RNG seed and so on)
+- `metadata`
+
+A `standings` entry looks like this:
+
 ```json
 {
-  "timestamp": "2025-12-10T22:09:52.145889",
-  "map": "maps/1v1/beginner.csv",
-  "games_per_side": 2,
-  "rankings": [
-    {
-      "bot": "SimpleBot",
-      "wins": 5,
-      "losses": 1,
-      "draws": 2,
-      "total_games": 8,
-      "win_rate": 0.625,
-      "elo": 1564,
-      "elo_change": 64
-    }
-  ],
-  "matchups": [...],
-  "elo_history": {...}
+  "bot": "AdvancedBot",
+  "wins": 5,
+  "losses": 1,
+  "draws": 0,
+  "total_games": 6,
+  "win_rate": 0.833,
+  "win_rate_ci95": [0.4365, 0.9699],
+  "elo": 1554.0,
+  "elo_change": 54.0,
+  "bradley_terry_elo": 176.58,
+  "bradley_terry_se": 117.46,
+  "seat_stats": {"p1": {"wins": 3, "losses": 0, "draws": 0, "win_rate": 1.0}, "p2": {"wins": 2, "losses": 1, "draws": 0, "win_rate": 0.6667}},
+  "per_map_stats": {"beginner.csv": {"wins": 5, "losses": 1, "draws": 0}}
 }
 ```
-
-### `tournament_results/tournament_results.csv`
-Simple CSV format for spreadsheet import:
-```csv
-Bot,Wins,Losses,Draws,Total Games,Win Rate,Elo,Elo Change
-MediumBot,5,1,2,8,0.625,1564,+64
-SimpleBot,1,5,2,8,0.125,1436,-64
-```
-
-### `tournament_results/replays/`
-Replay files for every game:
-- Format: `matchup{N}_game{M}_{BotA}_vs_{BotB}.json`
-- Example: `matchup001_game01_SimpleBot_vs_MediumBot.json`
-- Can be played back using the game's replay system
 
 ## ModelBot Integration
 
