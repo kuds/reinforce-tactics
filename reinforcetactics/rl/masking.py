@@ -26,6 +26,7 @@ from typing import Any
 import gymnasium as gym
 import numpy as np
 
+from reinforcetactics import logsetup
 from reinforcetactics.rl.gym_env import StrategyGameEnv
 
 
@@ -499,6 +500,7 @@ def make_maskable_vec_env(
     ]
 
     if use_subprocess and n_envs > 1:
+        env_fns = logsetup.wrap_worker_fns(env_fns, kind="env")
         vec_env = SubprocVecEnv(env_fns)
     else:
         vec_env = DummyVecEnv(env_fns)

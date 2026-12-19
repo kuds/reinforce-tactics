@@ -58,6 +58,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from reinforcetactics import logsetup
 from reinforcetactics.rl.config import CurriculumStage, TrainingConfig, check_ignored_config_fields
 
 logger = logging.getLogger(__name__)
@@ -1761,6 +1762,7 @@ def _close_stage_env(env_obj: Any, stage_name: str) -> None:
             logger.warning("could not close an env of stage '%s'", stage_name, exc_info=True)
 
 
+@logsetup.context_scope
 def run_curriculum(
     cfg: TrainingConfig,
     output_dir: ConfigPath,
@@ -1981,6 +1983,9 @@ def _run_curriculum_body(
     for stage_index, stage in enumerate(cfg.curriculum.stages):
         if plan is not None and stage_index < plan.start_index:
             continue
+        # Before the stage's envs are built: their workers take the stage from
+        # here. The previous stage's attempt goes until this stage's is known.
+        logsetup.update_context(stage=stage.name, stage_index=stage_index, attempt=None)
         stage_dir = output_dir / stage.name
         stage_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2122,6 +2127,7 @@ def _run_curriculum_body(
                 # The weights a retry falls back to when the stage never
                 # saves a best_model.zip.
                 failures.attempt("save stage_start.zip", save_model_atomically, model, stage_dir / "stage_start.zip")
+        logsetup.update_context(attempt=attempt)
 
         # Stamp the stage name onto every train-metrics record committed
         # during this learn() so train_metrics.csv rows are joinable
@@ -2434,6 +2440,7 @@ def _run_curriculum_body(
             # envs so the retry starts fresh episodes rather than continuing
             # mid-game from collapsed states, and give it its budget again.
             attempt += 1
+            logsetup.update_context(attempt=attempt)
             restore = next((p for p in (stage_dir / "best_model.zip", stage_dir / "stage_start.zip") if p.is_file()), None)
             if restore is not None:
                 model.set_parameters(str(restore), exact_match=True)

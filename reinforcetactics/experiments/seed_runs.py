@@ -43,6 +43,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
+from reinforcetactics import logsetup
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRAIN_SCRIPT = "scripts/train/train_bootstrap.py"
 SUBMIT_SCRIPT = "scripts/cloud/submit_vertex_job.sh"
@@ -1234,11 +1236,14 @@ def run_local(
         log.write(f"# {utc_now()} {shlex.join(spec.cmd)}\n")
         log.flush()
         offset = log_path.stat().st_size
+        # The child's logging: this process's level, and the run and seed its
+        # records and log file name carry; its stdout is already a file (captured).
+        env = {**spec.env, **logsetup.child_env(captured=True, run=Path(spec.run_dir).name, seed=spec.seed)}
         # The child writes to its log file directly, never through this
         # process: with ``tee`` the console follows the file instead.
         proc = subprocess.Popen(
             spec.cmd,
-            env=spec.env,
+            env=env,
             cwd=spec.cwd,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -1374,6 +1379,9 @@ def vertex_submission(
     }
     if git_commit:
         env["RT_GIT_COMMIT"] = str(git_commit)
+    # The job's logging: RT_LOG_LEVEL when one was asked for here, and
+    # RT_LOG_CONTEXT with the run (dir name) and seed that name its log files.
+    env.update(logsetup.child_env(run=run, seed=int(seed), job=env["JOB_NAME"]))
     train = ["python3", TRAIN_SCRIPT, "--config", str(config), "--seed", str(int(seed)), "--output-dir", local]
     train += ["--resume-if-exists", "--device", device, *passthrough]
     if "--build-bc" in passthrough:

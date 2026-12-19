@@ -27,6 +27,7 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
 # Local imports
+from reinforcetactics import logsetup
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.rl.config import EnvConfig
 from reinforcetactics.rl.gym_env import StrategyGameEnv, accepted_opponents
@@ -139,6 +140,13 @@ def make_env(rank: int, seed: int = 0, args=None, use_masking: bool = False):
     return _init
 
 
+def _start_run_log(args, log_dir: Path) -> None:
+    """Put the run in the log context and open its log file under ``<run dir>/logs/``."""
+    parent = logsetup.inherited_context()  # a launcher's run and seed win
+    logsetup.set_context(run=parent.get("run", log_dir.name), seed=parent.get("seed", args.seed))
+    logsetup.add_log_file(log_dir / "logs", "train")
+
+
 def train_flat_baseline(args):
     """Train flat PPO baseline for comparison."""
     use_masking = getattr(args, "use_action_masking", False)
@@ -154,6 +162,7 @@ def train_flat_baseline(args):
     model_name = "maskable_ppo" if use_masking else "flat_ppo"
     log_dir = Path(args.log_dir) / f"{model_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     log_dir.mkdir(parents=True, exist_ok=True)
+    _start_run_log(args, log_dir)
 
     checkpoint_dir = log_dir / "checkpoints"
     checkpoint_dir.mkdir(exist_ok=True)
@@ -175,7 +184,9 @@ def train_flat_baseline(args):
         eval_env = make_maskable_env(render_mode=None, **_env_kwargs_from_cfg(cfg_env, args, include_render=False))
     else:
         if args.n_envs > 1:
-            env = SubprocVecEnv([make_env(i, args.seed, args, use_masking=False) for i in range(args.n_envs)])
+            env_fns = [make_env(i, args.seed, args, use_masking=False) for i in range(args.n_envs)]
+            env_fns = logsetup.wrap_worker_fns(env_fns, kind="env")
+            env = SubprocVecEnv(env_fns)
         else:
             env = DummyVecEnv([make_env(0, args.seed, args, use_masking=False)])
         eval_env = _make_strategy_env(args)
@@ -323,6 +334,7 @@ def train_feudal_rl(args):
     # Create output directories
     log_dir = Path(args.log_dir) / f"feudal_rl_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     log_dir.mkdir(parents=True, exist_ok=True)
+    _start_run_log(args, log_dir)
 
     checkpoint_dir = log_dir / "checkpoints"
     checkpoint_dir.mkdir(exist_ok=True)
@@ -955,6 +967,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Logging args
     parser.add_argument("--log-dir", type=str, default="./logs", help="Logging directory")
+    logsetup.add_log_level_argument(parser)
 
     loaded_cfg = None
     if pre_args.config:
@@ -1000,6 +1013,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None):
     """Main entry point for training script."""
     args = parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="INFO")
 
     # Set device
     if args.device == "auto":

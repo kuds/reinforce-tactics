@@ -35,6 +35,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from reinforcetactics import logsetup
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -100,6 +102,7 @@ def parse_args() -> argparse.Namespace:
             "disable; pass a larger float (e.g. 20.0) to over-emphasise."
         ),
     )
+    logsetup.add_log_level_argument(parser)
     return parser.parse_args()
 
 
@@ -112,6 +115,7 @@ def _resolve_output_path(arg: str | None) -> Path:
 
 def main() -> int:
     args = parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
     try:
         from sb3_contrib import MaskablePPO  # noqa: F401  (import-time check)

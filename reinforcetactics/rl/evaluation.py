@@ -51,6 +51,8 @@ from uuid import uuid4
 
 import numpy as np
 
+from reinforcetactics import logsetup
+
 logger = logging.getLogger(__name__)
 
 
@@ -1629,6 +1631,7 @@ class _ProcessEvalPool:
         self.want_masks = False
         self.remotes, work_remotes = zip(*[ctx.Pipe() for _ in range(self.num_envs)], strict=True)
         self.processes = []
+        env_fns = logsetup.wrap_worker_fns(env_fns, kind="eval")
         for work_remote, remote, env_fn in zip(work_remotes, self.remotes, env_fns, strict=True):
             process = ctx.Process(target=_pool_worker, args=(work_remote, remote, CloudpickleWrapper(env_fn)), daemon=True)
             process.start()

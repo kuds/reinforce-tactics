@@ -90,7 +90,7 @@ def test_overlapping_sync_dirs_upload_to_every_destination(vertex_train, monkeyp
     run_file.parent.mkdir(parents=True)
     run_file.write_bytes(b"x")
     monkeypatch.chdir(tmp_path)
-    with caplog.at_level("WARNING", logger="vertex_train"):
+    with caplog.at_level("WARNING", logger="reinforcetactics.scripts.vertex_train"):
         sync_dirs = vertex_train.resolve_sync_dirs({"GCS_SYNC_DIRS": "benchmarks"})
     assert "benchmarks/bootstrap is inside benchmarks" in caplog.text
 

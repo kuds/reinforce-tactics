@@ -20,13 +20,23 @@ Usage:
 import argparse
 import sys
 
+from reinforcetactics import logsetup
 from reinforcetactics.cli.commands import evaluate_mode, play_mode, stats_mode, train_mode
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.utils.dependency_checker import check_dependencies
 
+# Log level when neither --log-level nor RT_LOG_LEVEL names one. Training logs
+# its progress; evaluate and stats print their results and log only problems.
+# Play shows warnings on the console and keeps INFO in its log file.
+LOG_DEFAULTS = {"train": "INFO", "evaluate": "WARNING", "play": "INFO", "stats": "WARNING"}
+
 
 def main():
     """Main entry point."""
+    # Before the settings load, so what they log is formatted (and kept for the
+    # play log); set up again below once --mode and --log-level are known.
+    logsetup.configure_logging(default="INFO", console_level="WARNING")
+
     # Initialize settings
     from reinforcetactics.utils.language import get_language
     from reinforcetactics.utils.settings import get_settings
@@ -93,8 +103,13 @@ Examples:
     parser.add_argument("--seed", type=int, help="First evaluation episode seed")
     parser.add_argument("--save-replays", action="store_true", help="Save evaluation games to replays/")
     parser.add_argument("--render", action="store_true", help="Render during evaluation")
+    logsetup.add_log_level_argument(parser)
 
     args = parser.parse_args()
+    play = args.mode == "play"
+    logsetup.configure_logging(
+        args.log_level, default=LOG_DEFAULTS[args.mode], console_level="WARNING" if play else None, log_file=play
+    )
 
     # Pygame is optional for headless training and evaluation.
     if (args.mode == "play" or (args.mode == "evaluate" and args.render)) and not check_dependencies():
@@ -107,6 +122,7 @@ Examples:
     elif args.mode == "evaluate":
         evaluate_mode(args)
     elif args.mode == "play":
+        logsetup.add_log_file(settings.get_path("logs"), "play")  # logs/ unless settings.json names paths.logs
         play_mode(args)
     elif args.mode == "stats":
         stats_mode(args)

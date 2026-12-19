@@ -38,6 +38,10 @@
 #                      to the container, where the image has no .git, so run
 #                      records name it; run_seeds.py sets it when TAG names a
 #                      commit of its checkout)
+#   RT_LOG_LEVEL       Log level SPEC for the job (optional; see
+#                      reinforcetactics/logsetup.py)
+#   RT_LOG_CONTEXT     Log context JSON for the job (optional; run_seeds.py sets
+#                      the run, seed and job that name its log files)
 #   SERVICE_ACCOUNT    Run-as service account    (optional)
 #
 # On success the script prints JOB_RESOURCE=projects/.../customJobs/<id>
@@ -162,6 +166,14 @@ trap 'rm -f "${CONFIG_FILE}"' EXIT
   if [[ -n "${RT_GIT_COMMIT:-}" ]]; then
     echo "        - name: RT_GIT_COMMIT"
     echo "          value: $(yaml_squote "${RT_GIT_COMMIT}")"
+  fi
+  if [[ -n "${RT_LOG_LEVEL:-}" ]]; then
+    echo "        - name: RT_LOG_LEVEL"
+    echo "          value: $(yaml_squote "${RT_LOG_LEVEL}")"
+  fi
+  if [[ -n "${RT_LOG_CONTEXT:-}" ]]; then
+    echo "        - name: RT_LOG_CONTEXT"
+    echo "          value: $(yaml_squote "${RT_LOG_CONTEXT}")"
   fi
   echo "baseOutputDirectory:"
   echo "  outputUriPrefix: $(yaml_squote "${BASE_OUTPUT}")"

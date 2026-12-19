@@ -30,6 +30,11 @@ Environment variables:
                        the job without running the command (a fresh start
                        would overwrite the stored run).
     GCS_CREDENTIALS    Optional path to a service-account JSON file.
+    RT_LOG_LEVEL       Log level SPEC (default INFO; see reinforcetactics.logsetup).
+    RT_LOG_CONTEXT     Log context from the submitter (run, seed, job). The
+                       wrapper logs to
+                       ``logs/vertex_train.<UTC>[.<run>-s<seed>].p<pid>.log``,
+                       synced with logs/; the child inherits level and context.
 
 The child gets ``GCS_WRAPPER_SYNC`` describing what the final sync uploads, so
 ``train_bootstrap.py`` can leave its run directory to that sync instead of
@@ -39,7 +44,6 @@ Usage:
     python3 scripts/cloud/vertex_train.py python3 main.py --mode train --timesteps 1000000
 """
 
-import logging
 import os
 import posixpath
 import re
@@ -54,6 +58,7 @@ from types import FrameType
 # Make the package importable when the image is run from the repo root.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.cloud.storage import (  # noqa: E402
     DEFAULT_OUTPUT_DIRS,
     WRAPPER_SYNC_ENV,
@@ -64,7 +69,7 @@ from reinforcetactics.cloud.storage import (  # noqa: E402
     wrapper_sync_env,
 )
 
-logger = logging.getLogger("vertex_train")
+logger = logsetup.script_logger(__file__)
 
 DEFAULT_SYNC_INTERVAL = 300
 
@@ -225,8 +230,9 @@ def _periodic_sync_loop(
 
 def main() -> int:
     # Configured here rather than at import so importing this module (the
-    # tests do) leaves the root logger alone.
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - [vertex_train] %(message)s")  # noqa: TID251 - until this entry point calls logsetup
+    # tests do) leaves logging alone. No arguments of its own (they are the
+    # child's command): the level comes from RT_LOG_LEVEL.
+    logsetup.configure_logging(default="INFO")
     command = sys.argv[1:] or _default_command()
 
     base_uri = resolve_output_base()
@@ -241,6 +247,10 @@ def main() -> int:
     # even if training stops early.
     for name in DEFAULT_OUTPUT_DIRS:
         os.makedirs(name, exist_ok=True)
+    # Into logs/, which every sync uploads. Each seed of a group syncs logs/ to
+    # the same prefix and the wrapper is PID 1 in every container, so the run
+    # and seed from RT_LOG_CONTEXT tag the file name.
+    logsetup.add_log_file("logs", "vertex_train")
 
     if base_uri:
         logger.info("Output sync target: %s (every %ss) for %s", base_uri, interval, ", ".join(sync_dirs))
@@ -254,6 +264,7 @@ def main() -> int:
     # one inherited from an outer process.
     child_env = {key: value for key, value in os.environ.items() if key != WRAPPER_SYNC_ENV}
     child_env.setdefault("PYTHONUNBUFFERED", "1")
+    child_env.update(logsetup.child_env())  # the same level and context (run, seed, job)
     if base_uri:
         child_env[WRAPPER_SYNC_ENV] = wrapper_sync_env(base_uri, sync_dirs)
 

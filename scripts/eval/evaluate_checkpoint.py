@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.rl.checkpoint_eval import evaluate_checkpoint  # noqa: E402
 from reinforcetactics.utils.run_config import write_run_config  # noqa: E402
 
@@ -40,7 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("greedy", "stochastic", "both"), default="both")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--output", type=Path, required=True, help="Path to the new JSON report")
+    logsetup.add_log_level_argument(parser)
     args = parser.parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="WARNING", log_file=False)
     cfg = args.config or args.run_dir / "resolved_config.yaml"
     try:
         if args.output.exists():

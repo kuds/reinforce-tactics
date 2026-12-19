@@ -24,7 +24,6 @@ Usage:
 """
 
 import argparse
-import logging
 import sys
 from pathlib import Path
 
@@ -33,14 +32,10 @@ project_root = Path(__file__).resolve().parents[2]
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.rl.alphazero_trainer import AlphaZeroTrainer  # noqa: E402
 
-# Configure logging
-logging.basicConfig(  # noqa: TID251 - until this entry point calls logsetup
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
-logger = logging.getLogger(__name__)
+logger = logsetup.script_logger(__file__)
 
 
 _ARG_TO_CONFIG_PATH = {
@@ -247,6 +242,7 @@ def parse_args(argv: list[str] | None = None):
         default=None,
         help="Base seed for every game's combat RNG (Rogue evade). Default: a fresh seed per game.",
     )
+    logsetup.add_log_level_argument(parser)
 
     cfg = None
     if pre_args.config:
@@ -328,12 +324,20 @@ def build_trainer(args) -> AlphaZeroTrainer:
 
 def main():
     args = parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO")
+    parent = logsetup.inherited_context()  # a launcher's seed wins
+    logsetup.set_context(seed=parent.get("seed", args.seed))
 
     logger.info("AlphaZero Training Configuration:")
     for key, value in vars(args).items():
+        if key == "log_level":  # logging's own option, not the training configuration
+            continue
         logger.info("  %s: %s", key, value)
 
     trainer = build_trainer(args)
+    # The checkpoint directory is shared between runs (no per-run directory
+    # yet); the file name's timestamp and pid keep runs apart.
+    logsetup.add_log_file(Path(args.checkpoint_dir) / "logs", "train")
     history = trainer.train()
 
     # Print summary

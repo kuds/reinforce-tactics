@@ -30,6 +30,7 @@ except ImportError:
     print("Install with: pip install sb3-contrib")
     sys.exit(1)
 
+from reinforcetactics import logsetup
 from reinforcetactics.rl import (
     make_maskable_env,
     make_maskable_vec_env,
@@ -223,8 +224,10 @@ def main():
     parser.add_argument("--n-envs", type=int, default=4, help="Number of parallel environments (for parallel mode)")
     parser.add_argument("--model-path", type=str, default="models/maskable_ppo_basic.zip", help="Path to save/load model")
     parser.add_argument("--episodes", type=int, default=10, help="Number of evaluation episodes")
+    logsetup.add_log_level_argument(parser)
 
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
     if args.mode == "basic":
         train_basic(timesteps=args.timesteps, save_path=args.model_path)

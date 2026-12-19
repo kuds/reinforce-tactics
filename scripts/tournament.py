@@ -26,10 +26,10 @@ Example usage:
 """
 
 import argparse
-import logging
 import sys
 from pathlib import Path
 
+from reinforcetactics import logsetup
 from reinforcetactics.tournament import (
     BotDescriptor,
     TournamentConfig,
@@ -39,9 +39,7 @@ from reinforcetactics.tournament.bots import (
     discover_all_bots,
 )
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")  # noqa: TID251 - until this entry point calls logsetup
-logger = logging.getLogger(__name__)
+logger = logsetup.script_logger(__file__)
 
 
 def main():
@@ -83,8 +81,10 @@ def main():
     parser.add_argument("--no-llm", action="store_true", help="Skip LLM bot discovery")
     parser.add_argument("--no-models", action="store_true", help="Skip trained model bot discovery")
     parser.add_argument("--rng-seed", type=int, default=None, help="Optional RNG seed for reproducible games and random maps")
+    logsetup.add_log_level_argument(parser)
 
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO")
 
     # Handle map arguments with clear precedence
     maps = []
@@ -154,6 +154,10 @@ def main():
             "or use --test to add duplicate SimpleBots for testing."
         )
         sys.exit(1)
+
+    if not config.validate():  # a config TournamentRunner.run() refuses opens no run log
+        logsetup.set_context(tournament=Path(config.output_dir).resolve().name)
+        logsetup.add_log_file(Path(config.output_dir) / "logs", "tournament")
 
     # Create runner and run tournament
     runner = TournamentRunner(config)

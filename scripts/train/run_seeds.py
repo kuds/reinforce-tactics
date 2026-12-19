@@ -96,6 +96,7 @@ from typing import Any
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.experiments import seed_runs as sr  # noqa: E402
 
 SUBCOMMANDS = ("launch", "status", "fetch")
@@ -191,12 +192,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     launch.add_argument("--train-script", help=argparse.SUPPRESS)
     launch.add_argument("--kill-timeout", type=float, default=DEFAULT_KILL_TIMEOUT, help=argparse.SUPPRESS)
+    logsetup.add_log_level_argument(launch)
     status = sub.add_parser("status", help="Per-seed progress of a group")
     _add_group_args(status)
     status.add_argument("--jobs", action="store_true", help="Vertex: also ask gcloud for each job's state")
+    logsetup.add_log_level_argument(status)
     fetch = sub.add_parser("fetch", help="Vertex: download the group's runs from GCS into --root")
     _add_group_args(fetch)
     fetch.add_argument("--include-checkpoints", action="store_true", help="Also download the .zip checkpoints")
+    logsetup.add_log_level_argument(fetch)
     return p
 
 
@@ -909,6 +913,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args, passthrough = parse_args(list(sys.argv[1:] if argv is None else argv))
+        # No log file of the launcher's own; each seed's trainer writes its run's.
+        logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
         if args.command == "status":
             return cmd_status(args)
         if args.command == "fetch":

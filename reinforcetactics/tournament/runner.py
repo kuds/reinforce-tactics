@@ -17,6 +17,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from reinforcetactics import logsetup
 from reinforcetactics.core.game_state import GameState, derive_seed
 from reinforcetactics.game.bot_registry import player_type as bot_player_type
 from reinforcetactics.utils.file_io import FileIO
@@ -119,6 +120,7 @@ class TournamentRunner:
         """
         self._completed_matches = completed
 
+    @logsetup.context_scope
     def run(self, bots: list[BotDescriptor]) -> TournamentResults:
         """
         Run the tournament.
@@ -196,16 +198,18 @@ class TournamentRunner:
     ) -> int:
         """Run games sequentially."""
         for game in games:
-            logger.info(f"  Game {completed_count + 1}/{total_games}: {game.bot1.name} vs {game.bot2.name}")
+            # The lines about a game, logged here, name it as its own records do.
+            with logsetup.log_context(game=game.game_id):
+                logger.info(f"  Game {completed_count + 1}/{total_games}: {game.bot1.name} vs {game.bot2.name}")
 
-            result = self._execute_game(game)
-            self.results.add_game_result(result)
-            completed_count += 1
+                result = self._execute_game(game)
+                self.results.add_game_result(result)
+                completed_count += 1
 
-            logger.info(f"    Result: {result.winner_name} ({result.turns} turns)")
+                logger.info(f"    Result: {result.winner_name} ({result.turns} turns)")
 
-            if self._progress_callback:
-                self._progress_callback(completed_count, total_games, result)
+                if self._progress_callback:
+                    self._progress_callback(completed_count, total_games, result)
 
         return completed_count
 
@@ -225,21 +229,23 @@ class TournamentRunner:
 
             for future in as_completed(future_to_game):
                 game = future_to_game[future]
-                try:
-                    result = future.result()
-                    with self._results_lock:
-                        round_results.append(result)
+                # The lines about a game, logged here, name it as its own records do.
+                with logsetup.log_context(game=game.game_id):
+                    try:
+                        result = future.result()
+                        with self._results_lock:
+                            round_results.append(result)
+                            completed_count += 1
+                            logger.info(
+                                f"  [{completed_count}/{total_games}] "
+                                f"{game.bot1.name} vs {game.bot2.name}: "
+                                f"{result.winner_name} ({result.turns} turns)"
+                            )
+                            if self._progress_callback:
+                                self._progress_callback(completed_count, total_games, result)
+                    except Exception as e:
+                        logger.error(f"  Error in game {game.game_id}: {e}")
                         completed_count += 1
-                        logger.info(
-                            f"  [{completed_count}/{total_games}] "
-                            f"{game.bot1.name} vs {game.bot2.name}: "
-                            f"{result.winner_name} ({result.turns} turns)"
-                        )
-                        if self._progress_callback:
-                            self._progress_callback(completed_count, total_games, result)
-                except Exception as e:
-                    logger.error(f"  Error in game {game.game_id}: {e}")
-                    completed_count += 1
 
         # Apply incremental Elo updates in deterministic schedule order so
         # concurrent tournaments reproduce sequential Elo ratings exactly.
@@ -306,6 +312,12 @@ class TournamentRunner:
         Returns:
             GameResult with outcome
         """
+        # Every record of the game, on whichever thread plays it, names the game.
+        with logsetup.log_context(game=scheduled_game.game_id):
+            return self._play_game(scheduled_game)
+
+    def _play_game(self, scheduled_game: ScheduledGame) -> GameResult:
+        """Play ``scheduled_game`` to its end; see :meth:`_execute_game`."""
         bot1_desc = scheduled_game.bot1
         bot2_desc = scheduled_game.bot2
         map_config = scheduled_game.map_config
@@ -402,6 +414,7 @@ class TournamentRunner:
                 iterations += 1
                 current_player = game_state.current_player
                 turn_before = game_state.turn_number
+                logsetup.update_context(turn=turn_before, player=current_player)
                 current_bot = bots[current_player]
                 current_bot.take_turn()
                 if (

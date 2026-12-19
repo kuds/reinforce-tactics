@@ -26,6 +26,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -180,6 +181,17 @@ def test_bad_env_level_falls_back_to_default_with_a_warning(monkeypatch, caplog)
     logsetup.configure_logging(default="WARNING")
     assert logging.getLogger("reinforcetactics").level == logging.WARNING
     assert "ignoring RT_LOG_LEVEL" in caplog.text
+    logsetup.configure_logging(default="INFO")  # an entry point that configures twice warns once
+    assert caplog.text.count("ignoring RT_LOG_LEVEL") == 1
+
+
+def test_log_level_help_names_its_default_once():
+    for formatter in (argparse.HelpFormatter, argparse.ArgumentDefaultsHelpFormatter):
+        parser = argparse.ArgumentParser(formatter_class=formatter)
+        logsetup.add_log_level_argument(parser)
+        text = " ".join(parser.format_help().split())
+        assert "(default: $RT_LOG_LEVEL, else this command's default)" in text
+        assert text.count("(default:") == 1, text
 
 
 def test_reconfigure_resets_per_logger_levels():
@@ -275,6 +287,47 @@ def test_early_records_reach_the_run_file(tmp_path, files):
     text = _read(path)
     assert text.index("before the file") < text.index("after the file")
     assert "UserWarning: config field ignored" in text
+
+
+def _owned_files() -> list[Any]:
+    """The run-log file handlers on root (the early buffer is a file target too, but not a file)."""
+    return [h for h in _owned() if getattr(h, "_rt_file", False) and not isinstance(h, logsetup._EarlyBuffer)]
+
+
+def test_a_new_configure_with_a_log_file_starts_a_new_run(tmp_path, files):
+    """A second main() in one interpreter: its records never land in the first run's file."""
+    logsetup.configure_logging()
+    first = logsetup.add_log_file(tmp_path / "first", "train")
+    (first_handler,) = _owned_files()
+    log.info("first run")
+    logsetup.configure_logging()  # the next run's main()
+    assert first_handler.stream is None and first_handler not in logging.getLogger().handlers  # closed and detached
+    assert logsetup.current_log_file() is None
+    log.info("between runs")  # e.g. a config warning before the next file opens
+    second = logsetup.add_log_file(tmp_path / "second", "train")
+    log.info("second run")
+    assert [h.baseFilename for h in _owned_files()] == [str(second)]
+    first_text, second_text = _read(first), _read(second)
+    assert "first run" in first_text and "between runs" not in first_text and "second run" not in first_text
+    assert "first run" not in second_text and second_text.index("between runs") < second_text.index("second run")
+
+
+def test_a_configure_without_a_log_file_keeps_the_open_file(tmp_path, files):
+    logsetup.configure_logging()
+    path = logsetup.add_log_file(tmp_path, "train")
+    logsetup.configure_logging("DEBUG", log_file=False)
+    log.debug("still in the file")
+    assert logsetup.current_log_file() == path and len(_owned_files()) == 1
+    assert "still in the file" in _read(path)
+
+
+def test_a_second_configure_before_any_file_keeps_the_buffered_records(tmp_path, files):
+    """The CLI configures twice before it opens the play log; what the first phase logged is kept."""
+    logsetup.configure_logging(default="INFO", console_level="WARNING")
+    log.warning("settings file unreadable")
+    logsetup.configure_logging("INFO", console_level="WARNING", log_file=True)
+    path = logsetup.add_log_file(tmp_path, "play")
+    assert "settings file unreadable" in _read(path)
 
 
 def test_threads_logging_while_the_file_opens_lose_and_double_nothing(tmp_path, files):
@@ -647,6 +700,40 @@ def test_job_id_from_vertex_env(monkeypatch):
     monkeypatch.setenv("CLOUD_ML_JOB_ID", "123")
     logsetup.configure_logging()
     assert logsetup.current_context()["job"] == "123"
+
+
+def test_inherited_context_is_only_what_the_parent_passed(monkeypatch):
+    monkeypatch.setenv("RT_LOG_CONTEXT", json.dumps({"run": "g_s3", "seed": 3, "stage": None}))
+    monkeypatch.setenv("CLOUD_ML_JOB_ID", "123")
+    assert logsetup.inherited_context() == {}  # read by the first configure_logging
+    logsetup.configure_logging()
+    logsetup.set_context(run="mine", attempt=2)
+    with logsetup.log_context(game=7):
+        assert logsetup.inherited_context() == {"run": "g_s3", "seed": 3, "job": "123"}
+    logsetup.inherited_context()["run"] = "changed"  # a copy
+    assert logsetup.inherited_context()["run"] == "g_s3"
+    logsetup.reset()
+    assert logsetup.inherited_context() == {}
+
+
+def test_inherited_context_never_holds_what_set_context_added():
+    """A second main() in one interpreter takes its own run and seed, not the first one's."""
+    logsetup.configure_logging()
+    logsetup.set_context(run="first", seed=1)
+    assert logsetup.inherited_context() == {}
+    logsetup.configure_logging()
+    assert logsetup.inherited_context() == {}
+
+
+def test_a_new_run_drops_the_last_runs_context_but_keeps_the_parents(monkeypatch):
+    """Between a second configure_logging() and its own set_context(), records carry no earlier run's fields."""
+    monkeypatch.setenv("RT_LOG_CONTEXT", json.dumps({"run": "g_s3", "seed": 3}))
+    logsetup.configure_logging()
+    logsetup.set_context(seed=4, attempt=2)
+    logsetup.configure_logging("DEBUG", log_file=False)  # same run, new level
+    assert logsetup.current_context() == {"run": "g_s3", "seed": 4, "attempt": 2}
+    logsetup.configure_logging()  # the next run's main()
+    assert logsetup.current_context() == {"run": "g_s3", "seed": 3}
 
 
 # ----------------------------------------------------------------------------- say, log_once, throttled, signal_note

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from reinforcetactics import logsetup
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.rl.saved_policy import evaluate_saved_policy
 
@@ -100,8 +101,10 @@ def main():
     parser.add_argument("--render", action="store_true", help="Render episodes")
     parser.add_argument("--save-replays", action="store_true", help="Save game replays")
     parser.add_argument("--compare", action="store_true", help="Compare multiple models in directory")
+    logsetup.add_log_level_argument(parser)
 
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="WARNING", log_file=False)
 
     if args.compare:
         # Compare all models in directory

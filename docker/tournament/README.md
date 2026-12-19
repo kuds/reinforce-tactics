@@ -50,6 +50,7 @@ docker-compose logs -f
 
 Results are saved to the `output/` directory:
 - `output/results/` - Tournament results (JSON, CSV)
+- `output/results/logs/` - Run log (`tournament.<UTC>.p<pid>.log`) with every log line of the run
 - `output/conversations/` - LLM conversation logs
 - `output/replays/` - Game replays
 
@@ -111,6 +112,17 @@ You can mix both formats:
 | `openai` | `OPENAI_API_KEY` | gpt-5.2, gpt-5-mini, gpt-5-nano |
 | `anthropic` | `ANTHROPIC_API_KEY` | claude-haiku-4-5-20251001, claude-sonnet-4-6, claude-opus-4-6, claude-sonnet-5, claude-opus-5, claude-fable-5-1 (full list: `ANTHROPIC_MODELS` in `reinforcetactics/game/llm_bot.py`) |
 | `google` | `GOOGLE_API_KEY` | gemini-3-flash-preview, gemini-2.5-flash, gemini-2.5-pro |
+
+### Logging
+
+Both variables are optional; set them in `.env` like the API keys.
+
+| Variable | Effect | Default |
+|----------|--------|---------|
+| `RT_LOG_LEVEL` | Level SPEC: `LEVEL` or `LEVEL,logger=LEVEL,...`, e.g. `DEBUG` or `INFO,reinforcetactics.game.llm_bot=DEBUG` | `INFO` |
+| `RT_LOG_FORMAT` | `json` prints JSON lines on the console instead of text (the run log stays text) | text |
+
+`--log-level SPEC` after the image name (as with `--resume`) overrides `RT_LOG_LEVEL`.
 
 ## Example Configurations
 

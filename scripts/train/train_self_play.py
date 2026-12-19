@@ -36,7 +36,6 @@ converted to callback calls (one call = ``n_envs`` timesteps) internally.
 
 import argparse
 import json
-import logging
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +47,7 @@ from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.utils import ConstantSchedule, set_random_seed
 from stable_baselines3.common.vec_env import VecMonitor
 
+from reinforcetactics import logsetup
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, PeriodicEvalCallback, save_model_atomically
 from reinforcetactics.rl.gym_env import (
@@ -70,9 +70,7 @@ from reinforcetactics.rl.self_play import (
     make_self_play_vec_env,
 )
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")  # noqa: TID251 - until this entry point calls logsetup
-logger = logging.getLogger(__name__)
+logger = logsetup.script_logger(__file__)
 
 _PPO_OVERRIDABLE_KEYS: tuple[str, ...] = (
     "learning_rate",
@@ -300,6 +298,9 @@ def train_self_play(args) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = Path(args.log_dir) / f"{'mixed_training' if mixed else 'self_play'}_{timestamp}"
     log_dir.mkdir(parents=True, exist_ok=True)
+    parent = logsetup.inherited_context()  # a launcher's run and seed win
+    logsetup.set_context(run=parent.get("run", log_dir.name), seed=parent.get("seed", args.seed))
+    logsetup.add_log_file(log_dir / "logs", "train")
 
     checkpoint_dir = log_dir / "checkpoints"
     checkpoint_dir.mkdir(exist_ok=True)
@@ -827,6 +828,7 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
     # Logging settings
     parser.add_argument("--log-dir", type=str, default="./logs", help="Logging directory")
     parser.add_argument("--resume-from", type=str, default=None, help="Path to checkpoint to resume from")
+    logsetup.add_log_level_argument(parser)
 
     if cfg is None and config_path:
         from reinforcetactics.rl.config import load_config
@@ -941,6 +943,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None):
     """Main entry point."""
     args = parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="INFO")
 
     # Set device
     if args.device == "auto":

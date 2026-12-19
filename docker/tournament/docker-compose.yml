@@ -22,6 +22,11 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      # Logging (optional): RT_LOG_LEVEL is a level SPEC such as DEBUG or
+      # INFO,reinforcetactics.game.llm_bot=DEBUG (default INFO); RT_LOG_FORMAT=json
+      # prints JSON lines on the console (docker logs) instead of text
+      - RT_LOG_LEVEL=${RT_LOG_LEVEL:-}
+      - RT_LOG_FORMAT=${RT_LOG_FORMAT:-}
 
     # Resource limits (optional)
     deploy:
