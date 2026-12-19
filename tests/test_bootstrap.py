@@ -13,9 +13,7 @@ import yaml
 
 from reinforcetactics.rl.bootstrap import (
     CurriculumStalled,
-    _resolve_dotted,
     _write_results_csv,
-    resolve_policy_kwargs,
     run_curriculum,
 )
 from reinforcetactics.rl.callbacks import (
@@ -696,6 +694,7 @@ class TestCurriculumLoading:
         a dotted string. The resolver must turn it into the actual class
         before MaskablePPO is constructed."""
         from reinforcetactics.rl.extractors import SpatialFeatureExtractor
+        from reinforcetactics.rl.runtime import resolve_policy_kwargs
 
         repo_root = Path(__file__).resolve().parents[1]
         cfg = load_config(repo_root / "configs" / "ppo" / "bootstrap.yaml")
@@ -706,18 +705,6 @@ class TestCurriculumLoading:
         resolved = resolve_policy_kwargs(kwargs)
         assert resolved is not None
         assert resolved["features_extractor_class"] is SpatialFeatureExtractor
-
-    def test_resolve_dotted_rejects_non_dotted(self):
-        with pytest.raises(ValueError, match="is not dotted"):
-            _resolve_dotted("SpatialFeatureExtractor")
-
-    def test_resolve_policy_kwargs_none_passes_through(self):
-        assert resolve_policy_kwargs(None) is None
-        assert resolve_policy_kwargs({}) == {}
-
-    def test_resolve_policy_kwargs_preserves_non_class_keys(self):
-        resolved = resolve_policy_kwargs({"net_arch": [64, 64]})
-        assert resolved == {"net_arch": [64, 64]}
 
     def test_shipped_config_loads(self):
         repo_root = Path(__file__).resolve().parents[1]

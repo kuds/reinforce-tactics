@@ -42,7 +42,8 @@ vf_coef, max_grad_norm, the learning rate and entropy settings) and the seed
 apply from the resume point on; a different ``ppo.policy`` or
 ``ppo.policy_kwargs`` is refused even then, since the checkpoint's network is
 what continues. A run that was started with ``--build-bc`` and stopped before
-the warm start was built is refused too (``--force`` resumes it without one).
+the warm start was built is refused too (``--force`` resumes it without one;
+``--resume-if-exists --build-bc`` builds it again instead).
 A run directory whose ``resolved_config.yaml`` was lost resumes with
 ``--config <its config> --force``. The warm-start checkpoint need not exist
 any more unless stage 1 starts over.
@@ -120,6 +121,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from reinforcetactics import logsetup  # noqa: E402  (standard library only: --help stays light)
 
+# Present in a run directory while its --build-bc warm start is being built
+# (one definition, shared with the builder; standard library only as well).
+from reinforcetactics.experiments.run_state import BC_PENDING_MARKER  # noqa: E402
+
 # Exit codes; see the module docstring. 130/143 follow the shell's 128+signal
 # convention, which scripts/cloud/vertex_train.py also uses when it reports a
 # child killed by a signal.
@@ -129,9 +134,28 @@ EXIT_TERMINATED = 128 + signal.SIGTERM
 
 DEFAULT_CONFIG = "configs/ppo/bootstrap.yaml"
 
-# Present in a run directory while its --build-bc warm start is being built:
-# a run stopped then has no warm_start_path in its resolved_config.yaml yet.
-BC_PENDING_MARKER = "bc_warmstart.pending"
+
+def _built_bc_warm_start(run_dir: Path) -> str | None:
+    """The BC warm start ``run_dir``'s record names (as recorded), when --build-bc finished writing it there.
+
+    --build-bc saves the checkpoint inside the run directory and only then
+    records it as ``warm_start_path``. A record written before the build
+    names the config's own warm start (a file outside the run) or none, so a
+    recorded path that exists inside the run directory means the build
+    finished, whatever ``BC_PENDING_MARKER`` says. None otherwise.
+    """
+    from reinforcetactics.rl.bootstrap import load_recorded_config
+
+    record = run_dir / "resolved_config.yaml"
+    if not record.is_file():
+        return None
+    recorded = load_recorded_config(record).warm_start_path
+    if not recorded:
+        return None
+    checkpoint = Path(recorded)
+    if checkpoint.is_file() and checkpoint.resolve().is_relative_to(run_dir.resolve()):
+        return str(recorded)
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -228,42 +252,6 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _resolve_device(device: str) -> str:
-    if device != "auto":
-        return device
-    try:
-        import torch
-
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    except Exception:
-        return "cpu"
-
-
-def _apply_set_overrides(cfg, set_items):
-    """Apply ``--set key=value`` overrides (values parsed as YAML scalars/lists).
-
-    A YAML null (``null``, ``~`` or an empty value) sets the field to None.
-    ``apply_overrides`` skips None values (so argparse defaults don't clobber
-    file values) and only unsets on its ``"null"`` sentinel, which a plain
-    ``--set env.max_turns=null`` never produced: the override was dropped
-    without a word and the run kept the file's value.
-    """
-    if not set_items:
-        return cfg
-    import yaml
-
-    from reinforcetactics.rl.config import apply_overrides
-
-    overrides = {}
-    for item in set_items:
-        key, sep, raw = item.partition("=")
-        if not sep:
-            raise SystemExit(f"--set expects KEY=VALUE, got: {item!r}")
-        value = yaml.safe_load(raw)
-        overrides[key.strip()] = "null" if value is None else value
-    return apply_overrides(cfg, overrides)
-
-
 def _write_resolved_config(cfg, output_dir: Path) -> None:
     """Record the config the run uses, with the runner's derived values filled in.
 
@@ -356,36 +344,53 @@ def _resume_if_exists(args) -> int | None:
     0; it stalled: 3), or None to go on -- with ``args.resume`` set when the
     directory holds an interrupted run, which then resumes exactly as
     ``--resume <output-dir>`` would (the config checks against its record
-    included). A directory with training output but no
+    included). With ``--build-bc``, the command that started the run repeated:
+    a run whose warm start is built continues with the checkpoint its record
+    names, and one stopped while it was being built, before anything trained,
+    starts over and builds it. A directory with training output but no
     ``resolved_config.yaml`` is refused (SystemExit): it is not a run this
     script can continue, and starting over would mix two runs.
     """
-    import json
+    # The launcher's and the report's classifier (stdlib only), so the three
+    # cannot disagree about what a directory holds.
+    from reinforcetactics.experiments import run_state
 
     if args.resume:
         raise SystemExit("--resume-if-exists decides by itself whether to resume; drop --resume")
     if not args.output_dir:
         raise SystemExit("--resume-if-exists needs --output-dir (the run directory to start or continue)")
     output_dir = Path(args.output_dir)
-    try:
-        status = json.loads((output_dir / "run_status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        status = None
-    if not isinstance(status, dict):
-        status = {}
-    if status.get("status") == "completed_curriculum" and (output_dir / "final_model.zip").is_file():
+    state = run_state.classify_run(output_dir)
+    if state.kind == run_state.COMPLETED:
         print(f"{output_dir}: already complete (run_status.json: completed_curriculum); nothing to do")
         return EXIT_OK
-    if status.get("status") == "curriculum_stalled":
+    if state.kind == run_state.STALLED:
+        status = dict(state.evidence.status or {})
         print(
             f"{output_dir}: stalled at stage '{status.get('stalled_stage')}' ({_recorded_stall_verdict(status)}; "
             f"{status.get('retries_used', 0)} retry/retries); a stall is a result, not resumed (exit {EXIT_STALLED})"
         )
         return EXIT_STALLED
-    if (output_dir / "resolved_config.yaml").is_file():
+    if state.kind == run_state.INTERRUPTED:
+        # resolved_config.yaml is there and the run did not end (or it
+        # completed and lost final_model.zip, which a resume rebuilds).
+        if (
+            args.build_bc
+            and (output_dir / BC_PENDING_MARKER).exists()
+            and not _training_output(output_dir)
+            and _built_bc_warm_start(output_dir) is None
+        ):
+            # Stopped while the warm start was being built, before anything
+            # trained: there is nothing to resume, and this command builds it.
+            print(f"{output_dir}: stopped before its --build-bc warm start was built; building it again")
+            return None
         print(f"{output_dir}: interrupted run found; resuming it")
         args.resume = str(output_dir)
         if args.build_bc:
+            # The command that started the run, repeated (run_seeds.py does):
+            # its --config names no warm start, or the one --build-bc
+            # replaced; the run's record names the one that was built.
+            args.built_bc_warm_start = _built_bc_warm_start(output_dir)
             print("  note: --build-bc ignored; the run's record already names its warm start")
             args.build_bc = False
         return None
@@ -453,6 +458,18 @@ def _snapshot_stage_checkpoints(result, cfg, output_dir: Path):
     stage_checkpoints = snapshot_stage_checkpoints(result, cfg, output_dir)
     print(f"Snapshotted {len(stage_checkpoints)} stage checkpoints -> {output_dir / 'checkpoints'}")
     return stage_checkpoints
+
+
+def _import_pyplot():
+    """``matplotlib.pyplot`` for the run's charts, or a SystemExit that says how to run without it."""
+    try:
+        import matplotlib.pyplot as plt  # MPLBACKEND=Agg set at the top of this file
+    except ImportError as exc:
+        raise SystemExit(
+            f"the run's charts need matplotlib, which cannot be imported ({exc}). Install it "
+            "(pip install matplotlib), or pass --skip-plots to train without charts."
+        ) from None
+    return plt
 
 
 def _close(fig, plt) -> None:
@@ -652,18 +669,19 @@ def _main(argv: list[str] | None = None) -> int:
 
     # Heavy imports are deferred until after arg parsing so --help works without
     # torch / sb3 / the rest of the package installed.
-    import matplotlib.pyplot as plt  # MPLBACKEND=Agg set above
-
     import reinforcetactics.rl.bootstrap as bootstrap
     from reinforcetactics.rl.bootstrap import CurriculumStalled
+    from reinforcetactics.rl.cli_config import parse_set_items
     from reinforcetactics.rl.config import (
         IgnoredConfigFieldWarning,
         apply_overrides,
         check_ignored_config_fields,
         load_config,
     )
+    from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device
 
     resume_dir = Path(args.resume) if args.resume else None
+    stale_bc_marker: Path | None = None
     if resume_dir is not None:
         if args.build_bc:
             raise SystemExit("--resume continues a run; it cannot be combined with --build-bc")
@@ -676,7 +694,15 @@ def _main(argv: list[str] | None = None) -> int:
                 "config record was lost). To resume a run whose record is gone, pass its config with --config and "
                 "--force; that config becomes the record."
             )
-        if (resume_dir / BC_PENDING_MARKER).exists():
+        if (resume_dir / BC_PENDING_MARKER).exists() and has_record and _built_bc_warm_start(resume_dir) is not None:
+            # The build finished: the record names the warm start and it is
+            # there. The marker is a leftover (a run directory restored from
+            # a bucket that still held it, or a kill between the record's
+            # write and the marker's removal); removed below, once the run
+            # is validated and --check-only has returned.
+            stale_bc_marker = resume_dir / BC_PENDING_MARKER
+            print(f"  note: {stale_bc_marker} is left over from a finished --build-bc; the record names the warm start")
+        elif (resume_dir / BC_PENDING_MARKER).exists():
             if not args.force:
                 raise SystemExit(
                     f"--resume {resume_dir}: this run was started with --build-bc and stopped before the BC warm start "
@@ -697,12 +723,35 @@ def _main(argv: list[str] | None = None) -> int:
     else:
         config_path = Path(DEFAULT_CONFIG)
         cfg = load_config(config_path)
-    cfg = _apply_set_overrides(cfg, args.set)
+    if getattr(args, "built_bc_warm_start", None):
+        # --resume-if-exists --build-bc continuing a run whose warm start is
+        # built: without this the --config above differs from the run's record
+        # at warm_start_path, and the resume is refused.
+        cfg = apply_overrides(cfg, {"warm_start_path": args.built_bc_warm_start})
+    try:
+        # Values are YAML scalars / lists; a YAML null unsets the field.
+        set_overrides = parse_set_items(args.set)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if set_overrides:
+        cfg = apply_overrides(cfg, set_overrides)
     if args.seed is not None:
         # After --set, as --set seed=N would be; on a resume the check below
         # refuses a seed that differs from the run's record (unless --force).
         cfg = apply_overrides(cfg, {"seed": args.seed})
-    cfg.ppo.device = _resolve_device(args.device or cfg.ppo.device)
+    if args.device:
+        # Recorded, like any other override. Without the flag the config's
+        # own ppo.device is recorded as written: an ``auto`` stays ``auto``
+        # in resolved_config.yaml, so a resume on another machine picks that
+        # machine's device instead of the first one's (review cfg-13).
+        cfg.ppo.device = args.device
+    device = resolve_device(cfg.ppo.device)
+    if args.build_bc and cfg.warm_start_path:
+        # --build-bc replaces it, so it is not read: resolve_config below
+        # would look for a flat_discrete table version inside it, and a
+        # placeholder path names no file yet.
+        print(f"BC: NOTE -- --build-bc replaces the configured warm_start_path {cfg.warm_start_path!r}")
+        cfg.warm_start_path = None
     # Fail before any output or training on a warm-start checkpoint that is
     # not there (--build-bc writes its own; a resume reads it only when
     # stage 1 starts over, which the plan below checks), on a config that
@@ -770,14 +819,16 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"Config OK: {config_path}" + (f" (resuming {resume_dir})" if resume_dir is not None else ""))
         _print_stage_table(cfg)
         return EXIT_OK
+    # Only the charts need matplotlib, so --check-only and --skip-plots run
+    # without it; a run that will plot finds out now, not after training.
+    plt = None if args.skip_plots else _import_pyplot()
     if args.torch_threads is not None:
-        import torch
-
-        torch.set_num_threads(args.torch_threads)
-        print(f"torch threads: {torch.get_num_threads()}")
+        print(f"torch threads: {limit_torch_threads(args.torch_threads)}")
     output_dir.mkdir(parents=True, exist_ok=True)
     if not lock_taken:
         _lock_run_dir(output_dir)
+    if stale_bc_marker is not None:
+        stale_bc_marker.unlink(missing_ok=True)
     # Log context and the run log, once the run is validated and its directory
     # locked (the records since configure_logging go into the file first). A
     # run and seed passed down by the launcher (RT_LOG_CONTEXT) are kept.
@@ -792,9 +843,9 @@ def _main(argv: list[str] | None = None) -> int:
     if resume_dir is None:
         # The source YAML, for provenance...
         shutil.copy2(config_path, output_dir / config_path.name)
-        # ...and the config actually used. ``_apply_set_overrides`` and the
-        # device resolution above already mutated ``cfg``, so the copied YAML
-        # alone would record ``gamma: 0.99`` for a run launched with
+        # ...and the config actually used. The ``--set`` / ``--seed`` /
+        # ``--device`` overrides above already changed ``cfg``, so the copied
+        # YAML alone would record ``gamma: 0.99`` for a run launched with
         # ``--set ppo.gamma=0.997``; without this a --set sweep is
         # unreproducible from its own record.
         _write_resolved_config(cfg, output_dir)
@@ -808,7 +859,7 @@ def _main(argv: list[str] | None = None) -> int:
     # the record, after it has planned from what is left of the old ones.)
 
     verb = "Resuming bootstrap run" if resume_dir is not None else "Bootstrap run"
-    print(f"\n🚀 {verb} {run_id} on {cfg.ppo.device}")
+    print(f"\n🚀 {verb} {run_id} on {device}")
     print(f"Output dir: {output_dir}")
     _print_stage_table(cfg)
 

@@ -194,18 +194,6 @@ class TestResolvePolicyKwargs:
         with pytest.raises(AttributeError):
             resolve_policy_kwargs({"features_extractor_class": "reinforcetactics.rl.extractors.NoSuchClass"})
 
-    def test_agrees_with_the_curriculum_runners_resolver(self):
-        """bootstrap.py still has its own copy until it delegates here; the two must not differ."""
-        from reinforcetactics.rl import bootstrap
-
-        for given in (
-            None,
-            {},
-            {"net_arch": {"pi": [8], "vf": [8]}},
-            {"features_extractor_class": "reinforcetactics.rl.extractors.SpatialFeatureExtractor"},
-        ):
-            assert resolve_policy_kwargs(given) == bootstrap.resolve_policy_kwargs(given)
-
 
 class TestPPOClass:
     def test_class_per_config(self):
@@ -239,8 +227,8 @@ class TestBuildPPO:
             trained.append(_weights(model))
         assert torch.equal(trained[0], trained[1])
 
-    def test_matches_the_curriculum_runners_factory(self, tmp_path):
-        """bootstrap._default_model_factory is the reference this helper replaces: same class, hyperparameters and weights."""
+    def test_the_curriculum_runners_factory_builds_with_the_run_seed_and_tensorboard_dir(self, tmp_path):
+        """bootstrap._default_model_factory is this helper called with cfg.seed, verbose 0 and <run>/tensorboard."""
         from reinforcetactics.rl import bootstrap
 
         cfg = TrainingConfig(seed=5, ppo=_ppo(ent_coef=0.02, gamma=0.97))

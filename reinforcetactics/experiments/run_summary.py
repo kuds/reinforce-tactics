@@ -152,6 +152,10 @@ DEFINITIONS: dict[str, str] = {
     "seize_available_rate": "Share of agent decision steps where a seize action was legal (final row).",
     "passive_turn_rate": "Share of agent turns ended immediately with no valid non-end action despite >1 legal action (final row).",
     "policy_health": "Single-pass policy confidence and value calibration diagnostics from the final row (mean_norm_entropy, greedy_disagreement_rate, value_mae, value_bias).",
+    "policy_value_target": "What policy_value_mae / policy_value_bias compared V(s0) with: the episode's 'discounted' "
+    "return (what the critic is trained on), its 'undiscounted' return (every row written before the evaluator "
+    "recorded value_target), or 'mixed'. Numbers with different targets are not comparable; where a stage's runs, or "
+    "one run's stages, differ the report flags value_target_mixed.",
     "train_metrics": "Per-stage PPO optimization diagnostics aggregated from train_metrics.csv (approx_kl, clip_fraction, "
     "explained_variance, value_loss, entropy_loss, ent_coef). The mean / max / last are over the finite values; "
     "nonfinite_rollouts counts the rollouts with a NaN or inf in any train/* column (a diverged update) and "
@@ -245,7 +249,6 @@ class StageRecord:
     meta: dict[str, Any] = field(default_factory=dict)
     rows: list[dict[str, Any]] = field(default_factory=list)
     rows_source: str | None = None
-    has_record: bool = False
     outcome_hint: str | None = None
     # What the run manifest's completed entry says, for a stage whose own record does not.
     manifest_promoted: bool | None = None
@@ -521,7 +524,6 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
                 meta=meta,
                 rows=rows,
                 rows_source=source,
-                has_record=record is not None,
                 manifest_promoted=promoted if isinstance(promoted, bool) else None,
                 has_progress=current.get("stage") == name or bool(_stage_trace_steps(stage_dir)),
             )
@@ -1084,6 +1086,21 @@ def _parse_time(text: Any) -> float | None:
     return dt.timestamp()
 
 
+def _value_target(policy_health: Mapping[str, Any]) -> str | None:
+    """What a ``policy_health`` block's ``value_mae`` / ``value_bias`` compared V(s0) with.
+
+    The block's own ``value_target``. A block written before the evaluator
+    recorded one compared with the undiscounted episode return; None when
+    the block has no value numbers at all.
+    """
+    target = policy_health.get("value_target")
+    if target:
+        return str(target)
+    if any(policy_health.get(key) is not None for key in ("value_mae", "value_bias")):
+        return "undiscounted"
+    return None
+
+
 def stage_metrics(
     run: RunRecord,
     stage: StageRecord,
@@ -1321,12 +1338,14 @@ def stage_metrics(
         m["policy_greedy_disagreement"] = ph.get("greedy_disagreement_rate")
         m["policy_value_mae"] = ph.get("value_mae")
         m["policy_value_bias"] = ph.get("value_bias")
+        m["policy_value_target"] = _value_target(ph)
     else:
         m["policy_health"] = None
         m["policy_norm_entropy"] = None
         m["policy_greedy_disagreement"] = None
         m["policy_value_mae"] = None
         m["policy_value_bias"] = None
+        m["policy_value_target"] = None
 
     tm_stage = _summarize_train_metrics(run.train_metrics, stage_name=stage.name) if run.train_metrics else None
     m["train_metrics"] = tm_stage
@@ -2097,6 +2116,51 @@ def collect_flags(
         if st.get("seed_sensitive"):
             detail = ", ".join(f"{lab}: {o}" for lab, o in st["outcomes"].items())
             flags.append({"kind": "seed_sensitive", "run": None, "stage": st["stage"], "detail": detail})
+    flags.extend(_value_target_flags(runs))
+    return flags
+
+
+def _value_target_flags(runs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """``value_target_mixed``: value_mae / value_bias measured against different returns, in one table.
+
+    The evaluator once compared V(s0) with the undiscounted episode return
+    and now compares it with the discounted one the critic is trained on
+    (``policy_value_target``). A run resumed across that change has stages of
+    both kinds, and a group may hold runs of both: per run, and per stage
+    across runs (whose across-seed statistics then mix the two).
+    """
+    flags: list[dict[str, Any]] = []
+    by_stage: dict[str, dict[str, list[str]]] = {}
+    for run in runs:
+        in_run: dict[str, list[str]] = {}
+        for s in run["stages"]:
+            target = s.get("policy_value_target") if s.get("reached") else None
+            if target:
+                in_run.setdefault(target, []).append(s["stage"])
+                by_stage.setdefault(s["stage"], {}).setdefault(target, []).append(run["label"])
+        if len(in_run) > 1:
+            listed = "; ".join(f"{target}: {', '.join(names)}" for target, names in sorted(in_run.items()))
+            flags.append(
+                {
+                    "kind": "value_target_mixed",
+                    "run": run["label"],
+                    "stage": None,
+                    "detail": f"policy_value_mae / policy_value_bias compare V(s0) with different returns in this run's "
+                    f"stages ({listed}); compare them within one target only",
+                }
+            )
+    for stage_name, targets in by_stage.items():
+        if len(targets) > 1 or "mixed" in targets:
+            listed = "; ".join(f"{target}: {', '.join(labels)}" for target, labels in sorted(targets.items()))
+            flags.append(
+                {
+                    "kind": "value_target_mixed",
+                    "run": None,
+                    "stage": stage_name,
+                    "detail": f"policy_value_mae / policy_value_bias compare V(s0) with different returns across runs "
+                    f"({listed}); their across-seed statistics mix them",
+                }
+            )
     return flags
 
 
@@ -2877,6 +2941,7 @@ _STAGE_COLUMNS = (
     "policy_greedy_disagreement",
     "policy_value_mae",
     "policy_value_bias",
+    "policy_value_target",
     "train_approx_kl_mean",
     "train_approx_kl_max",
     "train_explained_variance_last",
@@ -3390,6 +3455,7 @@ def summarize_run_dirs(
                 "policy_greedy_disagreement": st.get("policy_greedy_disagreement"),
                 "policy_value_mae": st.get("policy_value_mae"),
                 "policy_value_bias": st.get("policy_value_bias"),
+                "policy_value_target": st.get("policy_value_target"),
                 "train_approx_kl_mean": st.get("train_approx_kl_mean"),
                 "train_approx_kl_max": st.get("train_approx_kl_max"),
                 "train_explained_variance_last": st.get("train_explained_variance_last"),
@@ -3481,6 +3547,7 @@ def summarize_run_dirs(
             "final_policy_greedy_disagreement": last_active.get("policy_greedy_disagreement") if last_active else None,
             "final_policy_value_mae": last_active.get("policy_value_mae") if last_active else None,
             "final_policy_value_bias": last_active.get("policy_value_bias") if last_active else None,
+            "final_policy_value_target": last_active.get("policy_value_target") if last_active else None,
             "final_passive_turn_rate": last_active.get("passive_turn_rate") if last_active else None,
             "final_seize_available_rate": last_active.get("seize_available_rate") if last_active else None,
             "final_warrior_share": last_active.get("warrior_share") if last_active else None,

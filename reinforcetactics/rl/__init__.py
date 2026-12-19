@@ -15,7 +15,6 @@ from reinforcetactics.rl.bootstrap import (
     load_curriculum_train_records,
     make_stage_env,
     record_curriculum_replays,
-    resolve_policy_kwargs,
     run_final_sanity_eval,
     snapshot_stage_checkpoints,
 )
@@ -48,6 +47,7 @@ from reinforcetactics.rl.masking import (
     validate_action_mask,
 )
 from reinforcetactics.rl.mcts import MCTS
+from reinforcetactics.rl.runtime import resolve_policy_kwargs
 from reinforcetactics.rl.saved_policy import (
     checkpoint_has_action_descriptors,
     load_saved_policy,

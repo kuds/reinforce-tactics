@@ -52,6 +52,7 @@ from uuid import uuid4
 import numpy as np
 
 from reinforcetactics import logsetup
+from reinforcetactics.experiments.artifacts import END_REASONS, REWARD_COMPONENTS
 from reinforcetactics.experiments.stats import wilson_bounds, z_one_sided
 
 logger = logging.getLogger(__name__)
@@ -92,12 +93,9 @@ ACTION_TYPE_NAMES = (
     "attack_buff",
 )
 
-# Reward components emitted in info["reward_breakdown"] by StrategyGameEnv.
-REWARD_COMPONENTS = ("action", "shaping_delta", "invalid_penalty", "terminal")
-
-# Episode-end reasons emitted in info["end_reason"] by StrategyGameEnv.
-# See gym_env.py for the classification rules.
-END_REASONS = ("hq_capture", "elimination", "max_turns_draw", "max_steps_truncate", "resign")
+# REWARD_COMPONENTS (info["reward_breakdown"]) and END_REASONS
+# (info["end_reason"]; see gym_env.py for the classification rules) are the
+# eval-row schema names in ``experiments.artifacts``, shared with the report.
 
 # Unit types tracked by ``info["episode_stats"]["units_built"]``. Mirrors
 # ``reinforcetactics.rules.ALL_UNIT_TYPES`` so this module stays
@@ -1440,8 +1438,8 @@ def evaluate_model(
     # Only forward action masks to ``model.predict`` when the model itself
     # accepts them. Plain ``stable_baselines3.PPO.predict`` will raise
     # ``TypeError`` on an unexpected ``action_masks`` kwarg, which would
-    # break eval for the ``ppo_baseline.yaml`` path (vanilla PPO behind a
-    # mask-exposing env wrapper).
+    # break eval of a vanilla PPO checkpoint behind a mask-exposing env
+    # wrapper.
     has_action_masks = hasattr(env, "action_masks") and _model_accepts_action_masks(model)
 
     set_seat = getattr(env, "set_agent_seat", None) if seats is not None else None

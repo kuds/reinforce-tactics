@@ -46,7 +46,7 @@ from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
 from stable_baselines3.common.save_util import load_from_zip_file
 from stable_baselines3.common.utils import safe_mean
 
-from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
+from reinforcetactics.experiments.artifacts import TRAIN_METRICS_COLUMNS, atomic_path
 from reinforcetactics.rl.evaluation import (
     EvalEnvPool,
     evaluate_model,
@@ -75,13 +75,8 @@ def save_model_atomically(model: Any, path: str | os.PathLike[str]) -> None:
     final = Path(path)
     if not final.suffix:  # SB3 appends ".zip" to a suffix-less path
         final = final.with_name(final.name + ".zip")
-    partial = final.with_name(final.name + PARTIAL_SUFFIX)
-    try:
+    with atomic_path(final) as partial:
         model.save(str(partial))
-        os.replace(partial, final)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
 
 
 def _report_write_failure(hook: Callable[[str], None] | None, what: str) -> None:
@@ -191,19 +186,11 @@ class TrainingMetricsCallback(BaseCallback):
         "train/value_loss",
     )
 
-    # Fixed CSV schema: identity/context first, then rollout/* and train/*.
+    # The CSV schema is ``artifacts.TRAIN_METRICS_COLUMNS`` (shared with the
+    # file's reader): identity/context first, then rollout/* and train/*.
     # ``train/ent_coef`` is read live off the model (schedules mutate the
     # attribute) because the logger copy is cleared by dump() before the
     # commit hook runs.
-    _CSV_COLUMNS = (
-        "timesteps",
-        "stage",
-        "attempt",
-        "rollout/ep_rew_mean",
-        "rollout/ep_len_mean",
-        *TRAIN_KEYS,
-        "train/ent_coef",
-    )
 
     def __init__(self, csv_path: str | Path | None = None) -> None:
         super().__init__()
@@ -239,13 +226,11 @@ class TrainingMetricsCallback(BaseCallback):
                         continue
                     if ts_val <= limit:
                         kept.append(row)
-            partial = self.csv_path.with_name(self.csv_path.name + PARTIAL_SUFFIX)
-            with partial.open("w", encoding="utf-8", newline="") as fh:
-                writer = csv.DictWriter(fh, fieldnames=list(self._CSV_COLUMNS))
+            with atomic_path(self.csv_path) as partial, partial.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(TRAIN_METRICS_COLUMNS))
                 writer.writeheader()
                 for row in kept:
-                    writer.writerow({col: row.get(col, "") for col in self._CSV_COLUMNS})
-            os.replace(partial, self.csv_path)
+                    writer.writerow({col: row.get(col, "") for col in TRAIN_METRICS_COLUMNS})
         except Exception:  # noqa: BLE001 - best effort; reported, never raised
             _report_write_failure(self.on_write_failure, f"truncate {self.csv_path} at timestep {limit}")
 
@@ -301,10 +286,10 @@ class TrainingMetricsCallback(BaseCallback):
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
             write_header = not self.csv_path.exists()
             with self.csv_path.open("a", newline="", encoding="utf-8") as fh:
-                writer = csv.DictWriter(fh, fieldnames=list(self._CSV_COLUMNS))
+                writer = csv.DictWriter(fh, fieldnames=list(TRAIN_METRICS_COLUMNS))
                 if write_header:
                     writer.writeheader()
-                writer.writerow({col: record.get(col, "") for col in self._CSV_COLUMNS})
+                writer.writerow({col: record.get(col, "") for col in TRAIN_METRICS_COLUMNS})
         except Exception:  # noqa: BLE001 - best effort; reported, never raised
             _report_write_failure(self.on_write_failure, f"append a row to {self.csv_path}")
 

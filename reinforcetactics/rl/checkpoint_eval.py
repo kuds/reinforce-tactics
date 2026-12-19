@@ -18,7 +18,7 @@ from typing import Any
 
 from stable_baselines3.common.utils import check_for_correct_spaces
 
-from reinforcetactics.experiments.artifacts import write_json_atomic
+from reinforcetactics.experiments.artifacts import read_json, write_json_atomic
 from reinforcetactics.experiments.seed_runs import confirmation_seed_ranges, git_info, seed_streams
 from reinforcetactics.experiments.stats import paired_seat_interval, wilson_interval
 from reinforcetactics.rl.bootstrap import (
@@ -287,7 +287,8 @@ def evaluate_checkpoint(
         if through_stage is None or config_source != "run_resolved_config":
             raise ValueError("Supply --checkpoint, or select a promoted milestone with --run-dir and --through-stage")
         stage_dir = config_path.parent / through_stage
-        stage_record = json.loads((stage_dir / "config.json").read_text(encoding="utf-8")).get("extra", {})
+        record = read_json(stage_dir / "config.json", on_error="raise", expect=dict, default={})
+        stage_record = record.get("extra") or {}
         if not stage_record.get("promoted"):
             raise ValueError(f"Stage {through_stage!r} has no promoted checkpoint")
         checkpoint = _handoff_checkpoint(cfg, stage_dir, stage_record.get("gate"))

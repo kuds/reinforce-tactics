@@ -50,7 +50,6 @@ import functools
 import hashlib
 import json
 import logging
-import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
@@ -59,7 +58,18 @@ from pathlib import Path
 from typing import Any
 
 from reinforcetactics import logsetup
-from reinforcetactics.rl.config import CurriculumStage, TrainingConfig, check_ignored_config_fields
+from reinforcetactics.experiments.artifacts import (
+    ArtifactError,
+    atomic_path,
+    copy_atomic,
+    diff_paths,
+    read_json,
+    read_jsonl,
+    write_json_atomic,
+    write_text_atomic,
+)
+from reinforcetactics.rl.config import CurriculumStage, EnvConfig, TrainingConfig, check_ignored_config_fields
+from reinforcetactics.rl.runtime import build_ppo, ppo_class, resolve_policy_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -492,7 +502,6 @@ IGNORED_FIELD_HINTS: dict[str, str] = {
     "env.map_file": "each curriculum stage sets its own map_file",
     "env.opponent": "each curriculum stage sets its own opponent",
     "env.opponent_kwargs": "set opponent_kwargs on the curriculum stage",
-    "ppo.use_action_masking": "the curriculum always trains MaskablePPO with masks",
     "logging.*": "outputs go under --output-dir, TensorBoard logs to <output-dir>/tensorboard",
     "feudal.*": "read only by train_feudal_rl.py",
     "self_play.*": "read only by train_self_play.py / train_feudal_rl.py",
@@ -518,54 +527,6 @@ def _note_flat_version_change(checkpoint: Path, env_version: int | None) -> None
             f"  note: {checkpoint.name} was trained on flat_action_version {ckpt_version}; "
             f"this run continues it on version {env_version} (env.flat_action_version)"
         )
-
-
-def _resolve_dotted(path: str) -> Any:
-    """Import ``"pkg.module.Attr"`` and return the attribute.
-
-    YAML configs can't carry Python class objects, so
-    ``policy_kwargs.features_extractor_class`` is spelled as a dotted
-    string and resolved here. Falls back to raising the underlying
-    ``ImportError`` / ``AttributeError`` so misconfiguration surfaces
-    immediately at model construction.
-    """
-    import importlib
-
-    if "." not in path:
-        raise ValueError(f"features_extractor_class string {path!r} is not dotted; expected 'pkg.module.Attr'")
-    module_path, attr = path.rsplit(".", 1)
-    module = importlib.import_module(module_path)
-    return getattr(module, attr)
-
-
-def resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Resolve any string-valued class references inside ``policy_kwargs``.
-
-    Currently handles ``features_extractor_class`` (the only key whose
-    SB3 contract requires a class object rather than a primitive).
-    Other entries pass through unchanged. ``None`` returns ``None``.
-    """
-    if not policy_kwargs:
-        return policy_kwargs
-    resolved = dict(policy_kwargs)
-    fe_class = resolved.get("features_extractor_class")
-    if isinstance(fe_class, str):
-        resolved["features_extractor_class"] = _resolve_dotted(fe_class)
-    return resolved
-
-
-_resolve_policy_kwargs = resolve_policy_kwargs
-
-
-def _ppo_cls(cfg: TrainingConfig) -> Any:
-    """Return ``TurnDiscountedMaskablePPO`` when ``ppo.turn_discounting`` is set, else ``MaskablePPO``."""
-    if cfg.ppo.turn_discounting:
-        from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
-
-        return TurnDiscountedMaskablePPO
-    from sb3_contrib import MaskablePPO
-
-    return MaskablePPO
 
 
 def preflight_config(cfg: TrainingConfig) -> None:
@@ -689,24 +650,9 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
 
 
 def _default_model_factory(vec_env, cfg: TrainingConfig, output_dir: Path):
-    from reinforcetactics.rl.pointer_policy import resolve_policy_spec
-
-    algo_cls = _ppo_cls(cfg)
-    policy = resolve_policy_spec(cfg.ppo.policy)
-    sb3_kwargs = cfg.ppo.as_sb3_kwargs()
-    sb3_kwargs["policy_kwargs"] = _resolve_policy_kwargs(sb3_kwargs.get("policy_kwargs"))
-
-    return algo_cls(
-        policy,
-        vec_env,
-        seed=cfg.seed,
-        # SB3 verbose=1 prints rollout/train tables every iteration, which
-        # drowns out the curriculum's per-eval WR line. TensorBoard logging
-        # is independent of this setting so curves still land on disk.
-        verbose=0,
-        tensorboard_log=str(output_dir / "tensorboard"),
-        **sb3_kwargs,
-    )
+    # verbose stays 0 (build_ppo's default): SB3's per-iteration tables would
+    # drown out the curriculum's per-eval WR line.
+    return build_ppo(cfg.ppo, vec_env, seed=cfg.seed, tensorboard_log=str(output_dir / "tensorboard"))
 
 
 # What a resume does with each ``cfg.ppo`` hyperparameter. A checkpoint stores
@@ -730,7 +676,7 @@ RESUME_APPLIED_PPO_FIELDS: tuple[str, ...] = (
 )
 # - Applied by other means: ``learning_rate`` / ``lr_schedule`` / ``ent_coef``
 #   are set at the start of every attempt, ``device`` is ``load``'s own
-#   argument, ``turn_discounting`` picks the algorithm class (:func:`_ppo_cls`),
+#   argument, ``turn_discounting`` picks the algorithm class (``runtime.ppo_class``),
 #   and ``cfg.seed`` is given to ``load`` so the model and its envs are seeded
 #   like the env factories and the eval seeds, which read ``cfg.seed``.
 # - Cannot change: the checkpoint's network is the one that continues, so a
@@ -763,7 +709,7 @@ def _default_model_loader(path: Path, vec_env: Any, cfg: TrainingConfig, output_
     hyperparameters in :data:`RESUME_APPLIED_PPO_FIELDS` and the seed come
     from ``cfg``, not from the checkpoint.
     """
-    algo_cls = _ppo_cls(cfg)
+    algo_cls: Any = ppo_class(cfg.ppo)
     overrides = {name: getattr(cfg.ppo, name) for name in RESUME_APPLIED_PPO_FIELDS}
     return algo_cls.load(
         str(path),
@@ -952,28 +898,9 @@ def _write_run_status(
             "written_at": datetime.now(UTC).isoformat(),
             **fields,
         }
-        _write_json_atomically(Path(output_dir) / "run_status.json", payload)
+        write_json_atomic(Path(output_dir) / "run_status.json", payload, default=str)
     except Exception:  # noqa: BLE001
         logger.warning("could not write run_status.json", exc_info=True)
-
-
-def _write_json_atomically(path: Path, payload: Any, *, default: Callable[[Any], Any] = str) -> None:
-    """Write ``payload`` as JSON via a ``.partial`` sibling, so ``path`` is never half-written.
-
-    ``--resume`` reads these files (config.json, eval_results.json, the
-    manifest): a kill mid-write must leave the previous file or the new one,
-    never a torn one it cannot parse.
-    """
-    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + PARTIAL_SUFFIX)
-    try:
-        partial.write_text(json.dumps(payload, indent=2, default=default), encoding="utf-8")
-        os.replace(partial, path)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
 
 
 # The record of the config a run trains with. ``--resume`` checks its config
@@ -986,23 +913,15 @@ RUN_RECORD_NAME = "resolved_config.yaml"
 def write_run_record(cfg: TrainingConfig, output_dir: ConfigPath) -> Path:
     """Write ``<output_dir>/resolved_config.yaml`` from ``cfg`` (pass it resolved: :func:`resolve_config`).
 
-    The same YAML ``config.save_config`` dumps, written through a
-    ``.partial`` sibling so a kill mid-write leaves the previous record or
-    the new one. Raises on failure: a run without this record cannot be
-    resumed with its config checked, so the caller stops before training.
+    The same YAML ``config.save_config`` dumps, written atomically so a
+    kill mid-write leaves the previous record or the new one. Raises on
+    failure: a run without this record cannot be resumed with its config
+    checked, so the caller stops before training.
     """
     import yaml
 
-    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
-
     path = Path(output_dir) / RUN_RECORD_NAME
-    partial = path.with_name(path.name + PARTIAL_SUFFIX)
-    try:
-        partial.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
-        os.replace(partial, path)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    write_text_atomic(path, yaml.safe_dump(cfg.to_dict(), sort_keys=False))
     return path
 
 
@@ -1243,58 +1162,6 @@ class ResumeError(ValueError):
     """A run directory cannot be resumed as asked."""
 
 
-def _read_json(path: Path) -> Any:
-    """``path``'s JSON, or None when it does not exist (a torn file raises ``json.JSONDecodeError``)."""
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-
-
-def _read_json_lenient(path: Path) -> Any:
-    """:func:`_read_json`, with an unreadable file (cut short by a kill, say) treated as missing."""
-    try:
-        return _read_json(path)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        logger.warning("%s is unreadable; ignoring it", path, exc_info=True)
-        return None
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """The rows of a JSON Lines file; a last line cut short by a kill is skipped."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
-    rows = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            logger.warning("skipping an unreadable line of %s", path)
-    return rows
-
-
-def _diff_paths(recorded: Any, current: Any, prefix: str, out: list[str]) -> None:
-    if isinstance(recorded, dict) and isinstance(current, dict):
-        for key in sorted(set(recorded) | set(current), key=str):
-            path = f"{prefix}.{key}" if prefix else str(key)
-            if key not in recorded or key not in current:
-                out.append(path)
-            else:
-                _diff_paths(recorded[key], current[key], path, out)
-    elif isinstance(recorded, list) and isinstance(current, list) and all(isinstance(x, dict) for x in recorded + current):
-        if len(recorded) != len(current):
-            out.append(f"{prefix} ({len(recorded)} -> {len(current)} entries)")
-            return
-        for i, (a, b) in enumerate(zip(recorded, current, strict=True)):
-            _diff_paths(a, b, f"{prefix}[{i}]", out)
-    elif recorded != current:
-        out.append(prefix)
-
-
 def load_recorded_config(path: ConfigPath) -> TrainingConfig:
     """Load a run's ``resolved_config.yaml`` with the meaning it had when it was written.
 
@@ -1348,8 +1215,7 @@ def resume_config_differences(cfg: TrainingConfig, run_dir: ConfigPath) -> list[
         raise ResumeError(f"{run_dir} has no resolved_config.yaml: not a train_bootstrap.py run directory")
     recorded = resolve_config(load_recorded_config(recorded_path)).to_dict()
     current = resolve_config(cfg).to_dict()
-    diffs: list[str] = []
-    _diff_paths(recorded, current, "", diffs)
+    diffs = diff_paths(recorded, current)
     return [d for d in diffs if not any(d == p or d.startswith(p) for p in RESUME_NONMATERIAL_PATHS)]
 
 
@@ -1364,7 +1230,7 @@ def resume_mismatches(cfg: TrainingConfig, run_dir: ConfigPath) -> list[str]:
     problems: list[str] = []
     if (run_dir / "resolved_config.yaml").is_file():
         problems.extend(resume_config_differences(cfg, run_dir))
-    manifest = _read_json_lenient(run_dir / MANIFEST_NAME)
+    manifest = read_json(run_dir / MANIFEST_NAME, on_error="warn")
     recorded_hash = manifest.get("curriculum_hash") if isinstance(manifest, dict) else None
     if recorded_hash is not None and recorded_hash != _curriculum_hash(cfg):
         problems.append(f"curriculum (run_manifest.json's curriculum_hash {recorded_hash} != {_curriculum_hash(cfg)})")
@@ -1390,9 +1256,9 @@ def _history_entry_from_disk(
     stage: CurriculumStage, cfg: TrainingConfig, stage_dir: Path, extra: dict[str, Any]
 ) -> dict[str, Any]:
     """A finished stage's ``history`` entry, rebuilt from its config.json (or manifest record) and eval results."""
-    results = _read_json_lenient(stage_dir / "eval_results.json")
+    results = read_json(stage_dir / "eval_results.json", on_error="warn")
     if not isinstance(results, list):
-        results = _read_jsonl(stage_dir / "eval_results.jsonl")
+        results = read_jsonl(stage_dir / "eval_results.jsonl", on_error="warn")
     return {
         "stage": stage.name,
         "map_file": stage.map_file,
@@ -1562,15 +1428,13 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
             here would overwrite.
     """
     stages = cfg.curriculum.stages
-    status = _read_json_lenient(output_dir / "run_status.json") or {}
+    status = read_json(output_dir / "run_status.json", on_error="warn", expect=dict, default={})
     if status.get("status") == "curriculum_stalled":
         raise ResumeError(
             f"{output_dir} stalled at stage '{status.get('stalled_stage')}' (run_status.json); --resume continues "
             "interrupted runs. To try that stage again, start a new run with warm_start_path set to its best_model.zip."
         )
-    manifest = _read_json_lenient(output_dir / MANIFEST_NAME)
-    if manifest is not None and not isinstance(manifest, dict):
-        manifest = None
+    manifest = read_json(output_dir / MANIFEST_NAME, on_error="warn", expect=dict)
 
     @functools.cache
     def archived_matchups() -> dict[str, dict[str, Any]]:
@@ -1587,11 +1451,11 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
     for index, stage in enumerate(stages):
         stage_dir = output_dir / stage.name
         config_path = stage_dir / "config.json"
-        unreadable: Exception | None = None
+        unreadable: str | None = None
         try:
-            record = _read_json(config_path)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            record, unreadable = None, exc
+            record = read_json(config_path, on_error="raise")
+        except ArtifactError as exc:
+            record, unreadable = None, exc.issue.message
         entry = finished_by_manifest.get(stage.name)
         if isinstance(record, dict):
             # A historical stage measured its rollout opponent. Read what
@@ -1635,7 +1499,7 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
                 extra = {**entry["summary"], "promoted": True}
         elif unreadable is not None:
             raise ResumeError(
-                f"{config_path} is unreadable ({unreadable}) and {MANIFEST_NAME} has no record of stage "
+                f"{config_path} is unreadable (it {unreadable}) and {MANIFEST_NAME} has no record of stage "
                 f"'{stage.name}' finishing; restore or remove that file to resume"
             )
         else:
@@ -1669,7 +1533,7 @@ def _plan_resume(cfg: TrainingConfig, output_dir: Path, *, force: bool = False) 
     latest = stage_dir / "latest.zip"
     if current.get("stage") == stage.name:
         attempt = int(current.get("attempt", 0))
-        rows = _read_jsonl(stage_dir / "eval_results.jsonl")
+        rows = read_jsonl(stage_dir / "eval_results.jsonl", on_error="warn")
         if force:
             _check_active_matchup(stage, cfg, stage_dir, current, rows, archived_matchups().get(stage.name, {}))
         prior = [r for r in rows if int(r.get("attempt", 0)) < attempt]
@@ -1783,7 +1647,7 @@ class _RunManifest:
         # Every session's failures, so a resumed run reports them all.
         self.data["metadata_write_failures"] = self.failures.count
         self.data["metadata_write_failure_log"] = self.failures.what[-_FAILURE_LOG_LIMIT:]
-        self.failures.attempt(f"write {MANIFEST_NAME}", _write_json_atomically, self.path, self.data)
+        self.failures.attempt(f"write {MANIFEST_NAME}", write_json_atomic, self.path, self.data, default=str)
 
     def flush_failures(self) -> None:
         """Rewrite the manifest if write failures were recorded since its last write.
@@ -1852,16 +1716,9 @@ def _clear_episode_buffers(model: Any) -> None:
 
 
 def _copy_file_atomically(source: Path, target: Path) -> None:
-    """Copy ``source`` to ``target`` via a ``.partial`` sibling, so ``target`` is never half-written."""
-    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
-
-    partial = target.with_name(target.name + PARTIAL_SUFFIX)
-    try:
+    """Copy ``source``'s bytes to ``target`` atomically; unlike ``copy_atomic`` the copy gets its own mtime."""
+    with atomic_path(target) as partial:
         shutil.copyfile(source, partial)
-        os.replace(partial, target)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
 
 
 def _finish_completed_run(
@@ -1904,7 +1761,7 @@ def _finish_completed_run(
             checkpoint to rebuild it from.
     """
     final = output_dir / "final_model.zip"
-    status = _read_json_lenient(output_dir / "run_status.json")
+    status = read_json(output_dir / "run_status.json", on_error="warn")
     finished = isinstance(status, dict) and status.get("status") == "completed_curriculum"
     if finished and final.is_file():
         print(f"  {output_dir}: every stage already promoted; nothing to resume")
@@ -1926,7 +1783,7 @@ def _finish_completed_run(
     if last is not None and last.get("results") and not (last_dir / "eval_results.json").is_file():
         failures.attempt(
             f"write {stages[-1].name}/eval_results.json",
-            _write_json_atomically,
+            write_json_atomic,
             last_dir / "eval_results.json",
             last["results"],
             default=float,
@@ -2790,7 +2647,7 @@ def _run_curriculum_body(
         # ``history``). Every attempt's evals, in order.
         failures.attempt(
             f"write {stage.name}/eval_results.json",
-            _write_json_atomically,
+            write_json_atomic,
             stage_dir / "eval_results.json",
             stage_results,
             default=float,
@@ -2968,17 +2825,7 @@ def _run_curriculum_body(
 
 def _rewrite_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
     """Replace ``path`` with ``rows`` as JSON Lines (atomically)."""
-    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
-
-    partial = path.with_name(path.name + PARTIAL_SUFFIX)
-    try:
-        with partial.open("w", encoding="utf-8") as fh:
-            for row in rows:
-                fh.write(json.dumps(row, default=float) + "\n")
-        os.replace(partial, path)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    write_text_atomic(path, "".join(json.dumps(row, default=float) + "\n" for row in rows))
 
 
 def _print_stage_banner(
@@ -3043,58 +2890,34 @@ def _print_stage_banner(
 
 def _stage_env_kwargs(
     stage: CurriculumStage,
-    env_cfg: Any,
+    env_cfg: EnvConfig,
     *,
     opponent: str | None = None,
     opponent_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The shared env-parameter set for a stage, spelled out exactly once.
+    """The env keywords of a stage: ``EnvConfig.to_env_kwargs`` with the stage's own values over it.
 
-    Feeds both :func:`make_stage_env` (single eval/replay envs) and the
-    default vec-env training factory, so a new env parameter cannot be
-    forwarded in one path and silently dropped in the other — the drift
-    class ``make_stage_env``'s docstring describes. ``seed`` and ``gamma``
-    stay with the callers: they are the two knobs that legitimately differ
-    between train / eval / replay envs.
+    Feeds :func:`make_stage_env` (single eval / replay envs), the default
+    vec-env training factory and the stage's ``config.json``, so the three
+    cannot disagree, and a new ``EnvConfig`` field reaches all of them (a
+    hand-written list here once dropped ``fog_of_war`` and
+    ``max_flat_actions``). ``seed`` and ``gamma`` stay with the callers: they
+    are what legitimately differs between train / eval / replay envs.
+    ``flat_action_version`` is ``None`` only before :func:`resolve_config`.
     """
     if opponent is None:
         opponent = stage.opponent
         if opponent_kwargs is None:
             opponent_kwargs = stage.opponent_kwargs
 
-    return {
-        "map_file": stage.map_file,
-        "opponent": opponent,
-        "max_steps": stage.resolve_max_steps(env_cfg),
-        "max_turns": stage.resolve_max_turns(env_cfg),
-        "reward_config": stage.resolve_reward_config(env_cfg),
-        "enabled_units": env_cfg.enabled_units,
-        "action_space_type": env_cfg.action_space_type,
-        # Must match training: a config with a non-default cap (e.g.
-        # max_flat_actions: 1024) trains a Discrete(1024) policy, and a
-        # replay/sanity env silently built at the 512 default would
-        # reject the checkpoint (or worse, evaluate a truncated action
-        # space). This was the drift bug this helper exists to prevent.
-        "max_flat_actions": env_cfg.max_flat_actions,
-        # ``None`` only before resolve_config (run_curriculum resolves it
-        # first); the env then uses FLAT_ACTION_VERSION_LATEST.
-        "flat_action_version": env_cfg.flat_action_version,
-        "max_actions_per_turn": env_cfg.max_actions_per_turn,
-        "pad_to_size": env_cfg.pad_to_size,
-        "opponent_kwargs": opponent_kwargs,
-        "gold_scale": env_cfg.gold_scale,
-        "turn_scale": env_cfg.turn_scale,
-        "unit_count_scale": env_cfg.unit_count_scale,
-        "engine_overrides": env_cfg.engine_overrides,
-        # Was dropped here, so a curriculum with ``env.fog_of_war: true``
-        # trained and evaluated with full information (review rltrain-9).
-        "fog_of_war": env_cfg.fog_of_war,
-        # 1 (default), 2 or "random" (critic-gaps-2). The eval callback sets
-        # each eval episode's seat itself (``eval.eval_seats``).
-        "agent_seat": env_cfg.agent_seat,
-        "per_turn_potential": env_cfg.per_turn_potential,
-        "include_action_descriptors": env_cfg.include_action_descriptors,
-    }
+    return env_cfg.to_env_kwargs(
+        map_file=stage.map_file,
+        opponent=opponent,
+        opponent_kwargs=opponent_kwargs,
+        max_steps=stage.resolve_max_steps(env_cfg),
+        max_turns=stage.resolve_max_turns(env_cfg),
+        reward_config=stage.resolve_reward_config(env_cfg),
+    )
 
 
 def make_stage_env(
@@ -3307,24 +3130,6 @@ def record_curriculum_replays(
     return summaries
 
 
-def copy_file_atomically(src: str | Path, dst: str | Path) -> None:
-    """``shutil.copy2`` via a ``.partial`` sibling so ``dst`` is never half-written."""
-    import os
-    import shutil
-
-    from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
-
-    src_p = Path(src)
-    dst_p = Path(dst)
-    partial = dst_p.with_name(dst_p.name + PARTIAL_SUFFIX)
-    try:
-        shutil.copy2(src_p, partial)
-        os.replace(partial, dst_p)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
-
-
 def snapshot_stage_checkpoints(
     result: Mapping[str, Any],
     cfg: TrainingConfig,
@@ -3346,9 +3151,9 @@ def snapshot_stage_checkpoints(
         flat_final = checkpoints_dir / f"{stage_name}.zip"
         flat_best = checkpoints_dir / f"{stage_name}_best.zip"
         if (stage_dir / "stage_final.zip").exists():
-            copy_file_atomically(stage_dir / "stage_final.zip", flat_final)
+            copy_atomic(stage_dir / "stage_final.zip", flat_final)
         if (stage_dir / "best_model.zip").exists():
-            copy_file_atomically(stage_dir / "best_model.zip", flat_best)
+            copy_atomic(stage_dir / "best_model.zip", flat_best)
         stage = next(s for s in cfg.curriculum.stages if s.name == stage_name)
         eval_opp = stage.for_evaluation().opponent if hasattr(stage, "for_evaluation") else stage.opponent
         stage_checkpoints[stage_name] = {

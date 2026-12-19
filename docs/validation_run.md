@@ -177,6 +177,12 @@ recording them (each child writes to its own log file, never through the
 launcher, so it keeps logging; only the console copy stops); `status` then shows them as `running`, and a relaunch
 leaves them alone until they exit.
 
+One launcher works on a group at a time: it holds a lock
+(`<root>/_groups/<group>/.launcher.lock`) for as long as it runs, and a
+second `--group <id>` launch started meanwhile is refused (exit 2) and names
+the first one's pid. The lock ends with the launcher process, so a killed
+launcher never blocks the next one.
+
 ### 4.2 Colab
 
 `notebooks/ppo_bootstrap.ipynb`, section 10: run the setup cells (1–2b), set
@@ -279,7 +285,10 @@ In the first two hours check:
 - On Vertex nothing is submitted twice: a seed whose job is still active,
   or whose run in GCS finished or stalled, is skipped (checking GCS needs
   `google-cloud-storage`; without it, name the seeds to resubmit with
-  `--only-seeds`). A job that ended `JOB_STATE_FAILED` is resubmitted only
+  `--only-seeds`). When a job's state, or its run's record in GCS, cannot be
+  read (an expired `gcloud` login, no access to the bucket), the seed is
+  not resubmitted, the reason is printed, and the launch exits 1; so does
+  `status --jobs`. A job that ended `JOB_STATE_FAILED` is resubmitted only
   when its error names an interrupt exit status (130, 137, 143: preemption,
   a cancel); after exit 1, or a failure whose error names no exit status
   (a timeout, say), read its log and pass `--retry-failed`.
@@ -341,7 +350,8 @@ not fetched) is left out and named: the report's `runs` line reads "2 of 3
 expected", it gets a `missing_run` flag, and `--require-all-seeds` makes
 that exit 1.
 Vertex runs: `run_seeds.py fetch --group <group>` first (add
-`--include-checkpoints` for the zips).
+`--include-checkpoints` for the zips). It exits 1, naming the seeds, when a
+submitted seed's download failed or brought no files.
 
 What to report, in this order:
 
@@ -376,9 +386,13 @@ What to report, in this order:
    `missing_run` (a seed of the group with no run records here),
    `nonfinite_value` (a NaN or inf in a run's records, shown as missing),
    `train_diverged` (rollouts with NaN/inf in `train_metrics.csv`; the
-   PPO diagnostics beside it are over the finite rollouts only) and
+   PPO diagnostics beside it are over the finite rollouts only),
    `unreadable_artifact` (a torn or unparseable record of a run, left out
-   and named in that run's notes).
+   and named in that run's notes) and `value_target_mixed` (the
+   `policy_value_mae` / `policy_value_bias` of a run's stages, or of one
+   stage's runs, compare V(s0) with different returns: the undiscounted
+   one in rows written before the evaluator recorded `value_target`, the
+   discounted one since; `policy_value_target` says which).
    Report `active h` (the launcher's session times) as each seed's wall
    clock: `wall h` also counts the time between sessions.
 5. **v52a, qualitatively** (§4): only the stages marked comparable (same map,

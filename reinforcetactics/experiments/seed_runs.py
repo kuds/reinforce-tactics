@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -52,6 +53,8 @@ from reinforcetactics.experiments.artifacts import ReadIssue, read_json, write_j
 # The run-dir states are seed states too (with FAILED / RUNNING / SUBMITTED below): COMPLETED is exported for callers.
 from reinforcetactics.experiments.run_state import COMPLETED as COMPLETED
 from reinforcetactics.experiments.run_state import DONE_STATES, INTERRUPTED, PENDING, STALLED
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRAIN_SCRIPT = "scripts/train/train_bootstrap.py"
@@ -78,6 +81,10 @@ INTERRUPT_CODES = frozenset({EXIT_SIGINT, EXIT_SIGTERM})
 EXIT_SIGHUP = 129
 EXIT_SIGKILL = 137
 KILLED_CODES = frozenset({EXIT_SIGHUP, EXIT_SIGKILL})
+# scripts/cloud/vertex_train.py (the container's entrypoint) exits with this
+# when the command exited 0 and its output could not all be uploaded
+# (EX_IOERR; its EXIT_SYNC_INCOMPLETE, kept equal by a test).
+EXIT_UPLOAD_INCOMPLETE = 74
 
 # A seed's state is its run dir's (run_state: PENDING, INTERRUPTED, COMPLETED,
 # STALLED; DONE_STATES are the last two), or one of FAILED from a session's
@@ -93,6 +100,11 @@ SUBMITTED = "submitted"
 # never resumes a run dir that is still being written, and the launcher can
 # tell a live run from an interrupted one.
 RUN_LOCK = ".train_bootstrap.lock"
+# run_seeds.py holds an exclusive flock on this file in the group's directory
+# while it starts and records the group's seeds (acquire_group_lock): a second
+# launcher on the group would start the seeds still queued behind --parallel a
+# second time and overwrite the first one's seed_group.json.
+GROUP_LOCK = ".launcher.lock"
 
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 GROUP_RE = re.compile(r"^(\d{8}_\d{6})_([a-z0-9][a-z0-9-]{0,30})$")
@@ -205,7 +217,6 @@ class SeedStreams:
 
     n_envs: int
     n_eval: int
-    n_seats: int
     seed_offset: int
     resample: bool
     max_blocks: int
@@ -251,7 +262,6 @@ def seed_streams(cfg: Any) -> SeedStreams:
     return SeedStreams(
         n_envs=max(1, int(pick(env, "n_envs", _DEFAULTS["n_envs"]))),
         n_eval=max(1, n_eval) * (1 if ev.get("pair_seat_seeds", True) else len(seats)),
-        n_seats=len(seats),
         seed_offset=int(pick(ev, "seed_offset", _DEFAULTS["seed_offset"])),
         resample=bool(ev.get("resample_eval_seeds")),
         max_blocks=math.ceil(budget / eval_freq),
@@ -372,6 +382,10 @@ class RunLockedError(RuntimeError):
     """Another live process holds the run directory's lock."""
 
 
+class GroupLockedError(RuntimeError):
+    """Another live launcher holds the group's lock."""
+
+
 def _fcntl() -> Any:
     try:
         import fcntl
@@ -381,10 +395,14 @@ def _fcntl() -> Any:
 
 
 def lock_holder(run_dir: str | Path) -> dict[str, Any]:
-    """What the lock file says about its holder (``pid``, ``host``, ``started_at``); {} if unreadable."""
+    """What the run dir's lock file says about its holder (``pid``, ``host``, ``started_at``); {} if unreadable."""
+    return _lock_file_holder(Path(run_dir) / RUN_LOCK)
+
+
+def _lock_file_holder(path: Path) -> dict[str, Any]:
     # Read while its holder may be writing it: a half-written file is expected, and says nothing.
     unreadable: list[ReadIssue] = []
-    return read_json(Path(run_dir) / RUN_LOCK, on_error="record", expect=dict, default={}, issues=unreadable)
+    return read_json(path, on_error="record", expect=dict, default={}, issues=unreadable)
 
 
 # Locks this process holds: {lock path: (pid, fd)}. flock treats every open()
@@ -423,12 +441,57 @@ def acquire_run_lock(run_dir: str | Path, *, attempts: int = 5, wait: float = 0.
     when another process holds the lock -- a trainer still running in this
     directory. ``attempts`` covers a status probe holding it for an instant.
     """
+    run_dir = Path(run_dir).resolve()
+
+    def busy(holder: dict[str, Any]) -> Exception:
+        return RunLockedError(
+            f"{run_dir} is in use by another process ({_who(holder)}); a second trainer "
+            "would write the same run dir. Wait for it to finish, or stop it first."
+        )
+
+    return _acquire_lock(run_dir / RUN_LOCK, busy, attempts=attempts, wait=wait)
+
+
+def release_run_lock(run_dir: str | Path) -> None:
+    """Release a lock this process took with :func:`acquire_run_lock` (no-op otherwise)."""
+    _release_lock(Path(run_dir).resolve() / RUN_LOCK)
+
+
+def acquire_group_lock(root: str | Path, group: str, *, attempts: int = 5, wait: float = 0.2) -> int | None:
+    """Take an exclusive lock on the group's ``GROUP_LOCK`` for as long as a launcher works on the group.
+
+    Returns the descriptor, or None where file locks do not work (the launch
+    goes on unlocked, as before). Raises :class:`GroupLockedError` when
+    another live launcher holds it. The lock ends with
+    :func:`release_group_lock` or with the process, however it ends, so a
+    killed launcher never leaves a stale one; its children do not inherit it.
+    """
+    directory = group_dir(root, group).resolve()
+
+    def busy(holder: dict[str, Any]) -> Exception:
+        return GroupLockedError(
+            f"group {group} is being launched by another run_seeds.py ({_who(holder)}); the seeds it has "
+            "queued would be started twice and its seed_group.json overwritten. Wait for it, or stop that launcher."
+        )
+
+    return _acquire_lock(directory / GROUP_LOCK, busy, attempts=attempts, wait=wait)
+
+
+def release_group_lock(root: str | Path, group: str) -> None:
+    """Release a lock this process took with :func:`acquire_group_lock` (no-op otherwise)."""
+    _release_lock(group_dir(root, group).resolve() / GROUP_LOCK)
+
+
+def _who(holder: Mapping[str, Any]) -> str:
+    return ", ".join(f"{k} {holder[k]}" for k in ("pid", "host", "started_at") if holder.get(k)) or "holder unknown"
+
+
+def _acquire_lock(path: Path, busy: Callable[[dict[str, Any]], Exception], *, attempts: int, wait: float) -> int | None:
+    """An exclusive flock on ``path`` (created with its directory), kept open; ``busy(holder)`` is raised when it is taken."""
     fcntl = _fcntl()
     if fcntl is None:
         return None
-    run_dir = Path(run_dir).resolve()
-    run_dir.mkdir(parents=True, exist_ok=True)
-    path = run_dir / RUN_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
     held = _held_fd(path)
     if held is not None:
         return held
@@ -443,12 +506,7 @@ def acquire_run_lock(run_dir: str | Path, *, attempts: int = 5, wait: float = 0.
         except BlockingIOError:
             if attempt + 1 >= max(1, attempts):
                 os.close(fd)
-                holder = lock_holder(run_dir)
-                who = ", ".join(f"{k} {holder[k]}" for k in ("pid", "host", "started_at") if holder.get(k))
-                raise RunLockedError(
-                    f"{run_dir} is in use by another process ({who or 'holder unknown'}); a second trainer "
-                    "would write the same run dir. Wait for it to finish, or stop it first."
-                ) from None
+                raise busy(_lock_file_holder(path)) from None
             time.sleep(wait)
         except OSError:
             # A filesystem without flock (some network / FUSE mounts): no lock.
@@ -464,9 +522,7 @@ def acquire_run_lock(run_dir: str | Path, *, attempts: int = 5, wait: float = 0.
     return fd
 
 
-def release_run_lock(run_dir: str | Path) -> None:
-    """Release a lock this process took with :func:`acquire_run_lock` (no-op otherwise)."""
-    path = Path(run_dir).resolve() / RUN_LOCK
+def _release_lock(path: Path) -> None:
     held = _HELD_LOCKS.pop(str(path), None)
     if held is not None and held[0] == os.getpid():
         try:
@@ -846,6 +902,44 @@ def write_group(path: str | Path, data: Mapping[str, Any]) -> None:
     write_json_atomic(path, data, default=str)
 
 
+def record_session(
+    path: str | Path, manifest: dict[str, Any], seed: int, session: dict[str, Any], last_state: str
+) -> dict[str, Any]:
+    """Record one session of one seed in the group file, keeping what the file says about the other seeds.
+
+    A launcher holds the manifest in memory for hours; writing that copy back
+    whole would undo whatever another process recorded meanwhile (a second
+    launcher where the group lock is unavailable, a Vertex relaunch). So the
+    file is read again and only ``runs[seed]`` is changed: ``session`` replaces
+    the entry with its ``pid`` and ``started_at`` or is appended, and
+    ``last_state`` is set. ``manifest`` (updated in place) takes the file's
+    ``runs``. Returns the seed's record. An unreadable file is rewritten from
+    ``manifest``.
+    """
+    try:
+        on_disk = read_group(path)
+    except (OSError, ValueError):
+        on_disk = None
+    key = str(seed)
+    if on_disk is not None:
+        runs = dict(on_disk.get("runs") or {})
+        for other, known in manifest["runs"].items():
+            runs.setdefault(other, known)
+        manifest["runs"] = runs
+    record = manifest["runs"][key]
+    sessions = record.setdefault("sessions", [])
+    identity = (session.get("pid"), session.get("started_at"))
+    for i, known in enumerate(sessions):
+        if (known.get("pid"), known.get("started_at")) == identity:
+            sessions[i] = session
+            break
+    else:
+        sessions.append(session)
+    record["last_state"] = last_state
+    write_group(path, {**(on_disk or manifest), "runs": manifest["runs"]})
+    return record
+
+
 def manifest_mismatches(
     manifest: Mapping[str, Any], *, digest: str, seeds: Sequence[int], train_args: Sequence[str]
 ) -> list[str]:
@@ -1062,7 +1156,12 @@ def run_local(
     started in its own session and pinned to ``spec.cpu_set`` (Linux).
     ``on_start`` / ``on_exit`` get the session record (``started_at``,
     ``ended_at``, ``exit_code``, ``cmd``, ``cpu_set``, ``gpu``, ``pid``,
-    ``log``) so the caller can persist it.
+    ``log``) so the caller can persist it. A child that cannot be started (a
+    CPU set the machine lacks, a missing interpreter, no memory to fork) is a
+    session that ended at once with exit code 1 and an ``error``; the other
+    seeds run on. Any other exception in here stops the running children
+    the way a SIGTERM to this process does before it propagates, so a crashed
+    launcher does not leave trainers behind that nobody records.
 
     SIGINT / SIGTERM to this process (with ``handle_signals``) is forwarded
     to every child, no new child starts, and after ``kill_timeout`` seconds
@@ -1080,6 +1179,7 @@ def run_local(
     running: dict[int, _Running] = {}
     result = LocalRunResult()
     received: list[int] = []
+    crashed = False
 
     def on_signal(signum: int, _frame: Any) -> None:
         received.append(signum)
@@ -1106,7 +1206,34 @@ def run_local(
         free_slots.append(slot)
         free_slots.sort()
         if on_exit is not None:
-            on_exit(item.spec, item.session)
+            try:
+                on_exit(item.spec, item.session)
+            except Exception:
+                if not crashed:
+                    raise
+                # Already unwinding from an error: stopping the other children comes first.
+                logger.exception("could not record the exit of seed %s", item.spec.seed)
+
+    def stop_children(forward: int) -> None:
+        """Send ``forward`` to every running child, wait up to ``kill_timeout`` (or a second signal), kill the rest."""
+        for item in running.values():
+            try:
+                item.proc.send_signal(forward)
+            except OSError:
+                pass
+        deadline = time.monotonic() + kill_timeout
+        while running and time.monotonic() < deadline and len(received) < 2:
+            for slot, item in list(running.items()):
+                rc = item.proc.poll()
+                if rc is not None:
+                    finish(slot, rc)
+            time.sleep(poll_interval)
+        for slot, item in list(running.items()):
+            try:
+                os.killpg(item.proc.pid, signal.SIGKILL)
+            except (OSError, AttributeError):
+                item.proc.kill()
+            finish(slot, item.proc.wait())
 
     def start(seed: int, slot: int) -> None:
         spec = make_spec(seed, slot)
@@ -1120,18 +1247,45 @@ def run_local(
         # The child's logging: this process's level, and the run and seed its
         # records and log file name carry; its stdout is already a file (captured).
         env = {**spec.env, **logsetup.child_env(captured=True, run=Path(spec.run_dir).name, seed=spec.seed)}
+        session: dict[str, Any] = {
+            "started_at": utc_now(),
+            "ended_at": None,
+            "exit_code": None,
+            "cmd": list(spec.cmd),
+            "cpu_set": format_cpu_set(spec.cpu_set),
+            "gpu": spec.gpu,
+            "pid": None,
+            "host": _hostname(),
+            "log": str(log_path),
+        }
         # The child writes to its log file directly, never through this
         # process: with ``tee`` the console follows the file instead.
-        proc = subprocess.Popen(
-            spec.cmd,
-            env=env,
-            cwd=spec.cwd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            preexec_fn=_preexec(spec.cpu_set),
-        )
+        try:
+            proc = subprocess.Popen(
+                spec.cmd,
+                env=env,
+                cwd=spec.cwd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                preexec_fn=_preexec(spec.cpu_set),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            # SubprocessError: preexec_fn raised (sched_setaffinity to CPUs this machine lacks).
+            error = f"{type(exc).__name__}: {exc}"
+            log.write(f"# {utc_now()} could not start: {error}\n")
+            log.close()
+            session.update(ended_at=utc_now(), exit_code=EXIT_FAILED, error=error)
+            result.exit_codes[seed] = EXIT_FAILED
+            free_slots.append(slot)
+            free_slots.sort()
+            if on_start is not None:
+                on_start(spec, session)
+            if on_exit is not None:
+                on_exit(spec, session)
+            return
+        session["pid"] = proc.pid
         pump = None
         child_done = None
         if tee:
@@ -1141,17 +1295,6 @@ def run_local(
                 target=_follow, args=(log_path, offset, console, prefix, child_done, poll_interval), daemon=True
             )
             pump.start()
-        session = {
-            "started_at": utc_now(),
-            "ended_at": None,
-            "exit_code": None,
-            "cmd": list(spec.cmd),
-            "cpu_set": format_cpu_set(spec.cpu_set),
-            "gpu": spec.gpu,
-            "pid": proc.pid,
-            "host": _hostname(),
-            "log": str(log_path),
-        }
         running[slot] = _Running(spec=spec, proc=proc, session=session, log=log, pump=pump, child_done=child_done)
         if on_start is not None:
             on_start(spec, session)
@@ -1171,25 +1314,15 @@ def run_local(
             first = received[0]
             result.signalled = first
             # A hangup is forwarded as SIGTERM, the signal the trainer checkpoints on.
-            forward = signal.SIGTERM if first == getattr(signal, "SIGHUP", None) else first
-            for item in running.values():
-                try:
-                    item.proc.send_signal(forward)
-                except OSError:
-                    pass
-            deadline = time.monotonic() + kill_timeout
-            while running and time.monotonic() < deadline and len(received) < 2:
-                for slot, item in list(running.items()):
-                    rc = item.proc.poll()
-                    if rc is not None:
-                        finish(slot, rc)
-                time.sleep(poll_interval)
-            for slot, item in list(running.items()):
-                try:
-                    os.killpg(item.proc.pid, signal.SIGKILL)
-                except (OSError, AttributeError):
-                    item.proc.kill()
-                finish(slot, item.proc.wait())
+            stop_children(signal.SIGTERM if first == getattr(signal, "SIGHUP", None) else first)
+    except BaseException:
+        # Anything unexpected (a callback that cannot write the group file, a
+        # bug): the children run in their own sessions and would train on with
+        # nobody recording them. Stop them as a SIGTERM to this process would,
+        # then let the error through.
+        crashed = True
+        stop_children(signal.SIGTERM)
+        raise
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -1289,28 +1422,44 @@ def job_region(resource: str) -> str | None:
 Runner = Callable[..., Any]
 
 
-def describe_job(resource: str, runner: Runner = subprocess.run) -> tuple[str | None, str]:
-    """``(state, error message)`` of a job from ``gcloud ai custom-jobs describe``; ``(None, "")`` if unknown."""
+@dataclass(frozen=True)
+class JobDescription:
+    """What ``gcloud ai custom-jobs describe`` said about a job.
+
+    ``state`` is ``JOB_STATE_RUNNING`` and the like, None when it could not be
+    learned; ``message`` is the job's own error message (a failed job's exit
+    status is in it); ``problem`` says why the state is unknown (gcloud's
+    error line, such as an expired login), "" when it is known.
+    """
+
+    state: str | None
+    message: str = ""
+    problem: str = ""
+
+
+def describe_job(resource: str, runner: Runner = subprocess.run) -> JobDescription:
+    """The state of a job from ``gcloud ai custom-jobs describe`` (state None, with the reason, if unknown)."""
     cmd = ["gcloud", "ai", "custom-jobs", "describe", resource, "--format=value(state,error.message)"]
     region = job_region(resource)
     if region:
         cmd.append(f"--region={region}")
     try:
         proc = runner(cmd, capture_output=True, text=True, check=False)
-    except OSError:
-        return None, ""
-    if getattr(proc, "returncode", 1) != 0:
-        return None, ""
+    except OSError as exc:
+        return JobDescription(None, problem=f"gcloud could not be run ({exc})")
+    code = getattr(proc, "returncode", 1)
+    if code != 0:
+        errors = [line.strip() for line in (getattr(proc, "stderr", "") or "").splitlines() if line.strip()]
+        # gcloud's "ERROR: (gcloud.ai...) ..." line when there is one (advice follows it), else its last line.
+        problem = next((line for line in errors if line.startswith("ERROR")), errors[-1] if errors else "")
+        return JobDescription(None, problem=problem or f"gcloud exited {code}")
     lines = [line for line in (getattr(proc, "stdout", "") or "").strip().splitlines() if line.strip()]
     if not lines:
-        return None, ""
+        return JobDescription(None, problem="gcloud printed no state")
     state, _, message = lines[-1].partition("\t")
-    return state.strip() or None, message.strip()
-
-
-def describe_job_state(resource: str, runner: Runner = subprocess.run) -> str | None:
-    """The job's state (``JOB_STATE_RUNNING``, ...) from ``gcloud ai custom-jobs describe``; None if unknown."""
-    return describe_job(resource, runner=runner)[0]
+    if not state.strip():
+        return JobDescription(None, problem="gcloud printed no state")
+    return JobDescription(state.strip(), message.strip())
 
 
 _EXIT_STATUS_RE = re.compile(r"non-zero status of (\d+)")
@@ -1323,32 +1472,54 @@ def job_exit_status(message: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+class GcsStateError(RuntimeError):
+    """The run's records in GCS could not be read (no access, an expired login, a network error)."""
+
+
+def _is_not_found(exc: BaseException) -> bool:
+    # google.api_core.exceptions.NotFound, told by its HTTP code so that the optional library is not imported here.
+    return getattr(exc, "code", None) == 404
+
+
 def gcs_run_state(output_uri: str, run: str, client: Any = None) -> str | None:
     """The run's state from ``<output_uri>/<run>/run_status.json`` in GCS (completed / stalled), else None.
 
-    Raises ImportError when google-cloud-storage is missing and no
-    ``client`` is given.
+    None means the bucket was read and the run is not finished there: no
+    run_status.json, one that is not valid JSON, or a completed status
+    without its final_model.zip. Raises :class:`GcsStateError` when the
+    bucket could not be read (not finished and not known are different
+    answers to "may this seed be resubmitted?"), and ImportError when
+    google-cloud-storage is missing and no ``client`` is given.
     """
     from reinforcetactics.cloud.storage import parse_gcs_uri
 
     if client is None:
-        from google.cloud import storage  # noqa: F401 - raises ImportError without the library
+        from google.cloud import storage  # raises ImportError without the library
 
-        client = storage.Client()
+        try:
+            client = storage.Client()
+        except Exception as exc:  # no credentials, no project
+            raise GcsStateError(f"cannot open a GCS client ({type(exc).__name__}: {exc})") from exc
     bucket, prefix = parse_gcs_uri(output_uri)
     base = f"{prefix}/{run}" if prefix else run
     handle = client.bucket(bucket)
     try:
-        status = json.loads(handle.blob(f"{base}/run_status.json").download_as_text())
-    except Exception:  # noqa: BLE001 - missing object or unreadable: not finished
+        text = handle.blob(f"{base}/run_status.json").download_as_text()
+    except Exception as exc:
+        if _is_not_found(exc):
+            return None
+        raise GcsStateError(f"cannot read {output_uri}/{run}/run_status.json ({type(exc).__name__}: {exc})") from exc
+    try:
+        status = json.loads(text)
+    except ValueError:  # a torn record: not finished
         return None
     status = status if isinstance(status, dict) else None
     has_final_model = False
     if status is not None and status.get("status") == run_state.STATUS_COMPLETED:
         try:
             has_final_model = bool(handle.blob(f"{base}/final_model.zip").exists())
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception as exc:
+            raise GcsStateError(f"cannot look for {output_uri}/{run}/final_model.zip ({type(exc).__name__}: {exc})") from exc
     # The same rule as a local run dir; only the two finished states can be told from the bucket.
     evidence = run_state.RunEvidence(
         status=status,

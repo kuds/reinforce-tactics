@@ -83,7 +83,7 @@ class TestRunRecord:
         def refuse(src, dst):
             raise OSError("disk full")
 
-        monkeypatch.setattr(bootstrap.os, "replace", refuse)
+        monkeypatch.setattr("os.replace", refuse)  # what the atomic writer renames the record into place with
         built = []
         with pytest.raises(OSError, match="disk full"):
             run_curriculum(

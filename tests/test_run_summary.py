@@ -27,7 +27,6 @@ from reinforcetactics.experiments.stats import (
     paired_seat_interval,
     t_quantile_975,
     wilson_interval,
-    z_two_sided,
 )
 from tests.helpers.run_dirs import MAP, PER_EPISODE, eval_row, make_config, stage, write_run
 
@@ -598,14 +597,6 @@ class TestAggregation:
         assert (d["n"], d["mean"], d["sd"], d["median"]) == (3, 2.0, 1.0, 2.0)
         assert d["ci95_hi"] - d["mean"] == pytest.approx(4.3027 / 3**0.5)
 
-    def test_wilson_matches_the_gate_formula(self):
-        from reinforcetactics.rl.evaluation import wilson_lower_bound
-
-        for wins, n in ((0, 10), (7, 10), (80, 80), (33, 80)):
-            lo, hi = wilson_interval(wins, n, 0.95)
-            assert lo == pytest.approx(wilson_lower_bound(wins, n, z_two_sided(0.95)))
-            assert hi == pytest.approx(1 - wilson_lower_bound(n - wins, n, z_two_sided(0.95)))
-
 
 class TestReplicateCheck:
     def test_only_seed_or_device_differs(self, tmp_path):
@@ -813,6 +804,57 @@ class TestWinRateIntervals:
         row["pair_seat_seeds"] = False
         a = self._stage(tmp_path, "unpaired", row)
         assert (a["stoch_ci_method"], a["greedy_ci_method"]) == ("wilson", "wilson")
+
+
+class TestValueTarget:
+    """value_mae / value_bias once compared V(s0) with the undiscounted return and now use the discounted one."""
+
+    @staticmethod
+    def _stage_rows(start: int, target: str | None) -> list[dict]:
+        rows = _rows(start, [(8, 1, 1), (9, 1, 0)])
+        health = {"mean_norm_entropy": 0.4, "greedy_disagreement_rate": 0.1, "value_mae": 3.0, "value_bias": -1.0}
+        if target is not None:
+            health["value_target"] = target
+        rows[-1]["policy_health"] = health
+        return rows
+
+    def _run(self, root: Path, seed: int, targets: tuple[str | None, str | None]) -> Path:
+        stages = [
+            stage("A", self._stage_rows(0, targets[0]), promoted=True, start=0, end=200),
+            stage("B", self._stage_rows(200, targets[1]), promoted=True, start=200, end=400),
+        ]
+        return write_run(root, f"20260928_120000_vt_s{seed}", stages, seed=seed)
+
+    def test_a_row_from_before_the_label_is_undiscounted(self):
+        assert rs._value_target({"value_mae": 3.0}) == "undiscounted"
+        assert rs._value_target({"value_mae": 3.0, "value_target": "discounted"}) == "discounted"
+        assert rs._value_target({"mean_norm_entropy": 0.4, "value_mae": None, "value_bias": None}) is None
+
+    def test_one_target_everywhere_is_not_flagged(self, tmp_path):
+        runs = [rs.read_run(self._run(tmp_path, seed, ("discounted", "discounted"))) for seed in (42, 1042)]
+        summary = rs.build_summary(runs)
+        assert [s["policy_value_target"] for s in summary["runs"][0]["stages"]] == ["discounted", "discounted"]
+        assert not [f for f in summary["flags"] if f["kind"] == "value_target_mixed"]
+
+    def test_a_run_resumed_across_the_change_is_flagged(self, tmp_path, summarize_seeds):
+        run = self._run(tmp_path, 42, (None, "discounted"))
+        out = tmp_path / "out"
+        assert summarize_seeds.main([str(run), "--out-dir", str(out), "--quiet"]) == 0
+        summary = json.loads((out / "summary.json").read_text())
+        assert [s["policy_value_target"] for s in summary["runs"][0]["stages"]] == ["undiscounted", "discounted"]
+        (flag,) = [f for f in summary["flags"] if f["kind"] == "value_target_mixed"]
+        assert (flag["run"], flag["stage"]) == ("s42", None)
+        assert "discounted: B; undiscounted: A" in flag["detail"]
+        assert "- **value_target_mixed** s42:" in (out / "report.md").read_text()
+        with (out / "per_seed_stage.csv").open() as fh:
+            assert [r["policy_value_target"] for r in csv.DictReader(fh)] == ["undiscounted", "discounted"]
+
+    def test_runs_of_both_kinds_in_one_stage_are_flagged(self, tmp_path):
+        old = rs.read_run(self._run(tmp_path, 42, (None, None)))
+        new = rs.read_run(self._run(tmp_path, 1042, ("discounted", "discounted")))
+        flags = [f for f in rs.build_summary([old, new])["flags"] if f["kind"] == "value_target_mixed"]
+        assert [(f["run"], f["stage"]) for f in flags] == [(None, "A"), (None, "B")]
+        assert "discounted: s1042; undiscounted: s42" in flags[0]["detail"]
 
 
 class TestNonFiniteValues:

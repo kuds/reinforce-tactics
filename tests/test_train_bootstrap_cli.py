@@ -247,6 +247,24 @@ def test_real_sigterm_uploads_the_run_and_exits_143(tmp_path):
     assert "stage_1/eval_results.jsonl" in uploaded[1:]
 
 
+def test_help_needs_no_training_stack():
+    """--help (and argument parsing) must not import torch, SB3, numpy or the rl package."""
+    code = (
+        "import runpy, sys\n"
+        f"sys.argv = [{str(SCRIPT)!r}, '--help']\n"
+        "try:\n"
+        f"    runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 0, exc.code\n"
+        "heavy = sorted(m for m in ('torch', 'stable_baselines3', 'sb3_contrib', 'numpy', 'matplotlib', 'yaml',"
+        " 'reinforcetactics.rl') if m in sys.modules)\n"
+        "assert not heavy, heavy\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=REPO_ROOT)
+    assert done.returncode == 0, done.stderr
+    assert "--resume-if-exists" in done.stdout
+
+
 # ---------------------------------------------------------------------------
 # --seed, --resume-if-exists, --check-only (the per-seed command of run_seeds.py)
 # ---------------------------------------------------------------------------
@@ -436,6 +454,38 @@ class TestSeedAndCheckOnly:
         assert "Config OK" in capsys.readouterr().out
         with pytest.raises(KeyError, match="Unknown config key"):
             train_bootstrap.main(["--config", str(config), "--check-only", "--set", "curriculum.stages[s].bogus=1", *_COMMON])
+
+    def test_set_syntax(self, train_bootstrap, fake_curriculum, tmp_path):
+        """--set goes through cli_config.parse_set_items: YAML values, a YAML null unsets, a bare word is refused."""
+        calls, config = fake_curriculum
+        argv = ["--config", str(config), "--output-dir", str(tmp_path / "r"), *_COMMON]
+        sets = ["--set", "env.enabled_units=[W, M]", "--set", "ppo.gamma=0.97", "--set", "env.max_turns=null"]
+        assert train_bootstrap.main([*argv, *sets]) == 0
+        cfg = calls[0]["cfg"]
+        assert (cfg.env.enabled_units, cfg.ppo.gamma, cfg.env.max_turns) == (["W", "M"], 0.97, None)
+        with pytest.raises(SystemExit, match=r"--set expects KEY=VALUE, got: 'ppo.gamma'"):
+            train_bootstrap.main([*argv, "--check-only", "--set", "ppo.gamma"])
+
+    def test_the_record_keeps_the_device_as_given(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """cfg-13: 'auto' was resolved into resolved_config.yaml, so a resume elsewhere kept the first machine's device."""
+        import torch
+        import yaml
+
+        calls, config = fake_curriculum
+        common = [a for a in _COMMON if a not in ("--device", "cpu")]
+
+        def recorded(name: str, *extra: str) -> str:
+            out = tmp_path / name
+            assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *extra, *common]) == 0
+            return yaml.safe_load((out / "resolved_config.yaml").read_text())["ppo"]["device"]
+
+        assert recorded("default") == "auto"  # the config's own value, not this machine's answer to it
+        assert calls[-1]["cfg"].ppo.device == "auto"
+        machine = "cuda" if torch.cuda.is_available() else "cpu"
+        assert f" on {machine}\nOutput dir: " in capsys.readouterr().out  # the banner names the device in use
+        assert recorded("flag", "--device", "cpu") == "cpu"  # an explicit override is recorded like --set
+        assert recorded("set", "--set", "ppo.device=cpu") == "cpu"
+        assert recorded("explicit_auto", "--device", "auto") == "auto"
 
     def test_torch_threads(self, train_bootstrap, fake_curriculum, tmp_path):
         import torch

@@ -154,6 +154,36 @@ def test_run_level_final_checkpoint_selects_source_stage(tmp_path):
         assert settings["max_steps"] == stage.resolve_max_steps(cfg.env)
 
 
+def test_final_checkpoint_stage_survives_a_torn_status_and_a_manifest_without_promoted(tmp_path, caplog):
+    """A kill mid-write left run_status.json unparseable (a JSONDecodeError), and a manifest entry without
+    ``promoted`` raised KeyError; both now fall through to what the records do say."""
+    from reinforcetactics.rl.saved_policy import _final_stage_name
+
+    names = ["a", "b", "c"]
+    (tmp_path / "run_status.json").write_text('{"status": "completed_curr')
+    manifest = tmp_path / "run_manifest.json"
+    manifest.write_text(json.dumps({"completed": [{"stage": "a", "promoted": True}, {"stage": "b", "promoted": False}]}))
+    with caplog.at_level("WARNING"):
+        assert _final_stage_name(tmp_path, names) == "b"  # the stage that did not promote ended the run
+    assert "run_status.json" in caplog.text and "not valid JSON" in caplog.text
+
+    manifest.write_text(json.dumps({"completed": [{"stage": "a", "promoted": True}, {"stage": "c"}]}))
+    assert _final_stage_name(tmp_path, names) == "c"  # the last stage, whatever its record says
+    for unknown in ({"completed": [{"stage": "a"}]}, {"completed": ["a"]}, {"completed": [{"stage": "a", "promoted": True}]}):
+        manifest.write_text(json.dumps(unknown))
+        with pytest.raises(ValueError, match="--stage"):
+            _final_stage_name(tmp_path, names)
+    manifest.write_text('{"completed": [')  # torn too: nothing identifies the stage
+    with pytest.raises(ValueError, match="--stage"):
+        _final_stage_name(tmp_path, names)
+
+
+def test_a_torn_training_record_is_named(tmp_path):
+    (tmp_path / "config.json").write_text('{"env_config": {"map_file"')
+    with pytest.raises(ValueError, match=r"config\.json: is not valid JSON"):
+        recorded_env_kwargs(tmp_path / "model.zip")
+
+
 def test_seeded_checkpoint_eval_uses_reproducible_random_terrain(tmp_path):
     env = StrategyGameEnv(action_space_type="flat_discrete", max_flat_actions=32)
     model = MaskablePPO("MultiInputPolicy", env)

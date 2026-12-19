@@ -248,12 +248,14 @@ class TestBuildEnv:
         assert vec.get_attr("max_steps") == [500, 500]
 
 
+def _map(env) -> list:
+    return env.unwrapped.initial_map_data.values.tolist()
+
+
 class TestMapSeedReachesEveryFactory:
     """``map_seed`` existed on the env and on make_maskable_env only; the vec and self-play factories raised TypeError."""
 
-    @staticmethod
-    def _map(env) -> list:
-        return env.unwrapped.initial_map_data.values.tolist()
+    _map = staticmethod(_map)
 
     def test_same_map_seed_same_map_everywhere(self):
         reference = self._map(StrategyGameEnv(map_file=None, map_seed=5))
@@ -265,6 +267,74 @@ class TestMapSeedReachesEveryFactory:
         assert self._map(make_self_play_env(map_seed=5)) == reference
         mixed = make_self_play_vec_env(n_envs=2, map_seed=5, use_subprocess=False, bot_ratio=0.5)
         assert [self._map(env) for env in mixed.envs] == [reference, reference]
+
+
+class TestGeneratedMapFollowsTheRunSeed:
+    """``map_file=None`` (review env-2): the run seed decides the one map, for every worker and on every launch.
+
+    Before, each DummyVecEnv worker drew a different map from the global
+    RNG, a SubprocVecEnv pool's shared map changed from launch to launch
+    with the same seed, and the eval env got yet another map.
+    """
+
+    def test_pool_workers_share_the_map_of_the_run_seed(self):
+        reference = _map(StrategyGameEnv(map_file=None, map_seed=3))
+        np.random.seed(123)  # the global RNG the map used to come from must not matter
+        vec = make_maskable_vec_env(n_envs=3, seed=3, use_subprocess=False)
+        try:
+            assert [_map(env) for env in vec.envs] == [reference] * 3
+            assert vec.get_attr("map_seed") == [3, 3, 3]
+        finally:
+            vec.close()
+        assert _map(make_maskable_env(map_file=None, map_seed=3, seed=10_003)) == reference
+
+    def test_a_different_run_seed_is_a_different_map(self):
+        maps = []
+        for seed in (3, 4):
+            vec = make_maskable_vec_env(n_envs=1, seed=seed)
+            maps.append(_map(vec.envs[0]))
+            vec.close()
+        assert maps[0] != maps[1]
+
+    def test_self_play_and_bot_workers_share_it_too(self):
+        reference = _map(StrategyGameEnv(map_file=None, map_seed=3))
+        mixed = make_self_play_vec_env(n_envs=2, seed=3, use_subprocess=False, bot_ratio=0.5)
+        try:
+            assert [_map(env) for env in mixed.envs] == [reference, reference]
+        finally:
+            mixed.close()
+
+    def test_two_subprocess_launches_with_one_seed_build_one_map(self):
+        reference = StrategyGameEnv(map_file=None, map_seed=3).initial_map_data.values.tolist()
+        for _ in range(2):
+            vec = make_maskable_vec_env(n_envs=2, seed=3, use_subprocess=True)
+            try:
+                maps = [data.values.tolist() for data in vec.get_attr("initial_map_data")]
+            finally:
+                vec.close()
+            assert maps == [reference, reference]
+
+    def test_an_explicit_map_seed_or_map_file_wins(self):
+        assert make_env_fn(0, 3, map_seed=8)().unwrapped.map_seed == 8
+        pinned = make_env_fn(0, 3, map_file=MAP)().unwrapped
+        assert pinned.map_seed is None
+        assert "map_seed" not in pinned.action_space.policy_env_settings
+
+    def test_the_map_seed_is_saved_with_the_policy(self):
+        """Nothing else records which generated map a policy trained on."""
+        env = make_env_fn(0, 3)().unwrapped
+        assert env.action_space.policy_env_settings["map_seed"] == 3
+        # A map file, or a map drawn from the global RNG, has no seed to record.
+        assert "map_seed" not in StrategyGameEnv(map_file=None).action_space.policy_env_settings
+        assert "map_seed" not in StrategyGameEnv(map_file=MAP, map_seed=3).action_space.policy_env_settings
+
+    def test_the_map_does_not_change_across_resets(self):
+        env = make_maskable_env(map_file=None, map_seed=3, seed=0)
+        first = _map(env)
+        tiles = env.unwrapped.game_state.grid.to_numpy().tolist()
+        env.reset(seed=99)
+        assert _map(env) == first
+        assert env.unwrapped.game_state.grid.to_numpy().tolist() == tiles
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +359,7 @@ class TestBootstrapStageEnv:
     """
 
     def test_stage_mapping_is_the_config_mapping_with_the_stage_overlaid(self, first_stage):
-        """What ``bootstrap._stage_env_kwargs`` spells out by hand is ``to_env_kwargs`` plus the stage's five values."""
+        """``bootstrap._stage_env_kwargs`` is ``to_env_kwargs`` with the stage's six values over the config's, nothing else."""
         from reinforcetactics.rl import bootstrap
 
         cfg, _ = first_stage

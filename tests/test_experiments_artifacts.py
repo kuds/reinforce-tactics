@@ -211,11 +211,11 @@ class TestReadYaml:
 
 
 class TestTrainMetricsCsv:
-    def test_the_columns_are_the_writers(self):
+    def test_every_value_the_writer_collects_has_a_column(self):
+        """The callback writes ``TRAIN_METRICS_COLUMNS``; a train/* key it collects but the schema lacks would be dropped."""
         from reinforcetactics.rl.callbacks import TrainingMetricsCallback
 
-        # Until the callback imports the tuple from artifacts, this keeps the two from drifting.
-        assert TrainingMetricsCallback._CSV_COLUMNS == artifacts.TRAIN_METRICS_COLUMNS
+        assert set(TrainingMetricsCallback.TRAIN_KEYS) < set(artifacts.TRAIN_METRICS_COLUMNS)
         assert set(artifacts.TRAIN_METRICS_TEXT_COLUMNS + artifacts.TRAIN_METRICS_INT_COLUMNS) < set(
             artifacts.TRAIN_METRICS_COLUMNS
         )
@@ -294,13 +294,12 @@ class TestAtomicWriters:
 
 
 class TestSchemaAndAccessors:
-    def test_the_schema_names_are_the_evaluators(self):
+    def test_the_schema_names(self):
         """run_summary's own END_REASONS had drifted: it lacked ``resign``, so those games were in no rate."""
         from reinforcetactics.cloud import storage
-        from reinforcetactics.rl import evaluation
 
-        assert artifacts.END_REASONS == evaluation.END_REASONS and "resign" in artifacts.END_REASONS
-        assert artifacts.REWARD_COMPONENTS == evaluation.REWARD_COMPONENTS
+        assert "resign" in artifacts.END_REASONS
+        # cloud.storage keeps its own copy of the suffix its sync skips.
         assert artifacts.PARTIAL_SUFFIX == storage.PARTIAL_SUFFIX
 
     def test_diff_paths(self):

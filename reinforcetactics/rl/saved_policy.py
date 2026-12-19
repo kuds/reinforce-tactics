@@ -14,6 +14,8 @@ from typing import Any
 
 from gymnasium import spaces
 
+from reinforcetactics.experiments.artifacts import read_json
+
 logger = logging.getLogger(__name__)
 
 # The settings that decide which game an evaluation plays. When neither the
@@ -129,22 +131,25 @@ def load_saved_policy(
 
 
 def _final_stage_name(run_dir: Path, stage_names: list[str]) -> str:
-    """Use the trainer's completion record to identify a run-level final_model.zip."""
-    status_path = run_dir / "run_status.json"
-    status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
+    """Use the trainer's completion record to identify a run-level final_model.zip.
+
+    A torn ``run_status.json`` (logged) counts as missing, so the manifest
+    is asked instead.
+    """
+    status = read_json(run_dir / "run_status.json", on_error="warn", expect=dict, default={})
     if status.get("status") == "completed_curriculum" and stage_names:
         return stage_names[-1]
     if status.get("status") == "curriculum_stalled" and status.get("stalled_stage") in stage_names:
         return status["stalled_stage"]
     if len(stage_names) == 1:
         return stage_names[0]
-    manifest_path = run_dir / "run_manifest.json"
-    if not status and manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not status:
+        manifest = read_json(run_dir / "run_manifest.json", on_error="warn", expect=dict, default={})
         completed = manifest.get("completed") or []
-        if completed and not manifest.get("current"):
+        if completed and not manifest.get("current") and isinstance(completed[-1], dict):
             last = completed[-1]
-            if last.get("stage") in stage_names and (not last["promoted"] or last["stage"] == stage_names[-1]):
+            # A stage that did not promote ended the run; a promoted one is the source only when it is the last.
+            if last.get("stage") in stage_names and (last.get("promoted") is False or last["stage"] == stage_names[-1]):
                 return last["stage"]
     raise ValueError(
         f"Cannot identify the source stage of {run_dir}/final_model.zip. "
@@ -161,7 +166,7 @@ def recorded_env_kwargs(path: str | Path) -> tuple[dict[str, Any], Path | None]:
     for folder in directories:
         record_path = folder / "config.json"
         if record_path.is_file():
-            data = json.loads(record_path.read_text(encoding="utf-8"))
+            data = read_json(record_path, on_error="raise", expect=dict, default={})
             if "env_config" in data or "env_kwargs" in data:
                 settings = dict(data.get("env_config", data.get("env_kwargs")))
                 settings.setdefault("map_file", data.get("map_file"))
@@ -227,13 +232,13 @@ def resolve_saved_policy_env(
     * ``defaulted_keys``: the :data:`MATCH_SETTINGS` nobody supplied, so the
       env's own default applies.
     """
-    from reinforcetactics.rl.gym_env import flat_action_version_of
-    from reinforcetactics.rl.masking import make_maskable_env, make_maskable_vec_env
+    from reinforcetactics.rl.config import ENV_CONFIG_VEC_FIELDS
+    from reinforcetactics.rl.gym_env import StrategyGameEnv, flat_action_version_of
+    from reinforcetactics.rl.masking import ENV_KWARG_NAMES
 
+    env_params = ENV_KWARG_NAMES - {"render_mode"}
     # Notebook env records can also carry training-only settings (e.g. n_envs).
-    parameters = inspect.signature(make_maskable_env).parameters
-    env_params = parameters.keys() - {"render_mode", "seed"}
-    training_only = inspect.signature(make_maskable_vec_env).parameters.keys() - env_params
+    training_only = ENV_CONFIG_VEC_FIELDS | {"seed", "render_mode"}
     kwargs = {k: v for k, v in env_kwargs.items() if k in env_params}
     dropped = sorted(k for k in env_kwargs if k not in env_params)
     kwargs.update(getattr(model.action_space, "policy_env_settings", {}))
@@ -287,8 +292,9 @@ def resolve_saved_policy_env(
     if not kwargs.get("map_file") and min(grid_shape[:2]) < 20:
         raise ValueError("The checkpoint expects a smaller board than the default random map. Supply --map-file.")
     effective = dict(kwargs)
+    env_defaults = inspect.signature(StrategyGameEnv).parameters
     for key in defaulted:
-        effective.setdefault(key, parameters[key].default)
+        effective.setdefault(key, env_defaults[key].default)
     report = {
         "source": str(source) if source is not None else None,
         "effective_kwargs": effective,
