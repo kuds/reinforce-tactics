@@ -111,6 +111,28 @@ class TestTodaysTable:
                     data.setdefault(scope, {})[key] = value
         config_from_dict(data)
 
+    @pytest.mark.parametrize("recorded", [True, False])
+    def test_a_recorded_logging_tensorboard_loads_whatever_it_said(self, recorded):
+        """Every resolved_config.yaml written before the removal carries it; no entry point ever read it."""
+        cfg = config_from_dict({"logging": {"log_dir": "./logs", "tensorboard": recorded}})
+        assert cfg.to_dict()["logging"] == {"log_dir": "./logs"}
+
+    @pytest.mark.parametrize("recorded", [True, False])
+    def test_a_recorded_feudal_autoregressive_worker_loads_whatever_it_said(self, recorded):
+        """Every resolved_config.yaml written before the removal carries the old default ``False``,
+        bootstrap runs included, so resume and checkpoint evaluation must keep reading it."""
+        cfg = config_from_dict({"feudal": {"manager_horizon": 7, "autoregressive_worker": recorded}})
+        assert cfg.feudal.manager_horizon == 7
+        assert "autoregressive_worker" not in cfg.to_dict()["feudal"]
+
+    @pytest.mark.parametrize("recorded", [True, False])
+    def test_a_recorded_ppo_use_action_masking_loads_whatever_it_said(self, recorded):
+        """Every resolved_config.yaml written before the removal carries it (``true`` by default); only the removed
+        flat baseline of train_feudal_rl.py read it, so resume and checkpoint evaluation must keep loading it."""
+        cfg = config_from_dict({"ppo": {"gamma": 0.9, "use_action_masking": recorded}})
+        assert cfg.ppo.gamma == 0.9
+        assert "use_action_masking" not in cfg.to_dict()["ppo"]
+
 
 class TestReplicateDifferences:
     def _record(self, label, config):

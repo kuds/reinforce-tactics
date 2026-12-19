@@ -81,6 +81,10 @@ To save and leave a match, open the pause menu, choose **Quit**, then **Save & Q
 ### Train an RL Agent
 
 ```bash
+# MaskablePPO starter: one curriculum stage (SimpleBot on the 6x6 starter map)
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml --strict --output-dir runs/maskable_ppo_starter
+
+# Single-opponent baseline
 python main.py --mode train --algorithm ppo --timesteps 1000000 --opponent bot
 ```
 

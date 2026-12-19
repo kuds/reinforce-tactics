@@ -64,7 +64,7 @@ def _stage(**kwargs) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# train_feudal_rl --mode feudal --opponent self with n_envs > 1
+# train_feudal_rl --opponent self with n_envs > 1
 # ---------------------------------------------------------------------------
 
 
@@ -90,7 +90,7 @@ class TestFeudalSelfPlayVecEnvs:
 
         monkeypatch.setattr(feudal_rl.FeudalRLAgent, "collect_rollout_vec", first_vec_rollout)
         argv = [
-            "--mode", "feudal", "--opponent", "self", "--n-envs", "2", "--map-file", MAP, "--max-steps", "20",
+            "--opponent", "self", "--n-envs", "2", "--map-file", MAP, "--max-steps", "20",
             "--n-steps", "8", "--total-timesteps", "16", "--device", "cpu", "--log-dir", str(tmp_path),
         ]  # fmt: skip
         with pytest.raises(_Stop):
@@ -203,8 +203,8 @@ class TestModeAwareIgnoredFieldReport:
         data = {"algorithm": "feudal", "self_play": {"eval_opponent": "medium", "snapshot_freq": 5, "pool_size": 3}}
         config = _yaml(tmp_path / "f.yaml", data)
         with pytest.raises(IgnoredConfigFieldError, match="(?s)self_play.snapshot_freq.*self_play.eval_opponent"):
-            feudal_script.parse_args(["--config", config, "--strict", "--mode", "feudal"])
-        args = feudal_script.parse_args(["--config", config, "--strict", "--mode", "feudal", "--opponent", "self"])
+            feudal_script.parse_args(["--config", config, "--strict"])
+        args = feudal_script.parse_args(["--config", config, "--strict", "--opponent", "self"])
         assert (args.eval_opponent, args.opponent_snapshot_freq, args.opponent_pool_size) == ("medium", 5, 3)
 
 
@@ -230,6 +230,110 @@ class TestSelfPlayEvalOpponent:
     def test_the_shipped_config_keeps_evaluating_against_simple_bot(self, self_play_script):
         args = self_play_script.parse_args(["--config", str(REPO_ROOT / "configs/self_play/self_play.yaml"), "--strict"])
         assert args.eval_opponent == "bot"
+
+
+# ---------------------------------------------------------------------------
+# train_self_play takes its defaults from one place
+# ---------------------------------------------------------------------------
+
+
+class TestSelfPlayDefaultsHaveOneSource:
+    """argparse and the config dataclasses each stated the defaults, and disagreed.
+
+    ``--config`` replaced every argparse default with the dataclass one, so
+    even an empty file changed ``--n-envs`` (8 to 4), ``--total-timesteps``
+    (5M to 1M) and ``--eval-opponent`` (bot to random).
+    """
+
+    @staticmethod
+    def _settings(args) -> dict:
+        return {k: v for k, v in vars(args).items() if not k.startswith("_") and k not in ("config", "strict")}
+
+    def test_an_empty_config_changes_no_setting(self, self_play_script, tmp_path):
+        bare = self_play_script.parse_args([])
+        empty = self_play_script.parse_args(["--config", _yaml(tmp_path / "empty.yaml", {}), "--strict"])
+        assert self._settings(empty) == self._settings(bare)
+        assert empty._cfg == bare._cfg
+
+    def test_the_trainers_own_defaults_and_the_dataclass_for_the_rest(self, self_play_script):
+        from reinforcetactics.rl.config import config_field_values
+
+        args = self_play_script.parse_args([])
+        assert (args.total_timesteps, args.n_envs, args.eval_opponent) == (5_000_000, 8, "bot")
+        assert self_play_script.BASE_DEFAULTS == {
+            "total_timesteps": 5_000_000,
+            "env.n_envs": 8,
+            "self_play.eval_opponent": "bot",
+        }
+        dataclass_defaults = config_field_values(TrainingConfig())
+        for dest, path in self_play_script._ARG_TO_CONFIG_PATH.items():
+            if path not in self_play_script.BASE_DEFAULTS:
+                assert getattr(args, dest) == dataclass_defaults[path], dest
+        # The observation scales used to be None here (the env's default) and the dataclass value with --config.
+        assert (args.gold_scale, args.turn_scale, args.unit_count_scale) == (1000.0, 60.0, 20.0)
+
+    def test_a_config_keeps_them_where_it_is_silent_and_wins_where_it_is_not(self, self_play_script, tmp_path):
+        silent = _yaml(tmp_path / "silent.yaml", {"ppo": {"gamma": 0.97}})
+        args = self_play_script.parse_args(["--config", silent, "--strict"])
+        assert (args.total_timesteps, args.n_envs, args.eval_opponent, args.gamma) == (5_000_000, 8, "bot", 0.97)
+        named = _yaml(
+            tmp_path / "named.yaml",
+            {"total_timesteps": 1000, "env": {"n_envs": 2}, "self_play": {"eval_opponent": "random"}},
+        )
+        args = self_play_script.parse_args(["--config", named, "--strict"])
+        assert (args.total_timesteps, args.n_envs, args.eval_opponent) == (1000, 2, "random")
+        assert self_play_script.parse_args(["--config", named, "--n-envs", "3"]).n_envs == 3
+
+    def test_the_shipped_config_states_the_trainers_defaults(self, self_play_script):
+        from reinforcetactics.rl.config import config_field_values, load_config
+
+        shipped = config_field_values(load_config(REPO_ROOT / "configs/self_play/self_play.yaml"))
+        assert {path: shipped[path] for path in self_play_script.BASE_DEFAULTS} == self_play_script.BASE_DEFAULTS
+
+    def test_no_mapped_option_has_a_default_of_its_own(self, self_play_script):
+        """And every mapping key is an option, every value a config field (a typo was silent)."""
+        from reinforcetactics.rl.cli_config import check_cli_mapping
+
+        check_cli_mapping(
+            self_play_script.build_parser(), self_play_script._ARG_TO_CONFIG_PATH, self_play_script.BASE_DEFAULTS
+        )
+
+    def test_a_configs_opponent_pool_can_be_turned_off(self, self_play_script):
+        """--use-opponent-pool was store_true: the shipped config's pool could not be switched off."""
+        shipped = str(REPO_ROOT / "configs/self_play/self_play.yaml")
+        assert self_play_script.parse_args(["--config", shipped]).use_opponent_pool is True
+        with pytest.warns(IgnoredConfigFieldWarning, match="read only with self_play.use_opponent_pool"):
+            args = self_play_script.parse_args(["--config", shipped, "--no-use-opponent-pool"])
+        assert args.use_opponent_pool is False and args._cfg.self_play.use_opponent_pool is False
+        assert self_play_script.parse_args(["--use-opponent-pool"]).use_opponent_pool is True
+
+    def test_explicit_ppo_settings_are_seen_however_they_are_given(self, self_play_script, tmp_path):
+        """What a --resume-from run overrides on the checkpoint. An abbreviated flag used to be missed."""
+        assert self_play_script.parse_args([])._explicit_ppo_overrides == set()
+        assert self_play_script.parse_args(["--learn", "1e-4", "--gamma=0.9"])._explicit_ppo_overrides == {
+            "learning_rate",
+            "gamma",
+        }
+        config = _yaml(tmp_path / "ppo.yaml", {"ppo": {"ent_coef": 0.01}})
+        assert self_play_script.parse_args(["--config", config, "--n-steps", "64"])._explicit_ppo_overrides == {
+            "ent_coef",
+            "n_steps",
+        }
+
+    def test_the_ignored_fields_ride_along_for_the_run_record(self, self_play_script, tmp_path):
+        config = _yaml(tmp_path / "c.yaml", {"ppo": {"lr_schedule": "linear"}})
+        with pytest.warns(IgnoredConfigFieldWarning):
+            args = self_play_script.parse_args(["--config", config])
+        assert args._ignored_config_fields == ("ppo.lr_schedule",)
+        record = self_play_script.run_record(args, self_play_script.build_env_kwargs(args))
+        assert record["ignored_config_fields"] == ["ppo.lr_schedule"]
+
+    def test_torch_threads_is_checked(self, self_play_script, capsys):
+        assert self_play_script.parse_args([]).torch_threads is None
+        assert self_play_script.parse_args(["--torch-threads", "2"]).torch_threads == 2
+        with pytest.raises(SystemExit):
+            self_play_script.parse_args(["--torch-threads", "0"])
+        assert "--torch-threads must be >= 1" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +433,7 @@ class TestCliFlagsAreValidated:
             (["--gamma", "1.5"], "ppo.gamma must be in"),
             (["--n-steps", "0"], "ppo.n_steps must be positive"),
             (["--manager-horizon", "0"], "feudal.manager_horizon"),
-            (["--opponent", "self", "--mode", "feudal", "--opponent-pool-size", "0"], "self_play.pool_size"),
+            (["--opponent", "self", "--opponent-pool-size", "0"], "self_play.pool_size"),
         ],
     )
     def test_train_feudal_rl(self, feudal_script, capsys, argv, message):
@@ -460,13 +564,119 @@ class TestFeudalShapingGamma:
 
     def test_config_gamma_reaches_every_env(self, feudal_script, tmp_path):
         config = _yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "env": {"map_file": MAP}, "ppo": {"gamma": 0.997}})
-        args = feudal_script.parse_args(["--config", config, "--strict", "--mode", "feudal"])
+        args = feudal_script.parse_args(["--config", config, "--strict"])
         assert feudal_script._make_strategy_env(args).gamma == 0.997
-        assert feudal_script._env_kwargs_from_cfg(args._cfg.env, args, include_render=False)["gamma"] == 0.997
+        assert feudal_script._env_kwargs_from_cfg(args._cfg.env, args)["gamma"] == 0.997
 
     def test_the_flag_reaches_the_env_too(self, feudal_script):
         args = feudal_script.parse_args(["--gamma", "0.95", "--map-file", MAP])
         assert feudal_script._make_strategy_env(args).gamma == 0.95
+
+
+# ---------------------------------------------------------------------------
+# train_feudal_rl records the effective config, and rejects flags it would not read
+# ---------------------------------------------------------------------------
+
+
+def _nested(tree: dict, dotted: str):
+    for part in dotted.split("."):
+        tree = tree[part]
+    return tree
+
+
+class TestFeudalRunRecord:
+    """config.json held the --config file as loaded under ``config`` (in place of the path).
+
+    A flag that overrode the file was recorded at the top level only, so
+    ``max_steps: 60`` sat next to ``config.env.max_steps: 500``.
+    """
+
+    def test_the_recorded_config_is_the_one_that_ran(self, feudal_script, tmp_path):
+        config = _yaml(
+            tmp_path / "f.yaml",
+            {
+                "algorithm": "feudal",
+                "total_timesteps": 10_000,
+                "env": {"map_file": MAP, "max_steps": 500, "reward_config": {"win": 7.0}},
+                "ppo": {"n_steps": 2048},
+            },
+        )
+        args = feudal_script.parse_args(
+            ["--config", config, "--strict", "--max-steps", "60", "--n-steps", "128", "--total-timesteps", "256"]
+        )
+        record = json.loads(json.dumps(feudal_script._run_record(args)))
+        assert record["config_path"] == config
+        assert (record["max_steps"], record["n_steps"], record["total_timesteps"]) == (60, 128, 256)
+        for dest, path in feudal_script._ARG_TO_CONFIG_PATH.items():
+            assert _nested(record["config"], path) == record[dest], (dest, path)
+        assert record["config"]["env"]["reward_config"] == {"win": 7.0}  # what the file alone can say
+        # The envs are built from the same config.
+        assert feudal_script._make_strategy_env(args).max_steps == 60
+
+    def test_a_run_without_a_config_file_records_its_flags_and_the_defaults(self, feudal_script):
+        args = feudal_script.parse_args(["--map-file", MAP, "--gamma", "0.95", "--device", "cpu"])
+        record = json.loads(json.dumps(feudal_script._run_record(args)))
+        assert record["config_path"] is None
+        assert record["config"]["algorithm"] == "feudal"
+        assert record["config"]["ppo"]["gamma"] == record["gamma"] == 0.95
+        assert record["config"]["env"]["map_file"] == MAP
+        assert "mode" not in record and "use_action_masking" not in record
+
+    def test_main_records_the_device_it_resolved(self, feudal_script, monkeypatch, tmp_path):
+        seen = {}
+
+        def no_training(args):
+            seen.update(feudal_script._run_record(args))
+            return tmp_path
+
+        monkeypatch.setattr(feudal_script, "train_feudal_rl", no_training)
+        feudal_script.main(["--map-file", MAP, "--log-level", "WARNING"])
+        assert seen["device"] in ("cpu", "cuda")
+        assert seen["config"]["ppo"]["device"] == seen["device"]
+
+
+class TestFeudalUnreadFlags:
+    """A flag the run never reads was accepted and dropped without a word.
+
+    The ignored-field report covers the --config file only; the same setting
+    given on the command line was not checked at all.
+    """
+
+    @pytest.mark.parametrize(
+        ("argv", "named"),
+        [
+            (["--opponent-pool-size", "3"], ["--opponent-pool-size"]),
+            (["--opponent", "bot", "--eval-opponent=medium"], ["--eval-opponent"]),
+            (["--opponent-snapshot-f", "500", "--eval-opponent", "random"], ["--eval-opponent", "--opponent-snapshot-freq"]),
+        ],
+    )
+    def test_a_self_play_flag_without_self_play_is_a_usage_error(self, feudal_script, capsys, argv, named):
+        with pytest.raises(SystemExit) as excinfo:
+            feudal_script.parse_args(argv)
+        assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert f"{', '.join(named)}: read only in self-play" in err
+
+    def test_the_same_flags_are_read_in_self_play(self, feudal_script):
+        args = feudal_script.parse_args(
+            ["--opponent", "self", "--opponent-pool-size", "3", "--opponent-snapshot-freq", "500", "--eval-opponent", "medium"]
+        )
+        assert (args.opponent_pool_size, args.opponent_snapshot_freq, args.eval_opponent) == (3, 500, "medium")
+
+    def test_a_config_that_selects_self_play_makes_them_read(self, feudal_script, tmp_path):
+        config = _yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "env": {"opponent": "self"}})
+        assert feudal_script.parse_args(["--config", config, "--strict", "--opponent-pool-size", "3"]).opponent_pool_size == 3
+        with pytest.raises(SystemExit):
+            feudal_script.parse_args(["--config", config, "--opponent", "bot", "--opponent-pool-size", "3"])
+
+    def test_a_missing_resume_checkpoint_is_a_usage_error(self, feudal_script, capsys, tmp_path):
+        with pytest.raises(SystemExit) as excinfo:
+            feudal_script.parse_args(["--resume", str(tmp_path / "nope.pt")])
+        assert excinfo.value.code == 2
+        assert "--resume: checkpoint not found" in capsys.readouterr().err
+        checkpoint = tmp_path / "final_model.pt"
+        checkpoint.write_bytes(b"")
+        assert feudal_script.parse_args(["--resume", str(checkpoint)]).resume == str(checkpoint)
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +739,7 @@ class TestRunCurriculumReportsIgnoredFields:
         # (eval.checkpoint_freq was the example here until the curriculum
         # started reading it for its rolling resume checkpoint.)
         cfg = config_from_dict(
-            {"ppo": {"use_action_masking": False}, "logging": {"tensorboard": False}, "curriculum": {"stages": [_stage()]}}
+            {"total_timesteps": 5, "logging": {"log_dir": "elsewhere"}, "curriculum": {"stages": [_stage()]}}
         )
 
         class _Built(Exception):
@@ -538,7 +748,7 @@ class TestRunCurriculumReportsIgnoredFields:
         def train_env_factory(stage, cfg):
             raise _Built
 
-        with pytest.warns(IgnoredConfigFieldWarning, match="(?s)run_curriculum.*ppo.use_action_masking.*logging.tensorboard"):
+        with pytest.warns(IgnoredConfigFieldWarning, match="(?s)run_curriculum.*total_timesteps.*logging.log_dir"):
             with pytest.raises(_Built):
                 bootstrap.run_curriculum(cfg, tmp_path / "out", train_env_factory=train_env_factory)
 

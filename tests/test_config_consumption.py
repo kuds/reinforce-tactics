@@ -286,14 +286,15 @@ class TestIgnoredFieldReport:
         cfg = config_from_dict(
             {
                 "feudal": {"manager_horizon": 3},
-                "logging": {"tensorboard": False},
-                "ppo": {"use_action_masking": False, "gamma": 0.9},
+                "logging": {"log_dir": "elsewhere"},
+                "ppo": {"gamma": 0.9},
+                "self_play": {"pool_size": 3},
             }
         )
         assert ignored_config_fields(cfg, CONSUMED_CONFIG_FIELDS) == [
-            "ppo.use_action_masking",
             "feudal.manager_horizon",
-            "logging.tensorboard",
+            "self_play.pool_size",
+            "logging.log_dir",
         ]
 
     def test_lr_schedule_and_checkpoint_freq_are_now_read(self):
@@ -402,22 +403,33 @@ class TestOtherEntryPoints:
         with pytest.raises(IgnoredConfigFieldError, match="self_play.snapshot_freq"):
             script.parse_args(["--config", str(config), "--strict"])
 
-    def test_feudal_report_depends_on_the_mode(self, tmp_path):
+    def test_feudal_reads_its_section_and_reports_another_trainers_config(self, tmp_path):
         script = _load_script("train_feudal_rl")
         config = _write_yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "feudal": {"manager_horizon": 3}})
-        # Config with algorithm: feudal selects feudal mode automatically.
-        args = script.parse_args(["--config", str(config), "--strict"])
-        assert args.mode == "feudal"
-        assert args.manager_horizon == 3
-        # Explicitly forcing --mode flat rejects the feudal.* fields under --strict.
-        with pytest.raises(IgnoredConfigFieldError, match="(?s)algorithm.*feudal.manager_horizon"):
-            script.parse_args(["--config", str(config), "--strict", "--mode", "flat"])
+        assert script.parse_args(["--config", str(config), "--strict"]).manager_horizon == 3
+        # A curriculum config is train_bootstrap.py's: this script would train the feudal agent and ignore the stages.
+        other = _write_yaml(tmp_path / "c.yaml", {"algorithm": "self_play", **MINIMAL_BOOTSTRAP})
+        with pytest.warns(
+            IgnoredConfigFieldWarning, match=r"(?s)train_feudal_rl.py does not read.*algorithm.*train_bootstrap.py"
+        ):
+            script.parse_args(["--config", str(other)])
+        with pytest.raises(IgnoredConfigFieldError, match="(?s)algorithm.*curriculum.stages"):
+            script.parse_args(["--config", str(other), "--strict"])
 
-    def test_feudal_flat_mode_rejects_self_opponent(self):
+    def test_feudal_has_no_flat_mode(self, capsys):
+        """The flat PPO baseline is gone: ``--mode`` and ``--use-action-masking`` are not options any more."""
         script = _load_script("train_feudal_rl")
+        for argv in (["--mode", "flat"], ["--mode", "feudal"], ["--use-action-masking"]):
+            with pytest.raises(SystemExit) as excinfo:
+                script.parse_args(argv)
+            assert excinfo.value.code == 2
+            assert "unrecognized arguments" in capsys.readouterr().err
+        assert not hasattr(script, "train_flat_baseline")
         with pytest.raises(SystemExit):
-            script.parse_args(["--opponent", "self"])
-        assert script.parse_args(["--opponent", "self", "--mode", "feudal"]).opponent == "self"
+            script.parse_args(["--help"])
+        assert "scripts/train/train_bootstrap.py" in " ".join(capsys.readouterr().out.split())
+        # Self-play needs no mode switch.
+        assert script.parse_args(["--opponent", "self"]).opponent == "self"
 
     def test_alphazero_reports_env_max_steps(self, tmp_path):
         script = _load_script("train_alphazero")

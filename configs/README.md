@@ -9,27 +9,45 @@ Configs are grouped by algorithm:
 
 | Path | Algorithm | Notes |
 |------|-----------|-------|
-| `ppo/maskable_ppo.yaml` | MaskablePPO | Default recommended setup |
-| `ppo/ppo_baseline.yaml` | PPO | Vanilla baseline, no masking |
+| `ppo/maskable_ppo.yaml` | MaskablePPO | Starter: the curriculum's first stage on its own (SimpleBot on the 6x6 starter map), for `train_bootstrap.py` |
 | `ppo/bootstrap.yaml` | MaskablePPO | Full multi-stage curriculum (entry point for production training) |
 | [`ppo/bootstrap_advanced_bridge.yaml`](ppo/bootstrap_advanced_bridge.yaml) | MaskablePPO | Full curriculum with a 25% public Advanced bridge on Beginner and a pure-Advanced promotion gate |
 | [`ppo/advanced_bridge_handoff.yaml`](ppo/advanced_bridge_handoff.yaml) | MaskablePPO | Start at the bridge from a confirmed Beginner checkpoint and train the remaining 15 stages with their full budgets |
 | [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |
-| `ppo/bootstrap_sweep/v*.yaml` | MaskablePPO | Per-axis sweep variants of `ppo/bootstrap.yaml` (entropy schedule, etc.) |
 | `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
 | `alphazero/alphazero.yaml` | AlphaZero | MCTS + policy/value network |
 | `imitation/bc_scenarios.yaml` | Behavior cloning | Demonstration scenario mix for BC warm-start |
+
+The sweep archive `ppo/bootstrap_sweep/` (59 per-experiment variants, v02 to
+v52b) was removed. The files had stopped reproducing the runs they were named
+after, because the schema defaults they relied on have since changed; the
+record of a run is its own `resolved_config.yaml`. The last commit that
+contains the archive is `8d9b90e`
+(`git show 8d9b90e:configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml`).
 
 ## Usage
 
 Training scripts accept `--config` and any CLI flag overrides:
 
 ```bash
-python scripts/train/train_feudal_rl.py --config configs/ppo/maskable_ppo.yaml
-python scripts/train/train_feudal_rl.py --config configs/ppo/maskable_ppo.yaml \
+# Starter: one MaskablePPO stage (exit 0 = promoted, 3 = out of budget)
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml \
+    --strict --output-dir runs/maskable_ppo_starter
+# The same on a 2-core machine, with another seed
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml \
+    --strict --output-dir runs/maskable_ppo_seed42 --seed 42 \
+    --set env.n_envs=2 --set eval.n_eval_envs=2
+
+python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
     --total-timesteps 50000 --seed 42
 ```
+
+MaskablePPO is trained by `train_bootstrap.py` (a curriculum of one or more
+stages) and `train_self_play.py`; `train_feudal_rl.py` trains the feudal
+agent only. The unmasked PPO baseline (`ppo/ppo_baseline.yaml`,
+`train_feudal_rl.py --mode flat`) was removed: without masks it spent its
+evaluation episodes on invalid actions.
 
 Load programmatically:
 
@@ -60,15 +78,15 @@ Top-level sections: `env`, `ppo`, `feudal`, `self_play`, `alphazero`,
 
 No training script reads every field. Each one reports the fields a config
 sets away from their defaults that the run ignores (for example
-`total_timesteps` or `logging.*` for `train_bootstrap.py`, `feudal.*` for
-`train_feudal_rl.py --mode flat`, the pool settings for a
+`total_timesteps` or `logging.*` for `train_bootstrap.py`, `curriculum.*` for
+`train_feudal_rl.py`, the pool settings for a
 `train_self_play.py` run without `use_opponent_pool`), as a warning by default
 and as an error with `--strict`. The report follows the run's mode:
 `train_self_play.py` reads `env.opponent` / `self_play.bot_ratio` only in
 mixed mode, and `train_feudal_rl.py` reads `self_play.*` only with
-`--opponent self`. `run_curriculum` (the notebook path) warns too. Every
-config here except the `ppo/bootstrap_sweep` archive (which keeps an
-informational `total_timesteps`) runs under `--strict`.
+`--opponent self` (its self-play flags without `--opponent self`, and a
+`--resume` path that does not exist, are usage errors). `run_curriculum` (the notebook path) warns too. Every
+config here runs under `--strict`.
 
 Command-line flags that override a config value are validated like the
 config itself, so `--gamma 1.5` is a usage error. In

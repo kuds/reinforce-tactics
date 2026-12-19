@@ -234,8 +234,7 @@ class TestReportingAndRecords:
         assert self_play.parse_args(["--agent-seat", "random"]).agent_seat == "random"
         assert self_play.parse_args(["--agent-seat", "2"]).agent_seat == 2
         feudal = _script("train_feudal_rl")
-        assert "env.agent_seat" in feudal.consumed_config_fields("flat")
-        assert "env.agent_seat" in feudal.consumed_config_fields("feudal")
+        assert "env.agent_seat" in feudal.consumed_config_fields()
 
     def test_resolved_config_and_stage_record(self, monkeypatch, tmp_path):
         import json

@@ -71,13 +71,13 @@ class TestWandbRemovalAndCloudScripts:
         assert proc.returncode != 0
         assert "REPLICA_COUNT" in (proc.stdout + proc.stderr)
 
-    def test_train_feudal_rl_auto_selects_feudal_mode_and_omits_wandb(self):
+    def test_train_feudal_rl_omits_wandb(self):
         mod = _load_script_module("scripts/train/train_feudal_rl.py", "train_feudal_rl_phase_a")
         with pytest.raises(SystemExit):
             mod.parse_args(["--wandb"])
 
         args = mod.parse_args(["--config", "configs/feudal/feudal_rl.yaml"])
-        assert args.mode == "feudal"
+        assert args._cfg.algorithm == "feudal"
 
 
 # ---------------------------------------------------------------------------

@@ -29,10 +29,10 @@ present in the latest `tournament_results/` directory.
 
 | | Code | Config | Training notebook | In tournament | Status / biggest gap |
 |---|---|---|---|---|---|
-| **PPO (MaskablePPO)** | ✅ `make_maskable_env`, `masking.py` | ✅ `maskable_ppo.yaml`, `ppo_baseline.yaml`, `self_play.yaml` | ✅ `ppo_training.ipynb` | ❌ | Trained checkpoint not yet entered into the ladder |
-| **Feudal RL** | ✅ `feudal_rl.py`, action masking + AR head opt-in | ✅ `feudal_rl.yaml` | ✅ `feudal_rl_training.ipynb` | ❌ | Trained checkpoint not entered; no A/B between independent and AR worker yet |
-| **AlphaZero** | ✅ `alphazero_net.py`, MCTS | ✅ `alphazero.yaml` | ❌ | ❌ | No training notebook, no checkpoint, policy head bakes in grid size (`alphazero_net.py:90`) so won't share weights or AR head with PPO/feudal |
-| **Autoregressive head** (AlphaStar-style) | ✅ in feudal worker (`AutoregressiveActionHead`, `StructuredMaskProvider`, mask-plumbed PPO update) | shares `feudal_rl.yaml` via `--autoregressive-worker` flag | shares feudal notebook | ❌ | Architecture in place + 42 tests; never actually trained, no PPO or AlphaZero variant yet |
+| **PPO (MaskablePPO)** | ✅ `make_maskable_env`, `masking.py` | ✅ `maskable_ppo.yaml`, `bootstrap.yaml`, `self_play.yaml` | ✅ `ppo_training.ipynb` | ❌ | Trained checkpoint not yet entered into the ladder |
+| **Feudal RL** | ✅ `feudal_rl.py`, autoregressive worker with exact per-stage masking | ✅ `feudal_rl.yaml` | ✅ `feudal_rl_training.ipynb` | ❌ | Trained checkpoint not entered |
+| **AlphaZero** | ✅ `alphazero_net.py`, MCTS | ✅ `alphazero.yaml` | ❌ | ❌ | No training notebook, no checkpoint; the policy head (a 1×1 conv over 18 action planes, the only layout) names an action's type and target cell but not the acting unit, so it doesn't share the AR head with PPO/feudal |
+| **Autoregressive head** (AlphaStar-style) | ✅ in feudal worker (`AutoregressiveActionHead`, `StructuredMaskProvider`, mask-plumbed PPO update) | shares `feudal_rl.yaml` (it is the feudal worker's only head) | shares feudal notebook | ❌ | Architecture in place + 42 tests; never actually trained, no PPO or AlphaZero variant yet |
 
 ### Bots (inference only)
 
@@ -259,18 +259,18 @@ The `src_xy → tgt_xy` joint heads replace the original `from_x → from_y → 
    and `evaluate` mirror the joint factorization. Source-position embedding feeds the
    unit_type and target heads so each is genuinely conditioned on the chosen source.
 
-3. ✅ **Feudal RL integration** — `autoregressive_worker=True` flag on `FeudalRLAgent`.
-   `AutoregressiveWorkerNetwork` is a drop-in for `WorkerNetwork`. Conditional masks
-   applied at sample time are stored in the buffer (`FeudalRolloutBuffer(store_masks=True)`)
-   and replayed through `evaluate_action` during the PPO update so old/new log-probs are
-   computed under identical mask supports.
+3. ✅ **Feudal RL integration** — `AutoregressiveWorkerNetwork` is the worker of
+   `FeudalRLAgent` (the 6-head `WorkerNetwork` and the `autoregressive_worker` flag that
+   chose between them are removed). Conditional masks applied at sample time are stored
+   in `FeudalRolloutBuffer` and replayed through `evaluate_action` during the PPO update
+   so old/new log-probs are computed under identical mask supports.
 
 4. ⬚ **Standalone PPO mode** — `action_space_type='autoregressive'` on `StrategyGameEnv`,
    plus an SB3-compatible policy wrapper so the AR head works without the feudal hierarchy.
    *Still open.*
 
-5. ⬚ **Training CLI** — `--autoregressive-worker` flag on `scripts/train/train_feudal_rl.py`,
-   plus `--mode autoregressive` once 3.2.4 lands. *Still open.*
+5. ⬚ **Training CLI** — `scripts/train/train_feudal_rl.py` trains the AR
+   worker (the script is feudal-only; its flat `--mode` is gone); a standalone entry point once 3.2.4 lands. *Still open.*
 
 6. ✅ **Tests** — 42 new tests across `test_structured_masks.py`,
    `test_autoregressive_head.py`, `test_autoregressive_rollout.py`. End-to-end check
@@ -279,12 +279,9 @@ The `src_xy → tgt_xy` joint heads replace the original `from_x → from_y → 
    during training).
 
 **Open follow-ups inside this work:**
-- 3.2.4 + 3.2.5 above (standalone PPO + CLI flag).
-- Inference-time masking for the AR worker's `select_action` — currently unmasked because
-  `select_action` has no env reference; tractable as a small follow-up if we thread an
-  `action_masks` argument or env handle.
-- Apply the AR head retrofit to AlphaZero (`alphazero_net.py:90` is the same flat
-  `Linear(32·H·W, A·H·W)` shape that 3.2 fixes for feudal).
+- 3.2.4 + 3.2.5 above (standalone PPO + CLI mode).
+- Apply the AR head retrofit to AlphaZero (its policy is still one flat distribution
+  over `18·H·W` cells, which cannot say which unit acts).
 
 **Prerequisite for:** Training on maps larger than 6×6 at competitive sample efficiency.
 Should be completed before large-map curriculum stages in Phase 5.1.
@@ -319,13 +316,17 @@ Currently `AutoregressiveActionHead` lives inside `feudal_rl.py`. Two natural ex
 - **MaskablePPO + AR head.** Extract `AutoregressiveActionHead` to
   `reinforcetactics/rl/autoregressive.py`, build an SB3-compatible policy that uses it,
   wire the structured-mask path through the PPO rollout buffer.
-- **AlphaZero + AR head.** The `Linear(32·H·W, A·H·W)` policy head in `alphazero_net.py`
-  is the same shape problem the feudal worker had. Replace with the AR head, joint priors
+- **AlphaZero + AR head.** The dense `Linear(32·H·W, A·H·W)` policy head is gone
+  (`alphazero_net.py` has one layout: a 1×1 conv over 18 action planes), but the policy
+  is still a flat distribution over `18·H·W` cells that names an action's target, not
+  the unit that acts. Replace with the AR head, joint priors
   computed via the chain rule for MCTS compatibility. Lets AlphaZero scale to larger maps
   and share architecture work with the other two trainers.
 
-### 3.7 Validate the AR Worker (A/B vs. Legacy Feudal) ⬚
-**Priority:** High — decision-grade test of whether the 3.2 work was worth shipping.
+### 3.7 Validate the AR Worker (A/B vs. Legacy Feudal) — moot
+**Moot:** the legacy 6-head worker was removed (in deterministic play its argmax was almost
+always illegal, so the game never advanced) and `scripts/ab_feudal_ar.py` went with it; the
+AR worker is the only feudal worker. The plan below is kept as history.
 
 Train two feudal runs from the same seed, identical hyperparameters, single difference:
 `autoregressive_worker=False` vs. `=True`. Expected results:
@@ -422,9 +423,10 @@ Bigger efforts that grow the project's reach and research utility.
 
 > **Status:** Implemented as the bootstrap stage runner
 > (`reinforcetactics/rl/bootstrap.py` + `configs/ppo/bootstrap.yaml`).
-> Win-rate-gated auto-advancement is live; sweep variants live under
-> `configs/ppo/bootstrap_sweep/`. The previous `make_curriculum_env()`
-> three-preset API was removed in favour of this richer pipeline.
+> Win-rate-gated auto-advancement is live; the archive of sweep variants
+> (`configs/ppo/bootstrap_sweep/`) was removed after commit `8d9b90e`. The
+> previous `make_curriculum_env()` three-preset API was removed in favour of
+> this richer pipeline.
 >
 > **Dependency:** The 10×14 and 20×20 map stages require Phase 3.2 (Auto-Regressive
 > Action Decomposition) to be completed first. Without it, the combinatorial action
@@ -507,8 +509,8 @@ Based on current progress, the highest-impact work to tackle next:
    existing RL infrastructure accessible. The code is solid; the docs are the gap.
 
 7. **Phase 3.6 — Extend AR head to PPO and AlphaZero**: Closes the standalone-PPO
-   subtask of 3.2 and lets AlphaZero scale beyond 6×6 (its policy head is the same
-   flat `Linear(32·H·W, A·H·W)` shape that 3.2 fixed for feudal).
+   subtask of 3.2 and lets AlphaZero scale beyond 6×6 (its policy is a flat
+   distribution over `18·H·W` cells that cannot say which unit acts).
 
 8. **Phase 3.3 — AlphaZero & Feudal RL Docs**: Both algorithms are fully implemented
    and tested but have zero documentation. Writing these pages would surface work

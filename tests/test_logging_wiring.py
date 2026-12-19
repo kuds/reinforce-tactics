@@ -144,8 +144,7 @@ ENTRY_POINTS = [
     ("scripts/cloud/vertex_train.py", None, "INFO", True),
     ("scripts/tournament.py", [], "INFO", True),
     ("docker/tournament/run_tournament.py", [], "INFO", True),
-    ("scripts/build_bc_warmstart.py", [], "INFO", False),
-    ("scripts/ab_feudal_ar.py", [], "INFO", False),
+    ("scripts/build_bc_warmstart.py", ["--curriculum-config", "c.yaml", "--scenarios", "s.yaml"], "INFO", False),
     ("scripts/eval/bot_ladder.py", [], "WARNING", False),
     ("scripts/eval/difficulty_report.py", ["ladder.json"], "WARNING", False),
     ("scripts/eval/round_robin_report.py", ["ladder.json"], "WARNING", False),
@@ -648,7 +647,7 @@ def tournament_script(monkeypatch):
 
 def test_tournament_script_refusing_a_missing_map_opens_no_log_file(tournament_script, monkeypatch, tmp_path, files):
     out = tmp_path / "out"
-    monkeypatch.setattr(sys, "argv", ["tournament.py", "--map", str(tmp_path / "nope.csv"), "--output-dir", str(out)])
+    monkeypatch.setattr(sys, "argv", ["tournament.py", "--maps", str(tmp_path / "nope.csv"), "--output-dir", str(out)])
     with pytest.raises(SystemExit) as exited:
         tournament_script.main()
     assert exited.value.code == 1
@@ -657,7 +656,7 @@ def test_tournament_script_refusing_a_missing_map_opens_no_log_file(tournament_s
 
 def test_tournament_script_logs_into_its_output_dir(tournament_script, monkeypatch, tmp_path, files):
     out = tmp_path / "out"
-    argv = ["tournament.py", "--map", STARTER, "--output-dir", str(out), "--test", "--no-llm", "--no-models"]
+    argv = ["tournament.py", "--maps", STARTER, "--output-dir", str(out), "--test", "--no-llm", "--no-models"]
     monkeypatch.setattr(sys, "argv", argv)
     tournament_script.main()
 
@@ -682,7 +681,7 @@ def test_tournament_script_with_a_config_the_runner_refuses_opens_no_log_file(
 
     monkeypatch.setattr(tournament_script, "TournamentRunner", TournamentRunner)  # the real one validates in run()
     out = tmp_path / "out"
-    argv = ["tournament.py", "--map", STARTER, "--output-dir", str(out), "--test", "--no-llm", "--no-models"]
+    argv = ["tournament.py", "--maps", STARTER, "--output-dir", str(out), "--test", "--no-llm", "--no-models"]
     monkeypatch.setattr(sys, "argv", [*argv, "--games-per-side", "0"])
     with pytest.raises(SystemExit) as exited:
         tournament_script.main()
@@ -789,13 +788,14 @@ def _self_play_trainer(monkeypatch) -> Callable[[Path, int], Path]:
 
 
 def _feudal_rl_trainer(monkeypatch) -> Callable[[Path, int], Path]:
-    """The flat baseline; test_train_feudal_rl_feudal_mode_logs_its_run covers --mode feudal."""
     module = _load_script(monkeypatch, "scripts/train/train_feudal_rl.py")
-    monkeypatch.setattr(module, "SubprocVecEnv", _long_step)
+    # Imported at the top of train_feudal_rl(), used only after the step that stops the run.
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", SimpleNamespace(SummaryWriter=None))
+    monkeypatch.setattr(module, "_make_strategy_env", _long_step)  # the first thing train_feudal_rl() builds
 
     def run(out: Path, seed: int) -> Path:
         with pytest.raises(_Stop):
-            module.main(["--mode", "flat", "--n-envs", "2", "--log-dir", str(out), "--seed", str(seed), "--device", "cpu"])
+            module.main(["--n-envs", "1", "--log-dir", str(out), "--seed", str(seed), "--device", "cpu"])
         (run_dir,) = out.iterdir()
         return run_dir
 
@@ -843,30 +843,7 @@ def test_train_alphazero_writes_its_run_log_under_the_checkpoint_dir(monkeypatch
     assert "log_level" not in options
 
 
-def test_train_feudal_rl_flat_baseline_logs_its_run_and_wraps_its_workers(monkeypatch, tmp_path, files):
-    module = _load_script(monkeypatch, "scripts/train/train_feudal_rl.py")
-    made = []
-
-    def subproc_vec_env(env_fns):
-        _assert_run_log_open()
-        made.append(list(env_fns))
-        raise _Stop
-
-    monkeypatch.setattr(module, "SubprocVecEnv", subproc_vec_env)
-    with pytest.raises(_Stop):
-        module.main(["--mode", "flat", "--n-envs", "2", "--log-dir", str(tmp_path), "--seed", "9", "--device", "cpu"])
-
-    (run_dir,) = tmp_path.iterdir()
-    _only_file(run_dir / "logs", rf"train\.{STAMP}\.p{PID}\.log")
-    ((first, second),) = made
-    assert [(type(fn), fn.kind, fn.rank) for fn in (first, second)] == [
-        (logsetup._WorkerFn, "env", 0),
-        (logsetup._WorkerFn, "env", 1),
-    ]
-    assert first.spec["ctx"] == {"run": run_dir.name, "seed": 9}
-
-
-def test_train_feudal_rl_feudal_mode_logs_its_run(monkeypatch, tmp_path, files):
+def test_train_feudal_rl_logs_its_run(monkeypatch, tmp_path, files):
     module = _load_script(monkeypatch, "scripts/train/train_feudal_rl.py")
     # Imported at the top of train_feudal_rl(), used only after the step that stops the run.
     monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", SimpleNamespace(SummaryWriter=None))
@@ -878,7 +855,7 @@ def test_train_feudal_rl_feudal_mode_logs_its_run(monkeypatch, tmp_path, files):
 
     monkeypatch.setattr(module, "_make_strategy_env", first_env)
     with pytest.raises(_Stop):
-        module.main(["--mode", "feudal", "--n-envs", "1", "--log-dir", str(tmp_path), "--seed", "9", "--device", "cpu"])
+        module.main(["--n-envs", "1", "--log-dir", str(tmp_path), "--seed", "9", "--device", "cpu"])
 
     (run_dir,) = tmp_path.iterdir()
     assert run_dir.name.startswith("feudal_rl_")

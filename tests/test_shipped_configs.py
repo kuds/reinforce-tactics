@@ -9,13 +9,10 @@ walks every shipped YAML/JSON file:
   curriculum resolves (its maps exist, the padding is consistent);
 * behaviour-cloning scenario files load through ``load_scenarios_from_yaml``;
 * each training config is checked against the fields its entry point
-  declares it reads. The non-sweep configs set nothing their entry point
-  ignores, so they run under ``--strict``. The sweep archive
-  (``ppo/bootstrap_sweep``) still carries an informational top-level
-  ``total_timesteps`` that the curriculum runner ignores; that is the only
-  field it may set that train_bootstrap.py reports;
-* the configs whose ``warm_start_path`` is a placeholder (or a Colab Drive
-  path) load, and fail the pre-run file check.
+  declares it reads: none sets a field its entry point ignores, so every one
+  runs under ``--strict``;
+* the config whose ``warm_start_path`` is a placeholder loads, and fails the
+  pre-run file check.
 """
 
 import dataclasses
@@ -28,7 +25,7 @@ import pytest
 import yaml
 
 from reinforcetactics.rl import bootstrap
-from reinforcetactics.rl.config import TrainingConfig, ignored_config_fields, load_config
+from reinforcetactics.rl.config import TrainingConfig, config_field_values, ignored_config_fields, load_config
 from reinforcetactics.rl.evaluation import wilson_lower_bound, z_for_confidence
 from reinforcetactics.rl.imitation import load_scenarios_from_yaml
 
@@ -36,13 +33,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = REPO_ROOT / "configs"
 CONFIG_FILES = sorted(p for p in CONFIGS.rglob("*") if p.suffix.lower() in {".yaml", ".yml", ".json"})
 
-# Shipped configs whose warm_start_path must be supplied before a run: two
-# placeholders for a BC checkpoint and one Colab Drive path.
-NEEDS_WARM_START_FILE = {
-    "ppo/skirmish_bc_selfplay.yaml",
-    "ppo/bootstrap_sweep/v30_random15_warmstart_probe.yaml",
-    "ppo/bootstrap_sweep/v33_production_bc_warmstart.yaml",
-}
+# Shipped configs whose warm_start_path must be supplied before a run: a
+# placeholder for the BC checkpoint scripts/build_bc_warmstart.py builds.
+NEEDS_WARM_START_FILE = {"ppo/skirmish_bc_selfplay.yaml"}
 
 
 def _rel(path: Path) -> str:
@@ -77,11 +70,8 @@ def _consumed(path: Path, cfg: TrainingConfig):
         return f"train_self_play.py --mode {mode}", consumed, sp.consumed_algorithms(mode)
     if rel.startswith("feudal/"):
         fd = _script("train_feudal_rl")
-        consumed = fd.consumed_config_fields("feudal", cfg.env.opponent)
-        return "train_feudal_rl.py --mode feudal", consumed, fd.CONSUMED_ALGORITHMS["feudal"]
-    if rel in ("ppo/maskable_ppo.yaml", "ppo/ppo_baseline.yaml"):  # configs/README: train_feudal_rl.py (flat)
-        fd = _script("train_feudal_rl")
-        return "train_feudal_rl.py --mode flat", fd.CONSUMED_CONFIG_FIELDS["flat"], fd.CONSUMED_ALGORITHMS["flat"]
+        consumed = fd.consumed_config_fields(cfg.env.opponent)
+        return "train_feudal_rl.py", consumed, fd.CONSUMED_ALGORITHMS
     if rel.startswith("alphazero/"):
         az = _script("train_alphazero")
         return "train_alphazero.py", az.CONSUMED_CONFIG_FIELDS, az.CONSUMED_ALGORITHMS
@@ -89,7 +79,7 @@ def _consumed(path: Path, cfg: TrainingConfig):
 
 
 def test_configs_are_found():
-    assert len(CONFIG_FILES) >= 70
+    assert len(CONFIG_FILES) >= 14
 
 
 @pytest.mark.parametrize("path", CONFIG_FILES, ids=_rel)
@@ -102,8 +92,7 @@ def test_shipped_config_loads_validates_and_is_read(path):
 
     entry_point, consumed, algorithms = _consumed(path, cfg)
     ignored = ignored_config_fields(cfg, consumed, algorithms=algorithms)
-    allowed = ["total_timesteps"] if _rel(path).startswith("ppo/bootstrap_sweep/") else []
-    assert set(ignored) <= set(allowed), f"{entry_point} ignores {ignored} in {_rel(path)}"
+    assert ignored == [], f"{entry_point} ignores {ignored} in {_rel(path)}"
 
     if _rel(path) in NEEDS_WARM_START_FILE:
         with pytest.raises(FileNotFoundError, match="warm_start_path"):
@@ -117,9 +106,7 @@ def test_shipped_config_loads_validates_and_is_read(path):
 
 _ENTRY_POINT_ARGV = {
     "self_play/self_play.yaml": ("train_self_play", []),
-    "feudal/feudal_rl.yaml": ("train_feudal_rl", ["--mode", "feudal"]),
-    "ppo/maskable_ppo.yaml": ("train_feudal_rl", ["--mode", "flat"]),
-    "ppo/ppo_baseline.yaml": ("train_feudal_rl", ["--mode", "flat"]),
+    "feudal/feudal_rl.yaml": ("train_feudal_rl", []),
     "alphazero/alphazero.yaml": ("train_alphazero", []),
 }
 
@@ -135,6 +122,23 @@ def test_non_curriculum_config_parses_strict_through_its_entry_point(rel):
 def test_canonical_bootstrap_config_is_strict_clean():
     cfg = load_config(CONFIGS / "ppo" / "bootstrap.yaml")
     assert ignored_config_fields(cfg, bootstrap.CONSUMED_CONFIG_FIELDS, algorithms=bootstrap.CONSUMED_ALGORITHMS) == []
+
+
+def test_starter_config_is_the_curriculums_first_stage_on_its_own():
+    """``ppo/maskable_ppo.yaml`` (the documented first run) says it differs from bootstrap.yaml only in its size.
+
+    It replaces the ``curriculum`` section, so it restates the first stage
+    and the gate settings; this keeps the copies from drifting. The same env
+    and policy settings also make its checkpoint a valid ``warm_start_path``
+    for the full curriculum.
+    """
+    starter = load_config(CONFIGS / "ppo" / "maskable_ppo.yaml")
+    full = load_config(CONFIGS / "ppo" / "bootstrap.yaml")
+    assert starter.curriculum.stages == full.curriculum.stages[:1]
+    assert starter.env.action_space_type == "flat_discrete"
+    starter_values, full_values = config_field_values(starter), config_field_values(full)
+    different = {path for path, value in starter_values.items() if value != full_values[path]}
+    assert different == {"seed", "env.n_envs", "eval.n_eval_envs", "curriculum.stages"}
 
 
 # ---------------------------------------------------------------------------

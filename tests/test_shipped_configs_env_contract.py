@@ -82,7 +82,7 @@ def _env_settings(path: Path) -> list[tuple[str, dict]]:
 
 
 def test_configs_are_found():
-    assert len(CONFIG_FILES) > 60
+    assert len(CONFIG_FILES) >= 14
 
 
 @pytest.mark.parametrize("path", CONFIG_FILES, ids=lambda p: str(p.relative_to(REPO_ROOT)))
@@ -102,12 +102,10 @@ def test_shipped_config_passes_env_validation(path):
 
 
 def test_every_distinct_shipped_env_setting_constructs():
-    # Keyed without reward_config (validated per stage above; hundreds of
-    # tuning variants would otherwise dominate the run time).
     seen: set[str] = set()
     for path in CONFIG_FILES:
         for where, kwargs in _env_settings(path):
-            key = json.dumps({k: v for k, v in kwargs.items() if k != "reward_config"}, sort_keys=True, default=str)
+            key = json.dumps(kwargs, sort_keys=True, default=str)
             if key in seen:
                 continue
             seen.add(key)
