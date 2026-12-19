@@ -18,6 +18,7 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from reinforcetactics import logsetup  # pylint: disable=wrong-import-position
 from reinforcetactics.core.game_state import GameState  # pylint: disable=wrong-import-position
 from reinforcetactics.game.llm_bot import ClaudeBot, GeminiBot, OpenAIBot  # pylint: disable=wrong-import-position
 from reinforcetactics.utils.file_io import FileIO  # pylint: disable=wrong-import-position
@@ -25,6 +26,7 @@ from reinforcetactics.utils.file_io import FileIO  # pylint: disable=wrong-impor
 
 def main():
     """Run the LLM bot demo."""
+    logsetup.configure_logging(default="INFO", log_file=False)
     print("=" * 60)
     print("LLM Bot Demo for Reinforce Tactics")
     print("=" * 60)

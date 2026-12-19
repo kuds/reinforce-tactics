@@ -12,8 +12,9 @@ the CLI, docker jobs, benchmarks, examples and notebooks) configure once::
         args = parser.parse_args()
         logsetup.configure_logging(args.log_level, default="INFO")
         ...                                            # validate, --check-only, take locks
+        parent = logsetup.inherited_context()          # a launcher's run and seed win
+        logsetup.set_context(run=parent.get("run", run_dir.name), seed=parent.get("seed", args.seed))
         logsetup.add_log_file(run_dir / "logs", "train")
-        logsetup.set_context(run=run_dir.name, seed=args.seed)
 
 This module is the only code that adds handlers, sets levels or installs the
 warnings, exception and fault hooks. It imports nothing but the standard
@@ -31,7 +32,8 @@ is ignored with a warning.
 Other environment variables: ``RT_LOG_FORMAT=json`` (JSON console lines),
 ``RT_LOG_FILES=0`` (no log files), ``RT_LOG_EXPLAIN=1`` (print the resulting
 setup). Parents set ``RT_LOG_CONTEXT`` and ``RT_LOG_CAPTURED`` for children
-through :func:`child_env`.
+through :func:`child_env`; a child reads the context it was given with
+:func:`inherited_context`.
 
 Reserved context keys, in display order: pid, run, seed, job, stage,
 stage_index, attempt, rank, proc, thread, tournament, session, game, turn,
@@ -57,7 +59,10 @@ import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 PKG = "reinforcetactics"
 
@@ -448,6 +453,10 @@ def configure_logging(
     ``faulthandler`` alone. Records are held in a bounded buffer until
     :func:`add_log_file` opens the run log; pass ``log_file=False`` in a process
     that never opens one (an eval or report script) to skip the buffer.
+    A call with ``log_file=True`` starts a new run: it closes the file an earlier
+    :func:`add_log_file` opened, drops what :func:`set_context` added since (what
+    the parent passed stays), and buffers until the next one opens a new file.
+    With ``log_file=False`` an open file and the context stay as they are.
     """
     _configure(
         level, default=default, console_level=console_level, force_console=force_console, hooks=hooks, log_file=log_file
@@ -519,9 +528,17 @@ def _configure(
             )
         early = _owned(_EarlyBuffer)
         if not log_file:
-            _detach(early)
-        elif _files_enabled() and not _owned(logging.FileHandler) and not early:
-            _attach(_EarlyBuffer(), file=True)
+            _detach(early)  # a file already open stays open
+        else:
+            # A new run: the file an earlier add_log_file() opened belongs to the
+            # last one, and so does what its set_context() added; what the parent
+            # passed stays. A buffer from an earlier call with no file in between
+            # (the CLI's first phase) is kept, records and all.
+            _detach(_owned(logging.FileHandler))
+            _S["file"] = None
+            _process_ctx = dict(_S["inherited"])
+            if _files_enabled() and not early:
+                _attach(_EarlyBuffer(), file=True)
 
         _S["origin_pid"] = os.getpid()
         _S["spec"] = {"levels": dict(levels), "console_level": console_level, "format": fmt}
@@ -534,7 +551,8 @@ def _configure(
 
     log = logging.getLogger(PKG + ".logsetup")
     if env_problem:
-        log.warning("ignoring RT_LOG_LEVEL: %s", env_problem)
+        # Once per process: an entry point that configures twice (the CLI) warns once.
+        log_once(log, logging.WARNING, ("bad RT_LOG_LEVEL", env_problem), "ignoring RT_LOG_LEVEL: %s", env_problem)
     sdk_debug = _sdk_debug_sources(levels)
     if sdk_debug:
         log_once(
@@ -828,7 +846,7 @@ def update_context(**fields: Any) -> None:
     _scoped_ctx.set(updated)
 
 
-def context_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
+def context_scope(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     """Decorator: run ``fn`` in its own context scope; its updates vanish when it returns.
 
     For loops a library owns (``run_curriculum``, a tournament run). Not for
@@ -838,8 +856,8 @@ def context_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
         raise TypeError("context_scope cannot wrap generators or coroutines; use log_context() inside instead")
 
     @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        def run() -> Any:
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        def run() -> _R:
             _scope_open.set(True)
             return fn(*args, **kwargs)
 
@@ -851,6 +869,18 @@ def context_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
 def current_context() -> dict[str, Any]:
     """Process-wide context merged with this thread's scoped context."""
     return {**_process_ctx, **_scoped_ctx.get()}
+
+
+def inherited_context() -> dict[str, Any]:
+    """The context a parent passed to this process: ``RT_LOG_CONTEXT``, and ``job`` from ``CLOUD_ML_JOB_ID``.
+
+    For an entry point that keeps a launcher's run and seed. Unlike
+    :func:`current_context` it never holds what :func:`set_context` or
+    :func:`log_context` added, so a second ``main()`` in one interpreter does
+    not keep the first run's values. Read once, by the first
+    :func:`configure_logging`; empty before it and after :func:`reset`.
+    """
+    return dict(_S["inherited"])
 
 
 def child_env(*, captured: bool = False, **fields: Any) -> dict[str, str]:
@@ -986,7 +1016,9 @@ def add_log_level_argument(parser: Any) -> None:
         type=_spec_argument,
         default=None,
         metavar="SPEC",
-        help="log level: LEVEL or LEVEL,logger=LEVEL,... (default: $RT_LOG_LEVEL, else this command's default)",
+        # "%(default).0s" prints nothing. It is there so ArgumentDefaultsHelpFormatter
+        # does not append "(default: None)" after the default this text names.
+        help="log level: LEVEL or LEVEL,logger=LEVEL,... (default: $RT_LOG_LEVEL, else this command's default)%(default).0s",
     )
 
 

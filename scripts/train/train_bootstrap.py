@@ -15,6 +15,8 @@ Everything is written under ``--output-dir`` (default
       checkpoints/              # flattened <stage>.zip / <stage>_best.zip
       charts/                   # every PNG (curriculum + per-stage + bc)
       videos/                   # <stage>.mp4 replay per stage
+      logs/                     # run log: train.<UTC>[.<run>-s<seed>].p<pid>.log
+                                # (events.*.jsonl under run_seeds); see docs/logging.md
       bootstrap_results.csv
       final_model.zip
       run_manifest.json         # progress of an unfinished run (read by --resume)
@@ -96,6 +98,8 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 # Make the package importable when run as a script from the repo root.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+
+from reinforcetactics import logsetup  # noqa: E402  (standard library only: --help stays light)
 
 # Exit codes; see the module docstring. 130/143 follow the shell's 128+signal
 # convention, which scripts/cloud/vertex_train.py also uses when it reports a
@@ -200,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="gs:// base to upload the output dir to (default: GCS_OUTPUT_URI / AIP_MODEL_DIR env)",
     )
     p.add_argument("--no-gcs", action="store_true", help="Never upload to GCS even if an env URI is set")
+    logsetup.add_log_level_argument(p)
     return p
 
 
@@ -574,6 +579,7 @@ def _main(argv: list[str] | None = None) -> int:
     # finally block below instead of killing the process outright.
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     args = build_parser().parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="INFO")
     set_keys = [item.partition("=")[0].strip() for item in (args.set or [])]
     if args.seed is not None and "seed" in set_keys:
         raise SystemExit("--seed and --set seed=... both set the seed; use one of them")
@@ -697,6 +703,12 @@ def _main(argv: list[str] | None = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     if not lock_taken:
         _lock_run_dir(output_dir)
+    # Log context and the run log, once the run is validated and its directory
+    # locked (the records since configure_logging go into the file first). A
+    # run and seed passed down by the launcher (RT_LOG_CONTEXT) are kept.
+    parent = logsetup.inherited_context()
+    logsetup.set_context(run=parent.get("run", output_dir.name), seed=parent.get("seed", cfg.seed))
+    logsetup.add_log_file(output_dir / "logs", "train")
     charts_dir = output_dir / "charts"
     charts_dir.mkdir(parents=True, exist_ok=True)
 

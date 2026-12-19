@@ -35,6 +35,7 @@ except ImportError:
     print("Error: sb3-contrib is required. Install with: pip install sb3-contrib")
     sys.exit(1)
 
+from reinforcetactics import logsetup
 from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS, accepted_names
 from reinforcetactics.rl import (
     load_scenarios_from_yaml,
@@ -70,11 +71,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--save-path", default="models/bc_warmstart_ppo.zip")
     parser.add_argument("--seed", type=int, default=0)
+    logsetup.add_log_level_argument(parser)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
     # The PPO fine-tune environment. Single env is enough for BC (needs the
     # observation/action spaces); multi-env vec is used for fine-tuning.

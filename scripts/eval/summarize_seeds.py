@@ -47,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.experiments import run_summary as rs  # noqa: E402
 from reinforcetactics.experiments.seed_runs import read_group  # noqa: E402
 
@@ -75,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--confidence", type=float, default=0.95, help="Two-sided Wilson interval level for win rates")
     p.add_argument("--allow-mixed", action="store_true", help="Report even when the runs' configs differ")
     p.add_argument("--quiet", action="store_true", help="Do not print report.md")
+    logsetup.add_log_level_argument(p)
     return p
 
 
@@ -100,6 +102,7 @@ def _manifest_runs(path: Path) -> tuple[dict, list[Path], list[str], dict[str, l
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="WARNING", log_file=False)
     if not 0.5 <= args.confidence < 1.0:
         print(f"--confidence must be in [0.5, 1), got {args.confidence}", file=sys.stderr)
         return EXIT_USAGE

@@ -440,7 +440,8 @@ Lint (the repo pins ruff 0.17.7, where all four rule families are stable):
 
 The counts above were reproduced with ruff before PR 1a (`fe4d17d`). After it, `G004` is 64 and `G201` and `G003` are 0.
 
-`tests/test_logging_conventions.py` (AST, and ruff for rule 8):
+`tests/test_logging_conventions.py` (AST, and ruff for rule 8). As built in PR 1b,
+rules 1 and 3 to 6 are stricter than listed here; see §12.
 1. Every `__main__`-guarded file under `scripts/`, `examples/`, `docker/`,
    `benchmarks/`, plus `main.py` and `reinforcetactics/cli/`, calls
    `logsetup.configure_logging` in `main()`, or is allowlisted with a reason.
@@ -777,6 +778,131 @@ Three designs were drafted independently:
 - How much library `INFO` becomes visible in the main trainers after PR 1b.
 - Whether `run_seeds` should also write its own launcher log in the sweep
   directory.
+
+---
+
+## 12. PR 1b implementation notes
+
+Where the code PR 1b landed differs from the plan above. Each bullet names the
+file and line that hold the truth.
+
+**RL and Vertex**
+- `run_curriculum` (`rl/bootstrap.py:1765-1766`) only opens the scope; its loop
+  is in `_run_curriculum_body` (`:1851`). The stage update (`:1988`) also clears
+  `attempt`, which is set again once the stage's attempt is known (`:2130`) and
+  on each stall retry (`:2443`).
+- Wrapped workers are named `env-<rank>[:<stage>]` or `eval-<rank>[:<stage>]`,
+  without the stage part when the context has none (`logsetup.py:939`). The
+  stage comes from the context, not from a `stage=` argument at the wrap sites
+  (`rl/masking.py:503`, `rl/self_play.py:1770`, `rl/evaluation.py:1634`,
+  `scripts/train/train_feudal_rl.py:188`).
+- `bot_ladder.py`'s pool workers get no rank, so they keep multiprocessing's
+  process name (`scripts/eval/bot_ladder.py:907`).
+- The trainers keep a launcher's `run` and `seed` through
+  `logsetup.inherited_context()` (`train_bootstrap.py:709`,
+  `train_self_play.py:301`, `train_feudal_rl.py:145`, `train_alphazero.py:328`).
+  `current_context()` also holds an earlier `set_context()`, so a second
+  `main()` in one interpreter kept the first run's values.
+- `train_alphazero.py` sets only `seed` (`:328-329`) and logs to the shared
+  `<checkpoint_dir>/logs/` (`:340`). Its logged configuration skips `log_level`
+  (`:333`).
+- `train_self_play.py`, `train_feudal_rl.py` and `train_alphazero.py` raise
+  `IgnoredConfigFieldWarning` inside `parse_args` (`:911`, `:990`, `:258`),
+  before `configure_logging` (`:946`, `:1016`, `:327`). It prints on stderr but
+  is not in the run log. `train_bootstrap.py` configures first (`:582`, check at
+  `:657`), so its buffer keeps the warning.
+- `run_seeds.py` writes no launcher log (`scripts/train/run_seeds.py:917`,
+  `log_file=False`). This answers the §11 question for now.
+- `vertex_submission` puts `job=JOB_NAME` into `RT_LOG_CONTEXT`, and `run` is
+  the per-seed run directory's name (`<group>_s<seed>`), not the group
+  (`experiments/seed_runs.py:1371`, `:1384`). Local launches pass `run` and
+  `seed` the same way (`:1241`).
+- `vertex_train.py`'s exit-code line still follows the final sync
+  (`scripts/cloud/vertex_train.py:337`, then `:341`), so the uploaded wrapper log
+  lacks it until step 2 moves it.
+
+**Tournaments**
+- The per-game scope is in `_execute_game` (`tournament/runner.py:305`, scope at
+  `:316`), which now wraps `_play_game` (`:319`); the per-turn update is at
+  `:417`. The scheduling thread's lines about a game (`Game k/N`, `Result:`,
+  `[k/N] A vs B`, `Error in game`) run in their own `log_context(game=...)`
+  (`:202`, `:233`), so a `game=` grep finds them.
+- `tournament=` is the output directory's name (`scripts/tournament.py:159`,
+  `docker/tournament/run_tournament.py:363`), so `results` in Docker.
+- Both scripts open the run log only when `TournamentConfig.validate()` finds no
+  error (`scripts/tournament.py:158`, `run_tournament.py:362`). An invalid
+  config still fails in `TournamentRunner.run()`, with its own message.
+- `docker/tournament/run_tournament.py` has argparse, so it takes `--log-level`
+  (`:290`, `:295`). Its log, under `results_dir/logs/`, is uploaded with the
+  results only on success, inside `try` (`:387`). The `finally` upload is still
+  an area step (§7.3).
+
+**CLI, examples and notebooks**
+- The CLI's defaults are `LOG_DEFAULTS` (`cli/main.py:31`). It configures before
+  the settings load (`:38`) and again after `parse_args()` (`:110`). The play
+  log goes to `settings.get_path("logs")` (`:125`): `./logs` under the working
+  directory unless `settings.json` sets `paths.logs` (`utils/settings.py:156`).
+  This answers the §11 data-directory question; how many to keep stays open
+  (§8).
+- `examples/llm_bot_demo.py` has no argparse, so it reads `RT_LOG_LEVEL` only
+  (`:29`).
+- `notebooks/balance_analysis.ipynb` calls `notebook("WARNING")` (code cell at
+  index 5), to keep the runner's per-game `INFO` lines out of runs of hundreds
+  of games.
+- `notebooks/llm_bot_tournament.ipynb` calls
+  `notebook("INFO,reinforcetactics.game.llm_bot=DEBUG")` in the cell at index
+  10, after the API-key cell (index 8). The advanced tournament's
+  `setLevel(logging.CRITICAL)` (cell 34) is dropped, not turned into a SPEC.
+- `game/llm_bot.py:1585` logs `Bot reasoning` (model text) at `INFO`, against
+  §3.3's level policy. Moving it to `DEBUG` changes output, so it is a follow-up.
+- Nothing calls `register_secret()` yet (LLM key resolution, the UI API-keys
+  menu), and the GUI game session opens no `log_context`, though §3.1 names
+  both.
+
+**`logsetup` and tests**
+- Rule 1 maps `main.py` to its module through `ENTRY_POINT_SHIMS`, and accepts a
+  configure call in a delegate named in `ENTRY_POINT_DELEGATES`
+  (`tests/test_logging_conventions.py:132`, `:134`).
+- `logsetup.py` changes made in PR 1b:
+  - `context_scope` keeps the wrapped function's signature with `ParamSpec`
+    (`:64-65`, `:849`).
+  - The bad-`RT_LOG_LEVEL` warning goes through `log_once`, so the CLI's two
+    configure calls warn once (`:555`).
+  - The `--log-level` help ends in `%(default).0s`, so
+    `ArgumentDefaultsHelpFormatter` appends no `(default: None)` (`:1019-1021`).
+  - `inherited_context()` returns only what `RT_LOG_CONTEXT` and
+    `CLOUD_ML_JOB_ID` supplied (`:874`).
+  - `configure_logging(log_file=True)` starts a new run: it closes a file an
+    earlier `add_log_file()` opened, drops what `set_context()` added (what the
+    parent passed stays) and buffers until the next one (`:532-541`).
+    `log_file=False` leaves an open file and the context alone, and the CLI's
+    phase-1 buffer survives, since no file exists between its two calls.
+- `--log-level` made some argparse abbreviations ambiguous: `--l`, `--lo` and
+  `--log` for `--log-dir` (`--l` already was) and for `--log-conversations`;
+  `--l` for `--lr` and `--learning-rate`. `docs/logging.md` says to spell them
+  in full.
+- `tests/test_logging_conventions.py` is stricter than §5 lists; its docstring
+  states each rule as built:
+  - Rule 1: the configure call is unconditional (a statement of the entry
+    function, or of a `try` or `with` at its top) and only argument parsing
+    comes before it. Same-file helpers that may run first are in
+    `ARGUMENT_HELPERS` (`:139`).
+  - Rule 3 also covers `multiprocessing` `Pool(...)` (`:95`), and follows wrapped
+    fns through `list()`, a walrus, loops and a same-file helper that returns
+    them.
+  - Rule 4 scans `examples/`, `benchmarks/`, `docker/`, `main.py` and every
+    notebook code cell besides `reinforcetactics/` and `scripts/` (`:89`), and
+    also rejects changing a logger's `handlers`, `propagate` or `disabled` in
+    place.
+  - Rule 5 places the call after the last cell that sets API keys, wherever it
+    is, and after a clone or install that comes before the package's first
+    import; at the end of that cell is fine too. Every code cell must parse once
+    its IPython syntax is set aside.
+  - Rule 6's application half allows the setup calls only on the path a
+    `__main__` guard runs; `ENTRY_POINT_CALLBACKS` (`:142`) lists any function
+    main() hands on instead of calling.
+- `config.json` of `train_self_play.py` and `train_feudal_rl.py`, and
+  `ab_feudal_ar.py --output`, gain a `log_level` key; no reader breaks on it.
 
 ---
 

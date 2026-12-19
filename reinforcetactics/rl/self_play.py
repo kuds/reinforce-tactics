@@ -49,6 +49,7 @@ from typing import Any, cast
 import gymnasium as gym
 import numpy as np
 
+from reinforcetactics import logsetup
 from reinforcetactics.rl.gym_env import (
     StrategyGameEnv,
     build_flat_actions,
@@ -1766,6 +1767,7 @@ def make_self_play_vec_env(
     ]
 
     if use_subprocess and n_envs > 1:
+        env_fns = logsetup.wrap_worker_fns(env_fns, kind="env")
         vec_env = SubprocVecEnv(env_fns)
     else:
         vec_env = DummyVecEnv(env_fns)

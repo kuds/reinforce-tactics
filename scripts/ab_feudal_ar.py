@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from reinforcetactics import logsetup
 from reinforcetactics.game.bot_registry import accepted_names
 from reinforcetactics.rl.feudal_rl import FeudalRLAgent
 from reinforcetactics.rl.gym_env import StrategyGameEnv
@@ -173,7 +174,9 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--output", type=str, default=None, help="Optional JSON dump of both histories")
+    logsetup.add_log_level_argument(parser)
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
     eval_steps_legacy: list[int] = []
     eval_steps_ar: list[int] = []

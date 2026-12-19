@@ -214,6 +214,7 @@ that failed in every session of the run.
 | `OUTPUT_URI` | `gs://<BUCKET>/jobs/<JOB_NAME>` | The job's `gs://` output base. `scripts/train/run_seeds.py` sets `gs://<BUCKET>/jobs/<group>` so every seed of a group lands under one prefix (`<base>/<group>_s<seed>/`) |
 | `RESTORE_DIRS` | *(unset)* | Dirs to download from the output base before the command starts, as `dir=prefix` entries (the `SYNC_DIRS` syntax). Sets `GCS_RESTORE_DIRS`; a resubmitted seed job restores its run dir this way and `train_bootstrap.py --resume-if-exists` continues it. `charts/`, `videos/`, `checkpoints/`, `traces/` and `tensorboard/` are not restored; a failed restore fails the job before the command runs |
 | `RESTART_ON_WORKER_RESTART` | *(unset)* | `1` adds `scheduling.restartJobOnWorkerRestart: true` to the job spec |
+| `RT_LOG_LEVEL` | *(unset)* | Log level SPEC for the job; see [logging.md](logging.md). Passed to the container when set; `run_seeds.py` also sets `RT_LOG_CONTEXT`, the run, seed and job that name the job's log files |
 | `SERVICE_ACCOUNT` | *(unset)* | Run the job as this service account |
 
 On success the submit script prints `JOB_RESOURCE=projects/.../customJobs/<id>`,
@@ -229,6 +230,14 @@ gcloud ai custom-jobs stream-logs JOB_ID --region=us-central1
 
 You can also watch it in the Cloud Console under *Vertex AI → Training → Custom
 jobs*.
+
+The wrapper writes its own log to
+`logs/vertex_train.<UTC>[.<run>-s<seed>].p<pid>.log`, synced to
+`gs://<bucket>/jobs/<name>/logs/` (`<name>` is the group for `run_seeds.py`
+jobs). `train_bootstrap.py` writes `<run>/logs/train.*.log`, which is uploaded
+with the run to `gs://<bucket>/jobs/<name>/<run>/logs/`. See
+[logging.md](logging.md) for the levels, the context on each line and how to
+read the files.
 
 ## 4. Retrieve the trained model
 

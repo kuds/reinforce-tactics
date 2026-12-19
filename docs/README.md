@@ -16,6 +16,7 @@ part of the published user manual.
 | [`vertex_training.md`](vertex_training.md) | Contributors | Run training on Google Cloud via Vertex AI custom jobs (Docker + GCS) |
 | [`validation_run.md`](validation_run.md) | Contributors | Runbook of the 3-seed bootstrap validation run: launch (local, Colab, Vertex), resume, aggregate, report |
 | [`validation_run_config.md`](validation_run_config.md) | Contributors | The validation run's config and its evidence: reward back-port, the 24 ladder-ordered stages, the Wilson gate, budgets and compute, the slice and self-play |
+| [`logging.md`](logging.md) | Contributors | Logging: the `--log-level` and `RT_LOG_*` knobs, where each entry point writes its log, the context keys, `grep` and `jq` recipes, and wiring up a new entry point |
 | [`MAP_EDITOR.md`](MAP_EDITOR.md) | Contributors | How the in-game map editor works internally |
 | [`REVIEW_full_2026-09-26.md`](REVIEW_full_2026-09-26.md) | Contributors | Full codebase review (Sep 2026): prioritized fixes and development roadmap across engine, bots, RL pipeline, pygame UI and animations |
 | [`REVIEW_full_2026-09-26_findings.md`](REVIEW_full_2026-09-26_findings.md) | Contributors | Appendix to the above: all 351 verified findings with locations and fixes |

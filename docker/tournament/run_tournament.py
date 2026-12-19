@@ -20,7 +20,6 @@ Usage:
 
 import argparse
 import json
-import logging
 import os
 import sys
 from collections import defaultdict
@@ -31,6 +30,7 @@ from typing import Any
 # Add parent directory to path for imports
 sys.path.insert(0, "/app")
 
+from reinforcetactics import logsetup
 from reinforcetactics.tournament import (
     BotDescriptor,
     BotType,
@@ -41,9 +41,7 @@ from reinforcetactics.tournament import (
 from reinforcetactics.tournament.bots import SCRIPTED_TOURNAMENT_TYPES
 from reinforcetactics.tournament.schedule import CompletedMatchInfo
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")  # noqa: TID251 - until this entry point calls logsetup
-logger = logging.getLogger(__name__)
+logger = logsetup.script_logger(__file__)
 
 
 class GCSUploader:
@@ -294,7 +292,9 @@ def main():
     parser.add_argument(
         "--resume", type=str, default=None, help="Path to folder containing previous tournament output to resume from"
     )
+    logsetup.add_log_level_argument(parser)
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO")
 
     # Load configuration
     logger.info(f"Loading configuration from: {args.config}")
@@ -358,6 +358,10 @@ def main():
         if not completed_matches:
             logger.info("No completed matches found, starting fresh")
             completed_matches = None
+
+    if not config.validate():  # a config TournamentRunner.run() refuses opens no run log
+        logsetup.set_context(tournament=Path(config.output_dir).resolve().name)
+        logsetup.add_log_file(Path(config.output_dir) / "logs", "tournament")
 
     # Create runner
     runner = TournamentRunner(config)

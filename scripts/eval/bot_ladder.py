@@ -97,6 +97,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import yaml  # noqa: E402
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.core.game_state import GameState  # noqa: E402
 from reinforcetactics.game.bot_registry import (  # noqa: E402
     build_scripted,
@@ -902,7 +903,9 @@ def run_ladder(
             if progress:
                 progress(done, len(jobs), time.monotonic() - started)
     else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
+        with ProcessPoolExecutor(
+            max_workers=workers, initializer=logsetup.worker_init, initargs=(logsetup.worker_spec(),)
+        ) as pool:
             futures = [pool.submit(run_job, job) for job in jobs]
             for future in as_completed(futures):
                 collect(*future.result())
@@ -1492,6 +1495,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Re-rate and re-render a previous run's ladder.json instead of playing (--config adds the curriculum check)",
     )
     p.add_argument("--quiet", action="store_true", help="No progress lines on stderr")
+    logsetup.add_log_level_argument(p)
     return p
 
 
@@ -1560,6 +1564,7 @@ def _progress(done: int, total: int, elapsed: float) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="WARNING", log_file=False)
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
     if args.max_turns is not None and args.max_turns < 1:

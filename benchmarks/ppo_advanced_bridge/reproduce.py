@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import logging
 import os
 import sys
 import time
@@ -29,6 +28,7 @@ import torch  # noqa: E402
 from stable_baselines3.common.callbacks import BaseCallback  # noqa: E402
 from stable_baselines3.common.utils import check_for_correct_spaces  # noqa: E402
 
+from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.game.bot import AdvancedBot  # noqa: E402
 from reinforcetactics.game.bot_registry import SCRIPTED_BOTS  # noqa: E402
 from reinforcetactics.game.difficulty import AdvancedDifficultyBot  # noqa: E402
@@ -259,13 +259,14 @@ def main() -> None:
     for command in (training, scoring, diagnostic):
         command.add_argument("--checkpoint", type=Path, required=True, help="Compatible flat v1 MaskablePPO checkpoint zip")
         command.add_argument("--out", type=Path, required=True, help="New output directory")
+        logsetup.add_log_level_argument(command)
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="ERROR", log_file=False)
     checkpoint, out = args.checkpoint.resolve(), args.out.resolve()
     # Stage map paths in the canonical configs are relative to the repository.
     os.chdir(ROOT)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    logging.getLogger("reinforcetactics").setLevel(logging.ERROR)
     if args.command == "train":
         train(checkpoint, args.arm, args.seed, out)
     elif args.command == "ablate":

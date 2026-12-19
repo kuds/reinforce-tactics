@@ -129,8 +129,9 @@ ignore = [
 "reinforcetactics/logsetup.py" = ["TID251"]  # the one module that configures logging
 # Shrink-only lists, with per-file counts in tests/test_logging_conventions.py:
 # a file may lose violations but never gain them, and an entry goes when its
-# file is converted. The seven logging.basicConfig sites carry a line-level
-# "# noqa: TID251" instead, so nothing else banned can slip into those files.
+# file is converted. No banned API is used outside logsetup.py any more; the
+# two deliberate captureWarnings calls in tests/test_logsetup.py carry a
+# line-level "# noqa: TID251" instead, so nothing else banned can slip in there.
 # f-string log calls, converted to %-style in the tournament step:
 "scripts/tournament.py" = ["G004"]
 "docker/tournament/run_tournament.py" = ["G004"]
