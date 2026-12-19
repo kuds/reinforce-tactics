@@ -178,22 +178,7 @@ def _write(path: Path, text: str = "x") -> None:
 
 
 class TestClassifyRun:
-    def test_states(self, tmp_path):
-        assert sr.classify_run(tmp_path / "missing") == sr.PENDING
-        run = tmp_path / "run"
-        _write(run / "logs" / "train.log")
-        assert sr.classify_run(run) == sr.PENDING
-        _write(run / "resolved_config.yaml", "seed: 1\n")
-        assert sr.classify_run(run) == sr.INTERRUPTED
-        _write(run / "run_status.json", json.dumps({"status": "completed_curriculum"}))
-        assert sr.classify_run(run) == sr.INTERRUPTED  # no final_model.zip yet: --resume-if-exists rebuilds it
-        _write(run / "final_model.zip")
-        assert sr.classify_run(run) == sr.COMPLETED
-        _write(run / "run_status.json", json.dumps({"status": "curriculum_stalled"}))
-        assert sr.classify_run(run) == sr.STALLED
-        _write(run / "run_status.json", "{torn")
-        assert sr.classify_run(run) == sr.INTERRUPTED
-
+    # The run-dir states themselves (run_state.classify_run) are in tests/test_experiments_run_state.py.
     def test_states_after_an_exit_and_the_launcher_exit_code(self, tmp_path):
         assert sr.state_after_exit(tmp_path, 143) == sr.INTERRUPTED
         assert sr.state_after_exit(tmp_path, 1) == sr.FAILED
@@ -296,6 +281,44 @@ class TestClassifyRun:
         # The fetched run dir, once finished, is the verdict.
         _write(partial / "run_status.json", json.dumps({"status": "curriculum_stalled"}))
         assert sr.seed_state(partial, {"last_state": sr.COMPLETED, "job_resource": job}) == sr.STALLED
+
+    def test_a_run_in_gcs_is_classified_by_the_same_rule(self):
+        """gcs_run_state feeds the bucket's run_status.json and final_model.zip to run_state.classify."""
+
+        class Blob:
+            def __init__(self, objects, name):
+                self.objects, self.name = objects, name
+
+            def download_as_text(self):
+                return self.objects[self.name]  # KeyError: no such object
+
+            def exists(self):
+                if self.objects.get("fail_exists"):
+                    raise RuntimeError("503")
+                return self.name in self.objects
+
+        class Client:
+            def __init__(self, objects):
+                self.objects = objects
+
+            def bucket(self, name):
+                assert name == "b"
+                return self
+
+            def blob(self, name):
+                return Blob(self.objects, name)
+
+        def state(**objects):
+            return sr.gcs_run_state("gs://b/runs", "g_s1", client=Client(objects))
+
+        status, model = "runs/g_s1/run_status.json", "runs/g_s1/final_model.zip"
+        assert state(**{status: json.dumps({"status": "curriculum_stalled"})}) == sr.STALLED
+        assert state(**{status: json.dumps({"status": "completed_curriculum"}), model: "zip"}) == sr.COMPLETED
+        # Without its final model a completed run is not finished (a resume rebuilds it), as for a local run dir.
+        assert state(**{status: json.dumps({"status": "completed_curriculum"})}) is None
+        assert state(**{status: json.dumps({"status": "completed_curriculum"}), model: "zip", "fail_exists": "1"}) is None
+        assert state() is None and state(**{status: "{torn"}) is None and state(**{status: "[]"}) is None
+        assert state(**{status: json.dumps({"status": "failed_oom"})}) is None
 
     def test_failed_job_exit_status(self):
         message = (
@@ -427,6 +450,20 @@ class TestManifest:
         assert sr.manifest_mismatches(manifest, digest=digest, seeds=[42, 1042], train_args=["--strict"]) == []
         problems = sr.manifest_mismatches(manifest, digest="0" * 64, seeds=[42], train_args=[])
         assert len(problems) == 3
+
+    def test_a_manifest_that_cannot_be_read_says_which_file(self, tmp_path):
+        """A torn manifest raised json.JSONDecodeError ('Expecting value: line 1 ...'), which names no file."""
+        path = tmp_path / "seed_group.json"
+        with pytest.raises(FileNotFoundError, match="seed_group.json"):
+            sr.read_group(path)
+        for text, why in (('{"group": "g", "ru', "is not valid JSON"), ("[]", "holds a list"), ("{}", "is not a seed_group")):
+            path.write_text(text)
+            with pytest.raises(ValueError, match=why) as raised:
+                sr.read_group(path)
+            assert str(raised.value).startswith(str(path))
+        path.write_text(json.dumps({"group": "g", "runs": {}, "version": sr.MANIFEST_VERSION + 1}))
+        with pytest.raises(ValueError, match="this tool reads version"):
+            sr.read_group(path)
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +600,26 @@ class TestLocalScheduler:
         assert run_seeds.main(["status", "--group", GROUP, "--root", str(root)]) == 0
         out = capsys.readouterr().out
         assert "completed" in out and "stalled" in out and "last exit" in out
+
+    def test_without_device_or_gpus_the_config_decides_the_device(self, run_seeds, stub, tmp_path, monkeypatch, capsys):
+        """No --device is passed on (it would override the config's ppo.device), and the GPUs are not hidden."""
+        script, set_plan = stub
+        set_plan({0: ["complete"]})
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        root = tmp_path / "root"
+        base = ["--config", str(_tiny_config(tmp_path / "tiny.yaml")), "--seeds", "0", "--tag", "dev", "--root", str(root)]
+        argv = [*base, "--train-script", str(script), "--", "--strict"]
+        assert run_seeds.main([*argv[:-2], "--dry-run", *argv[-2:]]) == 0
+        (line,) = [ln for ln in capsys.readouterr().out.splitlines() if "would run" in ln]
+        assert "--device" not in line and line.endswith("--resume-if-exists --strict")
+        assert run_seeds.main(argv) == 0
+        (call,) = _calls(root, 0)
+        assert call["argv"][6:] == ["--resume-if-exists", "--strict"] and call["cuda"] == "<unset>"
+        (group_dir,) = (root / sr.GROUPS_DIR).iterdir()
+        assert sr.read_group(group_dir / sr.GROUP_MANIFEST)["launch"]["device"] is None
+        # --gpus still implies cuda.
+        assert run_seeds.main([*base, "--new-group", "--gpus", "0", "--dry-run"]) == 0
+        assert "--resume-if-exists --device cuda" in capsys.readouterr().out
 
     @pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="CPU pinning is Linux-only")
     def test_pinned_slots_and_torch_threads(self, run_seeds, stub, tmp_path):
@@ -902,6 +959,8 @@ class TestVertex:
         assert fake.calls == [] and not root.exists()
         out = capsys.readouterr().out
         assert f"JOB_NAME=rt-t-20260928-120000-s42 OUTPUT_URI=gs://bkt/jobs/{GROUP}" in out
+        # Vertex keeps its cuda default, and the plan says that it overrides the config.
+        assert "device: cuda (the Vertex default" in out and "--device cuda" in out
 
     def test_submission_spec_and_no_double_submit(self, run_seeds, vertex):
         fake, gcs, root, argv = vertex

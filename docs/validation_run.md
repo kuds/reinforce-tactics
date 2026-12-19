@@ -159,7 +159,9 @@ With `--parallel K > 1` each slot gets a contiguous CPU set (`--cpu-sets
 "0-9,10-19,20-29"` to choose them, `--no-pin` to not pin) and
 `--torch-threads` of its size; every child runs with one OMP/MKL/OpenBLAS
 thread per process. A slot gets GPU `i mod len(--gpus)`; `--device cpu` hides
-the GPUs. The logs are in `<run dir>/logs/train.<UTC stamp>.log`, one per
+the GPUs. Without `--device` or `--gpus` the launcher passes no `--device`,
+so the config's `ppo.device` decides (on Vertex the default stays `cuda`).
+The logs are in `<run dir>/logs/train.<UTC stamp>.log`, one per
 launch session (and on the console with `--parallel 1`). The group records
 `--parallel`, `--cpu-sets`, `--no-pin`, `--gpus` and `--device`, and a
 continuation reuses them.
@@ -334,6 +336,10 @@ It writes `report.md`, `runs.csv`, `per_seed_stage.csv`, `per_stage.csv`,
 `comparison.csv` and `summary.json` (with every metric's definition) to
 `<root>/_groups/<group>/report/`. It exits 1 when the runs' resolved configs
 differ beyond seed, device and logging (`--allow-mixed` to report anyway).
+A seed the manifest lists but that has no run records here (not started, or
+not fetched) is left out and named: the report's `runs` line reads "2 of 3
+expected", it gets a `missing_run` flag, and `--require-all-seeds` makes
+that exit 1.
 Vertex runs: `run_seeds.py fetch --group <group>` first (add
 `--include-checkpoints` for the zips).
 
@@ -345,8 +351,10 @@ What to report, in this order:
    the spread is the honest summary; the intervals are in `per_stage.csv`.
 2. **Seed-sensitive stages** (§5 flags): cleared by some seeds, stalled by
    others. These say more about the curriculum than any mean.
-3. Per stage and seed (§3): stochastic W/D/L (with Wilson intervals, both
-   seats pooled as the gate pools them) and the gate win rate per seat,
+3. Per stage and seed (§3): stochastic W/D/L (with the interval the
+   report's `numbers` line names: per-seat Wilson with a Bonferroni
+   adjustment when the seats share their eval seeds, in both modes, else
+   Wilson on the pooled counts) and the gate win rate per seat,
    captures per episode (tower/building/HQ), the shaping share, the draw
    return, steps to promotion, retries. Two shaping shares:
    - `dense_share_abs` ("dense share") is the one
@@ -364,7 +372,13 @@ What to report, in this order:
    potential term's undiscounted eval sum drifts with game length, +393 per
    draw on an untrained corner_points policy, so it is left out, and
    `draw_return_raw_per_ep` keeps the full return), `flat_truncated`,
-   `max_steps_truncate` above 5%, metadata write failures, resumed seeds.
+   `max_steps_truncate` above 5%, metadata write failures, resumed seeds,
+   `missing_run` (a seed of the group with no run records here),
+   `nonfinite_value` (a NaN or inf in a run's records, shown as missing),
+   `train_diverged` (rollouts with NaN/inf in `train_metrics.csv`; the
+   PPO diagnostics beside it are over the finite rollouts only) and
+   `unreadable_artifact` (a torn or unparseable record of a run, left out
+   and named in that run's notes).
    Report `active h` (the launcher's session times) as each seed's wall
    clock: `wall h` also counts the time between sessions.
 5. **v52a, qualitatively** (§4): only the stages marked comparable (same map,

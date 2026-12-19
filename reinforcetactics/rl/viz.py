@@ -1168,34 +1168,17 @@ def plot_curriculum_metrics(
 
 
 def load_train_metrics_csv(csv_path: str | Path) -> list[dict[str, Any]]:
-    """Load a ``train_metrics.csv`` written by :class:`TrainingMetricsCallback` for plotting."""
-    import csv as _csv
+    """Load a ``train_metrics.csv`` written by :class:`TrainingMetricsCallback` for plotting.
 
-    path = Path(csv_path)
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        for raw in _csv.DictReader(fh):
-            rec: dict[str, Any] = {}
-            for k, v in raw.items():
-                if v is None or v == "":
-                    continue
-                if k == "stage":
-                    rec[k] = v
-                elif k in ("timesteps", "attempt"):
-                    try:
-                        rec[k] = int(float(v))
-                    except ValueError:
-                        continue
-                else:
-                    try:
-                        rec[k] = float(v)
-                    except ValueError:
-                        continue
-            if "timesteps" in rec:
-                records.append(rec)
-    return records
+    The file's one reader is ``experiments.artifacts.read_train_metrics_csv``
+    (torch-free, shared with the seed report), so a plot and the report see
+    the same rows: NaN / inf cells are kept, a row without ``timesteps`` is
+    dropped, and a file damaged part-way gives the rows before the damage
+    with a logged warning.
+    """
+    from reinforcetactics.experiments.artifacts import read_train_metrics_csv
+
+    return read_train_metrics_csv(csv_path)
 
 
 def plot_curriculum_composition_summary(

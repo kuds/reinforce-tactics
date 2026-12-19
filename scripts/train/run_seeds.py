@@ -41,7 +41,9 @@ Launch rules:
   trainer is still running (it holds its run dir's lock, e.g. an orphan of
   a launcher that lost its terminal) is skipped and shown as running. With
   K > 1 each gets its own contiguous CPU set (``os.sched_setaffinity``) and
-  ``--torch-threads`` of its size. Each session's output goes to
+  ``--torch-threads`` of its size. ``--device`` reaches the trainer only
+  when given (``--gpus`` implies ``cuda``); otherwise the config's
+  ``ppo.device`` decides. Each session's output goes to
   ``<run dir>/logs/train.<UTC stamp>.log`` (and the console with ``--tee``,
   the default for K = 1). SIGINT / SIGTERM / SIGHUP reach every child as
   that signal (SIGHUP as SIGTERM), and each checkpoints and exits; after
@@ -97,6 +99,7 @@ from typing import Any
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from reinforcetactics import logsetup  # noqa: E402
+from reinforcetactics.experiments import run_summary as rs  # noqa: E402
 from reinforcetactics.experiments import seed_runs as sr  # noqa: E402
 
 SUBCOMMANDS = ("launch", "status", "fetch")
@@ -167,7 +170,8 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument(
         "--device",
         choices=("cpu", "cuda", "auto"),
-        help="train_bootstrap.py --device (default: the group's, else auto; cuda on Vertex)",
+        help="train_bootstrap.py --device (default: the group's; else, locally, none is passed and the "
+        "config's ppo.device decides, cuda with --gpus; cuda on Vertex)",
     )
     launch.add_argument("--backend", choices=("local", "vertex"), help="Where the seeds run (default: local, or the group's)")
     launch.add_argument("--retry-failed", action="store_true", help="Also relaunch seeds whose last session failed")
@@ -532,7 +536,9 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     if cpu_sets and not hasattr(os, "sched_setaffinity"):
         print("  warning: CPU pinning needs Linux (os.sched_setaffinity); children run unpinned", file=sys.stderr)
     gpus = [g.strip() for g in launch["gpus"].split(",") if g.strip()] if launch["gpus"] else []
-    device = launch["device"] or ("cuda" if gpus else "auto")
+    # No --device and no --gpus: pass none, so the config's ppo.device decides
+    # (a CPU-pinned sweep writes device: cpu there).
+    device = launch["device"] or ("cuda" if gpus else None)
     config = str(Path(plan["config"]).resolve())
 
     def make_spec(seed: int, slot: int) -> sr.ChildSpec:
@@ -754,6 +760,8 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     print(f"Group {group}: {len(plan['seeds'])} seed(s) on Vertex -> {output_uri}")
     if machine:
         print("  machine: " + " ".join(f"{k}={v}" for k, v in machine.items()))
+    if not plan["launch"]["device"]:
+        print(f"  device: {device} (the Vertex default; it overrides the config's ppo.device, pass --device to change)")
     for seed in plan["seeds"]:
         if only is not None and seed not in only:
             continue
@@ -856,10 +864,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     path, manifest = _resolve_manifest(args)
     root = _root_of(path)
     rows = []
+    problems: list[str] = []
     for seed in manifest["seeds"]:
         record = manifest["runs"][str(seed)]
         run_dir = root / record["run_dir"]
-        progress = sr.run_progress(run_dir) if run_dir.is_dir() else {}
+        progress = rs.run_progress(run_dir) if run_dir.is_dir() else {}
+        problems += [f"  s{seed}: {problem}" for problem in progress.get("problems") or []]
         sessions = record.get("sessions") or []
         last_exit = sessions[-1].get("exit_code") if sessions else None
         stage = progress.get("stage")
@@ -887,6 +897,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"Group {manifest['group']} ({manifest.get('backend')}, config {manifest.get('config')}, git {(manifest.get('git') or {}).get('short')})"
     )
     _print_table(header, rows)
+    for line in problems:
+        print(line)
     return sr.EXIT_OK
 
 

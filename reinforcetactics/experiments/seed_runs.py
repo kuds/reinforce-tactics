@@ -7,8 +7,10 @@ seed) and records the group in ``<root>/_groups/<group>/seed_group.json``;
 ``scripts/eval/summarize_seeds.py`` aggregates it. This module holds their
 logic.
 
-Pure logic: the stdlib (and yaml) only at import, no torch, so the launcher
-and the tests import it without the training stack. Configs are taken as the
+Pure logic: the stdlib only at import, no torch, so the launcher and the
+tests import it without the training stack. A run directory's state is
+:func:`run_state.classify_run`'s; ``run_seeds.py status`` reads a run's
+progress through ``run_summary.run_progress``. Configs are taken as the
 plain ``TrainingConfig.to_dict()`` mapping (or any object with a
 ``to_dict``).
 
@@ -44,6 +46,12 @@ from pathlib import Path
 from typing import IO, Any
 
 from reinforcetactics import logsetup
+from reinforcetactics.experiments import run_state
+from reinforcetactics.experiments.artifacts import ReadIssue, read_json, write_json_atomic
+
+# The run-dir states are seed states too (with FAILED / RUNNING / SUBMITTED below): COMPLETED is exported for callers.
+from reinforcetactics.experiments.run_state import COMPLETED as COMPLETED
+from reinforcetactics.experiments.run_state import DONE_STATES, INTERRUPTED, PENDING, STALLED
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRAIN_SCRIPT = "scripts/train/train_bootstrap.py"
@@ -53,7 +61,6 @@ GROUPS_DIR = "_groups"
 GROUP_MANIFEST = "seed_group.json"
 MANIFEST_VERSION = 1
 DEFAULT_SEED_STRIDE = 1000
-PARTIAL_SUFFIX = ".partial"
 
 # Exit codes shared with train_bootstrap.py (0 / 1 / 3 / 130 / 143) plus 2
 # for a usage error.
@@ -72,17 +79,14 @@ EXIT_SIGHUP = 129
 EXIT_SIGKILL = 137
 KILLED_CODES = frozenset({EXIT_SIGHUP, EXIT_SIGKILL})
 
-# Run states (classify_run), plus FAILED from a session's exit code, RUNNING
-# when a live process holds the run dir's lock (run_is_live), and SUBMITTED
-# for a Vertex seed whose job was submitted and whose run dir is not here.
-PENDING = "pending"
-INTERRUPTED = "interrupted"
-COMPLETED = "completed"
-STALLED = "stalled"
+# A seed's state is its run dir's (run_state: PENDING, INTERRUPTED, COMPLETED,
+# STALLED; DONE_STATES are the last two), or one of FAILED from a session's
+# exit code, RUNNING when a live process holds the run dir's lock
+# (run_is_live), and SUBMITTED for a Vertex seed whose job was submitted and
+# whose run dir is not here.
 FAILED = "failed"
 RUNNING = "running"
 SUBMITTED = "submitted"
-DONE_STATES = frozenset({COMPLETED, STALLED})
 
 # train_bootstrap.py holds an exclusive flock on this file in its output
 # directory for as long as it runs (acquire_run_lock), so a second trainer
@@ -360,41 +364,6 @@ def seed_collisions(seeds: Sequence[int], cfg: Any) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Run directories
-# ---------------------------------------------------------------------------
-
-
-def _read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def classify_run(run_dir: str | Path) -> str:
-    """The state of a train_bootstrap.py run directory.
-
-    * ``completed``: run_status.json says completed_curriculum and
-      final_model.zip exists;
-    * ``stalled``: run_status.json says curriculum_stalled;
-    * ``interrupted``: resolved_config.yaml exists but the run did not end
-      (no run_status.json -- or a completed one whose final_model.zip is
-      missing, which ``--resume-if-exists`` rebuilds);
-    * ``pending``: nothing was trained yet.
-    """
-    run_dir = Path(run_dir)
-    status = _read_json(run_dir / "run_status.json")
-    kind = status.get("status") if isinstance(status, dict) else None
-    if kind == "completed_curriculum" and (run_dir / "final_model.zip").is_file():
-        return COMPLETED
-    if kind == "curriculum_stalled":
-        return STALLED
-    if (run_dir / "resolved_config.yaml").is_file():
-        return INTERRUPTED
-    return PENDING
-
-
-# ---------------------------------------------------------------------------
 # The run-dir lock: one trainer per run directory
 # ---------------------------------------------------------------------------
 
@@ -413,8 +382,9 @@ def _fcntl() -> Any:
 
 def lock_holder(run_dir: str | Path) -> dict[str, Any]:
     """What the lock file says about its holder (``pid``, ``host``, ``started_at``); {} if unreadable."""
-    data = _read_json(Path(run_dir) / RUN_LOCK)
-    return data if isinstance(data, dict) else {}
+    # Read while its holder may be writing it: a half-written file is expected, and says nothing.
+    unreadable: list[ReadIssue] = []
+    return read_json(Path(run_dir) / RUN_LOCK, on_error="record", expect=dict, default={}, issues=unreadable)
 
 
 # Locks this process holds: {lock path: (pid, fd)}. flock treats every open()
@@ -860,9 +830,11 @@ def new_group_manifest(
 
 
 def read_group(path: str | Path) -> dict[str, Any]:
-    """Read a ``seed_group.json`` (ValueError if it is not one)."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "group" not in data or "runs" not in data:
+    """Read a ``seed_group.json`` (FileNotFoundError without one; ValueError, naming the file, if it is not one)."""
+    data = read_json(path, on_error="raise", expect=dict)
+    if data is None:
+        raise FileNotFoundError(f"no such file: {path}")
+    if "group" not in data or "runs" not in data:
         raise ValueError(f"{path} is not a seed_group.json")
     if int(data.get("version", 0)) > MANIFEST_VERSION:
         raise ValueError(f"{path} has version {data.get('version')}; this tool reads version {MANIFEST_VERSION}")
@@ -870,16 +842,8 @@ def read_group(path: str | Path) -> dict[str, Any]:
 
 
 def write_group(path: str | Path, data: Mapping[str, Any]) -> None:
-    """Write the manifest via a ``.partial`` sibling, so a kill never leaves it half-written."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + PARTIAL_SUFFIX)
-    try:
-        partial.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
-        os.replace(partial, path)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    """Write the manifest atomically, so a kill never leaves it half-written."""
+    write_json_atomic(path, data, default=str)
 
 
 def manifest_mismatches(
@@ -899,7 +863,7 @@ def manifest_mismatches(
 def seed_state(run_dir: str | Path, record: Mapping[str, Any] | None) -> str:
     """A seed's state.
 
-    Its run dir's (:func:`classify_run`) when finished; ``running`` while a
+    Its run dir's (:func:`run_state.classify_run`) when finished; ``running`` while a
     process still trains in it (:func:`run_is_live`); ``failed`` when its
     last session failed; ``submitted`` for a Vertex seed whose job was
     submitted and whose run dir here (a fetched copy, or none yet) is not
@@ -908,7 +872,7 @@ def seed_state(run_dir: str | Path, record: Mapping[str, Any] | None) -> str:
     stalled in GCS, that verdict until ``fetch`` brings the run dir; else
     the run dir's state.
     """
-    state = classify_run(run_dir)
+    state = run_state.classify_run(run_dir).kind
     if state in DONE_STATES:
         return state
     record = record or {}
@@ -933,7 +897,7 @@ def state_after_exit(run_dir: str | Path, exit_code: int) -> str:
     checkpoint -- and anything else failed (an exit 0 or 3 whose run dir
     does not say so included: the record and the exit code disagree).
     """
-    state = classify_run(run_dir)
+    state = run_state.classify_run(run_dir).kind
     if state in DONE_STATES:
         return state
     return INTERRUPTED if exit_code in INTERRUPT_CODES | KILLED_CODES else FAILED
@@ -958,44 +922,6 @@ def launcher_exit_code(states: Mapping[Any, str], signalled: int | None = None, 
     return EXIT_OK
 
 
-# ---------------------------------------------------------------------------
-# Progress of one run (``run_seeds.py status``)
-# ---------------------------------------------------------------------------
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    rows = []
-    for line in text.splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
-def stage_names_of(run_dir: str | Path) -> list[str]:
-    """The run's stage order: its resolved_config.yaml, else its run_manifest.json."""
-    import yaml
-
-    run_dir = Path(run_dir)
-    try:
-        raw = yaml.safe_load((run_dir / "resolved_config.yaml").read_text(encoding="utf-8")) or {}
-        stages = ((raw.get("curriculum") or {}).get("stages")) or []
-        names = [str(s["name"]) for s in stages if isinstance(s, dict) and s.get("name")]
-        if names:
-            return names
-    except (OSError, ValueError, AttributeError, yaml.YAMLError):
-        pass
-    manifest = _read_json(run_dir / "run_manifest.json")
-    return [str(n) for n in (manifest or {}).get("stages") or []] if isinstance(manifest, dict) else []
-
-
 def steps_per_hour(rows: Iterable[Mapping[str, Any]], max_gap_s: float = 3600.0) -> float | None:
     """Median env steps per hour between consecutive eval rows of one session (from their ``wall_time``).
 
@@ -1017,51 +943,6 @@ def steps_per_hour(rows: Iterable[Mapping[str, Any]], max_gap_s: float = 3600.0)
     rates.sort()
     mid = len(rates) // 2
     return rates[mid] if len(rates) % 2 else (rates[mid - 1] + rates[mid]) / 2
-
-
-def run_progress(run_dir: str | Path) -> dict[str, Any]:
-    """Where a run is: its state, current stage, steps, last gate win rate, stages cleared, resumes, steps/h."""
-    run_dir = Path(run_dir)
-    names = stage_names_of(run_dir)
-    manifest = _read_json(run_dir / "run_manifest.json")
-    manifest = manifest if isinstance(manifest, dict) else {}
-    status = _read_json(run_dir / "run_status.json")
-    status = status if isinstance(status, dict) else {}
-    cleared: list[str] = []
-    for name in names:
-        record = _read_json(run_dir / name / "config.json")
-        promoted = ((record or {}).get("extra") or {}).get("promoted") if isinstance(record, dict) else None
-        if promoted is None:
-            promoted = any(
-                isinstance(e, dict) and e.get("stage") == name and e.get("promoted") for e in manifest.get("completed") or []
-            )
-        if not promoted:
-            break
-        cleared.append(name)
-    current = manifest.get("current") or {}
-    stage = current.get("stage") or status.get("stalled_stage")
-    if not stage and len(cleared) < len(names):
-        stage = names[len(cleared)]
-    rows = _read_jsonl(run_dir / stage / "eval_results.jsonl") if stage else []
-    all_rows = [r for name in names for r in _read_jsonl(run_dir / name / "eval_results.jsonl")]
-    timesteps = current.get("latest_timesteps")
-    if timesteps is None and all_rows:
-        timesteps = max(int(r.get("timesteps", 0)) for r in all_rows)
-    last = rows[-1] if rows else None
-    gate_wr = None
-    if last is not None:
-        gate_wr = last.get("gate_win_rate", last.get("win_rate"))
-    return {
-        "state": classify_run(run_dir),
-        "stage": stage,
-        "stage_index": (names.index(stage) + 1) if stage in names else None,
-        "n_stages": len(names),
-        "timesteps": timesteps,
-        "last_gate_wr": gate_wr,
-        "stages_cleared": len(cleared),
-        "resume_count": int(status.get("resume_count", manifest.get("resume_count", 0)) or 0),
-        "steps_per_hour": steps_per_hour(all_rows),
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1461,13 +1342,21 @@ def gcs_run_state(output_uri: str, run: str, client: Any = None) -> str | None:
         status = json.loads(handle.blob(f"{base}/run_status.json").download_as_text())
     except Exception:  # noqa: BLE001 - missing object or unreadable: not finished
         return None
-    kind = status.get("status") if isinstance(status, dict) else None
-    if kind == "curriculum_stalled":
-        return STALLED
-    if kind == "completed_curriculum":
+    status = status if isinstance(status, dict) else None
+    has_final_model = False
+    if status is not None and status.get("status") == run_state.STATUS_COMPLETED:
         try:
-            if handle.blob(f"{base}/final_model.zip").exists():
-                return COMPLETED
+            has_final_model = bool(handle.blob(f"{base}/final_model.zip").exists())
         except Exception:  # noqa: BLE001
             return None
-    return None
+    # The same rule as a local run dir; only the two finished states can be told from the bucket.
+    evidence = run_state.RunEvidence(
+        status=status,
+        status_problem=None,
+        has_final_model=has_final_model,
+        has_resolved_config=False,
+        has_manifest=False,
+        has_output=False,
+    )
+    kind = run_state.classify(evidence).kind
+    return kind if kind in DONE_STATES else None

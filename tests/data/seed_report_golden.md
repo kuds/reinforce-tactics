@@ -11,7 +11,7 @@ Generated 2026-09-21T14:13:20+00:00 by scripts/eval/summarize_seeds.py (schema 1
 | git | abc1234 |
 | gate | stochastic policy; both modes recorded: yes; criterion point; eval_freq 100; n_eval_episodes 10; seats [1]; n_eval_envs 1 |
 | replicate check | ok: the runs' resolved configs differ only in seed, device, logging and labels |
-| numbers | the final (promoting) eval of each stage, 'at gate' (gate-selected, biased upward near the threshold); rates with two-sided 95% Wilson intervals |
+| numbers | the final (promoting) eval of each stage, 'at gate' (gate-selected, biased upward near the threshold); rates with two-sided 95% intervals: Wilson on the pooled counts |
 
 ## 1. Per-seed outcome
 
@@ -56,7 +56,7 @@ Throughput by map (train env steps/s, evals excluded / eval agent steps/s): begi
 | 1 | A | cleared | 300 | 9/1/0 90% [60%–98%] | 10/0/0 100% [72%–100%] | 90%/— | 0 | 1.0/0.5/0.0 | 0.21 | 0.31 | -4.5 | 300 |
 | 2 | B | cleared | 200 | 9/1/0 90% [60%–98%] | 8/2/0 80% [49%–94%] | 90%/— | 0 | 1.0/0.5/0.0 | 0.21 | 0.31 | -4.5 | 500 |
 | 3 | C | cleared | 800 | 9/1/0 90% [60%–98%] | 6/3/1 60% [31%–83%] | 90%/— | 0 | 1.0/0.5/0.0 | 0.21 | 0.31 | -4.5 | 1.3k |
-| 4 | D | interrupted | 0 (censored) ~ | 3/7/0 30% [11%–60%] | 2/8/0 20% [6%–51%] | 30%/— | 0 | 1.0/0.5/0.0 | 0.53 | 0.68 | -4.5 | 1.4k |
+| 4 | D | interrupted | 100 (censored) ~ | 3/7/0 30% [11%–60%] | 2/8/0 20% [6%–51%] | 30%/— | 0 | 1.0/0.5/0.0 | 0.53 | 0.68 | -4.5 | 1.4k |
 
 Steps/h by map: beginner 6.0k
 
@@ -82,7 +82,7 @@ Throughput by map (train env steps/s, evals excluded / eval agent steps/s): begi
 - the baseline is a legacy record (no per-row gate mode): it predates the eval-gate change, and the opponent-freeze fix, engine and bot legality and the MDP fixes; created 2026-06-01
 - the baseline gated on the greedy policy: compare greedy win rates only
 - the baseline resampled its eval set every eval block
-- the baseline's stage steps are approximate (last minus first eval row: no stage step bounds recorded)
+- the baseline's stage steps are approximate (no stage step bounds recorded: the stage's last eval row minus the previous stage's last eval row)
 - numbers are the promoting (gate-selected) evals, 'at gate'; treat the comparison as qualitative
 - deepest shared stage reached: D; stages cleared among the 4 shared: baseline s42=3; group s42=4, s1042=3, s2042=2
 
@@ -98,10 +98,10 @@ Config deltas (baseline → group):
 
 | stage | base outcome | base steps | base greedy WR | base greedy draw | base captures/ep | base shaping | cleared | steps median | greedy WR | stoch WR | greedy draw | captures/ep | shaping | Δ greedy WR | steps ratio | Δ shaping |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| A ✗ | cleared | 200 | 100% | 0% | 1.5 | 0.19 | 3/3 | 300 | 100% | 90% | 0% | 1.5 | 0.21 | +0 pp | 1.50× | +0.01 |
-| B | cleared | 100 | 100% | 0% | 1.5 | 0.19 | 3/3 | 200 | 80% | 90% | 20% | 1.5 | 0.21 | -20 pp | 2.00× | +0.01 |
-| C | cleared | 200 | 100% | 0% | 1.5 | 0.19 | 2/3 | 700 [600–800] | 43% [10%–60%] | 70% [30%–90%] | 47% | 1.5 | 0.36 | -57 pp | 3.50× | +0.17 |
-| D | interrupted | 0 (censored) | 20% | 80% | 1.5 | 0.81 | 1/3 | 200 | 55% [20%–90%] | 55% [30%–80%] | 45% | 1.5 | 0.38 | +35 pp | — | -0.43 |
+| A ✗ | cleared | 300 | 100% | 0% | 1.5 | 0.19 | 3/3 | 300 | 100% | 90% | 0% | 1.5 | 0.21 | +0 pp | 1.00× | +0.01 |
+| B | cleared | 200 | 100% | 0% | 1.5 | 0.19 | 3/3 | 200 | 80% | 90% | 20% | 1.5 | 0.21 | -20 pp | 1.00× | +0.01 |
+| C | cleared | 300 | 100% | 0% | 1.5 | 0.19 | 2/3 | 700 [600–800] | 43% [10%–60%] | 70% [30%–90%] | 47% | 1.5 | 0.36 | -57 pp | 2.33× | +0.17 |
+| D | interrupted | 100 (censored) | 20% | 80% | 1.5 | 0.81 | 1/3 | 200 | 55% [20%–90%] | 55% [30%–80%] | 45% | 1.5 | 0.38 | +35 pp | — | -0.43 |
 
 ✗ not comparable (settings differ):
 - A: opponent: 'mixed' vs 'random'

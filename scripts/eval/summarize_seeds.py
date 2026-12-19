@@ -20,9 +20,26 @@ read from the manifest's root), and/or ``--glob``. ``--compare LABEL=PATH``
 adds a baseline: a run dir, a ``bootstrap_results.csv``, a ``summary.json``
 of this tool (group against group), or ``runs_per_stage.csv:RUN_ID``.
 
+A directory counts as a run only if it holds a run's records (a config, a
+results CSV, a run manifest or status, or a stage folder). ``--glob`` skips
+the matches that do not (``<root>/*`` also matches ``_groups`` and a report
+folder) and every name starting with ``_`` or ``.``; a directory named on
+the command line that is not a run is an error.
+
+A seed the group manifest lists but that has no run records here (not
+started, or not fetched) is left out, and the report says so: its ``runs`` line reads "3 of 5 expected", the
+seed gets a ``missing_run`` flag, and ``summary.json`` lists it under
+``group.missing_runs``. ``--require-all-seeds`` turns that into exit 1.
+
+A record of a run that cannot be used (a torn JSON file, a YAML that does
+not parse, a bad line of an eval journal) is left out and named: in the
+run's notes, in an ``unreadable_artifact`` flag and on stderr. The report is
+still written from the records around it.
+
 Exit codes: 0 ok; 1 the replicate check failed (the runs' resolved configs
-differ beyond seed, device and logging; ``--allow-mixed`` accepts it) or an
-input was unreadable; 2 no runs, or a usage error.
+differ beyond seed, device and logging; ``--allow-mixed`` accepts it), an
+input was unreadable or not a run, or ``--require-all-seeds`` and a seed is
+missing (the report is still written); 2 no runs, or a usage error.
 
 Runs that share a seed (the legacy archive is all seed 42) are labelled
 ``s<seed>@<run id>``. With ``--group-manifest`` a run's active hours come
@@ -49,6 +66,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.experiments import run_summary as rs  # noqa: E402
+from reinforcetactics.experiments.run_state import looks_like_run_dir  # noqa: E402
 from reinforcetactics.experiments.seed_runs import read_group  # noqa: E402
 
 EXIT_OK = 0
@@ -73,8 +91,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="A baseline: a run dir, a bootstrap_results.csv, a summary.json, or runs_per_stage.csv:RUN_ID (repeatable)",
     )
     p.add_argument("--out-dir", help="Output directory (default: <root>/_groups/<group>/report, else ./seed_report)")
-    p.add_argument("--confidence", type=float, default=0.95, help="Two-sided Wilson interval level for win rates")
+    p.add_argument("--confidence", type=float, default=0.95, help="Level of the two-sided win-rate intervals")
     p.add_argument("--allow-mixed", action="store_true", help="Report even when the runs' configs differ")
+    p.add_argument(
+        "--require-all-seeds",
+        action="store_true",
+        help="Exit 1 (after writing the report) when a seed of --group-manifest has no run records",
+    )
     p.add_argument("--quiet", action="store_true", help="Do not print report.md")
     logsetup.add_log_level_argument(p)
     return p
@@ -93,8 +116,11 @@ def _manifest_runs(path: Path) -> tuple[dict, list[Path], list[str], dict[str, l
         run = (manifest.get("runs") or {}).get(str(seed)) or {}
         run_dir = root / str(run.get("run_dir"))
         sessions[run_dir.name] = list(run.get("sessions") or [])
-        if run_dir.is_dir():
+        if looks_like_run_dir(run_dir):
             dirs.append(run_dir)
+        elif run_dir.is_dir():
+            # The launcher made the directory (its log, its lock); the trainer has recorded nothing in it.
+            missing.append(f"s{seed} ({run_dir.name}: no run records)")
         else:
             missing.append(f"s{seed} ({run_dir.name})")
     return manifest, dirs, missing, sessions
@@ -107,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--confidence must be in [0.5, 1), got {args.confidence}", file=sys.stderr)
         return EXIT_USAGE
     inputs: list[str] = list(args.run_dirs)
+    for spec in inputs:
+        if Path(spec).is_dir() and not looks_like_run_dir(spec):
+            print(
+                f"cannot read {spec}: not a run directory (no config, results CSV, run manifest or status, or stage folder)",
+                file=sys.stderr,
+            )
+            return EXIT_BAD_INPUT
+    missing: list[str] = []
     group_id = config_path = digest = None
     sessions: dict[str, list] = {}
     default_out = Path("seed_report")
@@ -118,12 +152,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cannot read {path}: {exc}", file=sys.stderr)
             return EXIT_BAD_INPUT
         for name in missing:
-            print(f"  note: {name} has no run directory yet (not started, or not fetched); left out")
+            print(f"note: {name} has no run records here (not started, or not fetched); left out", file=sys.stderr)
         inputs += [str(d) for d in dirs]
         group_id, config_path, digest = manifest.get("group"), manifest.get("config"), manifest.get("config_digest")
         default_out = path.parent / "report"
     if args.glob_pattern:
-        inputs += sorted(p for p in glob.glob(args.glob_pattern) if Path(p).is_dir())
+        for match in sorted(glob.glob(args.glob_pattern)):
+            if not Path(match).is_dir() or Path(match).name.startswith(("_", ".")):
+                continue  # files, and bookkeeping folders such as _groups
+            if not looks_like_run_dir(match):
+                print(f"note: --glob match {match} is not a run directory; skipped", file=sys.stderr)
+                continue
+            inputs.append(match)
     unique: dict[str, str] = {}
     for p in inputs:
         unique.setdefault(os.path.realpath(p), p)
@@ -163,7 +203,11 @@ def main(argv: list[str] | None = None) -> int:
         inputs={"runs": inputs, "group_manifest": args.group_manifest, "compare": compare_inputs},
         allow_mixed=args.allow_mixed,
         sessions=sessions,
+        missing_runs=missing,
     )
+    for run in summary["runs"]:
+        for problem in run.get("unreadable_artifacts") or []:
+            print(f"note: {run['label']}: {problem} (left out; flagged unreadable_artifact)", file=sys.stderr)
     out_dir = Path(args.out_dir) if args.out_dir else default_out
     paths = rs.write_outputs(summary, out_dir)
     if not args.quiet:
@@ -176,6 +220,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {diff}", file=sys.stderr)
         if not args.allow_mixed:
             return EXIT_BAD_INPUT
+    if missing and args.require_all_seeds:
+        print(f"--require-all-seeds: {len(missing)} seed(s) have no run records: {', '.join(missing)}", file=sys.stderr)
+        return EXIT_BAD_INPUT
     return EXIT_OK
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,8 +20,15 @@ from pathlib import Path
 
 import pytest
 
+from reinforcetactics.experiments import artifacts, run_state
 from reinforcetactics.experiments import run_summary as rs
-from reinforcetactics.experiments.stats import describe, t_quantile_975, wilson_interval, z_two_sided
+from reinforcetactics.experiments.stats import (
+    describe,
+    paired_seat_interval,
+    t_quantile_975,
+    wilson_interval,
+    z_two_sided,
+)
 from tests.helpers.run_dirs import MAP, PER_EPISODE, eval_row, make_config, stage, write_run
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -157,6 +165,17 @@ class TestNewLayout:
         assert run["stages"][3]["outcome"] == "not_reached"
         assert (run["status"], run["stages_cleared"], run["stalled_stage"], run["deepest_stage"]) == ("stalled", 2, "C", "C")
         assert run["retries_used"] == 1 and run["metadata_write_failures"] == 0
+
+    def test_resigned_games_have_a_rate_of_their_own(self, tmp_path):
+        """The evaluator records ``resign``; the report's own list of end reasons lacked it."""
+        row = eval_row(100, 6, 2, 2)
+        row["end_reasons"] = {**row["end_reasons"], "elimination": 6, "resign": 2}
+        path = write_run(tmp_path, "run_r", [stage("A", [row], promoted=True, start=0, end=100)], seed=1)
+        a = rs.run_metrics(rs.read_run(path))["stages"][0]
+        assert a["end_reason_rate_resign"] == pytest.approx(0.2)
+        rates = [a[f"end_reason_rate_{reason}"] for reason in artifacts.END_REASONS]
+        assert sum(rates) == pytest.approx(1.0)
+        assert "end_reason_rate_resign" in rs.AGG_METRICS
 
     def test_interrupted_run_reads_the_stage_in_progress_from_its_jsonl(self, tmp_path):
         run = rs.run_metrics(rs.read_run(_write_group(tmp_path)[1]))
@@ -307,11 +326,18 @@ class TestLegacyLayout:
             "v52a_maxturn_scaled_draw.yaml",
         )
         metrics = rs.run_metrics(run)
-        a, _, c, d = metrics["stages"]
+        a, b, c, d = metrics["stages"]
         assert a["gate_mode"] == "greedy"
         assert a["greedy_win_rate"] == 1.0 and a["stoch_win_rate"] is None and a["stoch_wins"] is None
-        # No step bounds in a legacy record: last row - first row, marked approximate.
-        assert (a["steps_to_promotion"], a["steps_exact"]) == (200, False)
+        # No step bounds in a legacy record: from the previous stage's last row (the first stage: one
+        # eval_freq before its first row) to its own last row, marked approximate. Rows at 100-300,
+        # 400-500, 600-800 and 900.
+        assert (a["steps_to_promotion"], a["steps_exact"]) == (300, False)
+        assert [(s["steps_to_promotion"], s["trained_steps"], s["steps_exact"]) for s in (b, c, d)] == [
+            (200, 200, False),
+            (300, 300, False),
+            (None, 100, False),
+        ]
         assert a["retries"] == 0 and a["retries_note"] == "no retry feature"
         assert a["eval_resampled"] is True
         assert d["outcome"] == "interrupted" and d["rows_source"] == "eval_results.jsonl"
@@ -339,7 +365,70 @@ class TestLegacyLayout:
         assert run.layout == "csv" and run.status == "unknown"
         metrics = rs.run_metrics(run)
         assert [s["outcome"] for s in metrics["stages"]] == ["cleared", "cleared", "unknown"]
-        assert metrics["stages"][0]["greedy_win_rate"] == 1.0 and metrics["stages"][0]["steps_to_promotion"] == 200
+        assert metrics["stages"][0]["greedy_win_rate"] == 1.0
+        # No config, so no eval_freq: the first stage is counted from step 0; the others from the stage before.
+        assert [s["trained_steps"] for s in metrics["stages"]] == [300, 200, 300]
+        assert [s["steps_to_promotion"] for s in metrics["stages"]] == [300, 200, None]
+
+    def test_steps_without_bounds_match_the_same_run_with_them(self, tmp_path):
+        """One trajectory in both layouts: the legacy estimate is the stage's real length, on every input route.
+
+        "Last row - first row" was one eval interval short (100, 100, 200 here), which doubled steps_ratio
+        against a legacy baseline and raised a false skip_ahead on C (3 evals at patience 2).
+        """
+        spans = {"A": (0, 200), "B": (200, 400), "C": (400, 700)}
+
+        def stages(mode: str, bounds: bool) -> list[dict]:
+            return [
+                stage(
+                    name,
+                    [eval_row(ts, 9, 1, 0, mode=mode) for ts in range(start + 100, end + 1, 100)],
+                    promoted=True,
+                    start=start if bounds else None,
+                    end=end if bounds else None,
+                )
+                for name, (start, end) in spans.items()
+            ]
+
+        new = write_run(tmp_path, "new_s42", stages("stochastic", True))
+        legacy = write_run(tmp_path, "20260601_101010", stages("legacy", False), legacy=True)
+        key = lambda path: [  # noqa: E731
+            (s["steps_to_promotion"], s["skip_ahead"]) for s in rs.run_metrics(rs.read_run(path))["stages"]
+        ]
+        expected = [(200, True), (200, True), (300, False)]
+        assert key(new) == expected and key(legacy) == expected
+        assert [s["steps_exact"] for s in rs.run_metrics(rs.read_run(legacy))["stages"]] == [False] * 3
+        summary = rs.build_summary([rs.read_run(legacy)])
+        assert [f["stage"] for f in summary["flags"] if f["kind"] == "skip_ahead"] == ["A", "B"]
+        # The notebook's table reports one number, and reading its export back gives it again.
+        _, per_stage, _ = rs.summarize_run_dirs([legacy])
+        assert [(r["steps_in_stage"], r["steps_to_promotion"]) for r in per_stage] == [(200, 200), (200, 200), (300, 300)]
+        export = tmp_path / "runs_per_stage.csv"
+        with export.open("w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(per_stage[0]))
+            writer.writeheader()
+            writer.writerows(per_stage)
+        back = rs.run_metrics(rs.read_run(f"{export}:20260601_101010"))
+        assert [s["steps_to_promotion"] for s in back["stages"]] == [200, 200, 300]
+        # A new and a legacy copy of the same run compare at a ratio of 1, not 2.
+        base = rs.baseline_side("old", str(legacy))
+        comp = rs.build_summary([rs.read_run(new)], baselines=[base])["comparisons"][0]
+        assert [r["steps_ratio"] for r in comp["stages"]] == [1.0, 1.0, 1.0]
+        assert "the previous stage's last eval row" in " ".join(comp["caveats"])
+
+    def test_a_first_stage_without_bounds_need_not_start_at_step_zero(self, tmp_path):
+        """A warm-started run's counter starts above 0: the first stage began one eval_freq before its first row."""
+        rows = [eval_row(ts, 9, 1, 0, mode="legacy") for ts in (5100, 5200)]
+        legacy = write_run(tmp_path, "20260601_111111", [stage("A", rows, promoted=True)], legacy=True)
+        a = rs.run_metrics(rs.read_run(legacy))["stages"][0]
+        assert (a["steps_to_promotion"], a["steps_exact"], a["cum_steps_end"]) == (200, False, 5200)
+        # A stage cut short before its record was written (new layout): from the stage before.
+        new = [
+            stage("A", _rows(0, [(9, 1, 0)] * 2), promoted=True, start=0, end=200),
+            stage("B", _rows(200, [(3, 7, 0)]), promoted=None),
+        ]
+        b = rs.run_metrics(rs.read_run(write_run(tmp_path, "cut_s42", new, status="interrupted")))["stages"][1]
+        assert (b["outcome"], b["trained_steps"], b["steps_exact"]) == ("interrupted", 100, False)
 
     def test_csv_stage_identifiers_preserve_leading_zeros(self, tmp_path):
         path = tmp_path / "bootstrap_results.csv"
@@ -611,7 +700,8 @@ class TestComparison:
         assert rows["B"]["comparable"] is True and rows["B"]["unverified"] == []
         assert rows["B"]["baseline_greedy_wr"] == 1.0 and rows["B"]["group_greedy_wr"] == pytest.approx(0.8)
         assert rows["B"]["delta_greedy_wr"] == pytest.approx(-0.2)
-        assert rows["C"]["steps_ratio"] == pytest.approx(700 / 200)
+        # The baseline's C: rows at 600-800 after B's last row at 500, so 300 steps (approximate).
+        assert rows["C"]["steps_ratio"] == pytest.approx(700 / 300)
         deltas = {d["field"]: (d["baseline"], d["group"]) for d in comp["config_deltas"]}
         assert deltas["env.reward_config.turn_penalty"] == (0.0, -0.5)
         assert deltas["env.max_actions_per_turn"] == (None, 40)
@@ -636,6 +726,297 @@ class TestComparison:
 
 
 # ---------------------------------------------------------------------------
+# Win-rate intervals, non-finite values, train_metrics.csv
+# ---------------------------------------------------------------------------
+
+
+def _seats(*wdl: tuple[int, int, int]) -> dict[str, dict]:
+    """by_seat counts as the trainer writes them: (W, D, L) for seat 1, 2, ..."""
+    out = {}
+    for seat, (w, d, lo) in enumerate(wdl, start=1):
+        n = w + d + lo
+        out[str(seat)] = {"wins": w, "draws": d, "losses": lo, "episodes": n, "win_rate": w / n, "draw_rate": d / n}
+    return out
+
+
+def _paired_row(gate: tuple, other: tuple, *, other_counts: bool = True) -> dict:
+    """A two-seat, paired-seed, both-modes eval row; ``other_counts`` False: an other_mode from before it had by_seat."""
+    totals = lambda seats: tuple(sum(seat[i] for seat in seats) for i in range(3))  # noqa: E731
+    row = eval_row(100, *totals(gate), other=totals(other))
+    row.update(by_seat=_seats(*gate), pair_seat_seeds=True)
+    other_seats = _seats(*other)
+    row["other_mode"]["win_rate_by_seat"] = {seat: v["win_rate"] for seat, v in other_seats.items()}
+    row["other_mode"]["by_seat"] = {
+        seat: {k: v[k] for k in ("wins", "losses", "draws", "episodes")} for seat, v in other_seats.items()
+    }
+    if not other_counts:
+        del row["other_mode"]["by_seat"]
+    return row
+
+
+class TestWinRateIntervals:
+    def _stage(self, tmp_path, name: str, row: dict) -> dict:
+        path = write_run(tmp_path, name, [stage("A", [row], promoted=True, start=0, end=100)])
+        return rs.run_metrics(rs.read_run(path))["stages"][0]
+
+    def test_paired_seat_interval(self):
+        lo, hi = paired_seat_interval([(7, 10), (4, 10)])
+        (lo1, hi1), (lo2, hi2) = wilson_interval(7, 10, 0.975), wilson_interval(4, 10, 0.975)
+        assert (lo, hi) == (pytest.approx((lo1 + lo2) / 2), pytest.approx((hi1 + hi2) / 2))
+        # Wider than pooling the 20 correlated games into one interval.
+        pooled = wilson_interval(11, 20)
+        assert lo < pooled[0] and hi > pooled[1]
+        # Weighted by episodes; a seat that did not play is not a seat.
+        lo, hi = paired_seat_interval([(3, 5), (10, 15), (0, 0)])
+        assert lo == pytest.approx(0.25 * wilson_interval(3, 5, 0.975)[0] + 0.75 * wilson_interval(10, 15, 0.975)[0])
+        assert paired_seat_interval([(7, 10)]) is None and paired_seat_interval([(7, 10), (0, 0)]) is None
+
+    def test_both_modes_of_a_paired_row_use_the_same_method(self, tmp_path):
+        """0 wins of 12 in both modes read [0%-46%] and [0%-24%] in one row: the other mode fell back to pooling."""
+        both_zero = ((0, 6, 0), (0, 6, 0))
+        a = self._stage(tmp_path, "new_writer", _paired_row(both_zero, ((0, 5, 1), (0, 5, 1))))
+        assert a["stoch_ci_method"] == a["greedy_ci_method"] == "paired_seat_bonferroni_wilson"
+        assert (a["greedy_wr_lo"], a["greedy_wr_hi"]) == (pytest.approx(a["stoch_wr_lo"]), pytest.approx(a["stoch_wr_hi"]))
+        assert a["stoch_wr_hi"] == pytest.approx(wilson_interval(0, 6, 0.975)[1])
+        assert a["stoch_wr_hi"] > wilson_interval(0, 12)[1]
+
+    def test_an_other_mode_without_seat_counts_is_rebuilt_from_its_seat_rates(self, tmp_path):
+        """Run dirs written before other_mode recorded by_seat: rates x the gate row's episodes per seat."""
+        gate, other = ((5, 1, 0), (2, 2, 2)), ((4, 2, 0), (1, 3, 2))
+        new = self._stage(tmp_path, "with_counts", _paired_row(gate, other))
+        old = self._stage(tmp_path, "rates_only", _paired_row(gate, other, other_counts=False))
+        expected = paired_seat_interval([(4, 6), (1, 6)])
+        for a in (new, old):
+            assert a["greedy_ci_method"] == "paired_seat_bonferroni_wilson"
+            assert (a["greedy_wr_lo"], a["greedy_wr_hi"]) == (pytest.approx(expected[0]), pytest.approx(expected[1]))
+        assert rs._seat_counts(_paired_row(gate, other, other_counts=False)["other_mode"], None) == [(4, 6), (1, 6)]
+
+    def test_seat_counts_that_cannot_be_rebuilt_fall_back_to_pooled_wilson_and_the_report_says_so(self, tmp_path):
+        row = _paired_row(((5, 1, 0), (2, 2, 2)), ((4, 2, 0), (1, 3, 2)), other_counts=False)
+        assert rs._seat_counts({**row["other_mode"], "win_rate_by_seat": {"1": 0.7, "2": 0.1}}, row) is None  # 4.2 wins
+        assert rs._seat_counts({**row["other_mode"], "win_rate_by_seat": {"1": 0.5, "2": 0.5}}, row) is None  # 6 != 5 wins
+        assert rs._seat_counts({**row["other_mode"], "episodes": 7}, row) is None  # a screened-out eval: 3.5 per seat
+        assert rs._seat_counts({"episodes": 12, "wins": 5}, row) is None and rs._seat_counts(None, row) is None
+        row["other_mode"]["win_rate_by_seat"] = {"1": 0.7, "2": 0.1}
+        path = write_run(tmp_path, "mixed_s42", [stage("A", [row], promoted=True, start=0, end=100)])
+        summary = rs.build_summary([rs.read_run(path)])
+        a = summary["runs"][0]["stages"][0]
+        assert (a["stoch_ci_method"], a["greedy_ci_method"]) == ("paired_seat_bonferroni_wilson", "wilson")
+        numbers = next(line for line in rs.render_report(summary).splitlines() if line.startswith("| numbers |"))
+        assert "95% intervals: per-seat Wilson with a Bonferroni adjustment" in numbers
+        assert "Wilson on the pooled counts (which one, per stage and mode" in numbers
+        # One seat, or unpaired seeds: plain Wilson, and the report names only that.
+        plain = rs.build_summary([rs.read_run(_write_group(tmp_path / "g")[0])])
+        numbers = next(line for line in rs.render_report(plain).splitlines() if line.startswith("| numbers |"))
+        assert numbers.endswith("rates with two-sided 95% intervals: Wilson on the pooled counts |")
+        row = _paired_row(((5, 1, 0), (2, 2, 2)), ((4, 2, 0), (1, 3, 2)))
+        row["pair_seat_seeds"] = False
+        a = self._stage(tmp_path, "unpaired", row)
+        assert (a["stoch_ci_method"], a["greedy_ci_method"]) == ("wilson", "wilson")
+
+
+class TestNonFiniteValues:
+    def _diverged_run(self, root: Path) -> Path:
+        """A run whose value head went non-finite: the trainer's json.dumps wrote NaN into policy_health."""
+        rows = _rows(0, [(8, 1, 1), (9, 1, 0)])
+        rows[-1]["policy_health"] = {
+            "mean_norm_entropy": 0.4,
+            "greedy_disagreement_rate": 0.1,
+            "value_mae": float("nan"),
+            "value_bias": float("-inf"),
+        }
+        path = write_run(root, "20260928_120000_nan_s42", [stage("A", rows, promoted=True, start=0, end=200)])
+        assert "NaN" in (path / "A" / "eval_results.json").read_text()
+        return path
+
+    def test_a_nan_in_an_eval_row_is_reported_as_missing_and_flagged(self, summarize_seeds, tmp_path):
+        run = self._diverged_run(tmp_path)
+        out = tmp_path / "out"
+        assert summarize_seeds.main([str(run), "--out-dir", str(out), "--quiet"]) == 0
+        assert sorted(p.name for p in out.iterdir()) == sorted(
+            ["report.md", "runs.csv", "per_seed_stage.csv", "per_stage.csv", "comparison.csv", "summary.json"]
+        )
+
+        def no_constant(name: str):
+            raise AssertionError(f"summary.json holds {name}")
+
+        summary = json.loads((out / "summary.json").read_text(), parse_constant=no_constant)
+        a = summary["runs"][0]["stages"][0]
+        assert a["policy_value_mae"] is None and a["policy_health"]["value_bias"] is None
+        assert a["policy_norm_entropy"] == 0.4  # the finite ones are untouched
+        assert set(a["nonfinite_values"]) == {
+            "policy_health.value_mae",
+            "policy_health.value_bias",
+            "policy_value_mae",
+            "policy_value_bias",
+        }
+        (flag,) = [f for f in summary["flags"] if f["kind"] == "nonfinite_value"]
+        assert (flag["run"], flag["stage"]) == ("s42", "A") and "policy_health.value_mae" in flag["detail"]
+        report = (out / "report.md").read_text()
+        assert "| nan |" not in report and "| inf |" not in report and "- **nonfinite_value** s42 / A:" in report
+        with (out / "per_seed_stage.csv").open() as fh:
+            (row,) = list(csv.DictReader(fh))
+        assert row["policy_value_mae"] == "" and row["policy_norm_entropy"] == "0.4"
+        with (out / "per_stage.csv").open() as fh:
+            stats = {r["metric"]: r for r in csv.DictReader(fh)}
+        assert stats["policy_value_mae"]["n"] == "0" and "nan" not in stats["policy_value_mae"]["values"].lower()
+
+    def test_json_safe_names_what_it_replaced(self):
+        found: list[str] = []
+        data = {"a": 1.5, "b": {"c": float("nan"), "d": [1, float("inf"), "x"]}, "e": True, "f": None}
+        assert rs._json_safe(data, "", found) == {"a": 1.5, "b": {"c": None, "d": [1, None, "x"]}, "e": True, "f": None}
+        assert found == ["b.c", "b.d[1]"]
+        assert rs._pct(float("nan")) == "—" and rs._num_fmt(float("inf")) == "—" and rs._csv_value(float("nan")) == ""
+
+    def test_a_non_finite_recorded_win_rate_is_recomputed_from_the_counts(self):
+        row = {"wins": 3, "losses": 1, "draws": 2, "episodes": 6, "win_rate": float("nan"), "deterministic": False}
+        assert rs.row_counts(row, stochastic=True)["win_rate"] == 0.5
+
+    def test_a_summary_that_cannot_be_written_leaves_the_earlier_report_whole(self, tmp_path):
+        """summary.json was written last: a failure there left a new report.md beside the old summary.json."""
+        records = [rs.read_run(p) for p in _write_group(tmp_path / "g")]
+        out = tmp_path / "out"
+        rs.write_outputs(rs.build_summary(records, group_id="first"), out)
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        broken = rs.build_summary(records, group_id="second")
+        broken["runs"][0]["wall_clock_h"] = float("nan")  # past build_summary's own clean-up
+        with pytest.raises(ValueError, match="not JSON compliant"):
+            rs.write_outputs(broken, out)
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+        # A value build_summary did not get from a run (a baseline, a raw config) is cleaned and flagged too.
+        records[0].config["ppo"]["gamma"] = float("nan")  # type: ignore[index]
+        summary = rs.build_summary(records, allow_mixed=True)
+        assert summary["group"]["config"]["ppo"]["gamma"] is None
+        assert any(f["kind"] == "nonfinite_value" and "group.config.ppo.gamma" in f["detail"] for f in summary["flags"])
+        rs.write_outputs(summary, out)
+
+
+TRAIN_CSV = """stage,attempt,timesteps,train/approx_kl,train/value_loss,train/explained_variance,note
+A,0,2048,0.010,1.5,0.40,warmup
+A,0,4096,0.012,1.2,0.45,
+A,0,,0.011,1.1,0.50,
+A,0,1e4,0.013,0.9,0.50,
+A,0,12288,nan,nan,nan,
+A,1,14336,inf,nan,nan,
+"""
+
+
+def _same_rows(a: list[dict], b: list[dict]) -> bool:
+    return [{k: repr(v) for k, v in r.items()} for r in a] == [{k: repr(v) for k, v in r.items()} for r in b]
+
+
+class TestTrainMetrics:
+    def test_one_reader_for_the_report_and_the_plots(self, tmp_path):
+        from reinforcetactics.rl.viz import load_train_metrics_csv
+
+        path = tmp_path / "train_metrics.csv"
+        path.write_text(TRAIN_CSV)
+        issues: list[artifacts.ReadIssue] = []
+        rows = artifacts.read_train_metrics_csv(path, issues=issues)
+        assert _same_rows(rows, load_train_metrics_csv(path))
+        # The row without timesteps is dropped (and said so); "1e4" is the int 10000; NaN / inf are kept.
+        assert [(r["timesteps"], r["attempt"], r["stage"]) for r in rows] == [
+            (2048, 0, "A"),
+            (4096, 0, "A"),
+            (10000, 0, "A"),
+            (12288, 0, "A"),
+            (14336, 1, "A"),
+        ]
+        assert all(type(r["timesteps"]) is int for r in rows) and "note" not in rows[0]
+        assert math.isnan(rows[3]["train/value_loss"]) and math.isinf(rows[4]["train/approx_kl"])
+        # "warmup" is in a column the writer does not write: left out, and not an issue.
+        assert issues == [artifacts.ReadIssue(str(path), 4, "bad_line", "1 row(s) without a timesteps value were dropped")]
+        assert artifacts.read_train_metrics_csv(tmp_path / "none.csv") == [] == load_train_metrics_csv(tmp_path / "none.csv")
+
+    def test_a_damaged_file_gives_the_rows_before_the_damage(self, tmp_path, caplog):
+        from reinforcetactics.rl.viz import load_train_metrics_csv
+
+        path = tmp_path / "train_metrics.csv"
+        lines = TRAIN_CSV.splitlines()[:3] + ["A,0,6144," + "9" * (csv.field_size_limit() + 10) + ",1.0,0.5,"]
+        path.write_text("\n".join(lines) + "\n")
+        issues: list[artifacts.ReadIssue] = []
+        rows = artifacts.read_train_metrics_csv(path, issues=issues)
+        assert [r["timesteps"] for r in rows] == [2048, 4096]
+        assert [i.kind for i in issues] == ["unreadable"] and "could not be read past its first 2 row(s)" in issues[0].message
+        # Without an issues list (the plots) the same rows, and the problem is logged rather than raised.
+        with caplog.at_level("WARNING", logger="reinforcetactics.experiments.artifacts"):
+            assert _same_rows(load_train_metrics_csv(path), rows)
+        assert "could not be read past its first 2 row(s)" in caplog.text
+
+    def test_a_divergence_is_counted_and_shown(self, tmp_path):
+        """The last finite values (value_loss 0.9, KL max 0.013) read like a healthy run whose last rollouts were NaN."""
+        stages = [
+            stage("A", _rows(0, [(9, 1, 0)] * 2), promoted=True, start=0, end=200),
+            stage("B", [], promoted=None),
+        ]
+        run = write_run(tmp_path, "20260928_120000_div_s42", stages, status="interrupted")
+        (run / "train_metrics.csv").write_text(TRAIN_CSV + "B,0,16384,nan,nan,nan,\n")
+        # The manifest names B as the stage in progress, so B is reached (interrupted) and its rollout is its own.
+        in_b = rs.build_summary([rs.read_run(run)])
+        assert [(f["stage"], f["detail"]) for f in in_b["flags"] if f["kind"] == "train_diverged"] == [
+            ("A", "2 rollout(s) with NaN/inf in train/* from step 12,288"),
+            ("B", "1 rollout(s) with NaN/inf in train/* from step 16,384"),
+        ]
+        (run / "run_manifest.json").unlink()
+        record = rs.read_run(run)
+        assert record.notes == ["train_metrics.csv:4: 1 row(s) without a timesteps value were dropped"]
+        summary = rs.build_summary([record])
+        tm = summary["runs"][0]["stages"][0]["train_metrics"]
+        assert (tm["n_rollouts"], tm["nonfinite_rollouts"], tm["first_nonfinite_timesteps"]) == (5, 2, 12288)
+        # Statistics stay over the finite rollouts (strict JSON); the count says they are not the whole story.
+        assert (tm["value_loss_last"], tm["approx_kl_max"], tm["explained_variance_last"]) == (0.9, 0.013, 0.5)
+        whole = summary["runs"][0]["train_metrics_summary"]
+        assert (whole["n_rollouts"], whole["nonfinite_rollouts"], whole["first_nonfinite_timesteps"]) == (6, 3, 12288)
+        flags = [(f["stage"], f["detail"]) for f in summary["flags"] if f["kind"] == "train_diverged"]
+        assert flags == [
+            # Without the manifest nothing shows B was reached, so its diverged rollout is in the run's total only.
+            (None, "3 rollout(s) with NaN/inf in train/* from step 12,288 (the whole run)"),
+            ("A", "2 rollout(s) with NaN/inf in train/* from step 12,288"),
+        ]
+        report = rs.render_report(summary)
+        assert "| NaN/inf rollouts |" in report and "| ⚠ 2 (from 12,288) |" in report
+        assert "⚠ Training diverged" in report and "- **train_diverged** s42 / A: 2 rollout(s)" in report
+        json.dumps(summary, allow_nan=False)
+        rows, _, detail = rs.summarize_run_dirs([run])
+        assert rows[0]["train_nonfinite_rollouts"] == 3 and detail[0]["train_metrics_summary"]["nonfinite_rollouts"] == 3
+
+    def test_a_healthy_run_shows_no_divergence(self, tmp_path):
+        run = write_run(tmp_path, "ok_s42", [stage("A", _rows(0, [(9, 1, 0)] * 2), promoted=True, start=0, end=200)])
+        (run / "train_metrics.csv").write_text("\n".join(TRAIN_CSV.splitlines()[:3]) + "\n")
+        summary = rs.build_summary([rs.read_run(run)])
+        tm = summary["runs"][0]["stages"][0]["train_metrics"]
+        assert (tm["n_rollouts"], tm["nonfinite_rollouts"], tm["first_nonfinite_timesteps"]) == (2, 0, None)
+        report = rs.render_report(summary)
+        assert not [f for f in summary["flags"] if f["kind"] == "train_diverged"]
+        assert "Training diverged" not in report and "| 0.0110 | 0.45 | — | 0 |" in report
+
+
+class TestCsvFiles:
+    def test_step_counts_are_written_exactly(self, tmp_path):
+        """describe() makes step counts floats; '%.6g' wrote 5,849,088 as 5.84909e+06 in per_stage.csv."""
+        paths = [
+            write_run(
+                tmp_path, f"big_s{seed}", [stage("A", _rows(0, [(9, 1, 0)]), promoted=True, start=0, end=end)], seed=seed
+            )
+            for seed, end in ((42, 5_849_088), (1042, 6_012_928))
+        ]
+        legacy = _write_legacy(tmp_path / "b")
+        summary = rs.build_summary([rs.read_run(p) for p in paths], baselines=[rs.baseline_side("v52a", str(legacy))])
+        out = rs.write_outputs(summary, tmp_path / "out")
+        with out["per_stage.csv"].open() as fh:
+            steps = next(r for r in csv.DictReader(fh) if r["metric"] == "steps_to_promotion")
+        assert (steps["min"], steps["max"], steps["median"], steps["mean"]) == ("5849088", "6012928", "5931008", "5931008")
+        with out["per_seed_stage.csv"].open() as fh:
+            assert [r["steps_to_promotion"] for r in csv.DictReader(fh)] == ["5849088", "6012928"]
+        with out["comparison.csv"].open() as fh:
+            comp = next(csv.DictReader(fh))
+        assert (comp["group_steps_median"], comp["group_steps_min"], comp["baseline_steps"]) == ("5931008", "5849088", "300")
+        assert rs._csv_value(5849088.0) == "5849088" and rs._csv_value(-2.0) == "-2"
+        assert rs._csv_value(1 / 3) == "0.333333333333" and rs._csv_value(0.9) == "0.9"
+        assert rs._csv_value(1.5e300) == "1.5e+300" and rs._csv_value(None) == "" and rs._csv_value(7) == 7
+
+
+# ---------------------------------------------------------------------------
 # The CLI and its files
 # ---------------------------------------------------------------------------
 
@@ -645,13 +1026,45 @@ class TestCli:
         assert summarize_seeds.main(["--out-dir", str(tmp_path / "o")]) == 2
         assert summarize_seeds.main(["--glob", str(tmp_path / "nothing*"), "--out-dir", str(tmp_path / "o")]) == 2
 
-    def test_unreadable_input_is_exit_1(self, summarize_seeds, tmp_path):
+    def test_unreadable_input_is_exit_1(self, summarize_seeds, tmp_path, capsys):
         assert summarize_seeds.main([str(tmp_path / "missing"), "--out-dir", str(tmp_path / "o")]) == 1
         run = _write_group(tmp_path)[0]
         assert summarize_seeds.main([str(run), "--compare", "x=" + str(tmp_path / "nope"), "--quiet"]) == 1
         assert summarize_seeds.main([str(run), "--compare", "no-equals", "--quiet"]) == 2
+        # A torn group manifest or summary.json is named, not read as something else.
+        torn = tmp_path / "seed_group.json"
+        torn.write_text('{"group": "g", "ru')
+        capsys.readouterr()
+        assert summarize_seeds.main(["--group-manifest", str(torn), "--quiet"]) == 1
+        assert f"cannot read {torn}: {torn}: is not valid JSON" in capsys.readouterr().err
+        with pytest.raises(ValueError, match="is not valid JSON"):
+            rs.load_summary(torn)
+        with pytest.raises(FileNotFoundError):
+            rs.load_summary(tmp_path / "none.json")
+        assert not rs.is_summary_json(torn) and not rs.is_summary_json(tmp_path / "none.json")
 
-    def test_group_manifest_input_and_files(self, summarize_seeds, tmp_path, monkeypatch):
+    def test_a_damaged_record_is_named_and_the_report_still_written(self, summarize_seeds, tmp_path, capsys):
+        """One torn file used to be either silent (JSON) or the end of the whole report (YAML, with no file named)."""
+        runs = _write_group(tmp_path)
+        (runs[0] / "resolved_config.yaml").write_text("curriculum:\n  stages: [\n   - name: A\n  bad: : :\n")
+        (runs[1] / "run_status.json").write_text('{"status": "comp')
+        out = tmp_path / "o"
+        assert summarize_seeds.main([*map(str, runs), "--out-dir", str(out), "--quiet"]) == 0
+        err = capsys.readouterr().err
+        assert "note: s42: resolved_config.yaml:" in err and "is not valid YAML" in err
+        assert "note: s1042: run_status.json: is not valid JSON" in err
+        summary = json.loads((out / "summary.json").read_text())
+        flagged = {f["run"]: f["detail"] for f in summary["flags"] if f["kind"] == "unreadable_artifact"}
+        assert sorted(flagged) == ["s1042", "s42"] and flagged["s1042"].startswith("run_status.json: is not valid JSON")
+        # The stages are still read (the manifest lists them), and every seed is in the tables.
+        assert [(r["label"], r["status"], r["stages_cleared"]) for r in summary["runs"]] == [
+            ("s42", "completed", 4),
+            ("s1042", "interrupted", 3),
+            ("s2042", "stalled", 2),
+        ]
+        assert "- **unreadable_artifact** s42:" in (out / "report.md").read_text()
+
+    def test_group_manifest_input_and_files(self, summarize_seeds, tmp_path, monkeypatch, capsys):
         root = tmp_path / "root"
         _write_group(root)
         manifest = root / "_groups" / "20260928_120000_val" / "seed_group.json"
@@ -674,6 +1087,9 @@ class TestCli:
         )
         monkeypatch.chdir(tmp_path)
         assert summarize_seeds.main(["--group-manifest", str(manifest), "--quiet"]) == 0
+        captured = capsys.readouterr()
+        assert "note: s3042 (20260928_120000_val_s3042) has no run records" in captured.err
+        assert "note:" not in captured.out
         out = manifest.parent / "report"
         assert sorted(p.name for p in out.iterdir()) == sorted(
             ["report.md", "runs.csv", "per_seed_stage.csv", "per_stage.csv", "comparison.csv", "summary.json"]
@@ -693,10 +1109,77 @@ class TestCli:
         }
         assert [r["seed"] for r in summary["runs"]] == [42, 1042, 2042]  # 3042 was never started
         assert summary["group"]["id"] == "20260928_120000_val" and summary["group"]["config_digest"] == "d" * 64
+        # The seed without a run dir is named everywhere, not dropped: 3 of 4 is not a 3-seed replicate.
+        missing = "s3042 (20260928_120000_val_s3042)"
+        assert (summary["group"]["n_runs"], summary["group"]["n_expected"]) == (3, 4)
+        assert summary["group"]["missing_runs"] == [missing]
+        assert [(f["run"], f["stage"]) for f in summary["flags"] if f["kind"] == "missing_run"] == [(missing, None)]
+        report = (out / "report.md").read_text()
+        assert f"(20260928_120000_val_s2042) — 3 of 4 expected; missing: {missing} |" in report
+        assert f"- **missing_run** {missing}:" in report
         with (out / "per_seed_stage.csv").open() as fh:
             assert len(list(csv.DictReader(fh))) == 12
         kinds = {f["kind"] for f in summary["flags"]}
         assert {"seed_sensitive", "skip_ahead", "resumed", "max_steps_truncate"} <= kinds
+        # --require-all-seeds: the same report, and exit 1.
+        strict = tmp_path / "strict"
+        argv = ["--group-manifest", str(manifest), "--quiet", "--out-dir", str(strict), "--require-all-seeds"]
+        assert summarize_seeds.main(argv) == 1
+        assert "--require-all-seeds: 1 seed(s) have no run records" in capsys.readouterr().err
+        assert (strict / "report.md").read_text() == report
+        # A directory the launcher made (its log) that the trainer wrote nothing to is not a run either.
+        (root / "20260928_120000_val_s3042" / "logs").mkdir(parents=True)
+        assert summarize_seeds.main(argv) == 1
+        assert json.loads((strict / "summary.json").read_text())["group"]["missing_runs"] == [
+            "s3042 (20260928_120000_val_s3042: no run records)"
+        ]
+        # A summary.json from before these keys still loads as a baseline, and a complete group has no such line.
+        for key in ("n_expected", "missing_runs"):
+            summary["group"].pop(key)
+        assert rs.side_from_summary("old", summary, "summary.json").agg["n_runs"] == 3
+        full = rs.build_summary([rs.read_run(p) for p in sorted(root.glob("*_s*42")) if run_state.looks_like_run_dir(p)])
+        assert (full["group"]["n_expected"], full["group"]["missing_runs"]) == (3, [])
+        assert "expected" not in rs.render_report(full).split("## 1.")[0]
+
+    def test_glob_takes_only_run_directories(self, summarize_seeds, tmp_path, capsys):
+        """`<root>/*` also matches _groups and a report folder: neither becomes a phantom aborted seed."""
+        root = tmp_path / "root"
+        _write_group(root)
+        (root / "_groups" / "20260928_120000_val").mkdir(parents=True)
+        (root / "_groups" / "20260928_120000_val" / "seed_group.json").write_text("{}")
+        (root / ".cache").mkdir()
+        (root / "seed_report").mkdir()
+        (root / "seed_report" / "report.md").write_text("# an earlier report\n")
+        (root / "README.txt").write_text("not a directory\n")
+        out = tmp_path / "out"
+        assert summarize_seeds.main(["--glob", str(root / "*"), "--out-dir", str(out), "--quiet"]) == 0
+        summary = json.loads((out / "summary.json").read_text())
+        assert summary["group"]["n_runs"] == 3 and [r["label"] for r in summary["runs"]] == ["s42", "s1042", "s2042"]
+        assert all(st["n_runs"] == 3 for st in summary["stages"])
+        err = capsys.readouterr().err
+        assert f"note: --glob match {root / 'seed_report'} is not a run directory; skipped" in err
+        assert "_groups" not in err and ".cache" not in err  # bookkeeping names are skipped without a word
+        # Named on the command line, such a directory is an error rather than an empty run.
+        assert summarize_seeds.main([str(root / "seed_report"), "--out-dir", str(tmp_path / "o2"), "--quiet"]) == 1
+        assert "not a run directory" in capsys.readouterr().err and not (tmp_path / "o2").exists()
+
+    def test_what_counts_as_a_run_directory(self, tmp_path):
+        new, legacy = _write_group(tmp_path / "g")[0], _write_legacy(tmp_path / "b")
+        assert run_state.looks_like_run_dir(new) and run_state.looks_like_run_dir(legacy)
+        only_yaml = tmp_path / "20260601_000000"  # an archive run that died before its first eval
+        only_yaml.mkdir()
+        (only_yaml / "v01.yaml").write_text("seed: 42\n")
+        in_progress = tmp_path / "started"  # the first stage's rows, nothing else yet
+        (in_progress / "A").mkdir(parents=True)
+        (in_progress / "A" / "eval_results.jsonl").write_text("{}\n")
+        assert run_state.looks_like_run_dir(only_yaml) and run_state.looks_like_run_dir(in_progress)
+        logs_only = tmp_path / "launched"
+        (logs_only / "logs").mkdir(parents=True)
+        (logs_only / "logs" / "train.log").write_text("x")
+        assert not run_state.looks_like_run_dir(logs_only)
+        assert not run_state.looks_like_run_dir(tmp_path / "missing") and not run_state.looks_like_run_dir(
+            new / "resolved_config.yaml"
+        )
 
     def test_golden_report(self, summarize_seeds, tmp_path, monkeypatch):
         monkeypatch.setenv("SOURCE_DATE_EPOCH", "1790000000")

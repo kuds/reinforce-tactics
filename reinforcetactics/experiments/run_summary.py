@@ -17,12 +17,18 @@ Every reader normalizes to :class:`RunRecord`; :func:`stage_metrics`
 computes one run's per-stage numbers (defined in :data:`DEFINITIONS`, which
 ``summary.json`` repeats), :func:`aggregate` pools them across seeds, and
 :func:`compare` sets a group against a baseline run or group.
+
+Files are read through :mod:`.artifacts` (what cannot be used is recorded,
+never raised or dropped silently) and a run's state and its stages' outcomes
+come from :mod:`.run_state`, the classifier the launcher shares.
 """
 
 from __future__ import annotations
 
 import csv
+import io
 import json
+import logging
 import math
 import os
 import re
@@ -32,16 +38,31 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from reinforcetactics.experiments import run_state
+from reinforcetactics.experiments.artifacts import (
+    CAPTURE_TYPES,
+    END_REASONS,
+    OUTCOMES,
+    REWARD_COMPONENTS,
+    TORN_TAIL,
+    ReadIssue,
+    diff_paths,
+    episodes_of,
+    gate_win_rate,
+    read_json,
+    read_jsonl,
+    read_train_metrics_csv,
+    read_yaml,
+    write_text_atomic,
+)
 from reinforcetactics.experiments.retired_config import strip_retired
 from reinforcetactics.experiments.seed_runs import parse_run_dir_name, steps_per_hour
-from reinforcetactics.experiments.stats import describe, finite, median, wilson_interval
+from reinforcetactics.experiments.stats import describe, finite, median, paired_seat_interval, wilson_interval
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
-REWARD_COMPONENTS = ("action", "shaping_delta", "invalid_penalty", "terminal")
-NON_TERMINAL = ("action", "shaping_delta", "invalid_penalty")
-CAPTURE_TYPES = ("tower", "building", "hq")
-END_REASONS = ("hq_capture", "elimination", "max_turns_draw", "max_steps_truncate")
-OUTCOMES = ("wins", "draws", "losses")
+NON_TERMINAL = tuple(c for c in REWARD_COMPONENTS if c != "terminal")
 # Replicates may differ only here (and in what resume records as nonmaterial).
 REPLICATE_IGNORED = ("seed", "ppo.device", "logging", "total_timesteps", "algorithm")
 # A legacy record (written before the eval-gate change) that does not set
@@ -52,17 +73,32 @@ EVAL_GATE_CHANGE_DATE = "2026-09-27"
 MAX_STEPS_TRUNCATE_FLAG = 0.05
 
 DEFINITIONS: dict[str, str] = {
+    "status": "How the run ended (run_state.classify_run): completed / stalled from run_status.json; interrupted when "
+    "there is no usable run_status.json but a resolved config or run manifest; aborted for an archive run with "
+    "stage output only; pending with no records at all.",
+    "outcome": "How a stage ended: cleared / stalled / interrupted / not_reached / unknown. outcome_source names the "
+    "rule that decided (run_state.stage_outcome, the first that applies): stage_record (the stage's config.json, else "
+    "the run manifest's entry); csv_hint (a results table states it); run_status (run_status.json names it as the "
+    "stalled stage); no_evidence (no eval rows and no sign of progress: not reached); later_stage_reached (a later "
+    "stage was reached or the run completed, so it was cleared); legacy_tail_rule (the last stage of an archive run "
+    "without status or manifest: cleared when its last `patience` evals are all at or above the threshold, else "
+    "stalled); run_interrupted; undetermined.",
+    "unreadable_artifacts": "Records of the run that could not be used (a torn JSON file, a YAML that does not parse, a "
+    "bad line of an eval journal). They are left out, named in the run's notes and flagged unreadable_artifact. A "
+    "journal's last line cut short by a kill is a note only.",
     "final_row": "The stage's last eval row by (attempt, timesteps). For a cleared stage it is the promoting eval: "
     "gate-selected, so its win rate is biased upward near the threshold ('at gate').",
     "stochastic / greedy W/D/L": "From the final row: the row's own counts when its 'deterministic' flag is the "
     "requested mode, else its other_mode counts when those are, else missing. A row without 'deterministic' "
-    "(legacy) is greedy. Rates carry a two-sided Wilson interval at --confidence.",
+    "(legacy) is greedy. Rates carry a two-sided interval at --confidence, computed as ci_method says.",
     "window": "Pooled counts of the last `patience` rows of the last attempt (secondary).",
     "seat1_win_rate / seat2_win_rate": "The final row's by_seat win rates in its gate mode: the agent moving first "
     "/ second. None for a seat the eval did not play.",
     "steps_to_promotion": "Cleared stages: stage_end_timesteps - stage_start_timesteps (every attempt; exact). "
-    "Legacy fallback: last row timesteps - first row timesteps (approximate). Stalled or interrupted "
-    "stages report trained_steps instead, marked censored.",
+    "Without recorded step bounds (legacy records, a stage cut short): the last eval row's timesteps minus the "
+    "previous reached stage's cum_steps_end; for the first stage, minus the first row's timesteps less one "
+    "eval_freq (0 when eval_freq is unknown). Approximate, marked '~'. Stalled or interrupted stages report "
+    "trained_steps instead, marked censored.",
     "cum_steps_end": "Cumulative env steps when the stage ended (stage_end_timesteps, else its last eval row).",
     "retries": "retries_used from the stage record; legacy runs had no retry feature (0).",
     "skip_ahead": "Cleared with steps_to_promotion <= patience * eval_freq: the carried-in policy passed the gate "
@@ -116,9 +152,17 @@ DEFINITIONS: dict[str, str] = {
     "seize_available_rate": "Share of agent decision steps where a seize action was legal (final row).",
     "passive_turn_rate": "Share of agent turns ended immediately with no valid non-end action despite >1 legal action (final row).",
     "policy_health": "Single-pass policy confidence and value calibration diagnostics from the final row (mean_norm_entropy, greedy_disagreement_rate, value_mae, value_bias).",
-    "train_metrics": "Per-stage PPO optimization diagnostics aggregated from train_metrics.csv (approx_kl, clip_fraction, explained_variance, value_loss, entropy_loss, ent_coef).",
+    "train_metrics": "Per-stage PPO optimization diagnostics aggregated from train_metrics.csv (approx_kl, clip_fraction, "
+    "explained_variance, value_loss, entropy_loss, ent_coef). The mean / max / last are over the finite values; "
+    "nonfinite_rollouts counts the rollouts with a NaN or inf in any train/* column (a diverged update) and "
+    "first_nonfinite_timesteps is where they start (flag train_diverged).",
     "held_out_evals": "Frozen checkpoint evaluations (checkpoint_eval*.json) matched against at-gate win rates by stage.",
-    "ci_method": "Confidence interval method for stochastic / greedy win rates ('paired_seat_bonferroni_wilson' when pair_seat_seeds is enabled across >=2 seats, else two-sided 'wilson').",
+    "ci_method": "Confidence interval method for stochastic / greedy win rates: 'paired_seat_bonferroni_wilson' when "
+    "pair_seat_seeds is enabled across >=2 seats and the mode's per-seat counts are known (recorded, or for an "
+    "other_mode written before it recorded them, rebuilt from its per-seat win rates), else two-sided 'wilson' on "
+    "the pooled counts.",
+    "nonfinite_values": "Keys of a run or stage whose value was NaN or infinite in the records (a diverged value "
+    "head, say); they are reported as missing (null) and flagged nonfinite_value.",
 }
 
 # Per-stage numbers pooled across seeds (per_stage.csv / the across-seed table).
@@ -178,6 +222,7 @@ AGG_METRICS: tuple[str, ...] = (
     "end_reason_rate_elimination",
     "end_reason_rate_max_turns_draw",
     "end_reason_rate_max_steps_truncate",
+    "end_reason_rate_resign",
     "flat_truncated_rate",
     "steps_per_hour",
     "eval_share",
@@ -202,6 +247,10 @@ class StageRecord:
     rows_source: str | None = None
     has_record: bool = False
     outcome_hint: str | None = None
+    # What the run manifest's completed entry says, for a stage whose own record does not.
+    manifest_promoted: bool | None = None
+    # Progress without eval rows: the manifest's current stage, or trace folders.
+    has_progress: bool = False
 
 
 @dataclass
@@ -219,6 +268,9 @@ class RunRecord:
     manifest: dict[str, Any] = field(default_factory=dict)
     stages: list[StageRecord] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # What the readers could not use (each is also a note).
+    issues: list[ReadIssue] = field(default_factory=list)
+    state: run_state.RunState | None = None
     train_metrics: list[dict[str, Any]] = field(default_factory=list)
     held_out_evals: list[dict[str, Any]] = field(default_factory=list)
     # Set by build_summary when two runs would share a label (the same seed).
@@ -229,41 +281,6 @@ class RunRecord:
         if self.label_override:
             return self.label_override
         return f"s{self.seed}" if self.seed is not None else self.run_id
-
-
-def _read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
-    rows = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue  # a last line cut short by a kill
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
-def _read_yaml(path: Path) -> dict[str, Any] | None:
-    import yaml
-
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _num(value: Any) -> Any:
@@ -303,17 +320,7 @@ def _read_csv_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _read_train_metrics_csv(path: Path) -> list[dict[str, Any]]:
-    """Read ``train_metrics.csv`` if present, returning parsed rollout records."""
-    if not path.is_file():
-        return []
-    try:
-        return _read_csv_rows(path)
-    except (OSError, csv.Error):
-        return []
-
-
-def _read_held_out_evals(run_dir: Path) -> list[dict[str, Any]]:
+def _read_held_out_evals(run_dir: Path, issues: list[ReadIssue]) -> list[dict[str, Any]]:
     """Discover held-out ``checkpoint_eval`` JSON reports under ``run_dir`` and ``run_dir/evals``."""
     candidates: list[Path] = sorted(run_dir.glob("checkpoint_eval*.json"))
     evals_dir = run_dir / "evals"
@@ -326,10 +333,7 @@ def _read_held_out_evals(run_dir: Path) -> list[dict[str, Any]]:
         if resolved in seen or not path.is_file():
             continue
         seen.add(resolved)
-        try:
-            data = _read_json(path)
-        except (OSError, ValueError):
-            continue
+        data = read_json(path, on_error="record", issues=issues)
         if (
             isinstance(data, dict)
             and isinstance(data.get("stages"), list)
@@ -407,76 +411,74 @@ def _apply_record_settings(settings: dict[str, Any], record: Mapping[str, Any]) 
             settings[key] = extra[key]
 
 
-def _run_status_kind(status: Mapping[str, Any], manifest: Mapping[str, Any] | None) -> str:
-    kind = status.get("status")
-    if kind == "completed_curriculum":
-        return "completed"
-    if kind == "curriculum_stalled":
-        return "stalled"
-    if kind:
-        return str(kind)
-    # A killed process cannot report: a run with progress records but no
-    # run_status.json was interrupted; one with neither (the archive) aborted.
-    return "interrupted" if manifest else "aborted"
+def _issue_text(issue: ReadIssue, run_dir: str | Path) -> str:
+    """A read issue as a note of its run: the path relative to the run directory."""
+    try:
+        relative = Path(issue.path).relative_to(run_dir).as_posix()
+    except ValueError:
+        return str(issue)
+    return str(ReadIssue(relative, issue.line_no, issue.kind, issue.message))
 
 
-def _source_yaml(run_dir: Path) -> Path | None:
-    candidates = sorted(
-        p
-        for p in run_dir.glob("*.y*ml")
-        if p.suffix in (".yaml", ".yml") and not p.name.startswith("resolved_config") and not p.name.startswith(".")
-    )
-    return candidates[0] if candidates else None
+def _results_csv_rows(path: Path, issues: list[ReadIssue]) -> list[dict[str, Any]]:
+    """The rows of a run's ``bootstrap_results.csv``; one that cannot be read is an issue and gives no rows."""
+    if not path.is_file():
+        return []
+    try:
+        return _read_csv_rows(path)
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        issues.append(ReadIssue(str(path), None, "unreadable", f"cannot be read ({type(exc).__name__}: {exc})"))
+        return []
 
 
 def read_run_dir(run_dir: str | Path) -> RunRecord:
-    """Read a train_bootstrap.py / notebook run directory (new or legacy layout)."""
+    """Read a train_bootstrap.py / notebook run directory (new or legacy layout).
+
+    A record that cannot be used (a torn JSON file, a YAML that does not
+    parse, a bad line of a journal) is left out, never raised: it is in the
+    record's ``issues`` and ``notes``, so one damaged run does not stop a
+    report over many. The run's state is :func:`run_state.classify_run`'s.
+    """
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
         raise FileNotFoundError(f"not a run directory: {run_dir}")
     notes: list[str] = []
-    config = _read_yaml(run_dir / "resolved_config.yaml")
+    issues: list[ReadIssue] = []
+    config = read_yaml(run_dir / "resolved_config.yaml", on_error="record", issues=issues)
     config_source = "resolved_config.yaml" if config is not None else None
     if config is None:
-        source_yaml = _source_yaml(run_dir)
+        source_yaml = run_state.source_yaml(run_dir)
         if source_yaml is not None:
-            try:
-                config = _read_yaml(source_yaml)
-                config_source = source_yaml.name
-            except Exception as exc:  # noqa: BLE001 - an archived YAML the current loader may not accept
-                notes.append(f"could not read {source_yaml.name}: {exc}")
-    run_status = _read_json(run_dir / "run_status.json")
-    run_status = run_status if isinstance(run_status, dict) else {}
-    manifest = _read_json(run_dir / "run_manifest.json")
-    manifest = manifest if isinstance(manifest, dict) else {}
+            config = read_yaml(source_yaml, on_error="record", issues=issues)
+            config_source = source_yaml.name if config is not None else None
+    status_issues: list[ReadIssue] = []
+    state = run_state.classify_run(run_dir, issues=status_issues)
+    run_status = dict(state.evidence.status or {})
+    manifest = read_json(run_dir / "run_manifest.json", on_error="record", expect=dict, default={}, issues=issues)
     csv_rows: dict[str, list[dict[str, Any]]] = {}
     csv_order: list[str] = []
-    if (run_dir / "bootstrap_results.csv").is_file():
-        for row in _read_csv_rows(run_dir / "bootstrap_results.csv"):
-            name = str(row.get("stage", ""))
-            if name not in csv_rows:
-                csv_order.append(name)
-            csv_rows.setdefault(name, []).append(row)
+    for row in _results_csv_rows(run_dir / "bootstrap_results.csv", issues):
+        name = str(row.get("stage", ""))
+        if name not in csv_rows:
+            csv_order.append(name)
+        csv_rows.setdefault(name, []).append(row)
 
     config_stages = [s for s in ((config or {}).get("curriculum") or {}).get("stages") or [] if isinstance(s, dict)]
-    names = [str(s.get("name")) for s in config_stages if s.get("name")]
-    if not names:
-        names = list(csv_order) or [str(n) for n in manifest.get("stages") or []]
-    # Stage dirs the config does not list (should not happen) go last, in the order they ran.
-    extra_dirs = []
-    for child in sorted(run_dir.iterdir()):
-        if child.is_dir() and child.name not in names and (child / "config.json").is_file():
-            extra_dirs.append(child.name)
-    names += extra_dirs
+    names = run_state.stage_names(run_dir, config=config, manifest=manifest, fallback=csv_order)
     by_name = {str(s.get("name")): s for s in config_stages}
+    completed = {
+        str(entry["stage"]): entry
+        for entry in (manifest.get("completed") or [])
+        if isinstance(entry, Mapping) and entry.get("stage")
+    }
+    current = manifest.get("current") if isinstance(manifest.get("current"), Mapping) else {}
 
     stages: list[StageRecord] = []
     seed = config.get("seed") if config_source == "resolved_config.yaml" and config else None
     git: dict[str, Any] = {}
     for index, name in enumerate(names):
         stage_dir = run_dir / name
-        record = _read_json(stage_dir / "config.json") if (stage_dir / "config.json").is_file() else None
-        record = record if isinstance(record, dict) else None
+        record = read_json(stage_dir / "config.json", on_error="record", expect=dict, issues=issues)
         settings = _stage_settings(by_name.get(name, {}), config)
         extra: dict[str, Any] = {}
         meta: dict[str, Any] = {}
@@ -491,11 +493,17 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
             settings["reward_config"] = (record.get("env_config") or {}).get("reward_config")
         rows: list[dict[str, Any]] = []
         source: str | None = None
-        results = _read_json(stage_dir / "eval_results.json") if (stage_dir / "eval_results.json").is_file() else None
-        if isinstance(results, list):
+        results_path = stage_dir / "eval_results.json"
+        results = read_json(results_path, on_error="record", expect=list, issues=issues)
+        if results is not None:
             rows, source = [r for r in results if isinstance(r, dict)], "eval_results.json"
+            if len(rows) != len(results):
+                dropped = len(results) - len(rows)
+                issues.append(
+                    ReadIssue(str(results_path), None, "wrong_type", f"{dropped} row(s) that are not objects left out")
+                )
         else:
-            jsonl = _read_jsonl(stage_dir / "eval_results.jsonl")
+            jsonl = read_jsonl(stage_dir / "eval_results.jsonl", on_error="record", issues=issues)
             if jsonl:
                 rows, source = jsonl, "eval_results.jsonl"
             elif csv_rows.get(name):
@@ -503,6 +511,7 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
         if rows:
             _apply_identity(settings, rows[-1])
             settings["map_file"] = settings.get("map_file") or rows[-1].get("map_file")
+        promoted = (completed.get(name) or {}).get("promoted")
         stages.append(
             StageRecord(
                 name=name,
@@ -513,6 +522,8 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
                 rows=rows,
                 rows_source=source,
                 has_record=record is not None,
+                manifest_promoted=promoted if isinstance(promoted, bool) else None,
+                has_progress=current.get("stage") == name or bool(_stage_trace_steps(stage_dir)),
             )
         )
     if seed is None and config is not None and config.get("seed") is not None:
@@ -522,13 +533,16 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
     if layout == "legacy" and any("deterministic" in r for s in stages for r in s.rows):
         layout = "new"
     parsed = parse_run_dir_name(run_dir.name)
-    train_metrics = _read_train_metrics_csv(run_dir / "train_metrics.csv")
-    held_out_evals = _read_held_out_evals(run_dir)
+    train_metrics = read_train_metrics_csv(run_dir / "train_metrics.csv", issues=issues)
+    held_out_evals = _read_held_out_evals(run_dir, issues)
+    # run_status.json's own problem is in state.problems, in words; the other issues follow.
+    notes += state.problems
+    notes += [_issue_text(issue, run_dir) for issue in issues]
     return RunRecord(
         run_id=run_dir.name,
         path=str(run_dir),
         layout=layout,
-        status=_run_status_kind(run_status, manifest),
+        status=state.report_status,
         seed=int(seed) if isinstance(seed, (int, float)) and not isinstance(seed, bool) else None,
         group=parsed[0] if parsed else None,
         git=git,
@@ -538,6 +552,8 @@ def read_run_dir(run_dir: str | Path) -> RunRecord:
         manifest=manifest,
         stages=stages,
         notes=notes,
+        issues=status_issues + issues,
+        state=state,
         train_metrics=train_metrics,
         held_out_evals=held_out_evals,
     )
@@ -624,7 +640,7 @@ def read_runs_per_stage(path: str | Path, run_id: str) -> RunRecord:
                 },
                 rows=[final_row] if r.get("final_win_rate") is not None else [],
                 rows_source="runs_per_stage.csv",
-                outcome_hint={"not_started": "not_reached"}.get(outcome, outcome),
+                outcome_hint=run_state.from_notebook_stage_outcome(outcome),
                 extra={"peak_win_rate": r.get("peak_win_rate"), "steps_in_stage": r.get("steps_in_stage")},
             )
         )
@@ -692,7 +708,8 @@ def row_counts(row: Mapping[str, Any] | None, *, stochastic: bool) -> dict[str, 
     if losses is None and wins is not None and draws is not None and episodes is not None:
         losses = int(episodes) - int(wins) - int(draws)
     win_rate = source.get("win_rate")
-    if win_rate is None and wins is not None and episodes:
+    if not finite([win_rate]) and wins is not None and episodes:
+        # No rate recorded, or a NaN / inf one: the counts are the record.
         win_rate = int(wins) / int(episodes)
     if win_rate is None:
         return None
@@ -706,37 +723,60 @@ def row_counts(row: Mapping[str, Any] | None, *, stochastic: bool) -> dict[str, 
     return out
 
 
-def _paired_seat_wilson_interval(by_seat: Mapping[str, Any] | None, confidence: float = 0.95) -> tuple[float, float] | None:
-    """Bonferroni-adjusted paired-seat Wilson interval for multi-seat paired-seed evals.
+def _as_count(value: Any) -> int | None:
+    """``value`` as a whole, non-negative count; None when it is not one (a bool, a fraction, NaN)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0 or abs(value - round(value)) > 1e-6:
+        return None
+    return int(round(value))
 
-    Matches ``checkpoint_eval.score_checkpoint``: each seat gets a two-sided
-    Wilson interval at ``1 - (1 - confidence) / k`` (0.975 per seat for 2 seats
-    at 0.95 overall), combined weighted by seat episode count so correlated
-    paired seats do not understate uncertainty.
+
+def _seat_counts(source: Mapping[str, Any] | None, gate_row: Mapping[str, Any] | None) -> list[tuple[int, int]] | None:
+    """``(wins, episodes)`` per seat of one eval mode, for :func:`stats.paired_seat_interval`; None when unknown.
+
+    ``source`` is the row or its ``other_mode`` (:func:`_row_mode_source`).
+    Its ``by_seat`` counts are used when recorded. An ``other_mode`` written
+    before it carried them has only ``win_rate_by_seat``: the other mode ran
+    the gate eval's seeds, so each seat played the gate row's episodes for
+    that seat (else an even split), and wins are rate x episodes. The rebuilt
+    counts are used only when they are whole numbers that add up to the
+    mode's own totals.
     """
-    if not isinstance(by_seat, Mapping):
+    if not isinstance(source, Mapping):
         return None
-    active: list[tuple[int, int]] = []
-    for counts in by_seat.values():
-        if not isinstance(counts, Mapping):
-            continue
-        wins = counts.get("wins")
-        episodes = counts.get("episodes")
-        if wins is not None and isinstance(episodes, (int, float)) and not isinstance(episodes, bool) and int(episodes) > 0:
-            active.append((int(wins), int(episodes)))
-    if len(active) < 2:
+    by_seat = source.get("by_seat")
+    if isinstance(by_seat, Mapping):
+        counts = []
+        for seat in by_seat.values():
+            wins = _as_count(seat.get("wins")) if isinstance(seat, Mapping) else None
+            episodes = _as_count(seat.get("episodes")) if isinstance(seat, Mapping) else None
+            if wins is not None and episodes:
+                counts.append((wins, episodes))
+        return counts or None
+    rates = source.get("win_rate_by_seat")
+    total, total_wins = _as_count(source.get("episodes")), _as_count(source.get("wins"))
+    if not isinstance(rates, Mapping) or not rates or not total or total_wins is None:
         return None
-    k = len(active)
-    seat_conf = 1.0 - (1.0 - confidence) / k
-    total_eps = sum(ep for _, ep in active)
-    lo = 0.0
-    hi = 0.0
-    for wins, ep in active:
-        s_lo, s_hi = wilson_interval(wins, ep, seat_conf)
-        weight = ep / total_eps
-        lo += weight * s_lo
-        hi += weight * s_hi
-    return lo, hi
+    gate_seats = gate_row.get("by_seat") if isinstance(gate_row, Mapping) else None
+    per_seat: dict[Any, int | None] = {}
+    if isinstance(gate_seats, Mapping) and set(gate_seats) == set(rates):
+        per_seat = {
+            seat: _as_count(gate_seats[seat].get("episodes")) if isinstance(gate_seats[seat], Mapping) else None
+            for seat in rates
+        }
+    if not per_seat or None in per_seat.values() or sum(v or 0 for v in per_seat.values()) != total:
+        per_seat = {seat: _as_count(total / len(rates)) for seat in rates}
+    counts = []
+    for seat, rate in rates.items():
+        episodes = per_seat[seat]
+        wins = _as_count(rate * episodes) if episodes and finite([rate]) else None
+        if wins is None or not episodes:
+            return None
+        counts.append((wins, episodes))
+    if sum(w for w, _ in counts) != total_wins:
+        return None
+    return counts
 
 
 def _summarize_train_metrics(rows: Sequence[Mapping[str, Any]], *, stage_name: str | None = None) -> dict[str, Any] | None:
@@ -761,6 +801,17 @@ def _summarize_train_metrics(rows: Sequence[Mapping[str, Any]], *, stage_name: s
         ("train/ent_coef", "ent_coef", ("mean", "last")),
         ("train/learning_rate", "learning_rate", ("last",)),
     )
+    # A rollout with a NaN / inf optimization metric is a diverged update. The
+    # statistics below stay over the finite values (and JSON-safe); the count
+    # and where it starts say that they are not the whole story.
+    diverged = [
+        r
+        for r in ordered
+        if any(str(k).startswith("train/") and isinstance(v, float) and not math.isfinite(v) for k, v in r.items())
+    ]
+    diverged_ts = [int(r["timesteps"]) for r in diverged if isinstance(r.get("timesteps"), (int, float))]
+    summary["nonfinite_rollouts"] = len(diverged)
+    summary["first_nonfinite_timesteps"] = min(diverged_ts) if diverged_ts else None
     for col, short, stats in metric_specs:
         vals = finite(r.get(col) for r in ordered)
         if not vals:
@@ -971,24 +1022,54 @@ def _components_mismatch(row: Mapping[str, Any]) -> bool:
     return abs(total - float(avg)) > max(0.01, 1e-4 * abs(float(avg)))
 
 
-def _stage_outcome(run: RunRecord, stage: StageRecord, later_reached: bool) -> str:
+def _is_stalled_stage(run: RunRecord, stage: StageRecord) -> bool:
+    return run.status == run_state.STALLED and run.run_status.get("stalled_stage") == stage.name
+
+
+def _recorded_promotion(stage: StageRecord) -> bool | None:
+    """Whether the stage promoted, by its own record, else by the run manifest's entry; None when neither says."""
     promoted = stage.extra.get("promoted")
-    if promoted is True:
-        return "cleared"
-    if promoted is False:
-        return "stalled"
-    if stage.outcome_hint:
-        return stage.outcome_hint
-    if not stage.rows:
-        return "not_reached"
-    if run.status == "stalled" and run.run_status.get("stalled_stage") == stage.name:
-        return "stalled"
-    if later_reached or run.status == "completed":
-        # The curriculum only advances past a stage that promoted.
-        return "cleared"
-    if run.status in ("interrupted", "aborted"):
-        return "interrupted"
-    return "unknown"
+    return promoted if isinstance(promoted, bool) else stage.manifest_promoted
+
+
+def _stage_reached(run: RunRecord, stage: StageRecord) -> bool:
+    """Whether anything shows the run got to this stage (so the stages before it were cleared)."""
+    if run.layout == "runs_per_stage":
+        return stage.outcome_hint not in (None, run_state.NOT_REACHED)
+    return (
+        bool(stage.rows)
+        or stage.has_progress
+        or _recorded_promotion(stage) is not None
+        or bool(stage.outcome_hint)
+        or _is_stalled_stage(run, stage)
+    )
+
+
+def _stage_outcome(run: RunRecord, stage: StageRecord, later_reached: bool) -> tuple[str, str]:
+    """The stage's ``(outcome, rule)``: :func:`run_state.stage_outcome` on this record's evidence."""
+    legacy_tail = None
+    evidence = run.state.evidence if run.state is not None else None
+    if (
+        evidence is not None
+        and not evidence.has_status_file
+        and not evidence.has_manifest
+        and not later_reached
+        # A results table is written when a stage ends; a journal's stage was still running when the run stopped.
+        and stage.rows_source in ("bootstrap_results.csv", "eval_results.json")
+    ):
+        legacy_tail = run_state.legacy_tail_outcome(
+            _sorted_rows(stage.rows), stage.settings.get("promotion_win_rate"), stage.settings.get("patience")
+        )
+    return run_state.stage_outcome(
+        promoted=_recorded_promotion(stage),
+        has_rows=bool(stage.rows),
+        has_progress=stage.has_progress,
+        later_reached=later_reached,
+        run_status=run.status,
+        is_stalled_stage=_is_stalled_stage(run, stage),
+        hint=stage.outcome_hint,
+        legacy_tail=legacy_tail,
+    )
 
 
 def _parse_time(text: Any) -> float | None:
@@ -1004,11 +1085,21 @@ def _parse_time(text: Any) -> float | None:
 
 
 def stage_metrics(
-    run: RunRecord, stage: StageRecord, *, confidence: float = 0.95, later_reached: bool = False
+    run: RunRecord,
+    stage: StageRecord,
+    *,
+    confidence: float = 0.95,
+    later_reached: bool = False,
+    prev_cum_end: int | None = None,
 ) -> dict[str, Any]:
-    """One run's numbers for one stage (see :data:`DEFINITIONS`)."""
+    """One run's numbers for one stage (see :data:`DEFINITIONS`).
+
+    ``prev_cum_end`` is the previous reached stage's ``cum_steps_end`` (None
+    for the first): where this stage started, when its record has no step
+    bounds.
+    """
     rows = _sorted_rows(stage.rows)
-    outcome = _stage_outcome(run, stage, later_reached)
+    outcome, outcome_source = _stage_outcome(run, stage, later_reached)
     settings = stage.settings
     m: dict[str, Any] = {
         "stage": stage.name,
@@ -1016,6 +1107,7 @@ def stage_metrics(
         "map_file": settings.get("map_file"),
         **_effective_identity(settings),
         "outcome": outcome,
+        "outcome_source": outcome_source,
         "reached": outcome != "not_reached",
         "cleared": outcome == "cleared",
         "n_evals": len(rows),
@@ -1043,7 +1135,8 @@ def stage_metrics(
         for key in ("wins", "draws", "losses", "episodes", "win_rate", "draw_rate", "loss_rate"):
             m[f"{mode}_{key}"] = c.get(key) if c else None
         if c and c.get("episodes"):
-            paired = _paired_seat_wilson_interval(src.get("by_seat") if src else None, confidence) if use_paired_ci else None
+            seats = _seat_counts(src, final) if use_paired_ci else None
+            paired = paired_seat_interval(seats, confidence) if seats else None
             if paired is not None:
                 lo, hi = paired
                 m[f"{mode}_ci_method"] = "paired_seat_bonferroni_wilson"
@@ -1068,6 +1161,7 @@ def stage_metrics(
 
     # Steps.
     extra = stage.extra
+    eval_freq = settings.get("eval_freq") or extra.get("eval_freq") or ((run.config or {}).get("eval") or {}).get("eval_freq")
     start, end = extra.get("stage_start_timesteps"), extra.get("stage_end_timesteps")
     first_ts = int(rows[0]["timesteps"]) if rows and rows[0].get("timesteps") is not None else None
     last_ts = int(rows[-1]["timesteps"]) if rows and rows[-1].get("timesteps") is not None else None
@@ -1075,8 +1169,18 @@ def stage_metrics(
         steps, exact = int(end) - int(start), True
     elif extra.get("steps_in_stage") is not None:
         steps, exact = int(extra["steps_in_stage"]), False
-    elif first_ts is not None and last_ts is not None:
-        steps, exact = last_ts - first_ts, False
+    elif last_ts is not None:
+        # No step bounds (a legacy record, a stage cut short): the stage began
+        # where the previous one ended. Its first eval row comes one eval
+        # interval later, so "last row - first row" would be short by one
+        # interval (0 for a stage cleared on its first eval).
+        if prev_cum_end is not None:
+            began = int(prev_cum_end)
+        elif first_ts is not None and eval_freq:
+            began = max(0, first_ts - int(eval_freq))  # a first stage need not start at step 0 (a warm start)
+        else:
+            began = 0
+        steps, exact = max(0, last_ts - began), False
     else:
         steps, exact = None, False
     if outcome == "stalled" and run.run_status.get("stalled_stage") == stage.name:
@@ -1093,11 +1197,10 @@ def stage_metrics(
     else:
         m["retries"] = 0
         m["retries_note"] = "no retry feature"
-    eval_freq = settings.get("eval_freq") or extra.get("eval_freq") or ((run.config or {}).get("eval") or {}).get("eval_freq")
     m["skip_ahead"] = bool(m["cleared"] and steps is not None and eval_freq and steps <= patience * int(eval_freq))
 
     # Reward and captures of the final row (the gate-mode eval).
-    episodes = int(final.get("episodes") or 0) if final else 0
+    episodes = episodes_of(final)
     comps = final.get("reward_components") if final else None
     caps = final.get("captures_by_type") if final else None
     total_caps = 0.0
@@ -1234,7 +1337,7 @@ def stage_metrics(
 
     peak = extra.get("peak_win_rate")
     if peak is None:
-        gates = finite(r.get("gate_win_rate", r.get("win_rate")) for r in stage.rows)
+        gates = finite(gate_win_rate(r) for r in stage.rows)
         peak = max(gates) if gates else None
     m["peak_gate_wr"] = peak
     by_attempt: dict[int, set] = {}
@@ -1303,13 +1406,15 @@ def run_metrics(
     ``sessions`` (the group manifest's launch sessions of this run) give its
     active hours; without them they are estimated from the eval rows.
     """
-    reached_flags = [bool(s.rows) or s.extra.get("promoted") is not None or bool(s.outcome_hint) for s in run.stages]
-    if run.layout == "runs_per_stage":
-        reached_flags = [s.outcome_hint not in (None, "not_reached") for s in run.stages]
+    reached_flags = [_stage_reached(run, s) for s in run.stages]
     stages = []
+    prev_cum_end: int | None = None
     for i, stage in enumerate(run.stages):
         later = any(reached_flags[i + 1 :])
-        stages.append(stage_metrics(run, stage, confidence=confidence, later_reached=later))
+        m = stage_metrics(run, stage, confidence=confidence, later_reached=later, prev_cum_end=prev_cum_end)
+        if m["reached"] and m.get("cum_steps_end") is not None:
+            prev_cum_end = int(m["cum_steps_end"])
+        stages.append(_without_nonfinite(m))
     reached = [s for s in stages if s["reached"]]
     cleared = [s for s in stages if s["cleared"]]
     stalled = [s for s in stages if s["outcome"] == "stalled"]
@@ -1359,7 +1464,7 @@ def run_metrics(
     manifest = run.manifest
     train_summary = _summarize_train_metrics(run.train_metrics) if run.train_metrics else None
     held_out = _summarize_held_out_evals(run.held_out_evals, stages) if run.held_out_evals else []
-    return {
+    summary = {
         "run_id": run.run_id,
         "label": run.label,
         "path": run.path,
@@ -1388,31 +1493,44 @@ def run_metrics(
         "train_metrics_summary": train_summary,
         "held_out_evals": held_out,
         "notes": list(run.notes),
-        "stages": stages,
+        # A torn last line of a journal is what a kill leaves: a note, not a flag.
+        "unreadable_artifacts": [_issue_text(i, run.path) for i in run.issues if i.kind != TORN_TAIL],
     }
+    return {**_without_nonfinite(summary), "stages": stages}
+
+
+def _json_safe(obj: Any, path: str = "", found: list[str] | None = None) -> Any:
+    """``obj`` with every NaN / infinite float replaced by None; the replaced keys' paths are added to ``found``.
+
+    The trainer writes its records with ``json.dumps`` defaults, so a value
+    head that went non-finite leaves ``NaN`` in an eval row. ``summary.json``
+    is strict JSON and a table cell reading ``nan`` says nothing, so such a
+    value is reported as missing and named in a flag instead.
+    """
+    if isinstance(obj, float):
+        if math.isfinite(obj):
+            return obj
+        if found is not None:
+            found.append(path)
+        return None
+    if isinstance(obj, Mapping):
+        return {k: _json_safe(v, f"{path}.{k}" if path else str(k), found) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v, f"{path}[{i}]", found) for i, v in enumerate(obj)]
+    return obj
+
+
+def _without_nonfinite(record: Mapping[str, Any]) -> dict[str, Any]:
+    """A run's or stage's metrics made JSON-safe, with the keys that were NaN / inf under ``nonfinite_values``."""
+    found: list[str] = []
+    safe = _json_safe(record, "", found)
+    safe["nonfinite_values"] = found
+    return safe
 
 
 # ---------------------------------------------------------------------------
 # Replicates, aggregation across seeds
 # ---------------------------------------------------------------------------
-
-
-def _diff_paths(a: Any, b: Any, prefix: str, out: list[str]) -> None:
-    if isinstance(a, Mapping) and isinstance(b, Mapping):
-        for key in sorted(set(a) | set(b), key=str):
-            path = f"{prefix}.{key}" if prefix else str(key)
-            if key not in a or key not in b:
-                out.append(path)
-            else:
-                _diff_paths(a[key], b[key], path, out)
-    elif isinstance(a, list) and isinstance(b, list) and all(isinstance(x, Mapping) for x in a + b):
-        if len(a) != len(b):
-            out.append(f"{prefix} ({len(a)} -> {len(b)} entries)")
-            return
-        for i, (x, y) in enumerate(zip(a, b, strict=True)):
-            _diff_paths(x, y, f"{prefix}[{i}]", out)
-    elif a != b:
-        out.append(prefix)
 
 
 def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[str]]:
@@ -1428,11 +1546,9 @@ def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[st
     diffs: list[str] = []
     # A key retired from the schema is in records written before its removal
     # and absent from later ones; that is not a different configuration.
-    ref_config = strip_retired(ref.config)
+    ref_config = strip_retired(ref.config or {})  # never None here: `resolved` holds read configs
     for other in resolved[1:]:
-        found: list[str] = []
-        _diff_paths(ref_config, strip_retired(other.config), "", found)
-        for path in found:
+        for path in diff_paths(ref_config, strip_retired(other.config or {})):
             if any(path == p or path.startswith(p + ".") or path.startswith(p + "[") for p in REPLICATE_IGNORED):
                 continue
             diffs.append(f"{ref.label} vs {other.label}: {path}")
@@ -1798,7 +1914,10 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
         for st in r.get("stages") or []
         if isinstance(st, Mapping)
     ):
-        caveats.append("the baseline's stage steps are approximate (last minus first eval row: no stage step bounds recorded)")
+        caveats.append(
+            "the baseline's stage steps are approximate (no stage step bounds recorded: the stage's last eval row "
+            "minus the previous stage's last eval row)"
+        )
     caveats.append("numbers are the promoting (gate-selected) evals, 'at gate'; treat the comparison as qualitative")
     return {
         "label": baseline.label,
@@ -1827,9 +1946,62 @@ def compare(baseline: Side, group: Side) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def collect_flags(runs: Sequence[Mapping[str, Any]], agg: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _nonfinite_detail(keys: Sequence[str]) -> str:
+    shown = ", ".join(keys[:8]) + (f" and {len(keys) - 8} more" if len(keys) > 8 else "")
+    return f"NaN or inf in the records, reported as missing: {shown}"
+
+
+def _diverged_detail(count: int, first: Any) -> str:
+    return f"{count} rollout(s) with NaN/inf in train/*" + (f" from step {int(first):,}" if first is not None else "")
+
+
+def collect_flags(
+    runs: Sequence[Mapping[str, Any]], agg: Mapping[str, Any], missing_runs: Sequence[str] = ()
+) -> list[dict[str, Any]]:
     flags: list[dict[str, Any]] = []
+    for name in missing_runs:
+        flags.append(
+            {
+                "kind": "missing_run",
+                "run": name,
+                "stage": None,
+                "detail": "listed in the group manifest but has no run records here (not started, or not fetched): "
+                "not in any number of this report",
+            }
+        )
     for run in runs:
+        if run.get("nonfinite_values"):
+            flags.append(
+                {
+                    "kind": "nonfinite_value",
+                    "run": run["label"],
+                    "stage": None,
+                    "detail": _nonfinite_detail(run["nonfinite_values"]),
+                }
+            )
+        # Diverged rollouts of a stage that is not in the per-stage loop below
+        # (it never reached an eval) are reported for the run.
+        run_tm = run.get("train_metrics_summary") or {}
+        staged = sum(int((s.get("train_metrics") or {}).get("nonfinite_rollouts") or 0) for s in run["stages"])
+        if int(run_tm.get("nonfinite_rollouts") or 0) > staged:
+            flags.append(
+                {
+                    "kind": "train_diverged",
+                    "run": run["label"],
+                    "stage": None,
+                    "detail": _diverged_detail(int(run_tm["nonfinite_rollouts"]), run_tm.get("first_nonfinite_timesteps"))
+                    + " (the whole run)",
+                }
+            )
+        if run.get("unreadable_artifacts"):
+            flags.append(
+                {
+                    "kind": "unreadable_artifact",
+                    "run": run["label"],
+                    "stage": None,
+                    "detail": "; ".join(run["unreadable_artifacts"]),
+                }
+            )
         if run.get("metadata_write_failures"):
             flags.append(
                 {
@@ -1851,6 +2023,27 @@ def collect_flags(runs: Sequence[Mapping[str, Any]], agg: Mapping[str, Any]) -> 
         for s in run["stages"]:
             if not s["reached"]:
                 continue
+            if s.get("nonfinite_values"):
+                flags.append(
+                    {
+                        "kind": "nonfinite_value",
+                        "run": run["label"],
+                        "stage": s["stage"],
+                        "detail": _nonfinite_detail(s["nonfinite_values"]),
+                    }
+                )
+            stage_tm = s.get("train_metrics") or {}
+            if stage_tm.get("nonfinite_rollouts"):
+                flags.append(
+                    {
+                        "kind": "train_diverged",
+                        "run": run["label"],
+                        "stage": s["stage"],
+                        "detail": _diverged_detail(
+                            int(stage_tm["nonfinite_rollouts"]), stage_tm.get("first_nonfinite_timesteps")
+                        ),
+                    }
+                )
             if s.get("skip_ahead"):
                 flags.append(
                     {
@@ -1912,12 +2105,17 @@ def collect_flags(runs: Sequence[Mapping[str, Any]], agg: Mapping[str, Any]) -> 
 # ---------------------------------------------------------------------------
 
 
+def _is_missing(x: Any) -> bool:
+    """None, or a NaN / infinite float: nothing a table cell can show as a number."""
+    return x is None or (isinstance(x, float) and not math.isfinite(x))
+
+
 def _pct(x: Any, digits: int = 0) -> str:
-    return "—" if x is None else f"{100 * float(x):.{digits}f}%"
+    return "—" if _is_missing(x) else f"{100 * float(x):.{digits}f}%"
 
 
 def _num_fmt(x: Any, digits: int = 2) -> str:
-    if x is None:
+    if _is_missing(x):
         return "—"
     if isinstance(x, bool):
         return "yes" if x else "no"
@@ -1927,7 +2125,7 @@ def _num_fmt(x: Any, digits: int = 2) -> str:
 
 
 def _steps(x: Any) -> str:
-    if x is None:
+    if _is_missing(x):
         return "—"
     x = float(x)
     if abs(x) >= 1e6:
@@ -1964,6 +2162,17 @@ def _caps(s: Mapping[str, Any]) -> str:
     return "/".join(f"{float(s.get(f'captures_per_ep_{k}') or 0):.1f}" for k in CAPTURE_TYPES)
 
 
+def _diverged_cell(tm: Any) -> str:
+    """The diagnostics table's count of NaN / inf rollouts ("⚠ 2 (from 12,288)"); "—" without train metrics."""
+    if not isinstance(tm, Mapping) or tm.get("nonfinite_rollouts") is None:
+        return "—"
+    count = int(tm["nonfinite_rollouts"])
+    if not count:
+        return "0"
+    first = tm.get("first_nonfinite_timesteps")
+    return f"⚠ {count}" + (f" (from {int(first):,})" if first is not None else "")
+
+
 def _cell(text: Any) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
@@ -1972,6 +2181,12 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> list[str]:
     lines = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
     lines += ["| " + " | ".join(_cell(c) for c in row) + " |" for row in rows]
     return lines
+
+
+_CI_METHOD_TEXT = {
+    "wilson": "Wilson on the pooled counts",
+    "paired_seat_bonferroni_wilson": "per-seat Wilson with a Bonferroni adjustment (seats share their eval seeds)",
+}
 
 
 def render_report(summary: Mapping[str, Any]) -> str:
@@ -1988,8 +2203,26 @@ def render_report(summary: Mapping[str, Any]) -> str:
     out.append("## Provenance and gate settings")
     out.append("")
     gate = group.get("gate") or {}
+    runs_text = ", ".join(f"{r['label']} ({r['run_id']})" for r in runs)
+    missing_runs = list(group.get("missing_runs") or [])
+    if missing_runs:
+        expected = group.get("n_expected") or len(runs) + len(missing_runs)
+        runs_text += f" — {len(runs)} of {expected} expected; missing: {', '.join(missing_runs)}"
+    # The interval behind each rate depends on what the row records (DEFINITIONS["ci_method"]).
+    methods = sorted(
+        {str(st[key]) for r in runs for st in r["stages"] for key in ("stoch_ci_method", "greedy_ci_method") if st.get(key)}
+    )
+    confidence_pct = int(round(100 * summary["inputs"]["confidence"]))
+    if not methods:
+        intervals = "no win-rate intervals (no eval counts)"
+    else:
+        intervals = f"rates with two-sided {confidence_pct}% intervals: " + ", ".join(
+            _CI_METHOD_TEXT.get(m, m) for m in methods
+        )
+        if len(methods) > 1:
+            intervals += " (which one, per stage and mode: the *_ci_method columns of per_seed_stage.csv)"
     prov = [
-        ("runs", ", ".join(f"{r['label']} ({r['run_id']})" for r in runs)),
+        ("runs", runs_text),
         ("config", f"{group.get('config_path') or '—'} (digest {str(group.get('config_digest') or '—')[:12]})"),
         ("git", ", ".join(sorted({str(r.get("git")) for r in runs if r.get("git")})) or "—"),
         (
@@ -2002,8 +2235,7 @@ def render_report(summary: Mapping[str, Any]) -> str:
         ("replicate check", group["replicate_check"]["verdict"]),
         (
             "numbers",
-            f"the final (promoting) eval of each stage, 'at gate' (gate-selected, biased upward near the "
-            f"threshold); rates with two-sided {int(round(100 * summary['inputs']['confidence']))}% Wilson intervals",
+            f"the final (promoting) eval of each stage, 'at gate' (gate-selected, biased upward near the threshold); {intervals}",
         ),
     ]
     out += _table(["", ""], prov)
@@ -2207,6 +2439,7 @@ def render_report(summary: Mapping[str, Any]) -> str:
                         _num_fmt(tm.get("approx_kl_mean") if isinstance(tm, Mapping) else None, 4),
                         _num_fmt(tm.get("explained_variance_last") if isinstance(tm, Mapping) else None, 2),
                         _num_fmt(tm.get("ent_coef_last") if isinstance(tm, Mapping) else None, 4),
+                        _diverged_cell(tm),
                     ]
                 )
         if diag_rows:
@@ -2225,9 +2458,19 @@ def render_report(summary: Mapping[str, Any]) -> str:
                     "KL mean",
                     "EV last",
                     "ent_coef",
+                    "NaN/inf rollouts",
                 ],
                 diag_rows,
             )
+            if any(
+                isinstance(s.get("train_metrics"), Mapping) and s["train_metrics"].get("nonfinite_rollouts")
+                for s in r["stages"]
+            ):
+                out.append("")
+                out.append(
+                    "⚠ Training diverged: the KL, EV and ent_coef cells are over the finite rollouts only; "
+                    "the NaN/inf rollouts are counted in the last column."
+                )
         held_out = r.get("held_out_evals") or []
         if held_out:
             out.append("")
@@ -2477,12 +2720,15 @@ def build_summary(
     inputs: Mapping[str, Any] | None = None,
     allow_mixed: bool = False,
     sessions: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    missing_runs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Everything the report and the files show (``summary.json``'s content).
 
     ``sessions`` maps a run id (its directory name) to its launch sessions in
     the group manifest (active hours). Runs that share a label (the same
-    seed) are labelled ``s<seed>@<run id>`` throughout.
+    seed) are labelled ``s<seed>@<run id>`` throughout. ``missing_runs``
+    names the seeds the group manifest lists but that have no run records:
+    the report says how many of the expected runs it covers.
     """
     ordered = sorted(records, key=lambda r: (r.seed is None, r.seed if r.seed is not None else 0, r.run_id))
     for record, lab in zip(ordered, unique_labels([r.label for r in ordered], [r.run_id for r in ordered]), strict=True):
@@ -2513,6 +2759,8 @@ def build_summary(
         "config_path": config_path or (first.config_source if first else None),
         "config_digest": config_digest,
         "n_runs": len(ordered),
+        "n_expected": len(ordered) + len(missing_runs),
+        "missing_runs": list(missing_runs),
         "replicate_check": {"verdict": verdict, "differences": diffs, "notes": notes, "passed": not diffs},
         "gate": _gate_settings(first.config if first else None, legacy=bool(first and first.layout != "new")),
         "stage_order": agg["stage_order"],
@@ -2520,8 +2768,8 @@ def build_summary(
         "config": config,
     }
     comparisons = [compare(b, side) for b in baselines]
-    flags = collect_flags(summaries, agg)
-    return {
+    flags = collect_flags(summaries, agg, missing_runs)
+    summary = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": _generated_at(),
         "inputs": {"confidence": confidence, **dict(inputs or {})},
@@ -2532,6 +2780,15 @@ def build_summary(
         "comparisons": comparisons,
         "flags": flags,
     }
+    # run_metrics already reports a run's NaN / inf values; this covers the
+    # rest (a raw config, a baseline) so the files are strict JSON throughout.
+    elsewhere: list[str] = []
+    summary = _json_safe(summary, "", elsewhere)
+    if elsewhere:
+        summary["flags"].append(
+            {"kind": "nonfinite_value", "run": None, "stage": None, "detail": _nonfinite_detail(elsewhere)}
+        )
+    return summary
 
 
 _RUN_COLUMNS = (
@@ -2567,6 +2824,7 @@ _STAGE_COLUMNS = (
     "eval_opponent_kwargs",
     "seat_aggregate",
     "outcome",
+    "outcome_source",
     "gate_mode",
     "n_evals",
     "steps_to_promotion",
@@ -2643,6 +2901,7 @@ _STAGE_COLUMNS = (
     "end_reason_rate_elimination",
     "end_reason_rate_max_turns_draw",
     "end_reason_rate_max_steps_truncate",
+    "end_reason_rate_resign",
     "flat_truncated_rate",
     "eval_resampled",
     "steps_per_hour",
@@ -2658,32 +2917,39 @@ def _csv_value(v: Any) -> Any:
     if v is None:
         return ""
     if isinstance(v, float):
-        return f"{v:.6g}"
+        if not math.isfinite(v):
+            return ""
+        # Step counts become floats in describe(); "%.6g" would round 5,849,088 to 5.84909e+06.
+        if v.is_integer() and abs(v) < 1e15:
+            return str(int(v))
+        return f"{v:.12g}"
     if isinstance(v, (dict, list)):
         return json.dumps(v, sort_keys=True)
     return v
 
 
-def _write_csv(path: Path, header: Sequence[str], rows: Iterable[Sequence[Any]]) -> None:
-    with path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh, lineterminator="\n")
-        writer.writerow(header)
-        for row in rows:
-            writer.writerow([_csv_value(v) for v in row])
+def _csv_text(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([_csv_value(v) for v in row])
+    return buffer.getvalue()
 
 
 def write_outputs(summary: Mapping[str, Any], out_dir: str | Path) -> dict[str, Path]:
-    """report.md, runs.csv, per_seed_stage.csv, per_stage.csv, comparison.csv and summary.json under ``out_dir``."""
+    """report.md, runs.csv, per_seed_stage.csv, per_stage.csv, comparison.csv and summary.json under ``out_dir``.
+
+    Every file is rendered before the first is written, and each is written
+    whole (summary.json first), so a summary that cannot be rendered leaves an
+    earlier report in ``out_dir`` as it was instead of half replaced.
+    """
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    paths = {
-        name: out / name
-        for name in ("report.md", "runs.csv", "per_seed_stage.csv", "per_stage.csv", "comparison.csv", "summary.json")
-    }
-    paths["report.md"].write_text(render_report(summary), encoding="utf-8")
-    _write_csv(paths["runs.csv"], _RUN_COLUMNS, ([r.get(c) for c in _RUN_COLUMNS] for r in summary["runs"]))
-    _write_csv(
-        paths["per_seed_stage.csv"],
+    texts: dict[str, str] = {}
+    texts["summary.json"] = json.dumps(summary, indent=2, default=str, allow_nan=False) + "\n"
+    texts["report.md"] = render_report(summary)
+    texts["runs.csv"] = _csv_text(_RUN_COLUMNS, ([r.get(c) for c in _RUN_COLUMNS] for r in summary["runs"]))
+    texts["per_seed_stage.csv"] = _csv_text(
         ("run_label", "run_id", "seed", *_STAGE_COLUMNS),
         (
             [r["label"], r["run_id"], r["seed"], *[s.get(c) for c in _STAGE_COLUMNS]]
@@ -2692,8 +2958,7 @@ def write_outputs(summary: Mapping[str, Any], out_dir: str | Path) -> dict[str, 
         ),
     )
     stat_cols = ("n", "mean", "sd", "min", "max", "median", "ci95_lo", "ci95_hi")
-    _write_csv(
-        paths["per_stage.csv"],
+    texts["per_stage.csv"] = _csv_text(
         (
             "stage",
             "index",
@@ -2766,18 +3031,25 @@ def write_outputs(summary: Mapping[str, Any], out_dir: str | Path) -> dict[str, 
         "differing",
         "unverified",
     )
-    _write_csv(
-        paths["comparison.csv"],
+    texts["comparison.csv"] = _csv_text(
         ("baseline", *comp_cols),
         ([c["label"], *[r.get(col) for col in comp_cols]] for c in summary["comparisons"] for r in c["stages"]),
     )
-    paths["summary.json"].write_text(json.dumps(summary, indent=2, default=str, allow_nan=False) + "\n", encoding="utf-8")
-    return paths
+    out.mkdir(parents=True, exist_ok=True)
+    for name, text in texts.items():
+        write_text_atomic(out / name, text)
+    return {
+        name: out / name
+        for name in ("report.md", "runs.csv", "per_seed_stage.csv", "per_stage.csv", "comparison.csv", "summary.json")
+    }
 
 
 def load_summary(path: str | Path) -> dict[str, Any]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION or "stages" not in data:
+    """A ``summary.json`` of this tool (FileNotFoundError without one; ValueError, naming the file, if it is not one)."""
+    data = read_json(path, on_error="raise", expect=dict)
+    if data is None:
+        raise FileNotFoundError(f"no such file: {path}")
+    if data.get("schema_version") != SCHEMA_VERSION or "stages" not in data:
         raise ValueError(f"{path} is not a summarize_seeds.py summary.json (schema {SCHEMA_VERSION})")
     return data
 
@@ -2798,6 +3070,49 @@ def baseline_side(label: str, spec: str, *, confidence: float = 0.95) -> Side:
         return side_from_summary(label, load_summary(spec), source=spec)
     record = read_run(spec)
     return side_from_runs(label, [record], [run_metrics(record, confidence=confidence)], source=spec)
+
+
+# ---------------------------------------------------------------------------
+# Progress of one run (``run_seeds.py status``)
+# ---------------------------------------------------------------------------
+
+
+def run_progress(run_dir: str | Path) -> dict[str, Any]:
+    """Where a run is: its state, current stage, steps, last gate win rate, stages cleared, resumes, steps/h.
+
+    Read through :func:`read_run_dir` and :func:`run_metrics`, so the status
+    table and the report count the same stages as cleared. ``state`` is the
+    launcher's (:class:`run_state.RunState` ``kind``); ``stage`` is the stage
+    in progress or stalled, else the first one not cleared (None for a
+    completed run).
+    """
+    record = read_run_dir(run_dir)
+    metrics = run_metrics(record)
+    names = [s.name for s in record.stages]
+    current = record.manifest.get("current")
+    current = current if isinstance(current, Mapping) else {}
+    stage = current.get("stage") or record.run_status.get("stalled_stage")
+    if not stage:
+        stage = next((m["stage"] for m in metrics["stages"] if not m["cleared"]), None)
+    by_name = {s.name: s for s in record.stages}
+    stage_rows = _sorted_rows(by_name[stage].rows) if stage in by_name else []
+    all_rows = [r for s in record.stages for r in s.rows]
+    timesteps = current.get("latest_timesteps")
+    if timesteps is None:
+        timesteps = max((int(r["timesteps"]) for r in all_rows if _as_count(r.get("timesteps")) is not None), default=None)
+    state = record.state or run_state.classify_run(run_dir)
+    return {
+        "state": state.kind,
+        "stage": stage,
+        "stage_index": (names.index(stage) + 1) if stage in names else None,
+        "n_stages": len(names),
+        "timesteps": timesteps,
+        "last_gate_wr": gate_win_rate(stage_rows[-1]) if stage_rows else None,
+        "stages_cleared": metrics["stages_cleared"],
+        "resume_count": metrics["resume_count"],
+        "steps_per_hour": steps_per_hour(all_rows),
+        "problems": list(state.problems),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2822,8 +3137,9 @@ def discover_bootstrap_runs(root: str | Path) -> list[Path]:
 def _extract_stage_meta_fingerprint(run_dir: Path) -> dict[str, Any]:
     """Extract git, library, hardware, and runtime env metadata from the first stage config.json."""
     for meta_path in sorted(run_dir.glob("*/config.json")):
-        payload = _read_json(meta_path)
-        if not isinstance(payload, dict):
+        # read_run_dir has read these files and recorded what it could not use; this pass skips those.
+        payload = read_json(meta_path, on_error="record", expect=dict, issues=[])
+        if payload is None:
             continue
         meta = payload.get("meta") or {}
         git = meta.get("git") or {}
@@ -2907,30 +3223,6 @@ def _stage_trace_steps(stage_dir: Path) -> list[int]:
     return sorted(steps)
 
 
-def _legacy_csv_stage_outcome(
-    rows: Sequence[Mapping[str, Any]],
-    promotion_win_rate: Any,
-    patience: Any,
-) -> str:
-    """Classify a legacy CSV-only stage (no config.json/manifest) from its eval tail."""
-    if not rows:
-        return "not_started"
-    if promotion_win_rate is None:
-        return "unknown"
-    try:
-        threshold = float(promotion_win_rate)
-        pat = max(1, int(patience) if patience is not None else 1)
-    except (TypeError, ValueError):
-        return "unknown"
-    if len(rows) < pat:
-        return "stalled"
-    tail = rows[-pat:]
-    wrs = [r.get("win_rate") for r in tail]
-    if all(isinstance(w, (int, float)) and float(w) >= threshold for w in wrs):
-        return "cleared"
-    return "stalled"
-
-
 def summarize_run_dirs(
     run_dirs: Sequence[str | Path],
     *,
@@ -2941,6 +3233,13 @@ def summarize_run_dirs(
     Returns ``(summary_rows, per_stage_rows, detail_records)`` suitable for
     writing ``runs_summary.csv``, ``runs_per_stage.csv``, and ``runs_detail.json``
     in ``notebooks/bootstrap_run_analysis.ipynb`` without requiring torch or SB3.
+
+    A run's ``termination`` and each stage's ``outcome`` are the report's
+    (:func:`run_state.classify_run`, :func:`run_state.stage_outcome`), written
+    in the vocabulary these tables have always used (``aborted``,
+    ``not_started``); ``outcome_source`` names the rule that decided a stage.
+    A run whose records cannot be read still gets its row, with the problem
+    under ``error`` / ``notes``.
     """
     summary_rows: list[dict[str, Any]] = []
     per_stage_rows: list[dict[str, Any]] = []
@@ -2963,7 +3262,7 @@ def summarize_run_dirs(
         curr_cfg = _as_map(cfg.get("curriculum"))
         reward_cfg = _as_map(env_cfg.get("reward_config"))
 
-        source_yaml = _source_yaml(run_dir)
+        source_yaml = run_state.source_yaml(run_dir)
         if record.config_source == "resolved_config.yaml":
             config_name = source_yaml.stem if source_yaml is not None else "resolved_config"
         elif record.config_source:
@@ -2977,9 +3276,6 @@ def summarize_run_dirs(
             if isinstance(entry, Mapping) and entry.get("stage")
         }
         manifest_current: Mapping[str, Any] = _as_map(record.manifest.get("current"))
-        configured_stage_names = {
-            str(s["name"]) for s in (curr_cfg.get("stages") or []) if isinstance(s, Mapping) and s.get("name")
-        }
 
         gate_mode = metrics.get("gate_mode")
         policy_name = ppo_cfg.get("policy", "MultiInputPolicy")
@@ -3021,26 +3317,7 @@ def summarize_run_dirs(
                 previous_end = max(previous_end, end_step)
             steps_in_stage = max(0, end_step - start_step) if end_step is not None else 0
 
-            promoted = extra.get("promoted", entry.get("promoted"))
-            interrupted_flag = bool(progress) or (
-                not (run_dir / stage_name / "eval_results.json").is_file()
-                and st_rec.rows_source == "eval_results.jsonl"
-                and record.status in ("interrupted", "aborted")
-            )
-            if promoted is not None:
-                outcome = "cleared" if promoted else "stalled"
-            elif interrupted_flag or (evals_run == 0 and last_trace_step is not None):
-                outcome = "interrupted"
-            elif evals_run == 0:
-                outcome = "not_started"
-            elif configured_stage_names and stage_name not in configured_stage_names:
-                outcome = "unknown_in_config"
-            else:
-                outcome = _legacy_csv_stage_outcome(
-                    sorted_rows,
-                    st_rec.settings.get("promotion_win_rate"),
-                    st_rec.settings.get("patience"),
-                )
+            outcome = run_state.notebook_stage_outcome(st["outcome"])
 
             st_mode = st.get("gate_mode") or gate_mode
             last_row = sorted_rows[-1] if sorted_rows else {}
@@ -3080,6 +3357,7 @@ def summarize_run_dirs(
                 "n_eval_episodes": st_rec.settings.get("n_eval_episodes"),
                 "enabled_units_override_str": ",".join(eu_ov) if isinstance(eu_ov, list) else None,
                 "outcome": outcome,
+                "outcome_source": st.get("outcome_source"),
                 "reached": outcome != "not_started",
                 "cleared": outcome == "cleared",
                 "evals_run": evals_run,
@@ -3130,7 +3408,10 @@ def summarize_run_dirs(
         )
 
         error: str | None = None
-        if record.config is None:
+        config_issues = [i for i in record.issues if Path(i.path).suffix in (".yaml", ".yml")]
+        if config_issues:
+            error = f"unreadable_config: {config_issues[0].path}"
+        elif record.config is None:
             error = "no_yaml_config_found"
         elif not (run_dir / "bootstrap_results.csv").is_file() and not active_stages:
             error = "no_bootstrap_csv"
@@ -3143,12 +3424,7 @@ def summarize_run_dirs(
             ci_method = None
 
         tm = metrics.get("train_metrics_summary") or {}
-        termination_map = {
-            "completed": "completed",
-            "stalled": "stalled",
-            "interrupted": "aborted",
-        }
-        termination = termination_map.get(record.status, record.status)
+        termination = run_state.notebook_termination(record.status)
 
         summary_row: dict[str, Any] = {
             "run_id": record.run_id,
@@ -3200,6 +3476,7 @@ def summarize_run_dirs(
             "train_clip_fraction_mean": tm.get("clip_fraction_mean"),
             "train_explained_variance_last": tm.get("explained_variance_last"),
             "train_value_loss_last": tm.get("value_loss_last"),
+            "train_nonfinite_rollouts": tm.get("nonfinite_rollouts"),
             "final_policy_norm_entropy": last_active.get("policy_norm_entropy") if last_active else None,
             "final_policy_greedy_disagreement": last_active.get("policy_greedy_disagreement") if last_active else None,
             "final_policy_value_mae": last_active.get("policy_value_mae") if last_active else None,
