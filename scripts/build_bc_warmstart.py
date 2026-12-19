@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         from reinforcetactics.rl.config import load_config
-        from reinforcetactics.rl.imitation import build_bc_warmstart_for_config, save_bc_diagnostics
+        from reinforcetactics.rl.imitation import bc_config_record, build_bc_warmstart_for_config, save_bc_diagnostics
     except ImportError as exc:
         print(f"Error: the RL dependencies are required (pip install sb3-contrib): {exc}", file=sys.stderr)
         return 1
@@ -146,16 +146,16 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_name=output.name,
         val_fraction=args.val_fraction,
     )
-    bc_config = {
-        "curriculum_config": str(args.curriculum_config),
-        "scenarios": str(args.scenarios),
-        "n_epochs": args.epochs,
-        "batch_size": args.batch_size,
-        "learning_rate": args.learning_rate,
-        "seed": args.seed,
-        "end_turn_weight": AUTO_END_TURN_WEIGHT if args.end_turn_weight is None else args.end_turn_weight,
-        "val_fraction": args.val_fraction,
-    }
+    bc_config = bc_config_record(
+        curriculum_config=args.curriculum_config,
+        scenarios=args.scenarios,
+        n_epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        seed=args.seed,
+        end_turn_weight=AUTO_END_TURN_WEIGHT if args.end_turn_weight is None else args.end_turn_weight,
+        val_fraction=args.val_fraction,
+    )
     saved = save_bc_diagnostics(dataset, stats, output.parent / "charts", bc_config=bc_config)
     if saved["table"]:
         print(saved["table"])

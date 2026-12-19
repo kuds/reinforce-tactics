@@ -482,8 +482,11 @@ class TestSeedAndCheckOnly:
         )
         assert not out.exists() and calls == []
         assert "Config OK" in capsys.readouterr().out
-        with pytest.raises(KeyError, match="Unknown config key"):
+        # An unknown --set key is a usage error (it used to be a KeyError traceback).
+        with pytest.raises(SystemExit) as excinfo:
             train_bootstrap.main(["--config", str(config), "--check-only", "--set", "curriculum.stages[s].bogus=1", *_COMMON])
+        assert excinfo.value.code == 2
+        assert "Unknown config key: 'curriculum.stages[s].bogus'" in capsys.readouterr().err
 
     def test_set_syntax(self, train_bootstrap, fake_curriculum, tmp_path):
         """--set goes through cli_config.parse_set_items: YAML values, a YAML null unsets, a bare word is refused."""
@@ -682,6 +685,149 @@ class TestRefusedBeforeAnyOutput:
         # A hyperparameter the resume can apply is still accepted with --force.
         assert train_bootstrap.main([*base, "--force", "--set", "ppo.gamma=0.9"]) == 0
         assert calls[-1]["cfg"].ppo.gamma == 0.9 and len(list(out.glob("resolved_config.before_resume_*"))) == 1
+
+
+BASE_FIXTURE = REPO_ROOT / "tests" / "data" / "base_8d9b90e_group"
+
+
+class TestARunTheBaseCommitRecorded:
+    """A run interrupted before the config defaults of other trainers changed continues with the same command.
+
+    The record (tests/data/base_8d9b90e_group, made by commit 8d9b90e as
+    tests/test_cross_version_records.py describes) holds that commit's
+    defaults for feudal.reward_scale, feudal.intrinsic_reward_scale and
+    self_play.min_win_rate_for_pool, which train_bootstrap.py never reads.
+    """
+
+    @pytest.fixture
+    def base_run(self, fake_curriculum, tmp_path):
+        calls, _ = fake_curriculum
+        run = tmp_path / "20261219_082537_val_s5"
+        run.mkdir()
+        shutil.copy(BASE_FIXTURE / "resolved_config.yaml", run / "resolved_config.yaml")
+        return calls, run
+
+    def _launcher_argv(self, run: Path) -> list[str]:
+        """The per-seed command run_seeds.py and the Vertex launcher build."""
+        source = str(BASE_FIXTURE / "source.yaml")
+        return ["--config", source, "--seed", "5", "--output-dir", str(run), "--resume-if-exists", "--strict", *_COMMON]
+
+    def test_the_launchers_command_resumes_it_without_force(self, train_bootstrap, base_run, capsys):
+        """prod-1 / cfgrun-1: it was refused for "differing" at three fields of sections the runner does not read."""
+        calls, run = base_run
+        argv = self._launcher_argv(run)
+        assert train_bootstrap.main([*argv, "--check-only"]) == 0 and calls == []
+        assert train_bootstrap.main(argv) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["force"] is False and calls[-1]["cfg"].seed == 5
+        # Not a forced resume: the record is the one the base commit wrote.
+        assert (run / "resolved_config.yaml").read_bytes() == (BASE_FIXTURE / "resolved_config.yaml").read_bytes()
+        assert not list(run.glob("resolved_config.before_resume_*"))
+
+    def test_a_difference_in_what_the_runner_reads_is_still_refused(self, train_bootstrap, base_run):
+        calls, run = base_run
+        with pytest.raises(SystemExit, match=r"differs from the run's resolved_config.yaml at:\n  ppo\.gamma\n"):
+            train_bootstrap.main([*self._launcher_argv(run), "--set", "ppo.gamma=0.9"])
+        assert calls == []
+
+    def test_resume_strict_reads_the_runs_own_record_without_complaint(self, train_bootstrap, base_run, recwarn):
+        """prod-2: --resume DIR --strict raised IgnoredConfigFieldError for defaults the old code had dumped."""
+        from reinforcetactics.rl.config import IgnoredConfigFieldWarning
+
+        calls, run = base_run
+        argv = ["--resume", str(run), "--strict", "--no-gcs", "--skip-plots", "--skip-videos", "--sanity-episodes", "0"]
+        assert train_bootstrap.main([*argv, "--check-only"]) == 0
+        assert train_bootstrap.main(argv) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["cfg"].seed == 5
+        # Without --strict the same record used to be reported as "fields this config sets".
+        assert train_bootstrap.main(argv[:2] + argv[3:]) == 0
+        assert not [w for w in recwarn if issubclass(w.category, IgnoredConfigFieldWarning)]
+
+    def test_strict_still_judges_a_config_the_user_passes(self, train_bootstrap, base_run, tmp_path, capsys):
+        """Only the run's own record is exempt: --config FILE --strict on a resume is checked as on a fresh start."""
+        import yaml
+
+        calls, run = base_run
+        data = yaml.safe_load((BASE_FIXTURE / "source.yaml").read_text(encoding="utf-8"))
+        config = tmp_path / "edited.yaml"
+        config.write_text(yaml.safe_dump({**data, "feudal": {"manager_horizon": 3}}), encoding="utf-8")
+        argv = ["--config", str(config), "--seed", "5", "--output-dir", str(run), "--resume-if-exists", "--strict", *_COMMON]
+        with pytest.raises(SystemExit) as excinfo:
+            train_bootstrap.main(argv)
+        assert excinfo.value.code == 2 and calls == []
+        assert "feudal.manager_horizon = 3" in capsys.readouterr().err
+
+
+class TestConfigErrorsAreUsageErrors:
+    """A config that does not load or validate ends with one line on stderr and exit 2, not a traceback."""
+
+    def _refused(self, train_bootstrap, argv, capsys) -> str:
+        with pytest.raises(SystemExit) as excinfo:
+            train_bootstrap.main(argv)
+        assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert err.startswith("train_bootstrap.py: error: ") and "Traceback" not in err
+        return err
+
+    @pytest.mark.parametrize("override", ["env.per_turn_potential=true", "ppo.turn_discounting=true"])
+    def test_an_unpaired_shaping_setting_given_with_set(self, train_bootstrap, fake_curriculum, tmp_path, capsys, override):
+        """It was a ValueError traceback from TrainingConfig.validate (env-3's pairing rule)."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        for extra in (["--check-only"], []):
+            argv = ["--config", str(config), "--output-dir", str(out), "--set", override, *_COMMON, *extra]
+            err = self._refused(train_bootstrap, argv, capsys)
+            assert len(err.splitlines()) == 1 and "must be set together" in err and str(config) in err
+        assert calls == [] and not out.exists()
+
+    def test_an_unpaired_shaping_setting_in_the_config_file(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        calls, _ = fake_curriculum
+        config = tmp_path / "unpaired.yaml"
+        config.write_text("env: {per_turn_potential: true}\n", encoding="utf-8")
+        err = self._refused(
+            train_bootstrap, ["--config", str(config), "--output-dir", str(tmp_path / "run"), *_COMMON], capsys
+        )
+        assert len(err.splitlines()) == 1 and "must be set together" in err
+        assert calls == [] and not (tmp_path / "run").exists()
+
+    def test_check_only_on_a_warm_start_that_is_not_there(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """configs/ppo/skirmish_bc_selfplay.yaml carries a placeholder path until its BC checkpoint is built."""
+        calls, _ = fake_curriculum
+        config = REPO_ROOT / "configs" / "ppo" / "skirmish_bc_selfplay.yaml"
+        argv = ["--config", str(config), "--output-dir", str(tmp_path / "run"), "--check-only", *_COMMON]
+        err = self._refused(train_bootstrap, argv, capsys)
+        assert len(err.splitlines()) == 1
+        assert "warm_start_path 'benchmarks/bc/YYYYMMDD_HHMMSS/bc_warmstart.zip' does not exist" in err
+        # --build-bc replaces the placeholder, so the same config checks out with its 8x8 scenarios
+        # (the default ones are 6x6, which --check-only now refuses as the build does: see test_train_bootstrap_bc_preflight.py).
+        scenarios = REPO_ROOT / "configs" / "imitation" / "bc_skirmish_warmstart.yaml"
+        assert train_bootstrap.main([*argv, "--build-bc", "--bc-scenarios", str(scenarios)]) == 0
+        assert calls == [] and not (tmp_path / "run").exists()
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--set", "ppo.gamma=1.5"], "ppo.gamma must be in [0, 1]"),
+            (["--set", "ppo.nope=1"], "Unknown config key: 'ppo.nope'"),
+            (["--set", "env.n_envs=many"], "env.n_envs"),
+        ],
+    )
+    def test_a_bad_set_value_or_key(self, train_bootstrap, fake_curriculum, tmp_path, capsys, argv, message):
+        calls, config = fake_curriculum
+        err = self._refused(
+            train_bootstrap, ["--config", str(config), "--output-dir", str(tmp_path / "run"), *argv, *_COMMON], capsys
+        )
+        assert message in err and len(err.splitlines()) == 1
+        assert calls == [] and not (tmp_path / "run").exists()
+
+    def test_a_config_file_that_does_not_exist_or_parse(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        calls, _ = fake_curriculum
+        missing = tmp_path / "nope.yaml"
+        err = self._refused(train_bootstrap, ["--config", str(missing), *_COMMON], capsys)
+        assert err == f"train_bootstrap.py: error: Config file not found: {missing}\n"
+        broken = tmp_path / "broken.yaml"
+        broken.write_text("env: [1, 2\n  x: {", encoding="utf-8")
+        assert str(broken) in self._refused(train_bootstrap, ["--config", str(broken), *_COMMON], capsys)
+        assert calls == []
 
 
 class TestStallMessageAndStageTable:

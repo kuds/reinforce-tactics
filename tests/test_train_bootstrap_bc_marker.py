@@ -37,7 +37,7 @@ def cli(monkeypatch):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "_bc_sanity_eval", lambda cfg, bc_model: None)
+    monkeypatch.setattr(module, "_bc_sanity_eval", lambda cfg, bc_model, charts_dir, bc_config: None)
     original = signal.getsignal(signal.SIGTERM)  # main() installs a process-wide handler
     yield module
     signal.signal(signal.SIGTERM, original)
@@ -69,6 +69,9 @@ def harness(cli, monkeypatch, tmp_path):
         return {"history": [], "final_model_path": None}
 
     monkeypatch.setattr(cli, "_bc_build", build)
+    # The stand-in's checkpoint is not a model: the check that loads a warm start
+    # stage 1 starts from (a resume without a checkpoint) has nothing to load.
+    monkeypatch.setattr(cli, "_check_warm_start_loads", lambda cfg, stage, config_path: None)
     monkeypatch.setattr(bootstrap, "run_curriculum", run_curriculum)
     command = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", "--build-bc", *_COMMON]
     return cli, command, out, state

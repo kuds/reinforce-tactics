@@ -65,6 +65,17 @@ SCHEMA_VERSION = 1
 NON_TERMINAL = tuple(c for c in REWARD_COMPONENTS if c != "terminal")
 # Replicates may differ only here (and in what resume records as nonmaterial).
 REPLICATE_IGNORED = ("seed", "ppo.device", "logging", "total_timesteps", "algorithm")
+# Sections of the one config schema that the curriculum runner never reads:
+# bootstrap.CONSUMED_CONFIG_FIELDS names no field of them. Only
+# train_bootstrap.py writes a resolved_config.yaml, and that full dump still
+# records every section, so a default that changes or a field that is added
+# there (with the feudal, self-play or AlphaZero trainer) made run directories
+# written before and after the change look like different configurations,
+# although the runs are the same. This module cannot import
+# reinforcetactics.rl to ask what is read; tests/test_cross_version_records.py
+# holds this tuple to CONSUMED_CONFIG_FIELDS. A difference in any section the
+# runner does read (env, ppo, curriculum, eval) is still reported.
+REPLICATE_UNREAD_SECTIONS = ("feudal", "self_play", "alphazero")
 # A legacy record (written before the eval-gate change) that does not set
 # these meant the historical values (see bootstrap.LEGACY_RECORD_DEFAULTS).
 LEGACY_EVAL_DEFAULTS = {"eval_deterministic": True, "eval_both_modes": False}
@@ -1552,8 +1563,57 @@ def _without_nonfinite(record: Mapping[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _own_warm_start(recorded: Any, run_dir: Path) -> str | None:
+    """``recorded`` (a run's ``warm_start_path``) relative to ``run_dir`` when it names a file of that run, else None.
+
+    ``train_bootstrap.py --build-bc`` writes the warm start into the run
+    directory and records that path, so every seed of a group records its
+    own. The path is the one the trainer saw: it lies inside the run
+    directory as resolved from here (the test ``train_bootstrap.py`` makes),
+    or, for a run directory read somewhere else than where it trained
+    (restored from a bucket, copied), it goes through a directory of the run
+    directory's name to a file that is in the run directory.
+    """
+    if not isinstance(recorded, str) or not recorded:
+        return None
+    path = Path(recorded)
+    try:
+        inside = path.resolve().relative_to(run_dir.resolve())
+    except (OSError, ValueError):
+        parts = path.parts
+        names = [i for i, part in enumerate(parts[:-1]) if part == run_dir.name]
+        if not names or not (run_dir / Path(*parts[names[-1] + 1 :])).is_file():
+            return None
+        inside = Path(*parts[names[-1] + 1 :])
+    return inside.as_posix() if inside.parts else None
+
+
+def _replicate_config(record: RunRecord) -> tuple[dict[str, Any], bool]:
+    """``record``'s config as replicates are compared, and whether its warm start is its own (``_own_warm_start``).
+
+    A key retired from the schema is in records written before its removal
+    and absent from later ones; that is not a different configuration. A
+    run's own warm start is named by its path in the run directory: the
+    seeds of a --build-bc group each built one there (review bcv-m1).
+    """
+    config = strip_retired(record.config or {})
+    run_dir = getattr(record, "path", None)  # a record that names no directory has no warm start of its own
+    own = _own_warm_start(config.get("warm_start_path"), Path(run_dir)) if run_dir else None
+    if own is not None:
+        config["warm_start_path"] = f"<run dir>/{own}"
+    return config, own is not None
+
+
 def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[str]]:
-    """``(differences, notes)``: where the runs' resolved configs differ beyond seed, device, logging and labels."""
+    """``(differences, notes)``: where the runs' resolved configs differ beyond seed, device, logging and labels.
+
+    Retired keys (``retired_config.strip_retired``) and the sections the
+    curriculum runner does not read (:data:`REPLICATE_UNREAD_SECTIONS`) are
+    not compared, so the same config recorded by two versions of the code
+    is one configuration. A ``warm_start_path`` inside the run's own
+    directory (``--build-bc``) is compared by its path there; a warm start
+    from elsewhere is compared as recorded.
+    """
     notes: list[str] = []
     resolved = [r for r in runs if r.config_source == "resolved_config.yaml" and r.config is not None]
     missing = [r.run_id for r in runs if r not in resolved]
@@ -1563,12 +1623,20 @@ def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[st
         return [], notes
     ref = resolved[0]
     diffs: list[str] = []
-    # A key retired from the schema is in records written before its removal
-    # and absent from later ones; that is not a different configuration.
-    ref_config = strip_retired(ref.config or {})  # never None here: `resolved` holds read configs
-    for other in resolved[1:]:
-        for path in diff_paths(ref_config, strip_retired(other.config or {})):
-            if any(path == p or path.startswith(p + ".") or path.startswith(p + "[") for p in REPLICATE_IGNORED):
+    compared = [_replicate_config(r) for r in resolved]
+    own = [r.label for r, (_, is_own) in zip(resolved, compared, strict=True) if is_own]
+    if own:
+        notes.append(
+            f"warm_start_path of {', '.join(own)}: a warm start in the run's own directory (built there by "
+            "--build-bc), compared by its path in that directory"
+        )
+    ref_config = compared[0][0]
+    for other, (other_config, _) in zip(resolved[1:], compared[1:], strict=True):
+        for path in diff_paths(ref_config, other_config):
+            if any(
+                path == p or path.startswith(p + ".") or path.startswith(p + "[")
+                for p in REPLICATE_IGNORED + REPLICATE_UNREAD_SECTIONS
+            ):
                 continue
             diffs.append(f"{ref.label} vs {other.label}: {path}")
     return diffs, notes

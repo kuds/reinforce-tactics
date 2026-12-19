@@ -229,6 +229,65 @@ def test_the_single_source_arguments_follow_the_env(monkeypatch):
     assert seen["enabled_units"] == ["W", "A"] and seen["demonstrator_player"] == "both"
 
 
+def test_a_dummy_vec_env_is_read_through_its_first_env(monkeypatch):
+    """bc-5: ``VecEnv.unwrapped`` is the VecEnv, so a flat DummyVecEnv was read as an env with no settings.
+
+    Its demonstrations were multi_discrete, with any roster: the episodes were
+    played, and the dataset refused once they had been.
+    """
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from reinforcetactics.rl import make_maskable_env
+
+    flat = {"map_file": BEGINNER, "opponent": "noop", "action_space_type": "flat_discrete", "max_flat_actions": 64}
+    monkeypatch.setattr(imitation, "collect_demonstrations", _no_episode)
+    vec = DummyVecEnv([lambda: make_maskable_env(**flat)])
+    try:
+        with pytest.raises(ValueError, match="Scenario 'five' enables units"):
+            make_warm_started_model(vec, scenarios=[DemonstrationScenario(name="five", map_file=BEGINNER, enabled_units=FIVE)])
+        seen: dict = {}
+
+        def capture(**kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("captured")
+
+        monkeypatch.setattr(imitation, "collect_demonstrations", capture)
+        with pytest.raises(RuntimeError, match="captured"):
+            make_warm_started_model(vec, map_file=BEGINNER, n_episodes=1)
+    finally:
+        vec.close()
+    assert seen["action_space_type"] == "flat_discrete" and seen["max_flat_actions"] == 64
+    assert seen["enabled_units"] == list(ALL_UNIT_TYPES)
+
+
+def test_a_vec_env_whose_envs_are_in_other_processes_is_refused(monkeypatch):
+    from stable_baselines3.common.vec_env import VecEnv
+
+    from reinforcetactics.rl import make_maskable_env
+
+    class _Remote(VecEnv):
+        """What SubprocVecEnv looks like from here: spaces, and no ``envs``."""
+
+        def _unused(self, *args, **kwargs):
+            raise AssertionError("not used")
+
+        reset = step_async = step_wait = close = set_attr = env_method = env_is_wrapped = _unused
+
+        def get_attr(self, attr_name, indices=None):
+            return [None] * self.num_envs  # VecEnv.__init__ asks for the render mode
+
+    monkeypatch.setattr(imitation, "collect_demonstrations", _no_episode)
+    env = make_maskable_env(map_file=BEGINNER, opponent="noop")
+    try:
+        remote = _Remote(1, env.observation_space, env.action_space)
+        with pytest.raises(
+            ValueError, match="_Remote does not hold its envs in this process: pass a single env or a DummyVecEnv"
+        ):
+            make_warm_started_model(remote, map_file=BEGINNER, n_episodes=1)
+    finally:
+        env.close()
+
+
 def test_a_generated_map_is_the_envs_when_its_seed_is_known(monkeypatch, caplog):
     from reinforcetactics.rl import make_maskable_env
 

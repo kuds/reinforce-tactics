@@ -119,7 +119,8 @@ BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
 # With a BC warm-start built first. The scenario maps must match the config's
 # stage maps: skirmish_bc_selfplay.yaml and bc_skirmish_warmstart.yaml are both 8x8.
 # The scenarios take the config's unit roster and the seats its agent_seat trains;
-# a tenth of the episodes is held out and reported per seat (charts/bc/).
+# a tenth of the episodes is held out and reported per seat (charts/bc/: the JSON
+# statistics and the BC sanity eval are written with --skip-plots too).
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_bootstrap.py \
     --config configs/ppo/skirmish_bc_selfplay.yaml \
@@ -160,8 +161,8 @@ up as a success; the entrypoint passes the code through unchanged.
 | Code | Meaning | Artifacts |
 |---|---|---|
 | `0` | Every curriculum stage promoted | Complete, uploaded |
-| `1` | Failure: an exception during the run (see the traceback in the log), or an invalid `--config` / `--set` value at startup | Whatever the run wrote, uploaded (nothing for a startup error) |
-| `2` | Command-line usage error (argparse) | None; the run never started |
+| `1` | Failure: an exception during the run (see the traceback in the log), a config the run cannot start with (a `warm_start_path` that does not load into the network it builds, `--build-bc` scenarios whose roster, fog or grid the first stage's env cannot use), or a run directory that cannot be resumed (for one, with a config that differs from the run's record and no `--force`) | Whatever the run wrote, uploaded (nothing for a startup error) |
+| `2` | Usage error, reported as a `train_bootstrap.py: error: ...` message without a traceback: bad arguments (argparse), a `--config` / `--set` value that does not load or validate (an unknown key, a value out of range, `env.per_turn_potential` without `ppo.turn_discounting`), a `warm_start_path` or `--bc-scenarios` file that does not exist (or a scenario file that does not load), or with `--strict` a config field the curriculum runner does not read | None; the run never started |
 | `3` | **Stalled**: a stage used its `max_timesteps` budget, and its retries (`curriculum.max_retries`, default 1: one more full budget from the stage's `best_model.zip`), without meeting its promotion criterion | Partial run post-processed (charts, videos, sanity eval) and uploaded; `run_status.json` says `curriculum_stalled` |
 | `130` | Interrupted with Ctrl-C (`SIGINT`) | Uploaded |
 | `143` | Terminated by `SIGTERM` (Vertex cancel/preemption, `docker stop`) | Uploaded on the way out, within the grace period |
@@ -209,8 +210,15 @@ up without training: `final_model.zip` comes from the last stage's
 TensorBoard curves continue. Without `--config` the run's own
 `resolved_config.yaml` is used (a record written before the eval-gate change
 keeps its greedy gate, greedy-only evals, no stall retries and a constant
-learning rate, since `ppo.lr_schedule` was not applied then); a config that
-differs from it in what is trained or measured is refused unless `--force`.
+learning rate, since `ppo.lr_schedule` was not applied then). `--strict` does
+not judge that record: it was checked when the run was created, and what it
+holds in the sections the curriculum runner does not read are the defaults of
+the code that wrote it. A config that
+differs from the record in what is trained or measured is refused unless
+`--force`; only the fields the runner reads are compared, so the other
+trainers' sections (`feudal`, `self_play`, `alphazero`), `logging`,
+`total_timesteps`, `algorithm` and `ppo.device` may differ, and a run recorded
+before one of their defaults changed resumes with the config that started it.
 With `--force` the edited PPO hyperparameters and the seed apply from the
 resume point on; a different `ppo.policy` or `ppo.policy_kwargs` is refused
 even then, because the checkpoint's network is what continues.
@@ -330,7 +338,12 @@ and stays in the bucket; the job does not fail for it. `run_manifest.json` is up
 when every other file of its run directory was stored, so the bucket never
 holds a manifest that is ahead of the `latest.zip` it describes. A restored run
 directory whose manifest is nevertheless ahead of its checkpoint is reported
-with an `ERROR` line before the command starts. What is still missing after the
+with an `ERROR` line before the command starts (a run stored before that
+ordering, say), and `train_bootstrap.py` then resumes from the step the
+checkpoint holds: the evals recorded after it, the promotion streak and the
+regression guard's count are left out, and the manifest's `resume_rollbacks`
+records the rollback. A `latest.zip` from before the attempt in progress began
+is refused. What is still missing after the
 final sync and its retry fails the job (exit `74` above).
 
 ## IAM / permissions

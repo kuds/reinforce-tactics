@@ -1427,6 +1427,40 @@ def _concat_datasets(parts: list[DemonstrationDataset]) -> DemonstrationDataset:
     )
 
 
+def _scenario_grid(
+    scenarios: list[DemonstrationScenario],
+    *,
+    action_space_type: str,
+    pad_to_size: tuple[int, int] | None,
+    map_seed: int | None,
+) -> tuple[int, int]:
+    """``(height, width)`` of the observations ``scenarios`` yield, from their maps alone (no episode is played).
+
+    ``ValueError`` for maps that do not share one grid (``multi_discrete``,
+    or flat without padding) or that exceed ``pad_to_size``.
+    """
+    if action_space_type == "flat_discrete" and pad_to_size is not None:
+        pad_h, pad_w = int(pad_to_size[0]), int(pad_to_size[1])
+        for i, sc in enumerate(scenarios):
+            w, h = _grid_dims_from_map(sc.map_file, map_seed)
+            if h > pad_h or w > pad_w:
+                raise ValueError(
+                    f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
+                    f"grid ({h}, {w}) exceeding pad_to_size=({pad_h}, {pad_w})."
+                )
+        return (pad_h, pad_w)
+    ref_dims = _grid_dims_from_map(scenarios[0].map_file, map_seed)
+    for i, sc in enumerate(scenarios[1:], start=1):
+        dims = _grid_dims_from_map(sc.map_file, map_seed)
+        if dims != ref_dims:
+            raise ValueError(
+                f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
+                f"grid {dims} but scenario 0 has {ref_dims}. All scenarios "
+                f"must share the same map dimensions."
+            )
+    return (ref_dims[1], ref_dims[0])
+
+
 def _check_demo_grid(demo_grid: tuple[int, int], expected_grid: tuple[int, int] | None) -> None:
     """Refuse demonstrations whose ``(height, width)`` grid is not the one the policy is built for."""
     if expected_grid is not None and demo_grid != (int(expected_grid[0]), int(expected_grid[1])):
@@ -1503,28 +1537,10 @@ def collect_demonstrations_multi(
 
     # Pre-validate grid dimensions so users see the failure before any
     # episodes are simulated (collecting demos is the slow part).
-    if action_space_type == "flat_discrete" and pad_to_size is not None:
-        pad_h, pad_w = int(pad_to_size[0]), int(pad_to_size[1])
-        for i, sc in enumerate(scenarios):
-            w, h = _grid_dims_from_map(sc.map_file, map_seed)
-            if h > pad_h or w > pad_w:
-                raise ValueError(
-                    f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
-                    f"grid ({h}, {w}) exceeding pad_to_size=({pad_h}, {pad_w})."
-                )
-        demo_grid = (pad_h, pad_w)
-    else:
-        ref_dims = _grid_dims_from_map(scenarios[0].map_file, map_seed)
-        for i, sc in enumerate(scenarios[1:], start=1):
-            dims = _grid_dims_from_map(sc.map_file, map_seed)
-            if dims != ref_dims:
-                raise ValueError(
-                    f"Scenario {i} ({sc.name or sc.map_file or '<random>'}) has "
-                    f"grid {dims} but scenario 0 has {ref_dims}. All scenarios "
-                    f"must share the same map dimensions."
-                )
-        demo_grid = (ref_dims[1], ref_dims[0])
-    _check_demo_grid(demo_grid, expected_grid)
+    _check_demo_grid(
+        _scenario_grid(scenarios, action_space_type=action_space_type, pad_to_size=pad_to_size, map_seed=map_seed),
+        expected_grid,
+    )
 
     rng = np.random.default_rng(seed)
     parts: list[DemonstrationDataset] = []
@@ -1706,6 +1722,8 @@ def load_scenarios_from_yaml(path: str, *, defaults: dict[str, Any] | None = Non
 
     with open(path, encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{path}: expected a mapping with a top-level 'scenarios' list, got a {type(cfg).__name__}")
 
     raw_list = cfg.get("scenarios", [])
     if not isinstance(raw_list, list) or not raw_list:
@@ -1749,12 +1767,18 @@ class BCStats:
     accuracy_action_type: float
     accuracy_full: float
     # Held-out episodes: mean unweighted negative log-likelihood, greedy
-    # accuracies, and the share of end_turn demonstrations whose greedy
-    # prediction is end_turn.
+    # accuracies, the share of end_turn demonstrations whose greedy
+    # prediction is end_turn (recall) and of end_turn predictions whose
+    # label is end_turn (precision), and how often end_turn is predicted
+    # against how often it is the label. Recall alone is 1.0 for a policy
+    # that always ends its turn.
     val_loss: float | None = None
     val_accuracy_action_type: float | None = None
     val_accuracy_full: float | None = None
     val_end_turn_recall: float | None = None
+    val_end_turn_precision: float | None = None
+    val_end_turn_predicted_share: float | None = None
+    val_end_turn_label_share: float | None = None
     # The same metrics (plus ``n``, the row count) per demonstrator seat.
     val_by_seat: dict[int, dict[str, float]] = field(default_factory=dict)
 
@@ -1786,9 +1810,14 @@ def evaluate_bc(policy: Any, dataset: DemonstrationDataset, batch_size: int = 10
     """Loss and greedy accuracy of ``policy`` on ``dataset``, without training on it.
 
     Returns ``n``, ``loss`` (mean unweighted negative log-likelihood),
-    ``accuracy_action_type``, ``accuracy_full`` and ``end_turn_recall``
-    (NaN where there is nothing to measure), and ``by_seat``: the same
-    five per demonstrator seat, for a dataset that records seats.
+    ``accuracy_action_type``, ``accuracy_full``, ``end_turn_recall`` (of
+    the end_turn labels, the share predicted end_turn),
+    ``end_turn_precision`` (of the end_turn predictions, the share whose
+    label is end_turn), ``end_turn_predicted_share`` and
+    ``end_turn_label_share`` (of all rows; a clone that ends its turns
+    too early predicts end_turn more often than its labels say), NaN where
+    there is nothing to measure, and ``by_seat``: the same per
+    demonstrator seat, for a dataset that records seats.
     """
     import torch as th
 
@@ -1833,14 +1862,19 @@ def evaluate_bc(policy: Any, dataset: DemonstrationDataset, batch_size: int = 10
     finally:
         policy.set_training_mode(was_training)
 
+    label_end = action_types == END_TURN_ACTION_IDX
+
     def summary(keep: np.ndarray) -> dict[str, float]:
-        end_turn = keep & (action_types == END_TURN_ACTION_IDX)
+        unknown = float("nan")
         return {
             "n": int(keep.sum()),
             "loss": _mean(nll[keep]),
-            "accuracy_action_type": _mean(type_ok[keep]) if type_known else float("nan"),
+            "accuracy_action_type": _mean(type_ok[keep]) if type_known else unknown,
             "accuracy_full": _mean(full_ok[keep]),
-            "end_turn_recall": _mean(predicted_end[end_turn]) if type_known else float("nan"),
+            "end_turn_recall": _mean(predicted_end[keep & label_end]) if type_known else unknown,
+            "end_turn_precision": _mean(label_end[keep & predicted_end]) if type_known else unknown,
+            "end_turn_predicted_share": _mean(predicted_end[keep]) if type_known else unknown,
+            "end_turn_label_share": _mean(label_end[keep]),
         }
 
     result: dict[str, Any] = summary(np.ones(n, dtype=bool))
@@ -2035,17 +2069,26 @@ def behavior_clone(
             stat.val_accuracy_action_type = val["accuracy_action_type"]
             stat.val_accuracy_full = val["accuracy_full"]
             stat.val_end_turn_recall = val["end_turn_recall"]
+            stat.val_end_turn_precision = val["end_turn_precision"]
+            stat.val_end_turn_predicted_share = val["end_turn_predicted_share"]
+            stat.val_end_turn_label_share = val["end_turn_label_share"]
             stat.val_by_seat = val["by_seat"]
             val_note = (
                 f"  | held out (n={val['n']}): loss={val['loss']:.4f}  "
                 f"action_type_acc={_fmt_metric(val['accuracy_action_type'])}  full_acc={val['accuracy_full']:.3f}  "
-                f"end_turn_recall={_fmt_metric(val['end_turn_recall'])}"
+                f"end_turn_recall={_fmt_metric(val['end_turn_recall'])}  "
+                f"end_turn_precision={_fmt_metric(val['end_turn_precision'])}  "
+                f"end_turn_share={_fmt_metric(val['end_turn_predicted_share'])} "
+                f"(labels {_fmt_metric(val['end_turn_label_share'])})"
             )
             for seat, by_seat in sorted(val["by_seat"].items()):
-                # action_type_acc / full_acc / end_turn_recall of that seat's rows
+                # That seat's rows: action_type_acc/full_acc, end_turn recall/precision, predicted/label end_turn share
                 val_note += (
-                    f"  seat {seat}: {_fmt_metric(by_seat['accuracy_action_type'])}/{by_seat['accuracy_full']:.3f}/"
-                    f"{_fmt_metric(by_seat['end_turn_recall'])}"
+                    f"  seat {seat}: acc={_fmt_metric(by_seat['accuracy_action_type'])}/{by_seat['accuracy_full']:.3f} "
+                    f"end_turn R/P={_fmt_metric(by_seat['end_turn_recall'])}/"
+                    f"{_fmt_metric(by_seat['end_turn_precision'])} "
+                    f"share={_fmt_metric(by_seat['end_turn_predicted_share'])}/"
+                    f"{_fmt_metric(by_seat['end_turn_label_share'])}"
                 )
         stats.append(stat)
         if (epoch + 1) % log_every == 0:
@@ -2223,6 +2266,143 @@ def _check_dataset_matches_env(dataset: DemonstrationDataset, env: Any) -> None:
         )
 
 
+def _settings_env(env: Any) -> Any:
+    """The env whose attributes the demonstrations take: ``env.unwrapped``, or a ``DummyVecEnv``'s first env's.
+
+    SB3's ``VecEnv.unwrapped`` is the VecEnv itself, which has none of the
+    settings: a DummyVecEnv used to be read as an env without any (the
+    default multi_discrete demonstrations for a flat env, no roster check),
+    found out only once the episodes were played (review bc-5). A VecEnv
+    whose envs live in other processes (``SubprocVecEnv``) is refused.
+    """
+    from stable_baselines3.common.vec_env import VecEnv
+
+    if not isinstance(env, VecEnv):
+        return getattr(env, "unwrapped", None)
+    envs = getattr(env, "envs", None)  # a VecEnvWrapper forwards it from the VecEnv it wraps
+    if not envs:
+        raise ValueError(
+            f"The demonstrations take their settings from the env, and a {type(env).__name__} does not hold its envs "
+            "in this process: pass a single env or a DummyVecEnv."
+        )
+    return getattr(envs[0], "unwrapped", envs[0])
+
+
+@dataclass(frozen=True)
+class _DemoSettings:
+    """How demonstrations for an env are recorded: the arguments given, else what the env itself uses."""
+
+    action_space_type: str
+    max_flat_actions: int
+    flat_action_version: int
+    include_action_descriptors: bool
+    pad_to_size: tuple[int, int] | None
+    engine_overrides: dict[str, Any] | None
+    gold_scale: float
+    turn_scale: float
+    unit_count_scale: float
+    # The env's own (None / seat 1 without an env to read).
+    fog_of_war: bool | None
+    enabled_units: list[str] | None
+    agent_seat: int | str
+    # The seed of the map generated for a scenario without a map_file: the
+    # one given, else the env's, else the collection seed ...
+    map_seed: int
+    # ... in which case the demonstrations are not recorded on the env's map.
+    map_unknown: bool
+
+
+def _demo_settings(
+    env: Any,
+    *,
+    policy: Any,
+    seed: int,
+    action_space_type: str | None = None,
+    max_flat_actions: int | None = None,
+    flat_action_version: int | None = None,
+    include_action_descriptors: bool | None = None,
+    pad_to_size: tuple[int, int] | None = None,
+    engine_overrides: dict[str, Any] | None = None,
+    gold_scale: float | None = None,
+    turn_scale: float | None = None,
+    unit_count_scale: float | None = None,
+    map_seed: int | None = None,
+) -> _DemoSettings:
+    """The env contract the demonstrations for ``env`` follow (``make_warm_started_model``'s inference)."""
+    from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
+
+    base = _settings_env(env)
+    resolved_action_space = str(action_space_type or getattr(base, "action_space_type", "multi_discrete"))
+    resolved_pad: tuple[int, int] | None = None
+    if pad_to_size is not None:
+        resolved_pad = (int(pad_to_size[0]), int(pad_to_size[1]))
+    elif (
+        resolved_action_space == "flat_discrete"
+        and base is not None
+        and hasattr(base, "pad_height")
+        and hasattr(base, "pad_width")
+    ):
+        resolved_pad = (int(base.pad_height), int(base.pad_width))
+    known_map_seed = map_seed if map_seed is not None else getattr(base, "map_seed", None)
+    return _DemoSettings(
+        action_space_type=resolved_action_space,
+        max_flat_actions=int(max_flat_actions if max_flat_actions is not None else getattr(base, "max_flat_actions", 512)),
+        flat_action_version=int(
+            flat_action_version
+            if flat_action_version is not None
+            else getattr(base, "flat_action_version", FLAT_ACTION_VERSION_LATEST)
+        ),
+        include_action_descriptors=(
+            bool(include_action_descriptors)
+            if include_action_descriptors is not None
+            else bool(getattr(base, "include_action_descriptors", False) or policy_requires_action_descriptors(policy))
+        ),
+        pad_to_size=resolved_pad,
+        engine_overrides=engine_overrides if engine_overrides is not None else getattr(base, "engine_overrides", None),
+        gold_scale=float(gold_scale if gold_scale is not None else getattr(base, "gold_scale", GOLD_SCALE)),
+        turn_scale=float(turn_scale if turn_scale is not None else getattr(base, "turn_scale", TURN_SCALE)),
+        unit_count_scale=float(
+            unit_count_scale if unit_count_scale is not None else getattr(base, "unit_count_scale", UNIT_COUNT_SCALE)
+        ),
+        fog_of_war=getattr(base, "fog_of_war", None),
+        enabled_units=getattr(base, "enabled_units", None),
+        agent_seat=getattr(base, "agent_seat", 1),
+        map_seed=known_map_seed if known_map_seed is not None else seed,
+        map_unknown=known_map_seed is None and base is not None,
+    )
+
+
+def _scenarios_for_env(
+    scenarios: list[DemonstrationScenario],
+    env: Any,
+    settings: _DemoSettings,
+    *,
+    fog_of_war: bool | None,
+) -> list[DemonstrationScenario]:
+    """``scenarios`` checked against ``env`` before any episode is played; the scenarios to collect.
+
+    The roster, fog setting and seats (:func:`_reconcile_scenarios_with_env`)
+    and the observation grid of their maps (``ValueError`` on a mismatch).
+    """
+    if settings.enabled_units is not None:
+        scenarios = _reconcile_scenarios_with_env(
+            scenarios,
+            env_units=settings.enabled_units,
+            env_seat=settings.agent_seat,
+            # An explicit fog_of_war (or an env with fog) is applied to every scenario.
+            env_fog=bool(settings.fog_of_war) or fog_of_war is not None,
+            action_space_type=settings.action_space_type,
+        )
+    grid = _scenario_grid(
+        scenarios,
+        action_space_type=settings.action_space_type,
+        pad_to_size=settings.pad_to_size,
+        map_seed=settings.map_seed,
+    )
+    _check_demo_grid(grid, _observation_grid(env))
+    return scenarios
+
+
 def make_warm_started_model(
     env: Any,
     n_episodes: int = 50,
@@ -2260,8 +2440,9 @@ def make_warm_started_model(
     """Build a MaskablePPO model and warm-start it via behavior cloning.
 
     The ``env`` argument is the environment MaskablePPO will be trained on
-    after this call (single env or vec env). Environment contract parameters
-    (``action_space_type``, ``max_flat_actions``, ``flat_action_version``,
+    after this call: a single env, or a ``DummyVecEnv`` (whose first env is
+    read; a ``SubprocVecEnv`` is refused with a ``ValueError``). Environment
+    contract parameters (``action_space_type``, ``max_flat_actions``, ``flat_action_version``,
     ``pad_to_size``, ``include_action_descriptors``, ``fog_of_war``,
     ``engine_overrides``, observation scales, and for the single-source
     arguments ``enabled_units``, ``demonstrator_player`` and the ``map_seed``
@@ -2295,105 +2476,75 @@ def make_warm_started_model(
     Returns:
         Tuple of (model, dataset, bc_stats). Call ``model.learn(...)`` next.
     """
-    from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors, resolve_policy_spec
+    from reinforcetactics.rl.pointer_policy import resolve_policy_spec
 
     if ppo_config is not None:
         if ppo_kwargs:
             raise ValueError("pass ppo_config or ppo_kwargs, not both")
         policy = ppo_config.policy
 
-    base = getattr(env, "unwrapped", None)
-    if base is None and hasattr(env, "envs") and env.envs:
-        base = getattr(env.envs[0], "unwrapped", None)
-
-    resolved_action_space: str = str(action_space_type or getattr(base, "action_space_type", "multi_discrete"))
-    resolved_max_flat = int(max_flat_actions if max_flat_actions is not None else getattr(base, "max_flat_actions", 512))
-    resolved_flat_ver = int(
-        flat_action_version
-        if flat_action_version is not None
-        else getattr(base, "flat_action_version", FLAT_ACTION_VERSION_LATEST)
+    settings = _demo_settings(
+        env,
+        policy=policy,
+        seed=seed,
+        action_space_type=action_space_type,
+        max_flat_actions=max_flat_actions,
+        flat_action_version=flat_action_version,
+        include_action_descriptors=include_action_descriptors,
+        pad_to_size=pad_to_size,
+        engine_overrides=engine_overrides,
+        gold_scale=gold_scale,
+        turn_scale=turn_scale,
+        unit_count_scale=unit_count_scale,
+        map_seed=map_seed,
     )
-    resolved_descriptors = (
-        bool(include_action_descriptors)
-        if include_action_descriptors is not None
-        else bool(getattr(base, "include_action_descriptors", False) or policy_requires_action_descriptors(policy))
-    )
-    if pad_to_size is not None:
-        resolved_pad: tuple[int, int] | None = (int(pad_to_size[0]), int(pad_to_size[1]))
-    elif (
-        resolved_action_space == "flat_discrete"
-        and base is not None
-        and hasattr(base, "pad_height")
-        and hasattr(base, "pad_width")
-    ):
-        resolved_pad = (int(base.pad_height), int(base.pad_width))
-    else:
-        resolved_pad = None
-    resolved_engine_overrides = engine_overrides if engine_overrides is not None else getattr(base, "engine_overrides", None)
-    resolved_gold_scale = float(gold_scale if gold_scale is not None else getattr(base, "gold_scale", GOLD_SCALE))
-    resolved_turn_scale = float(turn_scale if turn_scale is not None else getattr(base, "turn_scale", TURN_SCALE))
-    resolved_unit_scale = float(
-        unit_count_scale if unit_count_scale is not None else getattr(base, "unit_count_scale", UNIT_COUNT_SCALE)
-    )
-    env_fow = getattr(base, "fog_of_war", None)
-    env_units: list[str] | None = getattr(base, "enabled_units", None)
-    env_seat: int | str = getattr(base, "agent_seat", 1)
-    resolved_map_seed = map_seed if map_seed is not None else getattr(base, "map_seed", None)
-    if resolved_map_seed is None:
-        resolved_map_seed = seed
-        if base is not None and (map_file is None if not scenarios else any(sc.map_file is None for sc in scenarios)):
-            logger.warning(
-                "No map_file for the demonstrations and the env's map is not a seeded generated one: they are recorded "
-                "on the random map of seed %d, not on the env's map. Pass map_file, or build the env with map_seed.",
-                seed,
-            )
+    resolved_pad = settings.pad_to_size
+    env_units = settings.enabled_units
+    if settings.map_unknown and (map_file is None if not scenarios else any(sc.map_file is None for sc in scenarios)):
+        logger.warning(
+            "No map_file for the demonstrations and the env's map is not a seeded generated one: they are recorded "
+            "on the random map of seed %d, not on the env's map. Pass map_file, or build the env with map_seed.",
+            seed,
+        )
 
     if scenarios:
-        if env_units is not None:
-            scenarios = _reconcile_scenarios_with_env(
-                scenarios,
-                env_units=env_units,
-                env_seat=env_seat,
-                # An explicit fog_of_war (or an env with fog) is applied to every scenario below.
-                env_fog=bool(env_fow) or fog_of_war is not None,
-                action_space_type=resolved_action_space,
-            )
+        scenarios = _scenarios_for_env(scenarios, env, settings, fog_of_war=fog_of_war)
         # Honor explicit fog_of_war override or an env with fog_of_war=True;
         # otherwise let each scenario specify its own fog_of_war.
-        multi_fow = fog_of_war if fog_of_war is not None else (True if env_fow else None)
+        multi_fow = fog_of_war if fog_of_war is not None else (True if settings.fog_of_war else None)
         dataset = collect_demonstrations_multi(
             scenarios,
             seed=seed,
             progress=True,
-            action_space_type=resolved_action_space,
-            max_flat_actions=resolved_max_flat,
-            flat_action_version=resolved_flat_ver,
+            action_space_type=settings.action_space_type,
+            max_flat_actions=settings.max_flat_actions,
+            flat_action_version=settings.flat_action_version,
             pad_to_size=resolved_pad,
-            include_action_descriptors=resolved_descriptors,
+            include_action_descriptors=settings.include_action_descriptors,
             fog_of_war=multi_fow,
-            engine_overrides=resolved_engine_overrides,
-            gold_scale=resolved_gold_scale,
-            turn_scale=resolved_turn_scale,
-            unit_count_scale=resolved_unit_scale,
+            engine_overrides=settings.engine_overrides,
+            gold_scale=settings.gold_scale,
+            turn_scale=settings.turn_scale,
+            unit_count_scale=settings.unit_count_scale,
             expected_grid=_observation_grid(env),
             val_fraction=val_fraction,
-            map_seed=resolved_map_seed,
+            map_seed=settings.map_seed,
         )
         logger.info("Collected %d demonstrations across %d scenarios", len(dataset), len(scenarios))
     else:
-        resolved_fow = bool(fog_of_war) if fog_of_war is not None else bool(env_fow)
+        resolved_fow = bool(fog_of_war) if fog_of_war is not None else bool(settings.fog_of_war)
         if env_units is not None:
             # No roster given: the env's. One that is given must be recordable for it.
             enabled_units = (
                 list(env_units)
                 if enabled_units is None
-                else _reconcile_roster("(single source)", enabled_units, env_units, resolved_action_space)
+                else _reconcile_roster("(single source)", enabled_units, env_units, settings.action_space_type)
             )
         if demonstrator_player is None:
-            demonstrator_player = _demonstrator_player_for(env_seat)
+            demonstrator_player = _demonstrator_player_for(settings.agent_seat)
         # Before any episode, as collect_demonstrations_multi does: this used to
         # surface as a tensor shape error in the first BC batch.
-        width, height = _grid_dims_from_map(map_file, resolved_map_seed)
+        width, height = _grid_dims_from_map(map_file, settings.map_seed)
         if resolved_pad is not None and (height > resolved_pad[0] or width > resolved_pad[1]):
             raise ValueError(
                 f"The demonstration map has grid ({height}, {width}) exceeding pad_to_size="
@@ -2412,16 +2563,16 @@ def make_warm_started_model(
             demonstrator_player=demonstrator_player,
             progress=True,
             stochastic_tiebreak=stochastic_tiebreak,
-            action_space_type=resolved_action_space,
-            max_flat_actions=resolved_max_flat,
-            flat_action_version=resolved_flat_ver,
+            action_space_type=settings.action_space_type,
+            max_flat_actions=settings.max_flat_actions,
+            flat_action_version=settings.flat_action_version,
             pad_to_size=resolved_pad,
-            include_action_descriptors=resolved_descriptors,
-            engine_overrides=resolved_engine_overrides,
-            gold_scale=resolved_gold_scale,
-            turn_scale=resolved_turn_scale,
-            unit_count_scale=resolved_unit_scale,
-            map_seed=resolved_map_seed,
+            include_action_descriptors=settings.include_action_descriptors,
+            engine_overrides=settings.engine_overrides,
+            gold_scale=settings.gold_scale,
+            turn_scale=settings.turn_scale,
+            unit_count_scale=settings.unit_count_scale,
+            map_seed=settings.map_seed,
         )
         dataset, heldout = split_by_episode(dataset, val_fraction, seed=seed)
         dataset.heldout = heldout
@@ -2577,6 +2728,69 @@ def evaluate_bc_against_bot_ladder(
     return results
 
 
+# The share of every scenario's episodes a BC build holds out (the builder's default).
+BC_VAL_FRACTION = 0.1
+
+
+def _bc_resolved(cfg: Any) -> Any:
+    """``cfg`` as a BC build for it reads it: resolved, without its warm start; ``ValueError`` without stages."""
+    from reinforcetactics.rl.bootstrap import resolve_config
+
+    # Resolved without the configured warm start: a flat_discrete config
+    # with flat_action_version unset reads the table version out of the
+    # warm-start checkpoint, and the one named here is the one being built.
+    resolved = resolve_config(dataclasses.replace(cfg, warm_start_path=None))
+    if not resolved.curriculum.stages:
+        raise ValueError("cfg.curriculum.stages is empty; cannot build BC template env")
+    return resolved
+
+
+def _bc_template_env(resolved: Any, seed: int) -> Any:
+    """The env the curriculum trains its first stage in (the opponent is never stepped: only spaces and settings are read)."""
+    from reinforcetactics.rl.bootstrap import make_stage_env
+
+    return make_stage_env(resolved.curriculum.stages[0], resolved.env, seed=seed, opponent="medium", gamma=resolved.ppo.gamma)
+
+
+def _load_bc_scenarios(env_cfg: Any, scenarios_path: str | Any) -> list[DemonstrationScenario]:
+    return load_scenarios_from_yaml(
+        str(scenarios_path),
+        defaults={
+            "enabled_units": env_cfg.enabled_units,
+            "demonstrator_player": _demonstrator_player_for(env_cfg.agent_seat),
+        },
+    )
+
+
+def load_bc_scenarios_for_config(cfg: Any, scenarios_path: str | Any) -> list[DemonstrationScenario]:
+    """The scenarios of ``scenarios_path`` as :func:`build_bc_warmstart_for_config` reads them for ``cfg``.
+
+    A scenario that sets no ``enabled_units`` takes ``cfg.env.enabled_units``,
+    one that sets no ``demonstrator_player`` the seats ``cfg.env.agent_seat``
+    trains. Raises what :func:`load_scenarios_from_yaml` raises (a missing
+    or unreadable file, an unknown key).
+    """
+    return _load_bc_scenarios(_bc_resolved(cfg).env, scenarios_path)
+
+
+def check_bc_scenarios_for_config(cfg: Any, scenarios: list[DemonstrationScenario], *, seed: int = 42) -> None:
+    """Make the checks a BC build for ``cfg`` makes before it plays an episode, without playing one.
+
+    ``scenarios`` (from :func:`load_bc_scenarios_for_config`) against the env
+    the curriculum trains its first stage in: the roster, fog setting and
+    seats (:func:`_reconcile_scenarios_with_env`) and the observation grid
+    of their maps. Raises the ``ValueError`` the build would, naming the
+    scenario; ``train_bootstrap.py --build-bc`` runs this before it writes
+    anything, under ``--check-only`` too. ``seed`` is the build's.
+    """
+    resolved = _bc_resolved(cfg)
+    env = _bc_template_env(resolved, seed)
+    try:
+        _scenarios_for_env(scenarios, env, _demo_settings(env, policy=resolved.ppo.policy, seed=seed), fog_of_war=None)
+    finally:
+        env.close()
+
+
 def build_bc_warmstart_for_config(
     cfg: Any,
     output_dir: str | Any,
@@ -2589,7 +2803,7 @@ def build_bc_warmstart_for_config(
     end_turn_weight: float | None = 30.0,
     write_pending_marker: bool = False,
     checkpoint_name: str = "bc_warmstart.zip",
-    val_fraction: float = 0.1,
+    val_fraction: float = BC_VAL_FRACTION,
 ) -> tuple[Any, DemonstrationDataset, list[BCStats], Any]:
     """Build a BC warm-start checkpoint matching ``cfg`` and set ``cfg.warm_start_path``.
 
@@ -2623,7 +2837,6 @@ def build_bc_warmstart_for_config(
     """
     from pathlib import Path
 
-    from reinforcetactics.rl.bootstrap import make_stage_env, resolve_config
     from reinforcetactics.rl.callbacks import save_model_atomically
 
     out_dir = Path(output_dir)
@@ -2634,22 +2847,11 @@ def build_bc_warmstart_for_config(
             encoding="utf-8",
         )
 
-    # Resolved without the configured warm start: a flat_discrete config
-    # with flat_action_version unset reads the table version out of the
-    # warm-start checkpoint, and the one named here is the one being built.
-    resolved = resolve_config(dataclasses.replace(cfg, warm_start_path=None))
+    resolved = _bc_resolved(cfg)
     env_cfg = resolved.env
-    if not resolved.curriculum.stages:
-        raise ValueError("cfg.curriculum.stages is empty; cannot build BC template env")
     first_stage = resolved.curriculum.stages[0]
 
-    scenarios = load_scenarios_from_yaml(
-        str(scenarios_path),
-        defaults={
-            "enabled_units": env_cfg.enabled_units,
-            "demonstrator_player": _demonstrator_player_for(env_cfg.agent_seat),
-        },
-    )
+    scenarios = _load_bc_scenarios(env_cfg, scenarios_path)
     print(f"BC: {len(scenarios)} scenarios from {scenarios_path}; training {n_epochs} epochs")
     stage_max_turns = first_stage.resolve_max_turns(env_cfg)
     other_max_turns = sorted({sc.max_turns for sc in scenarios} - {stage_max_turns})
@@ -2660,9 +2862,7 @@ def build_bc_warmstart_for_config(
             "BC scenarios play to max_turns %s; the first stage (%s) to %s", other_max_turns, first_stage.name, stage_max_turns
         )
 
-    # The stage's own env (the opponent is never stepped: only its spaces
-    # and settings are read).
-    template_env = make_stage_env(first_stage, env_cfg, seed=seed, opponent="medium", gamma=resolved.ppo.gamma)
+    template_env = _bc_template_env(resolved, seed)
     try:
         bc_model, bc_dataset, bc_stats = make_warm_started_model(
             env=template_env,
@@ -2688,14 +2888,18 @@ def build_bc_warmstart_for_config(
         heldout = ""
         if final.val_loss is not None:
             by_seat = "  ".join(
-                f"seat {seat}: {_fmt_metric(m['accuracy_action_type'])}/{m['accuracy_full']:.3f} (n={m['n']:,})"
+                f"seat {seat}: {_fmt_metric(m['accuracy_action_type'])}/{m['accuracy_full']:.3f} "
+                f"end_turn P={_fmt_metric(m['end_turn_precision'])} (n={m['n']:,})"
                 for seat, m in sorted(final.val_by_seat.items())
             )
             heldout = (
                 f"\nBC: held out {len(bc_dataset.heldout or ()):,} demos -- loss={final.val_loss:.4f}  "
                 f"action_type_acc={_fmt_metric(final.val_accuracy_action_type)}  "
                 f"full_action_acc={_fmt_metric(final.val_accuracy_full)}  "
-                f"end_turn_recall={_fmt_metric(final.val_end_turn_recall)}  [{by_seat}]"
+                f"end_turn_recall={_fmt_metric(final.val_end_turn_recall)}  "
+                f"end_turn_precision={_fmt_metric(final.val_end_turn_precision)}  "
+                f"end_turn_share={_fmt_metric(final.val_end_turn_predicted_share)} "
+                f"(labels {_fmt_metric(final.val_end_turn_label_share)})  [{by_seat}]"
             )
         print(
             f"BC: done -- demos={len(bc_dataset):,}  "
@@ -2704,6 +2908,30 @@ def build_bc_warmstart_for_config(
             f"full_action_acc={final.accuracy_full:.3f}; warm_start_path -> {checkpoint}{heldout}"
         )
     return bc_model, bc_dataset, bc_stats, checkpoint
+
+
+def bc_config_record(
+    *,
+    curriculum_config: str | Any,
+    scenarios: str | Any,
+    n_epochs: int,
+    batch_size: int,
+    learning_rate: float,
+    seed: int,
+    end_turn_weight: float | str,
+    val_fraction: float,
+) -> dict[str, Any]:
+    """The ``bc_config`` block of the BC statistics files: a build's arguments, named alike by every entry point."""
+    return {
+        "curriculum_config": str(curriculum_config),
+        "scenarios": str(scenarios),
+        "n_epochs": n_epochs,
+        "batch_size": batch_size,
+        "learning_rate": learning_rate,
+        "seed": seed,
+        "end_turn_weight": end_turn_weight,
+        "val_fraction": val_fraction,
+    }
 
 
 def _json_metric(value: float | None) -> float | None:
@@ -2810,6 +3038,9 @@ def save_bc_diagnostics(
                             "val_accuracy_action_type": _json_metric(s.val_accuracy_action_type),
                             "val_accuracy_full": _json_metric(s.val_accuracy_full),
                             "val_end_turn_recall": _json_metric(s.val_end_turn_recall),
+                            "val_end_turn_precision": _json_metric(s.val_end_turn_precision),
+                            "val_end_turn_predicted_share": _json_metric(s.val_end_turn_predicted_share),
+                            "val_end_turn_label_share": _json_metric(s.val_end_turn_label_share),
                             "val_by_seat": {
                                 str(seat): {name: _json_metric(value) for name, value in metrics.items()}
                                 for seat, metrics in sorted(s.val_by_seat.items())

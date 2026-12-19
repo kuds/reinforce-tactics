@@ -219,6 +219,9 @@ def test_the_script_holds_episodes_out_and_records_what_it_measured(script, tmp_
     recorded = json.loads((charts / "bc_training_stats.json").read_text(encoding="utf-8"))
     scenarios = json.loads((charts / "scenario_stats.json").read_text(encoding="utf-8"))
     assert recorded["bc_config"]["val_fraction"] == (0.1 if val_fraction is None else 0.0)
+    # The names train_bootstrap.py --build-bc records its build under too (bc-4: imitation.bc_config_record).
+    names = {"curriculum_config", "scenarios", "n_epochs", "batch_size", "learning_rate", "seed", "end_turn_weight"}
+    assert set(recorded["bc_config"]) == set(scenarios["bc_config"]) == {*names, "val_fraction"}
     (epoch,) = recorded["epochs"]
     # Both seats of the random-seat curriculum are in the data whether or not any of it is held out.
     assert sorted(scenarios["dataset"]["rows_by_seat"]) == ["1", "2"]

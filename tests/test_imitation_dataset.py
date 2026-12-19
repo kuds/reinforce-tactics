@@ -492,3 +492,75 @@ def test_the_diagnostics_describe_the_dataset_and_the_held_out_metrics(both_seat
     assert sorted(epoch["val_by_seat"]) == ["1", "2"]
     assert epoch["val_by_seat"]["1"]["n"] == stats[0].val_by_seat[1]["n"]
     assert "uniq" in saved["table"]
+
+
+# ----------------------------------------------------------------------------- end_turn precision and share (bc-3)
+
+
+class _AlwaysEndTurn:
+    """A multi_discrete policy whose greedy action is always end_turn."""
+
+    device = "cpu"
+    training = False
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def set_training_mode(self, mode: bool) -> None:
+        self.training = mode
+
+    def get_distribution(self, obs, action_masks):
+        import torch
+
+        width = self.width
+
+        class _Distribution:
+            def log_prob(self, actions):
+                return torch.zeros(actions.shape[0])
+
+            def get_actions(self, deterministic=True):
+                predicted = torch.zeros((action_masks.shape[0], width), dtype=torch.long)
+                predicted[:, 0] = END_TURN_ACTION_IDX
+                return predicted
+
+        return _Distribution()
+
+
+def test_end_turn_precision_and_share_expose_a_clone_that_always_ends_its_turn(both_seats):
+    """Recall alone was reported, and it is 1.0 for this policy; the precision and the share show it."""
+    labels = imitation._dataset_action_types(both_seats) == END_TURN_ACTION_IDX
+    assert 0.0 < labels.mean() < 0.5
+    measured = evaluate_bc(_AlwaysEndTurn(both_seats.actions.shape[1]), both_seats)
+    assert sorted(measured["by_seat"]) == [1, 2]
+    for metrics, rows in [(measured, np.ones(len(both_seats), dtype=bool))] + [
+        (measured["by_seat"][seat], both_seats.seats == seat) for seat in (1, 2)
+    ]:
+        assert metrics["end_turn_recall"] == 1.0 and metrics["end_turn_predicted_share"] == 1.0
+        assert metrics["end_turn_label_share"] == pytest.approx(labels[rows].mean())
+        assert metrics["end_turn_precision"] == pytest.approx(labels[rows].mean())
+
+
+def test_end_turn_precision_and_share_reach_the_stats_the_log_and_the_json(both_seats, tmp_path, caplog):
+    train, heldout = split_by_episode(both_seats, val_fraction=0.25, seed=0)
+    env, model = _model("multi")
+    try:
+        with caplog.at_level(logging.INFO, logger="reinforcetactics.rl.imitation"):
+            (stat,) = behavior_clone(model, train, n_epochs=1, batch_size=32, seed=0, val_dataset=heldout)
+        measured = evaluate_bc(model.policy, heldout)
+    finally:
+        env.close()
+    assert stat.val_end_turn_precision == pytest.approx(measured["end_turn_precision"], nan_ok=True)
+    assert stat.val_end_turn_predicted_share == pytest.approx(measured["end_turn_predicted_share"])
+    assert stat.val_end_turn_label_share == pytest.approx(measured["end_turn_label_share"])
+    assert stat.val_end_turn_label_share > 0.0
+    for seat in (1, 2):
+        assert {"end_turn_precision", "end_turn_predicted_share", "end_turn_label_share"} <= set(stat.val_by_seat[seat])
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("BC epoch 1/1")]
+    assert "end_turn_precision=" in line and "end_turn_share=" in line and "(labels " in line
+    assert "seat 1: " in line and "end_turn R/P=" in line
+
+    saved = save_bc_diagnostics(train, [stat], tmp_path)
+    (epoch,) = json.loads(saved["bc_training_stats_json"].read_text(encoding="utf-8"))["epochs"]
+    assert epoch["val_end_turn_predicted_share"] == pytest.approx(stat.val_end_turn_predicted_share)
+    assert epoch["val_end_turn_label_share"] == pytest.approx(stat.val_end_turn_label_share)
+    assert "val_end_turn_precision" in epoch and "end_turn_precision" in epoch["val_by_seat"]["1"]

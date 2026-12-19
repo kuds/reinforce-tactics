@@ -21,8 +21,8 @@ Configs are grouped by algorithm:
 | `imitation/bc_skirmish_warmstart.yaml` | Behavior cloning | Demonstration scenarios on Skirmish (8x8), for `ppo/skirmish_bc_selfplay.yaml` |
 | `imitation/bc_scenarios.yaml` | Behavior cloning | Ability-focused scenarios on Crossroads (15x15) with restricted rosters; multi_discrete configs only |
 
-The sweep archive `ppo/bootstrap_sweep/` (59 per-experiment variants, v02 to
-v52b) was removed. The files had stopped reproducing the runs they were named
+The sweep archive `ppo/bootstrap_sweep/` (59 per-experiment variants, v01 to
+v54) was removed. The files had stopped reproducing the runs they were named
 after, because the schema defaults they relied on have since changed; the
 record of a run is its own `resolved_config.yaml`. The last commit that
 contains the archive is `8d9b90e`
@@ -82,11 +82,15 @@ Top-level sections: `env`, `ppo`, `feudal`, `self_play`, `alphazero`,
   and `env.engine_overrides` is resolved the way every game will resolve it.
 - `env.per_turn_potential` and `ppo.turn_discounting` must be set together
   (both `true` or both `false`) unless every potential weight (`income_diff`,
-  `unit_diff`, `structure_control`, `seize_progress_potential`) is 0 in
-  `env.reward_config` and in every stage's `reward_config`: the shaping is
-  only policy-invariant when the env pays it on the boundary the learner
-  discounts on. An error for the PPO, self-play and mixed trainers; a warning
-  for `feudal` and `alphazero`, which read neither.
+  `unit_diff`, `structure_control`, `seize_progress_potential`) is 0 in the
+  reward config every env runs with: each stage's (its `reward_config` over
+  `env.reward_config`) for a curriculum config with stages, and
+  `env.reward_config` for every other config: the shaping is only
+  policy-invariant when the env pays it on the boundary the learner
+  discounts on. An error for the curriculum, PPO, self-play and mixed
+  trainers; for `train_feudal_rl.py` and `train_alphazero.py`, which read
+  neither setting whatever the config's `algorithm` label, a warning, and
+  the setting is reported as a field the run ignores.
 
 `env.map_file: null` means one random 20x20 map, generated once and kept for
 every episode, not a new map per episode. The env factories draw it from the
@@ -109,7 +113,13 @@ config here runs under `--strict`.
 
 Command-line flags that override a config value are validated like the
 config itself, so `--gamma 1.5` is a usage error. In
-`train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field.
+`train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field, and a config
+or `--set` value that does not load or validate (or names a
+`warm_start_path` or `--bc-scenarios` file that does not exist) is a usage
+error: an error message, exit 2, nothing written. A `warm_start_path` that
+does not load into the network the config builds, or `--build-bc`
+scenarios the first stage's env cannot use, ends with exit 1, also before
+anything is written (and under `--check-only`).
 
 ### Stage evaluation opponents
 
