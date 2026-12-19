@@ -34,6 +34,7 @@ from reinforcetactics.tournament import (
     BotDescriptor,
     TournamentConfig,
     TournamentRunner,
+    startable_maps_in_directory,
 )
 from reinforcetactics.tournament.bots import (
     discover_all_bots,
@@ -94,9 +95,11 @@ def main():
         if not map_dir.exists():
             logger.error(f"Map directory not found: {args.map_dir}")
             sys.exit(1)
-        maps = sorted([str(f) for f in map_dir.glob("*.csv")])
+        # Scenario-only terrain (no building to recruit from) is left out,
+        # with the reason logged.
+        maps = startable_maps_in_directory(map_dir)
         if not maps:
-            logger.error(f"No .csv map files found in: {args.map_dir}")
+            logger.error(f"No playable .csv map files found in: {args.map_dir}")
             sys.exit(1)
     else:
         maps = ["maps/1v1/beginner.csv"]

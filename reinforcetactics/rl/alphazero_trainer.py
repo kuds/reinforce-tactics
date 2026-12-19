@@ -51,6 +51,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 
 from reinforcetactics.core.game_state import GameState, derive_seed
+from reinforcetactics.core.setup import GameSetup, load_map_data, new_game
 from reinforcetactics.experiments.artifacts import atomic_path, write_json_atomic
 from reinforcetactics.rl.alphazero_net import RICH_NUM_ACTION_PLANES, AlphaZeroNet
 from reinforcetactics.rl.config import ALPHAZERO_GATE_MODES, ALPHAZERO_TRUNCATION_VALUES, AlphaZeroConfig
@@ -421,12 +422,8 @@ def self_play_game(
     if truncation_value not in ALPHAZERO_TRUNCATION_VALUES:
         raise ValueError(f"truncation_value must be one of {ALPHAZERO_TRUNCATION_VALUES}, got {truncation_value!r}")
     use_fow = bool(getattr(mcts, "fog_of_war", False)) if fog_of_war is None else bool(fog_of_war)
-    game_state = GameState(
-        map_data,
-        num_players=2,
-        enabled_units=enabled_units,
-        fog_of_war=use_fow,
-        seed=seed,
+    game_state = new_game(
+        GameSetup(map_data=map_data, num_players=2, enabled_units=enabled_units, fog_of_war=use_fow, seed=seed)
     )
     mcts.reset_tree()
     examples: list[tuple] = []
@@ -601,25 +598,20 @@ class AlphaZeroTrainer:
         self.truncation_value = truncation_value
         self.start_iteration = max(0, int(start_iteration))
 
-        # Load map data
-        if map_file:
-            self.map_data = FileIO.load_map(map_file)
-        else:
-            # The arena's fixed map; self-play draws a map per game (_self_play_phase).
-            self.map_data = FileIO.generate_random_map(
-                grid_width,
-                grid_height,
-                num_players=2,
-                seed=None if seed is None else derive_seed(seed, "eval_map"),
-            )
-
-        # Infer grid dimensions from map
-        temp_gs = GameState(
-            self.map_data,
+        # The map file or, without one, the arena's fixed generated map;
+        # self-play then draws a map per game (_self_play_phase).
+        setup = GameSetup(
+            map_file=map_file or None,
             num_players=2,
             enabled_units=self.enabled_units,
             fog_of_war=self.fog_of_war,
+            map_seed=None if seed is None else derive_seed(seed, "eval_map"),
+            random_map_size=(grid_width, grid_height),
         )
+        self.map_data = load_map_data(setup)
+
+        # Infer grid dimensions from map
+        temp_gs = new_game(dataclasses.replace(setup, map_data=self.map_data))
         self.grid_height = temp_gs.grid.height
         self.grid_width = temp_gs.grid.width
 
@@ -1100,12 +1092,15 @@ class AlphaZeroTrainer:
 
     def _play_eval_game(self, p1_mcts: MCTS, p2_mcts: MCTS, seed: int | None = None) -> int | None:
         """Play a single evaluation game. Returns winner (1, 2, or None)."""
-        game_state = GameState(
-            self.map_data,
-            num_players=2,
-            enabled_units=self.enabled_units,
-            fog_of_war=self.fog_of_war,
-            seed=seed,
+        game_state = new_game(
+            GameSetup(
+                map_data=self.map_data,
+                num_players=2,
+                enabled_units=self.enabled_units,
+                fog_of_war=self.fog_of_war,
+                seed=seed,
+            ),
+            validate=False,  # the map was checked when the trainer was built
         )
         p1_mcts.reset_tree()
         p2_mcts.reset_tree()

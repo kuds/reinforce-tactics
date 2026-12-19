@@ -115,13 +115,13 @@ import yaml  # noqa: E402
 
 from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.core.game_state import GameState  # noqa: E402
+from reinforcetactics.core.setup import GameSetup, load_map_file, new_game, resolve_map_path  # noqa: E402
 from reinforcetactics.game.bot_registry import (  # noqa: E402
     build_scripted,
     canonical_name,
     resolve_scripted,
     validate_scripted_kwargs,
 )
-from reinforcetactics.utils.file_io import FileIO  # noqa: E402
 
 # The plain tiers every default ladder includes, weakest-intended first.
 BASE_TIERS: tuple[str, ...] = ("noop", "balanced_random", "random", "simple", "medium", "advanced", "master")
@@ -467,22 +467,11 @@ class Board:
         return json.loads(self.engine_overrides_json) if self.engine_overrides_json else None
 
 
-def resolve_map_path(map_file: str) -> Path:
-    """``map_file`` as given if it exists, else relative to the repository root."""
-    path = Path(map_file)
-    if path.is_file():
-        return path
-    candidate = REPO_ROOT / map_file
-    if candidate.is_file():
-        return candidate
-    raise FileNotFoundError(f"map file not found: {map_file}")
-
-
 @lru_cache(maxsize=32)
 def _map_data(map_file: str) -> Any:
     # GameState copies the tile codes into its own grid, so one DataFrame per
     # map serves every game in the worker (the gym env reuses it the same way).
-    return FileIO.load_map(str(resolve_map_path(map_file)))
+    return load_map_file(map_file)
 
 
 def bot_rng(seed: int, spec: OpponentSpec, other: OpponentSpec, mirror_seat: int | None = None) -> random.Random:
@@ -508,14 +497,17 @@ class GameRecord:
 
 
 def _new_game(board: Board, seed: int) -> GameState:
-    return GameState(
-        _map_data(board.map_file),
-        num_players=2,
-        max_turns=board.max_turns,
-        enabled_units=list(board.enabled_units) if board.enabled_units is not None else None,
-        fog_of_war=board.fog_of_war,
-        engine_overrides=board.engine_overrides,
-        seed=seed,
+    return new_game(
+        GameSetup(
+            map_data=_map_data(board.map_file),
+            map_file=board.map_file,
+            num_players=2,
+            max_turns=board.max_turns,
+            enabled_units=board.enabled_units,
+            fog_of_war=board.fog_of_war,
+            engine_overrides=board.engine_overrides,
+            seed=seed,
+        )
     )
 
 

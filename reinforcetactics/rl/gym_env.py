@@ -16,6 +16,7 @@ from gymnasium import spaces
 
 from reinforcetactics.core.actions import ACTOR_KEYS
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.core.setup import GameSetup, load_map_file, new_game
 from reinforcetactics.game.bot_registry import build_scripted as build_scripted_bot
 
 # The opponent and reward_config contract lives in ``env_schema`` (which the
@@ -37,7 +38,7 @@ from reinforcetactics.rl.observation import (
     UNIT_COUNT_SCALE,
     build_observation,
 )
-from reinforcetactics.rules import ALL_UNIT_TYPES, UNIT_TYPE_TO_IDX
+from reinforcetactics.rules import ALL_UNIT_TYPES, UNIT_TYPE_TO_IDX, normalize_enabled_units
 from reinforcetactics.utils.file_io import FileIO
 
 logger = logging.getLogger(__name__)
@@ -1067,20 +1068,18 @@ class StrategyGameEnv(gym.Env):
         # drawn from the global RNG.
         self.map_seed: int | None = None
         if map_file:
-            map_data = FileIO.load_map(map_file)
+            map_data = load_map_file(map_file)  # raises, naming the file
         else:
             self.map_seed = None if map_seed is None else int(map_seed)
             map_data = FileIO.generate_random_map(20, 20, num_players=2, seed=self.map_seed)
 
         self.initial_map_data = map_data
         # Store enabled units (default to all if not specified). An unknown
-        # code used to pass here and raise a bare KeyError from the first
+        # code fails here rather than as a bare KeyError from the first
         # action mask (a broken pipe inside a SubprocVecEnv worker).
-        if enabled_units is not None:
-            unknown_units = [u for u in enabled_units if u not in self.ALL_UNIT_TYPES]
-            if unknown_units:
-                raise ValueError(f"Unknown enabled_units {unknown_units}; unit codes are {', '.join(self.ALL_UNIT_TYPES)}")
-        self.enabled_units = enabled_units if enabled_units is not None else self.ALL_UNIT_TYPES.copy()
+        self.enabled_units = (
+            normalize_enabled_units(enabled_units) if enabled_units is not None else self.ALL_UNIT_TYPES.copy()
+        )
         # Fog of war setting
         self.fog_of_war = fog_of_war
         self.max_turns = max_turns
@@ -1093,13 +1092,15 @@ class StrategyGameEnv(gym.Env):
         # is hard-coded to two players. Pygame 1v1v1-vs-bots still works
         # because it doesn't go through this env — it only uses the core
         # GameState and non-RL bot opponents.
-        self.game_state = GameState(
-            map_data,
-            num_players=2,
-            max_turns=max_turns,
-            enabled_units=self.enabled_units,
-            fog_of_war=fog_of_war,
-            engine_overrides=self.engine_overrides,
+        self.game_state = new_game(
+            GameSetup(
+                map_data=map_data,
+                num_players=2,
+                max_turns=max_turns,
+                enabled_units=self.enabled_units,
+                fog_of_war=fog_of_war,
+                engine_overrides=self.engine_overrides,
+            )
         )
         if self.game_state.num_players != 2:
             raise ValueError(
@@ -2361,14 +2362,17 @@ class StrategyGameEnv(gym.Env):
 
         # Reset game state (preserving enabled_units, fog_of_war, max_turns
         # and the engine-constant overlay)
-        self.game_state = GameState(
-            self.initial_map_data,
-            num_players=2,
-            max_turns=self.max_turns,
-            enabled_units=self.enabled_units,
-            fog_of_war=self.fog_of_war,
-            engine_overrides=self.engine_overrides,
-            seed=engine_seed,
+        self.game_state = new_game(
+            GameSetup(
+                map_data=self.initial_map_data,
+                num_players=2,
+                max_turns=self.max_turns,
+                enabled_units=self.enabled_units,
+                fog_of_war=self.fog_of_war,
+                engine_overrides=self.engine_overrides,
+                seed=engine_seed,
+            ),
+            validate=False,  # the map was checked when the env was built
         )
         self.current_step = 0
         self._actions_this_turn = 0

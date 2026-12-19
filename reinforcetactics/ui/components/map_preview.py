@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 import pygame
 
-from reinforcetactics.rules import TileType
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import PLAYER_COLORS, TILE_COLORS
 from reinforcetactics.utils.file_io import FileIO
@@ -243,7 +242,6 @@ class MapPreviewGenerator:
         # Count terrain types and player structures
         terrain_counts: dict[str, int] = {}
         player_count = 0
-        players_with_buildings: set[int] = set()
 
         for row in values:
             for cell in row:
@@ -256,8 +254,6 @@ class MapPreviewGenerator:
                     if len(parts) > 1 and parts[1].strip().isdigit():
                         player_num = int(parts[1])
                         player_count = max(player_count, player_num)
-                        if base_type == TileType.BUILDING.value:
-                            players_with_buildings.add(player_num)
 
                         # Count as the base type with player prefix
                         terrain_name = TERRAIN_DISPLAY_NAMES.get(base_type, "Unknown")
@@ -286,7 +282,6 @@ class MapPreviewGenerator:
             "width": map_width,
             "height": map_height,
             "player_count": player_count,
-            "players_with_buildings": sorted(players_with_buildings),
             "terrain_breakdown": terrain_breakdown,
             "difficulty": difficulty,
         }

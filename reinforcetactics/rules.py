@@ -46,6 +46,32 @@ ALL_UNIT_TYPES = ["W", "M", "C", "A", "K", "R", "S", "B"]
 # Used by gym_env action masking and model_bot action translation.
 UNIT_TYPE_TO_IDX = {ut: i for i, ut in enumerate(ALL_UNIT_TYPES)}
 
+
+def unknown_unit_codes(unit_codes) -> list:
+    """The entries of ``unit_codes`` that are not unit codes, in the given order."""
+    return [code for code in unit_codes if not isinstance(code, str) or code not in UNIT_TYPE_TO_IDX]
+
+
+def normalize_enabled_units(enabled_units) -> list[str]:
+    """``enabled_units`` as a validated list: known codes only, duplicates dropped.
+
+    The caller's order is kept (the engine lists create actions in it), and
+    an empty list is allowed: it is a game in which nothing can be recruited.
+
+    Raises:
+        TypeError: for a string, which would otherwise be read as one code
+            per character.
+        ValueError: if an entry is not one of ``ALL_UNIT_TYPES``.
+    """
+    if isinstance(enabled_units, str):
+        raise TypeError(f"enabled_units must be a list of unit codes, not the string {enabled_units!r}")
+    units = list(enabled_units)
+    unknown = unknown_unit_codes(units)
+    if unknown:
+        raise ValueError(f"Unknown enabled_units {unknown}; unit codes are {', '.join(ALL_UNIT_TYPES)}")
+    return list(dict.fromkeys(units))
+
+
 # Unit costs and stats. ``name`` is the display name bots and LLM prompts
 # use; sprite files and colours are ``ui.assets.UNIT_ASSETS``, keyed by the
 # same codes. engine_overrides["unit_data"] can change any of these fields

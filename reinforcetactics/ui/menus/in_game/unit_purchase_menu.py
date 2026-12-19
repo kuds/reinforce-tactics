@@ -9,7 +9,7 @@ from typing import Any
 import pygame
 
 from reinforcetactics.core.visibility import calculate_vision_radius
-from reinforcetactics.rules import UNIT_DATA
+from reinforcetactics.rules import ALL_UNIT_TYPES
 from reinforcetactics.ui import theme, widgets
 from reinforcetactics.ui.menus.in_game.overlay_popup import OverlayPopupMenu
 from reinforcetactics.ui.widgets.text import ellipsize
@@ -53,8 +53,7 @@ class UnitPurchaseMenu(OverlayPopupMenu):
         # Unit types to display (filtered by enabled units)
         # Basic: Warrior, Mage, Cleric, Archer
         # Advanced: Knight, Rogue, Sorcerer, Barbarian
-        all_unit_types = ["W", "M", "C", "A", "K", "R", "S", "B"]
-        self.unit_types = [ut for ut in all_unit_types if ut in game_state.enabled_units]
+        self.unit_types = [ut for ut in ALL_UNIT_TYPES if ut in game_state.enabled_units]
         self._unit_icons: dict[str, pygame.Surface] = {}
 
         super().__init__(
@@ -87,7 +86,13 @@ class UnitPurchaseMenu(OverlayPopupMenu):
         return len(self.unit_types)
 
     def _item_labels_for_width(self) -> Sequence[str]:
-        return [f"{UNIT_DATA[ut]['name']} - {UNIT_DATA[ut]['cost']}g" for ut in self.unit_types]
+        return [self._row_label(ut) for ut in self.unit_types]
+
+    def _row_label(self, unit_type: str) -> str:
+        # Names, prices and stats are the game's own (engine_overrides can
+        # change them), so the menu agrees with what create_unit charges.
+        unit_data = self.game_state.unit_data[unit_type]
+        return f"{unit_data['name']} - {unit_data['cost']}g"
 
     def _row_icon_width(self) -> int:
         return (self.ICON_SIZE + self.ICON_SPACING) if self._unit_icons else 0
@@ -95,7 +100,7 @@ class UnitPurchaseMenu(OverlayPopupMenu):
     def _can_afford(self, unit_type: str) -> bool:
         current_player = self.game_state.current_player
         player_gold = self.game_state.player_gold[current_player]
-        return bool(player_gold >= UNIT_DATA[unit_type]["cost"])
+        return bool(player_gold >= self.game_state.unit_data[unit_type]["cost"])
 
     def _build_row_element(self, index: int, button_rect: pygame.Rect) -> dict[str, Any]:
         unit_type = self.unit_types[index]
@@ -108,12 +113,11 @@ class UnitPurchaseMenu(OverlayPopupMenu):
 
     def _draw_row(self, screen: pygame.Surface, index: int, button_rect: pygame.Rect, is_hovered: bool) -> None:
         unit_type = self.unit_types[index]
-        unit_data = UNIT_DATA[unit_type]
         can_afford = self._can_afford(unit_type)
         icon = self._unit_icons.get(unit_type)
         button = widgets.Button(
             button_rect,
-            f"{unit_data['name']} - {unit_data['cost']}g",
+            self._row_label(unit_type),
             self.option_font,
             style=widgets.MENU_OPTION_SMALL,
             enabled=can_afford,
@@ -131,7 +135,7 @@ class UnitPurchaseMenu(OverlayPopupMenu):
         return None
 
     def _format_unit_stats(self, unit_type: str) -> str:
-        data = UNIT_DATA[unit_type]
+        data = self.game_state.unit_data[unit_type]
         atk = data["attack"]
         atk_text = f"{atk['adjacent']}/{atk['range']}" if isinstance(atk, dict) else str(atk)
         parts = [

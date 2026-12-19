@@ -49,6 +49,7 @@ from typing import Any
 import numpy as np
 
 from reinforcetactics.core.game_state import GameState, derive_seed
+from reinforcetactics.core.setup import GameSetup, new_game
 from reinforcetactics.experiments.run_state import BC_PENDING_MARKER
 from reinforcetactics.game.bot_registry import STOCHASTIC_BOTS, build_scripted, canonical_name
 from reinforcetactics.rl.gym_env import (
@@ -64,7 +65,6 @@ from reinforcetactics.rl.observation import (
     build_observation,
 )
 from reinforcetactics.rules import ALL_UNIT_TYPES, UNIT_TYPE_TO_IDX
-from reinforcetactics.utils.file_io import FileIO
 
 logger = logging.getLogger(__name__)
 
@@ -813,13 +813,6 @@ class _ActionRecorder:
 # ---------------------------------------------------------------------------
 
 
-def _load_map(map_file: str | None, map_seed: int | None) -> Any:
-    """The map file, or the 20x20 map ``StrategyGameEnv`` generates for ``map_seed`` without one."""
-    if map_file:
-        return FileIO.load_map(map_file)
-    return FileIO.generate_random_map(20, 20, num_players=2, seed=map_seed)
-
-
 def _game_digest(game_state: GameState, demonstrator_player: int) -> str:
     """A digest of every action the game recorded, and of the seat it was recorded from."""
     digest = hashlib.sha1(f"seat={demonstrator_player}".encode(), usedforsecurity=False)
@@ -871,21 +864,24 @@ def _play_episode(
     # seed. The 0xC0FFEEBAD constant is arbitrary; just needs to be
     # stable across runs.
     tiebreak_rng = random.Random(seed ^ 0xC0FFEEBAD) if (seed is not None and stochastic_tiebreak) else None
-    map_data = _load_map(map_file, map_seed)
-
     units = enabled_units if enabled_units is not None else ALL_UNIT_TYPES.copy()
-    game_state = GameState(
-        map_data,
-        num_players=2,
-        max_turns=max_turns,
-        enabled_units=units,
-        fog_of_war=fog_of_war,
-        engine_overrides=engine_overrides,
-        # The combat RNG (Rogue evade) gets its own stream from the episode
-        # seed, like tiebreak_rng above, so a seeded dataset is reproducible
-        # without shifting either bot stream (review core-10). None draws a
-        # fresh seed per episode.
-        seed=derive_seed(seed, "engine") if seed is not None else None,
+    game_state = new_game(
+        GameSetup(
+            # The map file, or the 20x20 map StrategyGameEnv generates for
+            # map_seed without one.
+            map_file=map_file or None,
+            map_seed=map_seed,
+            num_players=2,
+            max_turns=max_turns,
+            enabled_units=units,
+            fog_of_war=fog_of_war,
+            engine_overrides=engine_overrides,
+            # The combat RNG (Rogue evade) gets its own stream from the episode
+            # seed, like tiebreak_rng above, so a seeded dataset is reproducible
+            # without shifting either bot stream (review core-10). None draws a
+            # fresh seed per episode.
+            seed=derive_seed(seed, "engine") if seed is not None else None,
+        )
     )
 
     width = game_state.grid.width
@@ -1259,7 +1255,7 @@ def _grid_dims_from_map(map_file: str | None, map_seed: int | None = None) -> tu
     # GameState wraps map_data into a TileGrid; the env exposes
     # game_state.grid.{width,height} as the source of truth. Build a
     # disposable game_state to match exactly.
-    gs = GameState(_load_map(map_file, map_seed), num_players=2)
+    gs = new_game(GameSetup(map_file=map_file or None, map_seed=map_seed, num_players=2))
     return gs.grid.width, gs.grid.height
 
 

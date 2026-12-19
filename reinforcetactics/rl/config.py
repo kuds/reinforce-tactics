@@ -57,7 +57,7 @@ from reinforcetactics.rl.gym_env import (
     POTENTIAL_REWARD_KEYS,
     parse_agent_seat,
 )
-from reinforcetactics.rules import ALL_UNIT_TYPES
+from reinforcetactics.rules import ALL_UNIT_TYPES, unknown_unit_codes
 
 try:
     import yaml
@@ -1296,7 +1296,7 @@ class TrainingConfig:
             # (a bare KeyError, a broken pipe inside a SubprocVecEnv worker),
             # and [] meant "buy nothing" to one trainer and "buy anything"
             # to another.
-            unknown_units = [u for u in env.enabled_units if u not in ALL_UNIT_TYPES]
+            unknown_units = unknown_unit_codes(env.enabled_units)
             _require(
                 bool(env.enabled_units) and not unknown_units,
                 f"env.enabled_units must be null (all units) or a non-empty list of unit codes from "

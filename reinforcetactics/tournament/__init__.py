@@ -34,7 +34,7 @@ Example usage:
 """
 
 from .bots import BotDescriptor, BotType, create_bot_instance
-from .config import TournamentConfig, parse_bots_from_config
+from .config import TournamentConfig, parse_bots_from_config, startable_maps_in_directory
 from .elo import EloRatingSystem
 from .results import (
     GameResult,
@@ -66,6 +66,7 @@ __all__ = [
     # Config
     "TournamentConfig",
     "parse_bots_from_config",
+    "startable_maps_in_directory",
     # Runner
     "TournamentRunner",
 ]

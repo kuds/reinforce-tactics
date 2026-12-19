@@ -46,7 +46,7 @@ python3 scripts/tournament.py [OPTIONS]
 ### Options
 
 - `--maps PATH [PATH ...]`: List of map file paths to use in evaluation
-- `--map-dir PATH`: Directory to load all maps from (alternative to listing individual maps)
+- `--map-dir PATH`: Directory to load all maps from (alternative to listing individual maps). Maps a two-player game cannot be played out on are skipped, each with a logged reason: maps for another number of players, files that are not a rectangular grid of tile codes, and the scenario terrain in `maps/1v1` on which no player owns a building
 - `--map-pool-mode {cycle,random,all}`: How to select maps: `cycle` (default), `random`, or `all`
 - `--models-dir PATH`: Directory containing trained models (default: `models/`)
 - `--output-dir PATH`: Directory for results and replays (default: `tournament_results/`)
