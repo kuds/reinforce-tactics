@@ -191,7 +191,7 @@ def play_episode(env_kwargs: dict[str, Any], seed: int, *, raw_every: int = 0) -
             invalid += 1
             assert breakdown["invalid_penalty"] == rewards["invalid_action"]
             assert _game_snapshot(base) == before, f"refused action {chosen} changed the game: {where}"
-        assert abs(sum(breakdown.values()) - reward) < 1e-6, f"reward {reward} is not the sum of {breakdown}: {where}"
+        assert abs(sum(breakdown.values()) - float(reward)) < 1e-6, f"reward {reward} is not the sum of {breakdown}: {where}"
         if breakdown["terminal"] != 0:
             terminal_payments.append(breakdown["terminal"])
         if terminated or truncated:

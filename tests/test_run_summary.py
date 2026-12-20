@@ -732,7 +732,11 @@ def _seats(*wdl: tuple[int, int, int]) -> dict[str, dict]:
 
 def _paired_row(gate: tuple, other: tuple, *, other_counts: bool = True) -> dict:
     """A two-seat, paired-seed, both-modes eval row; ``other_counts`` False: an other_mode from before it had by_seat."""
-    totals = lambda seats: tuple(sum(seat[i] for seat in seats) for i in range(3))  # noqa: E731
+
+    def totals(seats: tuple) -> tuple[int, int, int]:
+        wins, draws, losses = (sum(seat[i] for seat in seats) for i in range(3))
+        return wins, draws, losses
+
     row = eval_row(100, *totals(gate), other=totals(other))
     row.update(by_seat=_seats(*gate), pair_seat_seeds=True)
     other_seats = _seats(*other)

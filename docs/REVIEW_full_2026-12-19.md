@@ -691,7 +691,7 @@ What was run:
 - The fix-up packages re-ran each second-review repro on copies of the reviewers' run directories (see [Second review of the branch](#second-review-of-the-branch)); the third review ran its own end-to-end checks against `8d9b90e`, and the final check against `ec726ce` and `8d9b90e` (see [Third review of the branch](#third-review-of-the-branch)).
 
 Not verified:
-- No real `docker build`; `.github/workflows/docker.yml` has never run (YAML parse and static tests only).
+- Docker only through `.github/workflows/docker.yml` on this PR: both images build and its smoke steps pass (the packages import, the training image has its assets, and `train_bootstrap.py --check-only` runs through the entrypoint). No training ran inside an image, and nothing was pushed.
 - No real GCS, Vertex or gcloud.
 - No full-size training run. The starter config was not trained to promotion, so whether an argument-less Vertex job ends with exit 0 or exit 3 is unknown.
 - AlphaZero has not been shown to learn; every tiny-run game was cut at the action cap.

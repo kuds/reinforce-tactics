@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -196,6 +197,27 @@ if __name__ == "__main__":
 """
 
 
+_STOP_NOTE = re.compile(r"received (SIG[A-Z]+): stopping at the next safe point")
+_EXIT_NOTE = re.compile(r"received (SIG[A-Z]+): exiting now")
+
+
+def _forcing_signal(transcript: str) -> signal.Signals:
+    """The signal that forced the exit: of SIGINT and SIGTERM sent together, the one the run handled second.
+
+    The order is not fixed. The kernel can hand each signal to a different
+    thread of the process, so Python can record SIGTERM before SIGINT. The
+    first signal's stop note can be missing too: a second signal handled while
+    the first handler is still running exits from inside it, before the note.
+    """
+    exits = _EXIT_NOTE.findall(transcript)
+    assert len(exits) == 1, transcript[-2000:]
+    forcing = signal.Signals[exits[0]]
+    assert forcing in (signal.SIGINT, signal.SIGTERM), transcript[-2000:]
+    first = signal.SIGTERM if forcing == signal.SIGINT else signal.SIGINT
+    assert _STOP_NOTE.findall(transcript) in ([], [first.name]), transcript[-2000:]
+    return forcing
+
+
 def test_a_second_signal_ends_a_run_whose_workers_are_mid_step(tmp_path):
     """The same hang as the trainer's below, in a few seconds: close() read worker 0's pipe again, for good."""
     script = tmp_path / "stepping.py"
@@ -212,7 +234,7 @@ def test_a_second_signal_ends_a_run_whose_workers_are_mid_step(tmp_path):
     try:
         assert process.stdout is not None and process.stdout.readline().strip() == "stepping"
         time.sleep(0.5)
-        # Two different signals at once (two of a kind would merge into one): a stop request, then the forced exit.
+        # Two different signals at once (two of a kind would merge into one); the first one handled is the stop request.
         process.send_signal(signal.SIGINT)
         process.send_signal(signal.SIGTERM)
         started = time.monotonic()
@@ -222,13 +244,15 @@ def test_a_second_signal_ends_a_run_whose_workers_are_mid_step(tmp_path):
             process.kill()
             process.communicate()
 
-    assert process.returncode == 128 + signal.SIGTERM, stderr
+    forcing = _forcing_signal(stderr)
+    assert process.returncode == 128 + forcing, stderr
     assert time.monotonic() - started < 10.0  # about 1 s: terminate, join (at most WORKER_EXIT_TIMEOUT), leave
     # Ended by closing its envs, not by the forced-exit limit (FORCED_EXIT_TIMEOUT), which is what an
     # ordinary close() came down to: it waited on worker 0's pipe until the limit ended the process.
     assert "still unwinding" not in stderr
     status = json.loads((tmp_path / "run" / "run_status.json").read_text(encoding="utf-8"))
-    assert (status["status"], status["forced"], status["exit_code"]) == ("interrupted", True, 143)
+    assert (status["status"], status["forced"], status["exit_code"]) == ("interrupted", True, 128 + forcing)
+    assert status["signal"] == {"number": int(forcing), "name": forcing.name}
 
 
 def _wait_for(path_exists, process: subprocess.Popen, seconds: float) -> None:
@@ -257,7 +281,7 @@ def test_a_second_signal_ends_a_self_play_run_with_subprocess_workers(tmp_path):
             # SB3 opens the TensorBoard file when learn() starts: the workers are stepping from here on.
             _wait_for(lambda: any(log_dir.glob("*/tensorboard/*/events.*")), process, 120.0)
             time.sleep(1.0)
-            # Two different signals at once (two of a kind would merge into one): a stop request, then the forced exit.
+            # Two different signals at once (two of a kind would merge into one); the first one handled is the stop request.
             process.send_signal(signal.SIGINT)
             process.send_signal(signal.SIGTERM)
             returncode = process.wait(timeout=15.0)  # hung here
@@ -267,11 +291,11 @@ def test_a_second_signal_ends_a_self_play_run_with_subprocess_workers(tmp_path):
                 process.wait()
 
     transcript = (tmp_path / "trainer.log").read_text(encoding="utf-8", errors="replace")
-    assert returncode == 128 + signal.SIGTERM, transcript[-2000:]
-    assert "received SIGTERM: exiting now" in transcript
+    forcing = _forcing_signal(transcript)
+    assert returncode == 128 + forcing, transcript[-2000:]
     assert "still unwinding" not in transcript  # ended by closing its envs, not by the time limit
     (run_dir,) = log_dir.iterdir()
     status = json.loads((run_dir / "run_status.json").read_text(encoding="utf-8"))
-    assert (status["status"], status["forced"], status["exit_code"]) == ("interrupted", True, 143)
-    assert status["signal"] == {"number": 15, "name": "SIGTERM"}
+    assert (status["status"], status["forced"], status["exit_code"]) == ("interrupted", True, 128 + forcing)
+    assert status["signal"] == {"number": int(forcing), "name": forcing.name}
     assert not (run_dir / "final_model.zip").exists()
