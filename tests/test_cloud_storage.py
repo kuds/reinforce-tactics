@@ -405,11 +405,20 @@ class _Bucket:
 
 
 def _checkpoint(run: Path, stage: str, steps: int) -> None:
-    """What the trainer does at a rolling checkpoint: the zip first, then the manifest that names its step."""
+    """What the trainer does at a rolling checkpoint: the zip first, then the manifest that names its step.
+
+    Both files get an mtime from ``steps``. The sync sees a same-size rewrite as
+    changed only when its mtime moves, and where file timestamps are coarse
+    (Linux before 6.13) two writes a millisecond apart can share one.
+    """
+    stamp = 1_700_000_000_000_000_000 + steps * 1_000_000_000
     (run / stage).mkdir(parents=True, exist_ok=True)
-    (run / stage / "latest.zip").write_bytes(f"weights@{steps}".encode())
+    zip_path = run / stage / "latest.zip"
+    zip_path.write_bytes(f"weights@{steps}".encode())
+    os.utime(zip_path, ns=(stamp, stamp))
     partial = run / "run_manifest.json.partial"
     partial.write_text(json.dumps({"current": {"stage": stage, "latest_timesteps": steps}}))
+    os.utime(partial, ns=(stamp, stamp))
     os.replace(partial, run / "run_manifest.json")
 
 
