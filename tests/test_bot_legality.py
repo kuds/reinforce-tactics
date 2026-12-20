@@ -188,8 +188,10 @@ def new_game(source, max_turns, seed, fog=False):
     """A seeded game from a map under maps/ (``1v1/beginner.csv``) or a scenario save (``saves/...json``)."""
     if source.startswith("saves/"):
         save = json.loads((ROOT / source).read_text())
+        # The scenarios record no RNG position (rng_state null), so ``seed`` seeds the game.
+        assert save["rng_state"] is None
         save.update(max_turns=max_turns, seed=seed)
-        return GameState.from_dict(save, FileIO.load_map(str(ROOT / save["map_file"]), for_ui=True, border_size=2))
+        return GameState.from_dict(save)
     seats = SEATS[source.split("/")[0]]
     return GameState(
         FileIO.load_map(str(MAPS_DIR / source)), num_players=seats, max_turns=max_turns, fog_of_war=fog, seed=seed

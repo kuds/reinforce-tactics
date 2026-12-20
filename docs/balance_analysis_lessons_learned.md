@@ -512,7 +512,8 @@ The shipping-default checklist for any balance-analysis run:
    the bot's design.
 5. **Don't compare runs across code commits without checking
    `engine_constants_hash`.** Balance changes that live in
-   `constants.py` (Unit stats, starting gold, structure income)
+   `reinforcetactics/rules.py` (`constants.py` before the rules/UI
+   split: Unit stats, starting gold, structure income)
    silently confound balance comparisons. The bootstrap doc's
    "engine-constant confound class" section is the relevant
    precedent — same lesson applies here.

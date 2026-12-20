@@ -4,10 +4,9 @@ Review findings covered here:
 
 * rltrain-10: raw YAML values reached the trainers unconverted (PyYAML reads
   ``3e-4`` and ``1.0e6`` as strings), nothing was range-checked
-  (``eval_freq: 0`` loaded), reward_config keys were unchecked,
-  ``purchase_explore_eps`` was accepted with flat_discrete (where the hook
-  does nothing), and a missing ``warm_start_path`` surfaced only after the
-  first stage's envs were built.
+  (``eval_freq: 0`` loaded), reward_config keys were unchecked, and a
+  missing ``warm_start_path`` surfaced only after the first stage's envs
+  were built.
 * rltrain-22 / rulebots-7 / rlenv-10 (config side): the curriculum opponent
   list was a hand-written copy of the bot registry that rejected ``master``,
   and ``opponent_kwargs`` were never checked against the bot they go to.
@@ -155,7 +154,6 @@ class TestTypeCoercion:
         ("ppo", "n_epochs", 0, "ppo.n_epochs"),
         ("ppo", "ent_coef", -0.1, "ppo.ent_coef"),
         ("ppo", "max_grad_norm", 0.0, "ppo.max_grad_norm"),
-        ("ppo", "purchase_explore_eps", 1.5, "ppo.purchase_explore_eps"),
         ("ppo", "lr_schedule", "cosine", "ppo.lr_schedule"),
         ("self_play", "bot_ratio", 1.0, "self_play.bot_ratio"),
         ("self_play", "pool_size", 0, "self_play.pool_size"),
@@ -175,21 +173,51 @@ def test_negative_seed_rejected():
         config_from_dict({"seed": -1})
 
 
-class TestPurchaseExplorationNeedsMultiDiscrete:
-    def test_ppo_level_eps_with_flat_discrete_rejected(self):
-        with pytest.raises(ValueError, match="purchase_explore_eps.*multi_discrete"):
-            _cfg(env={"action_space_type": "flat_discrete"}, ppo={"purchase_explore_eps": 0.1})
+class TestPurchaseExplorationRemoved:
+    """``purchase_explore_eps`` left the schema; every run recorded before that carries it switched off."""
 
-    def test_stage_schedule_with_flat_discrete_rejected(self):
-        with pytest.raises(ValueError, match="stage 's1'"):
-            _cfg(
-                env={"action_space_type": "flat_discrete"},
-                curriculum={"stages": [{**STAGE, "purchase_explore_eps": {"start": 0.2, "end": 0.0}}]},
-            )
+    def _recorded(self, ppo_eps=0.0, stage_eps=None):
+        """A full ``resolved_config.yaml`` dump as written while the option existed."""
+        recorded = _stage_cfg().to_dict()
+        recorded["ppo"]["purchase_explore_eps"] = ppo_eps
+        recorded["curriculum"]["stages"][0]["purchase_explore_eps"] = stage_eps
+        return recorded
 
-    def test_zero_eps_with_flat_and_positive_eps_with_multi_discrete_accepted(self):
-        _cfg(env={"action_space_type": "flat_discrete"}, curriculum={"stages": [{**STAGE, "purchase_explore_eps": 0.0}]})
-        _cfg(env={"action_space_type": "multi_discrete"}, ppo={"purchase_explore_eps": 0.1})
+    def test_a_record_with_the_option_off_still_loads(self):
+        from reinforcetactics.rl.bootstrap import recorded_config_from_dict
+
+        cfg = recorded_config_from_dict(self._recorded())
+        assert [s.name for s in cfg.curriculum.stages] == ["s1"]
+        dumped = cfg.to_dict()
+        assert "purchase_explore_eps" not in dumped["ppo"]
+        assert "purchase_explore_eps" not in dumped["curriculum"]["stages"][0]
+        recorded_config_from_dict(self._recorded(ppo_eps=0, stage_eps=0.0))
+
+    def test_resuming_a_run_recorded_with_the_option_off_sees_no_difference(self, tmp_path: Path):
+        from reinforcetactics.rl.bootstrap import resume_config_differences
+
+        (tmp_path / "resolved_config.yaml").write_text(yaml.safe_dump(self._recorded()))
+        assert resume_config_differences(_stage_cfg(), tmp_path) == []
+
+    @pytest.mark.parametrize(
+        ("kwargs", "where"),
+        [
+            ({"ppo_eps": 0.2}, "ppo.purchase_explore_eps = 0.2"),
+            ({"stage_eps": 0.2}, "curriculum.stages[0].purchase_explore_eps = 0.2"),
+            ({"stage_eps": {"start": 0.2, "end": 0.0}}, "curriculum.stages[0].purchase_explore_eps"),
+        ],
+    )
+    def test_a_record_that_used_the_option_is_refused_with_the_reason(self, kwargs, where):
+        from reinforcetactics.rl.bootstrap import recorded_config_from_dict
+
+        with pytest.raises(ValueError, match="this option was removed") as err:
+            recorded_config_from_dict(self._recorded(**kwargs))
+        assert where in str(err.value)
+        assert "unsound" in str(err.value) and "unused" in str(err.value)
+
+    def test_a_new_config_cannot_set_it(self):
+        with pytest.raises(ValueError, match="this option was removed"):
+            _cfg(env={"action_space_type": "multi_discrete"}, ppo={"purchase_explore_eps": 0.1})
 
 
 class TestWarmStartPathChecked:

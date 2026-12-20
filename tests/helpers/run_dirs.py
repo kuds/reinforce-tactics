@@ -2,7 +2,8 @@
 
 The layouts mirror what ``reinforcetactics/rl/bootstrap.py`` and
 ``scripts/train/train_bootstrap.py`` write today (``resolved_config.yaml``,
-per-row gate mode and ``other_mode``, stage step bounds, retries,
+per-row gate mode and ``other_mode``, stage step bounds, retries, the eval
+journal next to a finished stage's ``eval_results.json``,
 ``run_status.json`` / ``run_manifest.json``), and what the 2026-06 archive
 holds (greedy rows without ``deterministic``, the source YAML in the run
 root, a 15-column ``bootstrap_results.csv``, no run status).
@@ -137,7 +138,15 @@ def eval_row(
         row["eval_seconds"] = eval_seconds
     if other is not None:
         o = _counts(*other)
-        row["other_mode"] = {"deterministic": mode != "greedy", "gate_win_rate": o["win_rate"], **o, "avg_reward": 0.0}
+        row["other_mode"] = {
+            "deterministic": mode != "greedy",
+            "gate_win_rate": o["win_rate"],
+            **o,
+            "avg_reward": 0.0,
+            # As the eval callback writes it: one seat here, its rate and its counts.
+            "win_rate_by_seat": {"1": o["win_rate"]},
+            "by_seat": {"1": {k: o[k] for k in ("wins", "losses", "draws", "episodes")}},
+        }
         row["win_rate_stochastic" if mode == "greedy" else "win_rate_greedy"] = o["win_rate"]
     row["win_rate_greedy" if mode == "greedy" else "win_rate_stochastic"] = row["win_rate"]
     return row
@@ -301,10 +310,12 @@ def write_run(
     for s in stages:
         stage_dir = run / s["name"]
         stage_dir.mkdir(exist_ok=True)
-        if s["promoted"] is None:
+        # The journal: all a stage in progress has, and (in the current layout) kept when the stage ends.
+        if s["promoted"] is None or not legacy:
             with (stage_dir / "eval_results.jsonl").open("w", encoding="utf-8") as fh:
                 for r in s["rows"]:
                     fh.write(json.dumps(r) + "\n")
+        if s["promoted"] is None:
             continue
         (stage_dir / "config.json").write_text(
             json.dumps(_stage_config_json(s, cfg, legacy=legacy, seed=seed, eval_freq=eval_freq), indent=2), encoding="utf-8"

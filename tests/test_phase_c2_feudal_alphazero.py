@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -26,7 +25,6 @@ from reinforcetactics.rl.feudal_rl import (
     FeudalRLAgent,
     FeudalRolloutBuffer,
     StructuredMaskProvider,
-    _apply_action_masks,
     compute_intrinsic_reward,
     merge_finalized_buffers,
 )
@@ -42,6 +40,7 @@ from reinforcetactics.rl.observation import (
 )
 from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
 from reinforcetactics.utils.file_io import FileIO
+from tests.helpers.feudal import all_legal_masks, step_masks
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BEGINNER_MAP = "maps/1v1/beginner.csv"
@@ -112,6 +111,9 @@ class _DeterministicMockEnv:
         self.step_count = 0
         return _make_obs(self.h, self.w, fog_of_war=self.fog_of_war, seed=100), {}
 
+    def structured_action_masks(self):
+        return all_legal_masks(self.h, self.w)
+
     def step(self, action):
         self.step_count += 1
         obs = _make_obs(self.h, self.w, fog_of_war=self.fog_of_war, seed=100 + self.step_count)
@@ -148,7 +150,6 @@ def _save_tiny_alphazero_ckpt(
     *,
     num_res_blocks: int = 1,
     channels: int = 8,
-    num_action_types: int = RICH_NUM_ACTION_PLANES,
     fog_of_war: bool = False,
     iteration: int = 3,
 ) -> Path:
@@ -156,10 +157,8 @@ def _save_tiny_alphazero_ckpt(
     net = AlphaZeroNet(
         grid_height=gs.grid.height,
         grid_width=gs.grid.width,
-        num_action_types=num_action_types,
         num_res_blocks=num_res_blocks,
         channels=channels,
-        policy_head_type="conv",
         fog_of_war=fog_of_war,
     )
     torch.save(
@@ -172,7 +171,9 @@ def _save_tiny_alphazero_ckpt(
                 "grid_width": gs.grid.width,
                 "num_res_blocks": num_res_blocks,
                 "channels": channels,
-                "num_action_types": num_action_types,
+                # Recorded by checkpoints written while the layout was
+                # selectable; such checkpoints must keep loading.
+                "num_action_types": RICH_NUM_ACTION_PLANES,
                 "policy_head_type": "conv",
                 "fog_of_war": fog_of_war,
             },
@@ -188,18 +189,18 @@ def _save_tiny_alphazero_ckpt(
 
 
 class TestPhaseC2FeudalRL:
-    def test_apply_action_masks_per_row_all_false_produces_no_nan(self):
-        logits = [torch.tensor([[1.0, 2.0, 3.0], [0.5, -0.5, 0.2]])]
+    def test_ar_head_mask_per_row_all_false_produces_no_nan(self):
+        logits = torch.tensor([[1.0, 2.0, 3.0], [0.5, -0.5, 0.2]])
         # Row 0 has one valid action; row 1 is all-False.
-        masks = [torch.tensor([[True, False, False], [False, False, False]])]
-        masked = _apply_action_masks(logits, masks)[0]
+        mask = torch.tensor([[True, False, False], [False, False, False]])
+        masked = AutoregressiveActionHead._apply_mask(logits, mask)
 
         probs = torch.softmax(masked, dim=-1)
         assert torch.isfinite(probs).all()
         assert probs[0, 0].item() == pytest.approx(1.0)
         assert probs[0, 1].item() == pytest.approx(0.0)
-        # Row 1 fell back to unmasked logits rather than all -inf -> NaN.
-        torch.testing.assert_close(probs[1], torch.softmax(logits[0][1], dim=-1))
+        # Row 1 fell back to unmasked logits rather than a fully masked row.
+        torch.testing.assert_close(probs[1], torch.softmax(logits[1], dim=-1))
 
     def test_ar_head_gates_unit_type_logprob_and_entropy_on_create_only(self):
         torch.manual_seed(0)
@@ -241,24 +242,6 @@ class TestPhaseC2FeudalRL:
         m_create = provider.unit_type_mask(torch.tensor([0]), torch.tensor([1]), torch.tensor([1]))
         assert int(m_create.sum().item()) == 2
 
-    def test_unmasked_ar_update_does_not_crash_with_typeerror(self):
-        torch.manual_seed(0)
-        env = _DeterministicMockEnv(episode_length=30)
-        agent = FeudalRLAgent(
-            env.observation_space,
-            grid_width=env.grid_width,
-            grid_height=env.grid_height,
-            device="cpu",
-            autoregressive_worker=True,
-        )
-        agent.manager_horizon = 4
-        agent.setup_training(learning_rate=1e-3)
-        with pytest.warns(RuntimeWarning, match="structured_action_masks"):
-            buf = agent.collect_rollout(env, n_steps=12, gamma=0.99, gae_lambda=0.95)
-        assert not buf.store_masks
-        metrics = agent.update(buf, n_epochs=2, batch_size=6, clip_range=0.2, ent_coef=0.01, vf_coef=0.5, max_grad_norm=0.5)
-        assert all(np.isfinite(v) for v in metrics.values())
-
     def test_manager_update_runs_before_worker_encoder_mutation(self):
         torch.manual_seed(1)
         env = _DeterministicMockEnv(episode_length=30)
@@ -299,7 +282,8 @@ class TestPhaseC2FeudalRL:
         obs, _ = env.reset()
         agent._last_obs = obs
         agent.reset_goal()
-        buf1 = agent.collect_rollout(env, n_steps=2, gamma=0.5, gae_lambda=0.95)
+        # reward_scale=1.0: the sums below are in the env's own reward units.
+        buf1 = agent.collect_rollout(env, n_steps=2, gamma=0.5, gae_lambda=0.95, reward_scale=1.0)
         assert agent.goal_step_counter == 2
         assert len(buf1.m_rewards) == 1
         assert buf1.m_segment_lengths[0] == 2
@@ -308,7 +292,7 @@ class TestPhaseC2FeudalRL:
 
         # Second rollout starts mid-goal (2 prefix steps before opening new segment at step 2).
         # Collect 6 steps -> 2 prefix steps (not owned by any segment in buf2) + 4 steps in new segment.
-        buf2 = agent.collect_rollout(env, n_steps=6, gamma=0.5, gae_lambda=0.95)
+        buf2 = agent.collect_rollout(env, n_steps=6, gamma=0.5, gae_lambda=0.95, reward_scale=1.0)
         assert len(buf2.m_rewards) == 1
         assert buf2.m_segment_lengths[0] == 4
         # Discounted sum for 4 steps with r=1.0, gamma=0.5: 1 + 0.5 + 0.25 + 0.125 = 1.875
@@ -368,7 +352,7 @@ class TestPhaseC2FeudalRL:
     def test_merge_finalized_buffers_mixed_empty_and_nonempty_manager(self):
         obs = _make_obs()
         b_empty = FeudalRolloutBuffer()
-        b_empty.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5)
+        b_empty.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5, masks=step_masks(6, 6))
         b_empty.finalize()
         b_empty.compute_advantages(0.5, 0.0, 0.99, 0.95)
         # Even simulate a legacy 1-D empty manager array to verify defensive handling.
@@ -376,7 +360,7 @@ class TestPhaseC2FeudalRL:
 
         b_full = FeudalRolloutBuffer()
         b_full.add_manager_step(obs, np.array([1.0, 2.0, 0.0]), -0.5, 1.0)
-        b_full.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5)
+        b_full.add_worker_step(obs, np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5, masks=step_masks(6, 6))
         b_full.end_manager_segment(2.0, False, 1)
         b_full.finalize()
         b_full.compute_advantages(0.5, 1.0, 0.99, 0.95)
@@ -385,6 +369,8 @@ class TestPhaseC2FeudalRL:
         assert len(merged.w_rewards) == 2
         assert len(merged.m_rewards) == 1
         assert merged.m_obs_grid.shape == (1, 6, 6, GRID_CHANNELS)
+        assert merged.w_mask_atype.shape == (2, 10)
+        assert merged.w_mask_target.shape == (2, 36)
 
     def test_feudal_fow_visibility_rollout_update_and_checkpoint_roundtrip(self, tmp_path):
         torch.manual_seed(0)
@@ -485,17 +471,15 @@ class TestPhaseC2AlphaZero:
         conv_net = AlphaZeroNet(
             grid_height=20,
             grid_width=20,
-            num_action_types=RICH_NUM_ACTION_PLANES,
             num_res_blocks=6,
             channels=128,
-            policy_head_type="conv",
             fog_of_war=True,
         )
         total_params = sum(p.numel() for p in conv_net.parameters())
         policy_params = sum(p.numel() for p in conv_net.policy_head.parameters()) + sum(
             p.numel() for p in conv_net.end_turn_head.parameters()
         )
-        # Legacy FC head alone was 51.2M params on 20x20; conv policy head is < 10k params!
+        # The removed dense head alone was 51.2M params on 20x20; the conv policy head is < 10k.
         assert policy_params < 10_000
         assert total_params < 2_500_000
 
@@ -515,7 +499,7 @@ class TestPhaseC2AlphaZero:
         gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2, enabled_units=["W", "M", "C", "A"])
         gs.player_gold[1] = 1000
         node = MCTSNode(game_state=gs)
-        entries = node.get_legal_action_entries(gs.grid.width, gs.grid.height, num_action_types=RICH_NUM_ACTION_PLANES)
+        entries = node.get_legal_action_entries(gs.grid.width, gs.grid.height)
         create_types = {info["action"]["unit_type"] for _k, _idx, info in entries if info["key"] == "create_unit"}
         create_indices = {idx for _k, idx, info in entries if info["key"] == "create_unit"}
         assert create_types == {"W", "M", "C", "A"}
@@ -537,7 +521,7 @@ class TestPhaseC2AlphaZero:
         gs_hc._invalidate_cache()
 
         node_hc = MCTSNode(game_state=gs_hc)
-        hc_entries = node_hc.get_legal_action_entries(6, 6, num_action_types=RICH_NUM_ACTION_PLANES)
+        hc_entries = node_hc.get_legal_action_entries(6, 6)
         heal_entries = [e for e in hc_entries if e[2]["key"] == "heal"]
         cure_entries = [e for e in hc_entries if e[2]["key"] == "cure"]
         assert len(heal_entries) == 1 and len(cure_entries) == 1
@@ -555,11 +539,7 @@ class TestPhaseC2AlphaZero:
         gs_ms.units.extend([u1, u2, enemy])
         gs_ms._invalidate_cache()
         node_ms = MCTSNode(game_state=gs_ms)
-        atk_entries = [
-            e
-            for e in node_ms.get_legal_action_entries(6, 6, num_action_types=RICH_NUM_ACTION_PLANES)
-            if e[2]["key"] == "attack"
-        ]
+        atk_entries = [e for e in node_ms.get_legal_action_entries(6, 6) if e[2]["key"] == "attack"]
         assert len(atk_entries) == 2
         assert atk_entries[0][0] != atk_entries[1][0]
 
@@ -612,7 +592,6 @@ class TestPhaseC2AlphaZero:
         net = AlphaZeroNet(
             grid_height=gs.grid.height,
             grid_width=gs.grid.width,
-            num_action_types=RICH_NUM_ACTION_PLANES,
             num_res_blocks=1,
             channels=8,
         )
@@ -655,8 +634,7 @@ class TestPhaseC2AlphaZero:
         for i in range(8):
             buf.push([(i,)])
         assert len(buf) == 5
-        assert len(buf.sample(3)) == 3
-        assert len(buf.sample(10)) == 5
+        assert sorted(ex[0] for ex in buf.buffer) == [3, 4, 5, 6, 7]  # the oldest three were overwritten
 
         trainer = AlphaZeroTrainer(
             map_file=BEGINNER_MAP,
@@ -710,7 +688,8 @@ class TestPhaseC2AlphaZero:
         assert score == pytest.approx(0.525)
         assert trainer.last_eval_stats == {"wins": 1, "losses": 0, "draws": 19, "score": pytest.approx(0.525)}
 
-        # Now verify candidate rejection restores BOTH network weights AND optimizer state.
+        # Now verify that with gate_mode="revert" (no longer the default) candidate rejection restores
+        # BOTH network weights AND optimizer state.
         # Run 5 fast iterations where evaluation always rejects (score=0.0).
         trainer2 = AlphaZeroTrainer(
             map_file=BEGINNER_MAP,
@@ -724,6 +703,7 @@ class TestPhaseC2AlphaZero:
             max_game_steps=3,
             eval_games=2,
             eval_win_threshold=0.9,
+            gate_mode="revert",
             checkpoint_dir=str(tmp_path / "rej"),
             seed=1,
         )
@@ -758,26 +738,18 @@ class TestPhaseC2AlphaZero:
             seed=7,
         )
         trainer1.train()
-        ckpt = ckpt_dir / "alphazero_iter_0001.pt"
+        # The run's last iteration is saved once, as the final checkpoint (it used to be written a second
+        # time as alphazero_iter_0001.pt).
+        ckpt = ckpt_dir / "alphazero_final.pt"
         assert ckpt.is_file()
-        assert not (ckpt_dir / "alphazero_iter_0001.pt.partial").exists()
+        assert not list(ckpt_dir.glob("*.partial")) and not (ckpt_dir / "alphazero_iter_0001.pt").exists()
 
-        args = script.parse_args(
-            [
-                "--resume",
-                str(ckpt),
-                "--iterations",
-                "2",
-                "--games-per-iter",
-                "1",
-                "--epochs-per-iter",
-                "1",
-                "--checkpoint-dir",
-                str(ckpt_dir),
-            ]
-        )
-        resumed = script.build_trainer(args)
+        # Only the iteration total is given again: everything else is the checkpoint's.
+        args = script.parse_args(["--resume", str(ckpt), "--iterations", "2"])
+        resumed = script.build_trainer(args, script.run_directory(args))
         assert resumed.start_iteration == 1
+        assert (resumed.num_iterations, resumed.games_per_iteration, resumed.epochs_per_iteration) == (2, 1, 1)
+        assert resumed.checkpoint_dir == ckpt_dir
         assert resumed.map_file == BEGINNER_MAP
         assert resumed.enabled_units == ["W", "A"]
         assert resumed.lr == pytest.approx(5e-4)
@@ -809,13 +781,12 @@ class TestPhaseC2Wiring:
             tmp_path / "az_custom.pt",
             num_res_blocks=1,
             channels=8,
-            num_action_types=RICH_NUM_ACTION_PLANES,
         )
         gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
         bot = AlphaZeroBot(gs, player=2, model_path=str(az_ckpt), num_simulations=3, eval_batch_size=2)
         assert bot.network.num_res_blocks == 1
         assert bot.network.channels == 8
-        assert bot.network.num_action_types == RICH_NUM_ACTION_PLANES
+        assert bot.network.action_space_size == RICH_NUM_ACTION_PLANES * gs.grid.width * gs.grid.height
 
         # Take turn cleanly as player 2
         gs.end_turn()
@@ -844,16 +815,15 @@ class TestPhaseC2Wiring:
         az_ckpt = _save_tiny_alphazero_ckpt(tmp_path / "my_az.pt")
         feudal_ckpt = _save_tiny_feudal_ckpt(tmp_path / "my_feudal.pt")
         gs = GameState(FileIO.load_map(BEGINNER_MAP), num_players=2)
-        settings = MagicMock()
 
-        az_direct = create_bot(gs, 2, "AlphaZeroBot", settings, model_path=str(az_ckpt))
+        az_direct = create_bot(gs, 2, "AlphaZeroBot", model_path=str(az_ckpt))
         assert isinstance(az_direct, AlphaZeroBot)
         assert get_player_name(az_direct, "AlphaZeroBot", str(az_ckpt)) == "my_az"
 
-        az_via_model = create_bot(gs, 2, "ModelBot", settings, model_path=str(az_ckpt))
+        az_via_model = create_bot(gs, 2, "ModelBot", model_path=str(az_ckpt))
         assert isinstance(az_via_model, AlphaZeroBot)
 
-        feudal_via_model = create_bot(gs, 2, "ModelBot", settings, model_path=str(feudal_ckpt))
+        feudal_via_model = create_bot(gs, 2, "ModelBot", model_path=str(feudal_ckpt))
         assert isinstance(feudal_via_model, ModelBot) and feudal_via_model.is_feudal
 
     def test_tournament_discovers_and_builds_feudal_and_alphazero_pt(self, tmp_path):

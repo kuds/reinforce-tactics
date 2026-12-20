@@ -50,7 +50,7 @@ class TestHistory:
         replay.place_unit("W", 2, 2, 1)
         replay.place_unit("W", 5, 5, 1)
         for action in game.action_history:
-            execute_replay_action(replay, action, lambda x, y: (x, y), schema_version=3)
+            execute_replay_action(replay, action, lambda x, y: (x, y))
         assert sorted((u.x, u.y) for u in replay.units) == [(2, 2), (6, 6)]
 
 

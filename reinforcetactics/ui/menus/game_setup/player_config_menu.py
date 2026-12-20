@@ -65,7 +65,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
         self.option_bg_color = theme.OPTION_BG
         self.option_bg_hover_color = theme.OPTION_BG_HOVER
         self.option_bg_selected_color = theme.OPTION_BG_SELECTED
-        self.disabled_color = theme.DISABLED
 
         # Fonts
         self.title_font = get_display_font(theme.FONT_SIZE_TITLE)
@@ -93,7 +92,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
         # UI interaction tracking
         self.hover_element: dict[str, Any] | None = None
-        self.selected_element: dict[str, Any] | None = None
         self.interactive_elements: list[dict[str, Any]] = []
         # Keyboard focus into ``interactive_elements``. -1 means "nothing
         # focused", which keeps Enter meaning "start the game" until the
@@ -109,18 +107,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
         # Get language instance
         self.lang = get_language()
-
-        # Check which LLM providers have API keys configured (settings.json or env vars)
-        import os
-
-        from reinforcetactics.utils.settings import get_settings
-
-        settings = get_settings()
-        self.available_llm_bots = {
-            "OpenAIBot": bool(settings.get_api_key("openai") or os.getenv("OPENAI_API_KEY")),
-            "ClaudeBot": bool(settings.get_api_key("anthropic") or os.getenv("ANTHROPIC_API_KEY")),
-            "GeminiBot": bool(settings.get_api_key("google") or os.getenv("GOOGLE_API_KEY")),
-        }
 
         # Check if stable-baselines3 is available for ModelBot
         self.modelbot_available = self._check_modelbot_available()
@@ -154,47 +140,34 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
             if model_file.suffix not in (".zip", ".pt"):
                 return {"valid": False, "error": "Must be a .zip or .pt file"}
 
-            from reinforcetactics.core.game_state import GameState
-            from reinforcetactics.utils.file_io import FileIO
+            from reinforcetactics.core.setup import GameSetup, new_game
 
             # Validation uses the selected board shape and visibility channels.
             # A local seed for a random map leaves the real game's RNG alone.
-            terrain = FileIO.map_for_new_game(self.selected_map, self.num_players, seed=0)
-            if terrain is None:
-                return {"valid": False, "error": "Could not read the selected map"}
-            game = GameState(terrain, num_players=self.num_players, fog_of_war=self.fog_of_war)
-
-            if model_file.suffix == ".pt":
-                from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
-
-                kind, ckpt = inspect_pt_checkpoint(model_file)
-                if kind == "alphazero":
-                    from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-                    az_bot = AlphaZeroBot(
-                        game,
-                        player=2,
-                        model_path=str(model_path),
-                        num_simulations=1,
-                        preloaded_ckpt=ckpt,
+            try:
+                game = new_game(
+                    GameSetup(
+                        map_file=None if self.selected_map == "random" else self.selected_map,
+                        num_players=self.num_players,
+                        fog_of_war=self.fog_of_war,
+                        map_seed=0,
                     )
-                    if az_bot.network is None:
-                        return {"valid": False, "error": "Failed to load AlphaZero model"}
-                    return {"valid": True, "error": None}
-                if kind == "feudal":
-                    from reinforcetactics.game.model_bot import ModelBot
+                )
+            except (OSError, ValueError):
+                return {"valid": False, "error": "Could not read the selected map"}
 
-                    feudal_bot = ModelBot(game, player=2, model_path=str(model_path), preloaded_feudal_ckpt=ckpt)
-                    if not feudal_bot.is_feudal:
-                        return {"valid": False, "error": "Failed to load Feudal model"}
-                    return {"valid": True, "error": None}
-                return {"valid": False, "error": "Unrecognized .pt checkpoint format"}
+            # Built as the game will build it: the bot registry picks the
+            # class that plays the file (SB3, Feudal RL or AlphaZero) and
+            # refuses a .pt that is neither.
+            from reinforcetactics.game.bot_registry import build_model_bot
 
-            from reinforcetactics.game.model_bot import ModelBot
-
-            bot = ModelBot(game, player=2, model_path=str(model_path))
-
-            if bot.model is None:
+            bot = build_model_bot(game, 2, model_path)
+            loaded = (
+                getattr(bot, "model", None) is not None
+                or getattr(bot, "is_feudal", False)
+                or getattr(bot, "network", None) is not None
+            )
+            if not loaded:
                 return {"valid": False, "error": "Failed to load model"}
 
             return {"valid": True, "error": None}
@@ -352,7 +325,7 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                         config["model_path"] = None
                         self.model_validation.pop(player_idx, None)
                 else:
-                    # Unknown bot type (e.g. an LLM whose key was removed).
+                    # A bot type the cycle does not offer: start over at the default.
                     config["bot_type"] = DEFAULT_DIFFICULTY
             self.status_message = None
 
@@ -402,10 +375,9 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
 
     def _available_bot_types(self) -> list[str]:
         """Bot types the player can cycle through, in display order."""
-        # All built-in bots are always available; LLM bots need an API key
-        # and ModelBot needs stable-baselines3.
+        # All built-in bots are always available; ModelBot needs
+        # stable-baselines3 or PyTorch.
         bot_types = list(DIFFICULTY_BOTS)
-        bot_types.extend(name for name, available in self.available_llm_bots.items() if available)
         if self.modelbot_available:
             bot_types.append("ModelBot")
         return bot_types
@@ -578,9 +550,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                     "SimpleBot": "Simple Bot",
                     "MediumBot": "Medium Bot",
                     "AdvancedBot": "Advanced Bot",
-                    "OpenAIBot": "OpenAI (GPT)",
-                    "ClaudeBot": "Claude",
-                    "GeminiBot": "Gemini",
                     "ModelBot": "Custom Model",
                 }
                 diff_text = (
@@ -588,10 +557,6 @@ class PlayerConfigMenu(ScreenBootstrapMixin):
                     if bot_type in DIFFICULTY_BOTS
                     else bot_display_names.get(bot_type, bot_type)
                 )
-
-                # Add indicator if bot is unavailable (no API key)
-                if bot_type in self.available_llm_bots and not self.available_llm_bots[bot_type]:
-                    diff_text += " (No API Key)"
 
                 diff_rect = self._draw_button(diff_x, y_pos, diff_text, "difficulty_select", i, disabled=False)
 

@@ -29,7 +29,6 @@ from reinforcetactics.ui.menus.save_load.replay_selection_menu import ReplaySele
 
 # Save/load menus
 from reinforcetactics.ui.menus.save_load.save_game_menu import SaveGameMenu
-from reinforcetactics.ui.menus.settings.api_keys_menu import APIKeysMenu
 from reinforcetactics.ui.menus.settings.language_menu import LanguageMenu
 
 # Settings menus
@@ -52,7 +51,6 @@ __all__ = [
     # Settings
     "SettingsMenu",
     "LanguageMenu",
-    "APIKeysMenu",
     "CreditsMenu",
     # In-game
     "PauseMenu",

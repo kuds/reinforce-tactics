@@ -6,7 +6,7 @@ title: Bot Tournaments
 
 # Bot Tournaments
 
-Welcome to the Reinforce Tactics Bot Tournament page! This page tracks official tournament results between different bot types, showcasing the performance of rule-based bots, LLM-powered bots, and trained RL models.
+Welcome to the Reinforce Tactics Bot Tournament page! This page tracks official tournament results between different bot types, showcasing the performance of rule-based bots and trained RL models. The Version 0.1.0 and 0.1.1 results below also include LLM-powered bots and are kept as a historical record.
 
 ## What are Tournaments?
 
@@ -62,12 +62,8 @@ A curriculum bridge bot, not a standalone strategy:
 - **Per-episode**: each episode plays entirely as the sampled bot (no mid-episode switching), so the harder bot's multi-turn strategy is preserved on the episodes where it is selected
 - Used as a stepping stone in the bootstrap curriculum (`configs/ppo/bootstrap.yaml`) — e.g. the `simple → medium` and `medium → advanced` bridges
 
-### LLM Bots
-AI-powered by Large Language Models:
-- **OpenAIBot**: Powered by GPT models
-- **ClaudeBot**: Powered by Anthropic's Claude
-- **GeminiBot**: Powered by Google's Gemini
-- Uses natural language reasoning to make strategic decisions
+### LLM Bots (removed)
+LLM bot support has been removed from Reinforce Tactics. The LLM-powered bots in the Version 0.1.0 and 0.1.1 tournaments below are a dated experiment: the games were played in December 2025 with the model versions named in each tournament (Claude Haiku 4.5, Claude Sonnet 4.5, GPT-5 Mini, Gemini 2.0 Flash and Gemini 3.0 Flash preview) and the prompts of that time, so they cannot be re-run with the current code and the numbers should not be read as a ranking of today's models. The raw results are kept in `tournament_results/`, and the removed bot code can be recovered from the repository history: it was last present at commit `8d9b90e` (`reinforcetactics/game/llm_bot.py`, `reinforcetactics/game/llm_prompts.py`).
 
 ### Model Bots
 Trained using Reinforcement Learning:
@@ -457,7 +453,6 @@ Each bot type has different characteristics:
 - **AdvancedBot**: Extends MediumBot with enhanced unit composition, mountain positioning, ranged combat prioritization, and special ability usage
 - **MasterBot**: Extends AdvancedBot with threat maps, HP-ascending focus fire, HQ-snipe priority, and Haste follow-through
 - **MixedBot**: Curriculum-only — samples easy/hard inner bot per episode for bootstrap training
-- **LLM Bots**: Creative but sometimes unpredictable
 - **Model Bots**: Optimized but may overfit to training conditions
 
 ### Map-Specific Performance
@@ -469,7 +464,9 @@ Different maps favor different strategies:
 
 ## Tournament Archive
 
-All tournament replays are saved as JSON files and can be watched using the game's replay system:
+The archived 0.1.0 and 0.1.1 results above keep their standings in `tournament_results/` (0.1.1 also keeps its LLM logs), but not their replays: the two 0.1.1 replays that were committed used the first replay format, which the game no longer loads, and were removed.
+
+A tournament you run yourself saves a replay of every game as a JSON file under `<output-dir>/replays/<map>/`, and you can watch it with the game's replay system:
 
 ```bash
 # Start GUI mode, then choose "Watch Replay" from the main menu

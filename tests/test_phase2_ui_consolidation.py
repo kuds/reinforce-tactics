@@ -35,7 +35,6 @@ from reinforcetactics.ui.menus.map_editor.map_editor import MapEditor
 from reinforcetactics.ui.menus.save_load.load_game_menu import LoadGameMenu
 from reinforcetactics.ui.menus.save_load.replay_selection_menu import ReplaySelectionMenu
 from reinforcetactics.ui.menus.save_load.save_game_menu import SaveGameMenu, sanitize_save_name
-from reinforcetactics.ui.menus.settings.api_keys_menu import APIKeysMenu
 from reinforcetactics.ui.menus.settings.graphics_menu import GraphicsMenu
 from reinforcetactics.ui.menus.settings.settings_menu import SettingsMenu
 from reinforcetactics.ui.renderer import Renderer
@@ -80,19 +79,7 @@ class TestUnifiedScreenLoopAndSession:
     def test_all_screens_inherit_shared_run_loop(self):
         assert Menu.run is ScreenBootstrapMixin.run
         assert PlayerConfigMenu.run is ScreenBootstrapMixin.run
-        assert APIKeysMenu.run is ScreenBootstrapMixin.run
         assert MapEditor.run is ScreenBootstrapMixin.run
-
-    def test_api_keys_menu_saves_and_exits_via_shared_run(self, headless_pygame, monkeypatch):
-        screen = pygame.display.set_mode((800, 600))
-        menu = APIKeysMenu(screen)
-        menu.key_inputs["openai"].text = "sk-test-123456789"
-        events = iter([[pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN, mod=0, unicode="\r")]])
-        monkeypatch.setattr(pygame.event, "get", lambda: next(events, []))
-
-        saved = menu.run()
-        assert saved is True
-        assert settings_module.get_settings().get_api_key("openai") == "sk-test-123456789"
 
     def test_managed_display_session_keeps_pygame_alive_between_matches(self, headless_pygame, monkeypatch):
         monkeypatch.setattr(game_loop.GameSession, "run", lambda self: "main_menu")
@@ -375,35 +362,6 @@ class TestActionExecutorAndInputHandler:
 
 
 class TestResponsiveLayoutsAndReplayPlayer:
-    def test_api_keys_menu_compact_layout_and_tab_cycling(self, headless_pygame):
-        screen = pygame.display.set_mode((640, 480))
-        menu = APIKeysMenu(screen)
-        menu.test_messages["openai"] = "Connection failed: invalid API key provided"
-        menu.test_messages["anthropic"] = "Connection successful!"
-        menu.draw()
-
-        # Title never overlaps instructions
-        assert menu.title_rect.bottom <= menu.instructions_rect.top
-        # Inputs and buttons fit within 640x480
-        for rect in (*menu.input_rects.values(), *menu.button_rects.values()):
-            assert screen.get_rect().contains(rect), f"overflowed rect: {rect}"
-        # Test message never overlaps next provider's label
-        assert not menu.test_message_rects["openai"].colliderect(menu.provider_label_rects["anthropic"])
-        assert not menu.test_message_rects["anthropic"].colliderect(menu.provider_label_rects["google"])
-
-        # Tab / Shift+Tab cycles cleanly across all 3 providers + None
-        assert menu.active_input is None
-        menu.handle_input(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, mod=0))
-        assert menu.active_input == "openai"
-        menu.handle_input(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, mod=0))
-        assert menu.active_input == "anthropic"
-        menu.handle_input(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, mod=0))
-        assert menu.active_input == "google"
-        menu.handle_input(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, mod=0))
-        assert menu.active_input is None
-        menu.handle_input(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_TAB, mod=pygame.KMOD_SHIFT))
-        assert menu.active_input == "google"
-
     def test_player_config_menu_4p_modelbot_and_french_labels_fit(self, headless_pygame, monkeypatch):
         monkeypatch.setattr(language_module, "_language_instance", language_module.Language("french"))
         screen = pygame.display.set_mode((900, 700))
@@ -499,6 +457,7 @@ class TestResponsiveLayoutsAndReplayPlayer:
             game.end_turn()
         replay_data = {
             "game_info": {
+                "replay_schema_version": 3,
                 "num_players": 2,
                 "fog_of_war": True,
                 "initial_map": game.initial_map_data,
@@ -577,3 +536,19 @@ class TestI18nCompleteness:
             assert lang.get("player_config.fog_of_war") == TRANSLATIONS[lang_name]["player_config.fog_of_war"]
             assert lang.get("map_editor.title") == TRANSLATIONS[lang_name]["map_editor.title"]
             assert get_language() is not None
+
+    def test_every_translation_key_is_used_by_the_package(self):
+        # A key nobody looks up is dead text that five tables keep in step.
+        # A key counts as used when it appears as a string literal anywhere
+        # in the package, or falls under a prefix that code completes at
+        # run time (``lang.get(f"player_config.{bot_type}", ...)``).
+        dynamic_prefixes = ("player_config.",)
+        literals: set[str] = set()
+        for py_file in (REPO_ROOT / "reinforcetactics").rglob("*.py"):
+            if py_file.name == "language.py":
+                continue
+            for node in ast.walk(ast.parse(py_file.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    literals.add(node.value)
+        unused = sorted(key for key in TRANSLATIONS["english"] if key not in literals and not key.startswith(dynamic_prefixes))
+        assert unused == []

@@ -382,8 +382,8 @@ class Unit:
             "attack_buff_turns": self.attack_buff_turns,
             "original_x": self.original_x,
             "original_y": self.original_y,
-            # end_turn resets a structure the unit stepped off only if it
-            # has_moved, so a mid-turn save must keep it.
+            # cancel_move takes a move back only if the unit has_moved, so a
+            # mid-turn save must keep it.
             "has_moved": self.has_moved,
             # Fog of war: the enemies it may attack this action (those in
             # sight when the action began); None = not captured yet.
@@ -430,7 +430,7 @@ class Unit:
         unit.original_x = data.get("original_x", unit.x)
         unit.original_y = data.get("original_y", unit.y)
         # Saves before has_moved was recorded: a unit away from where its
-        # action started has moved (the only case end_turn acts on).
+        # action started has moved.
         unit.has_moved = data.get("has_moved", (unit.x, unit.y) != (unit.original_x, unit.original_y))
         snapshot = data.get("visible_enemies_at_action_start")
         unit.visible_enemies_at_action_start = {(x, y) for x, y in snapshot} if snapshot is not None else None

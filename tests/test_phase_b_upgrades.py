@@ -780,8 +780,8 @@ class TestSelfPlayPhaseBFixes:
                 model.save(tmp_path / f"opponent_{ts}.zip")
 
             pool = OpponentPool(max_size=2, save_dir=str(tmp_path))
-            loaded = pool.load_from_disk(MaskablePPO)
-            assert loaded == 3
+            # Only the newest max_size snapshots are read (all three used to be loaded, the oldest then dropped).
+            assert pool.load_from_disk() == 2
             assert [m["timestep"] for m in pool.metadata] == [90_000, 100_000]
         finally:
             env.close()

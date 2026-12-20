@@ -32,6 +32,14 @@ because one batched ``predict`` samples every env's action together, so its
 stochastic results are reproducible but not equal to the serial path's.
 Without a ``seed`` a stochastic evaluation samples from the global generator
 as before.
+
+A deterministic evaluation plays the policy's argmax, except right after
+the env rejected an action: the state is unchanged, so the argmax would be
+the same rejected action until ``max_steps``. A multi_discrete policy's
+per-dimension argmax can combine legal dimensions into such an action. That
+step is sampled from the masked distribution instead, from the episode's own
+stream when there is a ``seed``, and is counted per episode in the result's
+``resampled_actions``.
 """
 
 from __future__ import annotations
@@ -42,16 +50,18 @@ import json
 import logging
 import math
 import multiprocessing as mp
+import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from statistics import NormalDist
 from typing import Any
 from uuid import uuid4
 
 import numpy as np
 
 from reinforcetactics import logsetup
+from reinforcetactics.experiments.artifacts import CAPTURE_TYPES, END_REASONS, REWARD_COMPONENTS
+from reinforcetactics.experiments.stats import wilson_bounds, z_one_sided
 
 logger = logging.getLogger(__name__)
 
@@ -91,12 +101,9 @@ ACTION_TYPE_NAMES = (
     "attack_buff",
 )
 
-# Reward components emitted in info["reward_breakdown"] by StrategyGameEnv.
-REWARD_COMPONENTS = ("action", "shaping_delta", "invalid_penalty", "terminal")
-
-# Episode-end reasons emitted in info["end_reason"] by StrategyGameEnv.
-# See gym_env.py for the classification rules.
-END_REASONS = ("hq_capture", "elimination", "max_turns_draw", "max_steps_truncate", "resign")
+# REWARD_COMPONENTS (info["reward_breakdown"]) and END_REASONS
+# (info["end_reason"]; see gym_env.py for the classification rules) are the
+# eval-row schema names in ``experiments.artifacts``, shared with the report.
 
 # Unit types tracked by ``info["episode_stats"]["units_built"]``. Mirrors
 # ``reinforcetactics.rules.ALL_UNIT_TYPES`` so this module stays
@@ -127,23 +134,16 @@ ALL_COMBAT_STAT_KEYS = (*COMBAT_STAT_KEYS, *COUNTER_COMBAT_STAT_KEYS, *HEALING_S
 # Support / ability action counters surfaced via ``info["episode_stats"]``.
 ABILITY_STAT_KEYS = ("moves", "heals", "cures", "paralyzes", "hastes", "defence_buffs", "attack_buffs")
 
-# Structure types tracked under ``info["episode_stats"]["captures_by_type"]``.
-# Populated by ``StrategyGameEnv._execute_action`` whenever a seize action
-# captures a tile; aggregated here so eval_results.json shows per-structure
-# capture counts (towers vs buildings vs HQ) rather than only the total.
-CAPTURE_STRUCTURE_TYPES = ("tower", "building", "hq")
-
 
 # ---------------------------------------------------------------------------
-# Wilson score bound (review rltrain-12 / prior-5)
+# Wilson score bound (review rltrain-12 / prior-5). The formula and the
+# quantile live in experiments/stats.py; these are the gate's names for them.
 # ---------------------------------------------------------------------------
 
 
 def z_for_confidence(confidence: float) -> float:
     """The one-sided standard-normal quantile for ``confidence`` (0.95 -> 1.645)."""
-    if not 0.0 < confidence < 1.0:
-        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
-    return float(NormalDist().inv_cdf(confidence))
+    return z_one_sided(confidence)
 
 
 def wilson_lower_bound(successes: float, n: int, z: float) -> float:
@@ -154,14 +154,7 @@ def wilson_lower_bound(successes: float, n: int, z: float) -> float:
     95% interval, :func:`z_for_confidence` a one-sided bound. ``n == 0``
     returns 0.0 (nothing measured, nothing proven).
     """
-    if n <= 0:
-        return 0.0
-    p = min(max(float(successes) / n, 0.0), 1.0)
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    centre = p + z2 / (2.0 * n)
-    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
-    return max(0.0, (centre - margin) / denom)
+    return wilson_bounds(successes, n, z)[0]
 
 
 def wilson_upper_bound(successes: float, n: int, z: float) -> float:
@@ -171,14 +164,7 @@ def wilson_upper_bound(successes: float, n: int, z: float) -> float:
     whether a fast screen block could plausibly clear the promotion gate
     without running the remaining episodes. ``n == 0`` returns 1.0.
     """
-    if n <= 0:
-        return 1.0
-    p = min(max(float(successes) / n, 0.0), 1.0)
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    centre = p + z2 / (2.0 * n)
-    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
-    return min(1.0, (centre + margin) / denom)
+    return wilson_bounds(successes, n, z)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -269,9 +255,24 @@ def _action_type_name(at: Any) -> str | None:
     return None
 
 
-def _can_use_policy_dist(model: Any) -> bool:
-    """Return True when ``model`` exposes an SB3 actor-critic ``policy.get_distribution``."""
+def _policy_of(model: Any) -> Any:
+    """The actor-critic policy of ``model``: its ``.policy``, or ``model`` itself when it is a bare policy.
+
+    The promotion confirmation evaluates a copy of the policy network loaded
+    with ``best_model.zip``'s weights, not an SB3 algorithm object. It must
+    take the same per-episode sampling path as a full model, or its result
+    would depend on the pool size and could not be reproduced from the
+    checkpoint and the recorded seed.
+    """
     policy = getattr(model, "policy", None)
+    if policy is None and callable(getattr(model, "get_distribution", None)):
+        policy = model
+    return policy
+
+
+def _can_use_policy_dist(model: Any) -> bool:
+    """Return True when ``model`` exposes an SB3 actor-critic ``get_distribution`` (see :func:`_policy_of`)."""
+    policy = _policy_of(model)
     return (
         policy is not None
         and callable(getattr(policy, "get_distribution", None))
@@ -301,6 +302,45 @@ def _policy_accepts_action_masks(policy: Any) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _categorical_parts(dist: Any) -> Any:
+    """The torch distribution(s) inside an SB3 distribution: one ``Categorical``, a list of them, or None.
+
+    SB3's categorical and multi-categorical distributions keep them in
+    ``distribution``; sb3-contrib's ``MaskableMultiCategoricalDistribution``
+    (a masked multi_discrete policy) keeps its list in ``distributions``.
+    """
+    inner = getattr(dist, "distribution", None)
+    if inner is None:
+        inner = getattr(dist, "distributions", None)
+    return inner
+
+
+def _model_predict(
+    model: Any,
+    obs: Any,
+    *,
+    action_masks: np.ndarray | None,
+    has_action_masks: bool,
+    deterministic: bool,
+    sample_rows: Sequence[bool],
+    batched: bool,
+) -> Any:
+    """``model.predict``, with ``deterministic=False`` for the rows of ``sample_rows`` of a greedy call."""
+    # One observation is predicted once; a batch takes each row from the greedy or the sampled call.
+    sample_one = not batched and any(sample_rows)
+    predict_kwargs: dict[str, Any] = {"deterministic": deterministic and not sample_one}
+    if has_action_masks and action_masks is not None:
+        predict_kwargs["action_masks"] = action_masks
+    actions, _ = model.predict(obs, **predict_kwargs)
+    if batched and deterministic and any(sample_rows):
+        predict_kwargs["deterministic"] = False
+        sampled, _ = model.predict(obs, **predict_kwargs)
+        actions = np.array(actions, copy=True)
+        rows = np.asarray(sample_rows, dtype=np.bool_)
+        actions[rows] = np.asarray(sampled)[rows]
+    return actions
+
+
 def _predict_step(
     model: Any,
     obs: Any,
@@ -311,29 +351,43 @@ def _predict_step(
     batched: bool,
     generators: Sequence[Any] | None = None,
     track_policy_health: bool = False,
+    resample: Sequence[bool] | None = None,
 ) -> tuple[Any, list[dict[str, Any]] | None]:
     """Predict next action(s) and optionally extract single-pass policy-health diagnostics.
 
     When ``model`` exposes an SB3 actor-critic ``policy.get_distribution`` and
     either ``track_policy_health`` is enabled or per-episode ``generators`` are
-    provided for seeded stochastic evaluation, samples actions directly from the
+    provided for seeded sampling, samples actions directly from the
     distribution in one forward pass. Per-episode CPU ``torch.Generator`` draws
     make stochastic evaluation identical between serial (:func:`evaluate_model`)
     and vectorized (:func:`evaluate_model_vec`) pools of any size.
+
+    ``resample`` marks rows (in batch order) of a ``deterministic`` call that
+    are sampled from the masked distribution instead of taking its argmax: the
+    evaluators set it for an episode whose previous action the env rejected,
+    since the argmax of the unchanged state would be rejected again.
     """
+    n_rows = len(resample) if resample is not None else 1
+    sample_rows = [not deterministic or bool(resample is not None and resample[k]) for k in range(n_rows)]
+    sampling = any(sample_rows)
     use_policy_dist = _can_use_policy_dist(model) and (
-        track_policy_health or (not deterministic and generators is not None and any(g is not None for g in generators))
+        track_policy_health or (sampling and generators is not None and any(g is not None for g in generators))
     )
     if not use_policy_dist:
-        predict_kwargs: dict[str, Any] = {"deterministic": deterministic}
-        if has_action_masks and action_masks is not None:
-            predict_kwargs["action_masks"] = action_masks
-        actions, _ = model.predict(obs, **predict_kwargs)
+        actions = _model_predict(
+            model,
+            obs,
+            action_masks=action_masks,
+            has_action_masks=has_action_masks,
+            deterministic=deterministic,
+            sample_rows=sample_rows,
+            batched=batched,
+        )
         return actions, None
 
     import torch
 
-    policy = model.policy
+    policy = _policy_of(model)
     was_training = bool(getattr(policy, "training", False))
     policy.set_training_mode(False)
     try:
@@ -346,42 +400,51 @@ def _predict_step(
                 mask_2d = mask_arr if batched else mask_arr[None, :]
                 dist_kwargs["action_masks"] = mask_2d
             dist = policy.get_distribution(obs_t, **dist_kwargs)
-            inner = getattr(dist, "distribution", None)
+            inner = _categorical_parts(dist)
             is_multi = isinstance(inner, (list, tuple)) and bool(inner) and all(hasattr(d, "probs") for d in inner)
             is_single = not is_multi and inner is not None and hasattr(inner, "probs")
             if not (is_single or is_multi):
                 # Non-categorical distribution: fall back to model.predict().
-                predict_kwargs = {"deterministic": deterministic}
-                if has_action_masks and action_masks is not None:
-                    predict_kwargs["action_masks"] = action_masks
-                actions, _ = model.predict(obs, **predict_kwargs)
+                actions = _model_predict(
+                    model,
+                    obs,
+                    action_masks=action_masks,
+                    has_action_masks=has_action_masks,
+                    deterministic=deterministic,
+                    sample_rows=sample_rows,
+                    batched=batched,
+                )
                 return actions, None
 
             values_np: np.ndarray | None = None
             if track_policy_health and callable(getattr(policy, "predict_values", None)):
                 values_np = policy.predict_values(obs_t).detach().cpu().reshape(-1).numpy()
 
+            def generator_of(k: int) -> Any:
+                return generators[k] if generators is not None and k < len(generators) else None
+
+            def sampled_row(k: int) -> bool:
+                return not deterministic or (k < len(sample_rows) and sample_rows[k])
+
             if is_single:
                 assert inner is not None
                 probs_cpu = inner.probs.detach().cpu().to(dtype=torch.float32).clamp(min=0.0)
                 batch_size, n_choices = probs_cpu.shape
                 greedy_idx = torch.argmax(probs_cpu, dim=-1)
-                if deterministic:
+                if not sampling:
                     chosen_idx = greedy_idx
-                elif generators is not None:
+                elif not deterministic and generators is None:
+                    chosen_idx = dist.get_actions(deterministic=False).detach().cpu().reshape(-1).to(dtype=torch.int64)
+                else:
                     rows = []
                     for k in range(batch_size):
                         row_p = probs_cpu[k]
-                        gen = generators[k] if k < len(generators) else None
-                        if float(row_p.sum().item()) <= 0.0:
+                        if not sampled_row(k) or float(row_p.sum().item()) <= 0.0:
                             rows.append(int(greedy_idx[k].item()))
-                        elif gen is not None:
-                            rows.append(int(torch.multinomial(row_p, 1, generator=gen).item()))
                         else:
-                            rows.append(int(torch.multinomial(row_p, 1).item()))
+                            # generator None: torch's global stream.
+                            rows.append(int(torch.multinomial(row_p, 1, generator=generator_of(k)).item()))
                     chosen_idx = torch.tensor(rows, dtype=torch.int64)
-                else:
-                    chosen_idx = dist.get_actions(deterministic=False).detach().cpu().reshape(-1).to(dtype=torch.int64)
 
                 diags: list[dict[str, Any]] | None = None
                 if track_policy_health:
@@ -418,22 +481,19 @@ def _predict_step(
             batch_size = sub_probs[0].shape[0]
             n_dims = len(sub_probs)
             greedy_mat = np.stack([torch.argmax(p, dim=-1).numpy() for p in sub_probs], axis=-1)
-            if deterministic:
+            if not sampling:
                 chosen_mat = greedy_mat.copy()
-            elif generators is not None:
-                chosen_mat = np.zeros((batch_size, n_dims), dtype=np.int64)
+            elif not deterministic and generators is None:
+                chosen_mat = dist.get_actions(deterministic=False).detach().cpu().numpy().reshape(batch_size, n_dims)
+            else:
+                chosen_mat = greedy_mat.astype(np.int64)
                 for k in range(batch_size):
-                    gen = generators[k] if k < len(generators) else None
+                    if not sampled_row(k):
+                        continue
                     for d_i, p_d in enumerate(sub_probs):
                         row_p = p_d[k]
-                        if float(row_p.sum().item()) <= 0.0:
-                            chosen_mat[k, d_i] = int(greedy_mat[k, d_i])
-                        elif gen is not None:
-                            chosen_mat[k, d_i] = int(torch.multinomial(row_p, 1, generator=gen).item())
-                        else:
-                            chosen_mat[k, d_i] = int(torch.multinomial(row_p, 1).item())
-            else:
-                chosen_mat = dist.get_actions(deterministic=False).detach().cpu().numpy().reshape(batch_size, n_dims)
+                        if float(row_p.sum().item()) > 0.0:
+                            chosen_mat[k, d_i] = int(torch.multinomial(row_p, 1, generator=generator_of(k)).item())
 
             diags = None
             if track_policy_health:
@@ -502,6 +562,8 @@ class _EpisodeTracker:
         track_breakdown: bool,
         keep_trace: bool,
         track_policy_health: bool = False,
+        gamma: float | None = None,
+        turn_discounting: bool = False,
     ) -> None:
         self.index = index
         self.seed = seed
@@ -509,6 +571,15 @@ class _EpisodeTracker:
         self.agent_player = agent_player
         self.reward = 0.0
         self.length = 0
+        # Steps of a deterministic eval sampled because the env rejected the step before (see _predict_step).
+        self.resampled_actions = 0
+        # The return the critic is trained to predict at the first state:
+        # discounted by ``gamma`` per step, or per turn end under turn
+        # discounting. None when the model's gamma is unknown.
+        self._gamma = gamma
+        self._turn_discounting = bool(turn_discounting)
+        self._discount = 1.0
+        self.discounted_return: float | None = 0.0 if gamma is not None else None
         self.action_counts = {name: 0 for name in ACTION_TYPE_NAMES} if track_breakdown else None
         self.reward_components = {name: 0.0 for name in REWARD_COMPONENTS} if track_breakdown else None
         self.trace: list[dict] | None = [] if keep_trace else None
@@ -532,9 +603,16 @@ class _EpisodeTracker:
         info: Mapping[str, Any],
         *,
         diag: Mapping[str, Any] | None = None,
+        resampled: bool = False,
     ) -> None:
         self.reward += float(reward)
         self.length += 1
+        self.resampled_actions += int(resampled)
+        if self._gamma is not None and self.discounted_return is not None:
+            self.discounted_return += self._discount * float(reward)
+            # ppo_extensions.TurnDiscountedMaskablePPO treats a step without the flag as a turn end.
+            if not self._turn_discounting or info.get("is_turn_end", True):
+                self._discount *= self._gamma
         if diag is not None:
             self.diag_steps += 1
             if diag.get("greedy_disagreed"):
@@ -579,6 +657,7 @@ class _EpisodeTracker:
                     "unit_type": info.get("unit_type"),
                     "turn": int(info.get("turn", 0)),
                     "valid_action": bool(info.get("valid_action", False)),
+                    "resampled": bool(resampled),
                     "n_legal_actions": int(info.get("n_legal_actions", 0)),
                     "reward": float(reward),
                     "reward_breakdown": {k: float(v) for k, v in info.get("reward_breakdown", {}).items()},
@@ -617,6 +696,7 @@ class _EpisodeTracker:
                 header = {
                     "episode_index": self.index,
                     "seed": self.seed,
+                    "seat": self.seat,
                     "end_reason": reason,
                     "outcome": outcome,
                     "winner": winner,
@@ -640,6 +720,7 @@ class _EpisodeTracker:
                 "value_pred_sum": self.value_pred_sum,
                 "value_pred_steps": self.value_pred_steps,
                 "initial_value_pred": self.initial_value_pred,
+                "discounted_return": self.discounted_return,
             }
             if self.track_policy_health and self.diag_steps > 0
             else None
@@ -649,6 +730,7 @@ class _EpisodeTracker:
             "seat": int(agent_player) if isinstance(agent_player, (int, np.integer)) else agent_player,
             "reward": self.reward,
             "length": self.length,
+            "resampled_actions": self.resampled_actions,
             "turn": int(info.get("turn", 0)),
             "outcome": outcome,
             "end_reason": reason,
@@ -686,7 +768,7 @@ def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, An
     n = len(records)
     seat_end_reasons = {reason: 0 for reason in END_REASONS}
     seat_units = {ut: 0 for ut in UNIT_TYPE_LETTERS}
-    seat_captures = {k: 0 for k in CAPTURE_STRUCTURE_TYPES}
+    seat_captures = {k: 0 for k in CAPTURE_TYPES}
     seat_combat = {k: 0.0 for k in _SEAT_COMBAT_KEYS}
     for rec in records:
         reason = rec.get("end_reason")
@@ -696,7 +778,7 @@ def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         for ut, count in (ep_stats.get("units_built") or {}).items():
             if ut in seat_units:
                 seat_units[ut] += int(count)
-        for key in CAPTURE_STRUCTURE_TYPES:
+        for key in CAPTURE_TYPES:
             val = (ep_stats.get("captures_by_type") or {}).get(key)
             if val is not None:
                 seat_captures[key] += int(val)
@@ -715,6 +797,15 @@ def _seat_tactical_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, An
     }
 
 
+def _value_target_name(n_discounted: int, n_episodes: int) -> str | None:
+    """What ``value_mae`` / ``value_bias`` compared V(s0) with, over the episodes that have a value."""
+    if n_episodes <= 0:
+        return None
+    if n_discounted == n_episodes:
+        return "discounted"
+    return "undiscounted" if n_discounted == 0 else "mixed"
+
+
 def _aggregate(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -730,7 +821,7 @@ def _aggregate(
     units_built = {ut: 0 for ut in UNIT_TYPE_LETTERS}
     combat_stats = {k: 0.0 for k in ALL_COMBAT_STAT_KEYS}
     ability_stats = {k: 0 for k in ABILITY_STAT_KEYS}
-    captures_by_type = {k: 0 for k in CAPTURE_STRUCTURE_TYPES}
+    captures_by_type = {k: 0 for k in CAPTURE_TYPES}
     seize_available_steps_total = 0
     steps_total = 0
     max_legal_actions = 0
@@ -776,6 +867,7 @@ def _aggregate(
     ph_init_vals: list[float] = []
     ph_init_abs_err: list[float] = []
     ph_init_err: list[float] = []
+    ph_discounted_targets = 0
 
     for rec in records:
         reason = rec["end_reason"]
@@ -796,7 +888,7 @@ def _aggregate(
             if val is not None:
                 ability_stats[key] += int(val)
         ep_captures_by_type = episode_stats.get("captures_by_type") or {}
-        for key in CAPTURE_STRUCTURE_TYPES:
+        for key in CAPTURE_TYPES:
             val = ep_captures_by_type.get(key)
             if val is not None:
                 captures_by_type[key] += int(val)
@@ -869,10 +961,17 @@ def _aggregate(
             init_v = ph.get("initial_value_pred")
             if init_v is not None:
                 v0 = float(init_v)
-                ep_r = float(rec["reward"])
+                # V(s0) estimates the discounted return; the undiscounted
+                # episode reward is only the fallback for a model whose
+                # gamma is unknown (``value_target`` says which was used).
+                target = ph.get("discounted_return")
+                if target is not None:
+                    ph_discounted_targets += 1
+                else:
+                    target = rec["reward"]
                 ph_init_vals.append(v0)
-                ph_init_abs_err.append(abs(v0 - ep_r))
-                ph_init_err.append(v0 - ep_r)
+                ph_init_abs_err.append(abs(v0 - float(target)))
+                ph_init_err.append(v0 - float(target))
 
     rewards_arr = np.array([r["reward"] for r in records], dtype=float)
     lengths_arr = np.array([r["length"] for r in records], dtype=float)
@@ -907,6 +1006,8 @@ def _aggregate(
         "rewards": [float(r["reward"]) for r in records],
         "lengths": [int(r["length"]) for r in records],
         "invalid_actions": [int(r["episode_stats"].get("invalid_actions", 0)) for r in records],
+        # Per episode: greedy-eval steps sampled after a rejected action (_predict_step's ``resample``).
+        "resampled_actions": [int(r.get("resampled_actions", 0)) for r in records],
         "turns": [int(r["turn"]) for r in records],
         "outcomes": [str(r["outcome"]) for r in records],
         "seats": [r["seat"] for r in records],
@@ -955,6 +1056,7 @@ def _aggregate(
             "mean_initial_value_pred": float(np.mean(ph_init_vals)) if n_val_eps > 0 else None,
             "value_mae": float(np.mean(ph_init_abs_err)) if n_val_eps > 0 else None,
             "value_bias": float(np.mean(ph_init_err)) if n_val_eps > 0 else None,
+            "value_target": _value_target_name(ph_discounted_targets, n_val_eps),
             "n_decision_steps_multi": int(ph_multi_steps),
             "n_steps": int(ph_diag_steps),
             "n_value_steps": int(ph_val_steps),
@@ -965,6 +1067,14 @@ def _aggregate(
     if replays is not None:
         result["replays"] = list(replays)
     return result
+
+
+def _merged_value_target(p1: Mapping[str, Any], n1: int, p2: Mapping[str, Any], n2: int) -> str | None:
+    """``value_target`` of two merged policy-health blocks (``n``: their episodes with a value)."""
+    targets = {p.get("value_target") for p, n in ((p1, n1), (p2, n2)) if n > 0}
+    if not targets:
+        return None
+    return targets.pop() if len(targets) == 1 else "mixed"
 
 
 def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> dict[str, Any]:
@@ -985,6 +1095,7 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
     rewards = [*(first.get("rewards") or []), *(second.get("rewards") or [])]
     lengths = [*(first.get("lengths") or []), *(second.get("lengths") or [])]
     invalid_actions = [*(first.get("invalid_actions") or []), *(second.get("invalid_actions") or [])]
+    resampled_actions = [*(first.get("resampled_actions") or []), *(second.get("resampled_actions") or [])]
     turns = [*(first.get("turns") or []), *(second.get("turns") or [])]
     outcomes = [*(first.get("outcomes") or []), *(second.get("outcomes") or [])]
     seats = [*(first.get("seats") or []), *(second.get("seats") or [])]
@@ -1132,6 +1243,7 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
         "rewards": rewards,
         "lengths": lengths,
         "invalid_actions": invalid_actions,
+        "resampled_actions": resampled_actions,
         "turns": turns,
         "outcomes": outcomes,
         "seats": seats,
@@ -1213,6 +1325,7 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
             "mean_initial_value_pred": _wavg("mean_initial_value_pred", ve1, ve2, ve),
             "value_mae": _wavg("value_mae", ve1, ve2, ve),
             "value_bias": _wavg("value_bias", ve1, ve2, ve),
+            "value_target": _merged_value_target(p1, ve1, p2, ve2),
             "n_decision_steps_multi": ms,
             "n_steps": st,
             "n_value_steps": vs,
@@ -1246,6 +1359,18 @@ def _trace_settings(trace_dir: str | Path | None, trace_end_reasons: tuple | Non
     return Path(trace_dir), triggers
 
 
+def _value_discounting(model: Any) -> tuple[float | None, bool]:
+    """``(gamma, turn_discounting)`` of the return ``model``'s critic is trained on; gamma None when unknown."""
+    gamma = getattr(model, "gamma", None)
+    if isinstance(gamma, bool) or not isinstance(gamma, (int, float)):
+        return None, False
+    try:
+        from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+    except ImportError:  # sb3-contrib is optional
+        return float(gamma), False
+    return float(gamma), isinstance(model, TurnDiscountedMaskablePPO)
+
+
 def _agent_player_of(env: Any) -> Any:
     agent_player = getattr(env, "agent_player", None)
     if agent_player is None:
@@ -1270,6 +1395,7 @@ def evaluate_model(
     track_policy_health: bool = False,
     replay_end_reasons: tuple[str, ...] | None = None,
     max_replays: int | None = None,
+    index_offset: int = 0,
 ) -> dict[str, Any]:
     """
     Evaluate a trained model and return summary statistics.
@@ -1286,14 +1412,28 @@ def evaluate_model(
         max_replays: Optional cap on the number of replays written per eval.
         track_policy_health: When True, collect normalized entropy, top-1
             probability/margin, greedy disagreement, and value calibration
-            diagnostics under ``result["policy_health"]``.
+            diagnostics under ``result["policy_health"]``. ``value_mae`` /
+            ``value_bias`` compare V(s0) with the episode's return discounted
+            the way the critic's target is (``model.gamma`` per step, or per
+            turn end for a turn-discounted model; a truncated episode's
+            bootstrap term is not included); ``value_target`` is
+            ``"discounted"`` then, and ``"undiscounted"`` for a model
+            without a ``gamma``, where the plain reward sum is used.
+        index_offset: Added to every episode index used in trace and replay
+            file names (and the records' ``index``). A caller that splits
+            one evaluation over several calls sharing a ``trace_dir`` /
+            ``replay_dir`` (progressive screening) passes the number of
+            episodes already played, so a later block cannot overwrite an
+            earlier block's files.
         model: Trained SB3 model (PPO, MaskablePPO, etc.)
         env: Gymnasium environment (single, not vectorized).
         n_episodes: Number of evaluation episodes (per seat when ``seats``
             is given).
         deterministic: Use deterministic actions. The curriculum's gate
             passes ``eval.eval_deterministic`` (False by default: the
-            stochastic policy PPO trains).
+            stochastic policy PPO trains). A step after a rejected action
+            is sampled all the same (module docstring); ``resampled_actions``
+            counts those steps per episode.
         seed: Optional integer seed. When provided, episode ``i`` is reset
             with ``seed + i`` so results are reproducible across runs; with
             ``deterministic=False`` the policy's samples then also come from
@@ -1371,8 +1511,8 @@ def evaluate_model(
     # Only forward action masks to ``model.predict`` when the model itself
     # accepts them. Plain ``stable_baselines3.PPO.predict`` will raise
     # ``TypeError`` on an unexpected ``action_masks`` kwarg, which would
-    # break eval for the ``ppo_baseline.yaml`` path (vanilla PPO behind a
-    # mask-exposing env wrapper).
+    # break eval of a vanilla PPO checkpoint behind a mask-exposing env
+    # wrapper.
     has_action_masks = hasattr(env, "action_masks") and _model_accepts_action_masks(model)
 
     set_seat = getattr(env, "set_agent_seat", None) if seats is not None else None
@@ -1382,8 +1522,9 @@ def evaluate_model(
 
     records: list[dict[str, Any]] = []
     saved_replays: list[str] = []
-    # A seeded stochastic eval samples from its own stream (module docstring).
-    with _isolated_policy_rng(model, enabled=not deterministic and seed is not None) as reseed:
+    # A seeded eval samples from its own stream (module docstring); a greedy
+    # one samples only after a rejected action.
+    with _isolated_policy_rng(model, enabled=seed is not None) as reseed:
         _evaluate_serial(
             model,
             env,
@@ -1405,6 +1546,7 @@ def evaluate_model(
             replay_dir=replay_dir_path,
             replay_triggers=replay_triggers,
             max_replays=max_replays,
+            index_offset=int(index_offset),
         )
     return _aggregate(
         records,
@@ -1437,14 +1579,16 @@ def _evaluate_serial(
     replay_dir: Path | None,
     replay_triggers: set[str] | None,
     max_replays: int | None,
+    index_offset: int = 0,
 ) -> None:
     """:func:`evaluate_model`'s episode loop: plays ``plan`` and appends one record per episode."""
+    gamma, turn_discounting = _value_discounting(model) if track_policy_health else (None, False)
     try:
-        for index, (seat, i) in enumerate(plan):
+        for index, (seat, i) in enumerate(plan, start=index_offset):
             if seat is not None and set_seat is not None:
                 set_seat(seat)
             ep_seed = int(seed) + i if seed is not None else None
-            ep_gen = _make_episode_generator(ep_seed, seat) if (not deterministic and ep_seed is not None) else None
+            ep_gen = _make_episode_generator(ep_seed, seat)
             if reseed is not None and ep_seed is not None:
                 reseed(policy_sampling_seed(ep_seed, seat))
             obs, _ = env.reset(seed=ep_seed) if ep_seed is not None else env.reset()
@@ -1456,11 +1600,16 @@ def _evaluate_serial(
                 track_breakdown=track_breakdown,
                 keep_trace=trace_dir_path is not None,
                 track_policy_health=track_policy_health,
+                gamma=gamma,
+                turn_discounting=turn_discounting,
             )
             done = False
+            rejected = False
             info: dict[str, Any] = {}
             while not done:
                 step_mask = _flat_mask(env.action_masks()) if has_action_masks else None
+                # The argmax of a state the env just refused an action in is that action again.
+                resample = deterministic and rejected
                 action, diags = _predict_step(
                     model,
                     obs,
@@ -1470,26 +1619,27 @@ def _evaluate_serial(
                     batched=False,
                     generators=[ep_gen] if ep_gen is not None else None,
                     track_policy_health=track_policy_health,
+                    resample=[resample],
                 )
                 obs, reward, terminated, truncated, info = env.step(action)
                 done = terminated or truncated
-                tracker.on_step(action, reward, terminated, truncated, info, diag=diags[0] if diags else None)
+                rejected = not info.get("valid_action", True)
+                tracker.on_step(
+                    action, reward, terminated, truncated, info, diag=diags[0] if diags else None, resampled=resample
+                )
                 if render:
                     env.render()
             record = tracker.finish(info, trace_dir=trace_dir_path, trace_triggers=trace_triggers, seat_tag=seat_tag)
             if replay_dir is not None and _should_save_replay(
                 record["outcome"], record["end_reason"], replay_triggers, len(saved_replays), max_replays
             ):
-                replay_dir.mkdir(parents=True, exist_ok=True)
                 if replay_triggers is None:
                     replay = replay_dir / f"evaluation_{index:04d}_{uuid4().hex}.json"
                 else:
                     seat_part = f"_seat{seat}" if seat_tag and seat is not None else ""
                     tag = record["end_reason"] or record["outcome"]
                     replay = replay_dir / f"episode_{index:04d}{seat_part}_{tag}.json"
-                if not env.unwrapped.game_state.save_replay_to_file(str(replay)):
-                    raise OSError(f"Could not save evaluation replay {replay}")
-                saved_replays.append(str(replay))
+                _record_replay(saved_replays, replay, _env_save_replay(env, str(replay)))
             records.append(record)
     finally:
         if set_seat is not None and previous_seat is not None:
@@ -1516,13 +1666,30 @@ def _env_step(env: Any, action: Any, want_masks: bool) -> tuple[Any, float, bool
     return obs, reward, bool(terminated), bool(truncated), info, mask
 
 
-def _env_save_replay(env: Any, path: str) -> bool:
+def _env_save_replay(env: Any, path: str) -> str | None:
+    """Write the replay of ``env``'s game to ``path``: None when written, else why it was not.
+
+    A failed write is returned, not raised, so that a subprocess pool's
+    worker survives it (an exception ends the worker).
+    """
     base = getattr(env, "unwrapped", env)
     game_state = getattr(base, "game_state", None)
     if game_state is None or not hasattr(game_state, "save_replay_to_file"):
-        return False
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    return bool(game_state.save_replay_to_file(str(path)))
+        return f"{type(base).__name__} has no game state to save"
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        game_state.save_replay_to_file(str(path))
+    except OSError as exc:
+        return str(exc) or type(exc).__name__
+    return None
+
+
+def _record_replay(saved_replays: list[str], path: Path, problem: str | None) -> None:
+    """List ``path`` as written; when ``problem`` says it was not, log a warning and evaluate on without it."""
+    if problem is None:
+        saved_replays.append(str(path))
+    else:
+        logger.warning("Could not save evaluation replay %s (%s); the evaluation goes on without it", path, problem)
 
 
 def _env_probe(env: Any) -> dict[str, Any]:
@@ -1558,7 +1725,7 @@ class _LocalEvalPool:
     def set_seat(self, j: int, seat: Any) -> None:
         self.envs[j].set_agent_seat(seat)
 
-    def save_replay(self, j: int, path: str) -> bool:
+    def save_replay(self, j: int, path: str) -> str | None:
         return _env_save_replay(self.envs[j], path)
 
     def close(self) -> None:
@@ -1569,6 +1736,26 @@ class _LocalEvalPool:
 
 
 _WORKER_ERROR = "__eval_pool_worker_error__"
+
+# How long the parent waits for the workers to answer one command (an env
+# reset or step, which includes the opponent's whole turn) before it gives up
+# on the pool. Generous on purpose: a healthy step takes seconds, and without
+# a limit a stuck worker hangs training forever with no message. ``None``
+# waits indefinitely.
+DEFAULT_EVAL_WORKER_TIMEOUT_S: float | None = 1800.0
+# While waiting, the parent checks that the workers are alive this often, and
+# logs which ones it is still waiting for at the longer interval.
+_WORKER_POLL_S = 1.0
+_WORKER_WAIT_LOG_S = 60.0
+
+
+class EvalWorkerError(RuntimeError):
+    """An eval pool worker raised, died or did not answer in time.
+
+    The message names the worker and carries what is known about the failure
+    (the worker's traceback, or its pid and exit code). The pool that raised
+    it is out of step with its workers and refuses further commands.
+    """
 
 
 def _pool_worker(remote: Any, parent_remote: Any, env_fn_wrapper: Any) -> None:
@@ -1619,8 +1806,21 @@ class _ProcessEvalPool:
     episodes, with the env's own (float64) rewards.
     """
 
-    def __init__(self, env_fns: Sequence[Callable[[], Any]], start_method: str | None = None) -> None:
+    def __init__(
+        self,
+        env_fns: Sequence[Callable[[], Any]],
+        start_method: str | None = None,
+        *,
+        worker_timeout: float | None = DEFAULT_EVAL_WORKER_TIMEOUT_S,
+    ) -> None:
         from stable_baselines3.common.vec_env.base_vec_env import CloudpickleWrapper
+
+        if worker_timeout is not None and worker_timeout <= 0:
+            raise ValueError(f"worker_timeout must be positive or None, got {worker_timeout}")
+        self.worker_timeout = worker_timeout
+        # The first failure; once set the workers may hold unread replies, so
+        # every later command is refused (see ``_call``).
+        self._failure: str | None = None
 
         if not env_fns:
             raise ValueError("an eval pool needs at least one env")
@@ -1640,17 +1840,64 @@ class _ProcessEvalPool:
         self._closed = False
 
     def _call(self, commands: Mapping[int, tuple[str, Any]]) -> dict[int, Any]:
-        # Send to every targeted worker first, then collect: the workers run
-        # their env step in parallel.
-        for j, command in commands.items():
-            self.remotes[j].send(command)
-        results: dict[int, Any] = {}
-        for j in commands:
-            res = self.remotes[j].recv()
-            if isinstance(res, tuple) and len(res) == 2 and res[0] == _WORKER_ERROR:
-                raise RuntimeError(f"Eval worker {j} failed:\n{res[1]}")
-            results[j] = res
-        return results
+        if self._failure is not None:
+            raise EvalWorkerError(f"The eval pool is unusable after an earlier failure: {self._failure}")
+        try:
+            # Send to every targeted worker first, then collect: the workers
+            # run their env step in parallel.
+            for j, command in commands.items():
+                try:
+                    self.remotes[j].send(command)
+                except (BrokenPipeError, OSError) as exc:
+                    raise EvalWorkerError(self._gone(j, command[0])) from exc
+            deadline = None if self.worker_timeout is None else time.monotonic() + self.worker_timeout
+            return {j: self._receive(j, command[0], deadline) for j, command in commands.items()}
+        except BaseException as exc:
+            # Also an interrupt: replies may be left unread in the pipes.
+            self._failure = str(exc) or type(exc).__name__
+            raise
+
+    def _gone(self, j: int, command: str) -> str:
+        process = self.processes[j]
+        process.join(timeout=1)  # let a worker that just closed its pipe report an exit code
+        return (
+            f"Eval worker {j} failed: its process (pid {process.pid}) is gone "
+            f"(exit code {process.exitcode}) and did not answer {command!r}"
+        )
+
+    def _receive(self, j: int, command: str, deadline: float | None) -> Any:
+        """Worker ``j``'s reply to ``command``; raises if it failed, died, or ``deadline`` passed."""
+        remote, process = self.remotes[j], self.processes[j]
+        started = time.monotonic()
+        next_log = started + _WORKER_WAIT_LOG_S
+        while not remote.poll(_WORKER_POLL_S):
+            now = time.monotonic()
+            # A dead worker normally closes its pipe (poll then returns and
+            # recv raises EOFError); another process holding the pipe's other
+            # end open would hide that, so check the process too.
+            if not process.is_alive() and not remote.poll(0):
+                raise EvalWorkerError(self._gone(j, command))
+            if deadline is not None and now >= deadline:
+                raise EvalWorkerError(
+                    f"Eval worker {j} failed: its process (pid {process.pid}) did not answer {command!r} "
+                    f"within {self.worker_timeout:g}s (worker_timeout)"
+                )
+            if now >= next_log:
+                next_log = now + _WORKER_WAIT_LOG_S
+                logger.warning(
+                    "Still waiting for eval worker %d (pid %s) to answer %r after %.0fs",
+                    j,
+                    process.pid,
+                    command,
+                    now - started,
+                )
+        try:
+            res = remote.recv()
+        except (EOFError, OSError) as exc:
+            raise EvalWorkerError(self._gone(j, command)) from exc
+        if isinstance(res, tuple) and len(res) == 2 and res[0] == _WORKER_ERROR:
+            raise EvalWorkerError(f"Eval worker {j} failed:\n{res[1]}")
+        return res
 
     def probe(self) -> list[dict[str, Any]]:
         out = self._call({j: ("probe", None) for j in range(self.num_envs)})
@@ -1665,8 +1912,8 @@ class _ProcessEvalPool:
     def set_seat(self, j: int, seat: Any) -> None:
         self._call({j: ("set_seat", seat)})
 
-    def save_replay(self, j: int, path: str) -> bool:
-        return bool(self._call({j: ("save_replay", path)})[j])
+    def save_replay(self, j: int, path: str) -> str | None:
+        return self._call({j: ("save_replay", path)})[j]
 
     def close(self) -> None:
         if self._closed:
@@ -1677,11 +1924,18 @@ class _ProcessEvalPool:
                 remote.send(("close", None))
             except (BrokenPipeError, OSError):
                 pass
+        # After a failure a worker may be stuck in its env and never read the
+        # close command: do not wait for it.
+        grace = 5.0 if self._failure is None else 0.5
         for process in self.processes:
-            process.join(timeout=5)
+            process.join(timeout=grace)
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=2)
+            if process.is_alive():
+                # It ignores SIGTERM, or is stuck where the signal is not handled.
+                process.kill()
+                process.join(timeout=5)
         for remote in self.remotes:
             try:
                 remote.close()
@@ -1696,14 +1950,25 @@ class EvalEnvPool:
     own worker process) or wrap existing in-process envs with
     :meth:`from_envs`. Close it when done.
 
+    With ``use_subprocess`` a worker that raises, dies, or takes longer than
+    ``worker_timeout`` seconds to answer one command (``None``: no limit)
+    ends the evaluation with an :class:`EvalWorkerError`; the pool is then
+    unusable and must be closed.
+
     It exposes enough of an env for the curriculum's checks
     (``action_space_type`` / ``flat_action_version`` of its envs, and
     ``close``).
     """
 
-    def __init__(self, env_fns: Sequence[Callable[[], Any]], *, use_subprocess: bool = False) -> None:
+    def __init__(
+        self,
+        env_fns: Sequence[Callable[[], Any]],
+        *,
+        use_subprocess: bool = False,
+        worker_timeout: float | None = DEFAULT_EVAL_WORKER_TIMEOUT_S,
+    ) -> None:
         if use_subprocess:
-            self._pool: Any = _ProcessEvalPool(env_fns)
+            self._pool: Any = _ProcessEvalPool(env_fns, worker_timeout=worker_timeout)
         else:
             self._pool = _LocalEvalPool([fn() for fn in env_fns])
         try:
@@ -1765,6 +2030,7 @@ def evaluate_model_vec(
     replay_end_reasons: tuple[str, ...] | None = None,
     max_replays: int | None = None,
     track_policy_health: bool = False,
+    index_offset: int = 0,
 ) -> dict[str, Any]:
     """:func:`evaluate_model` over the K envs of ``pool``, one batched ``predict`` per step.
 
@@ -1780,6 +2046,12 @@ def evaluate_model_vec(
 
     The envs' seats are set per episode when ``seats`` is given and
     restored afterwards. ``pool`` stays open (the caller owns it).
+
+    Raises:
+        EvalWorkerError: A subprocess worker raised, died or did not answer
+            in time. The message names the worker and carries its traceback
+            or exit code; a note on the exception lists the episodes that
+            were in play. The pool cannot be used again: close it.
     """
     from reinforcetactics.rl.gym_env import check_flat_action_version
 
@@ -1798,8 +2070,14 @@ def evaluate_model_vec(
 
     records: list[dict[str, Any] | None] = [None] * len(plan)
     saved_replays: list[str] = []
+    gamma, turn_discounting = _value_discounting(model) if track_policy_health else (None, False)
     trackers: list[_EpisodeTracker | None] = [None] * inner.num_envs
+    # Where each slot's episode goes in ``records`` (its position in the plan;
+    # the tracker's own index also carries ``index_offset``).
+    positions: list[int] = [0] * inner.num_envs
     generators: list[Any] = [None] * inner.num_envs
+    # Whether the env refused the slot's previous action (see _predict_step's ``resample``).
+    rejected: list[bool] = [False] * inner.num_envs
     obs: list[Any] = [None] * inner.num_envs
     masks: list[Any] = [None] * inner.num_envs
     next_item = 0
@@ -1819,20 +2097,37 @@ def evaluate_model_vec(
             planned[j] = (next_item, ep_seed, seat)
             next_item += 1
         for j, (ob, agent_player, mask) in inner.reset(requests).items():
-            index, ep_seed, seat = planned[j]
+            position, ep_seed, seat = planned[j]
             obs[j], masks[j] = ob, mask
-            generators[j] = _make_episode_generator(ep_seed, seat) if (not deterministic and ep_seed is not None) else None
+            generators[j] = _make_episode_generator(ep_seed, seat)
+            rejected[j] = False
+            positions[j] = position
             trackers[j] = _EpisodeTracker(
-                index,
+                position + int(index_offset),
                 seed=ep_seed,
                 seat=seat,
                 agent_player=agent_player,
                 track_breakdown=track_breakdown,
                 keep_trace=trace_dir_path is not None,
                 track_policy_health=track_policy_health,
+                gamma=gamma,
+                turn_discounting=turn_discounting,
             )
 
-    with _isolated_policy_rng(model, enabled=not deterministic and seed is not None) as reseed:
+    def restore_seats(*, best_effort: bool) -> None:
+        if seats is None:
+            return
+        for j in range(inner.num_envs):
+            previous = probe[j]["agent_seat"]
+            if previous is None:
+                continue
+            if best_effort:
+                with contextlib.suppress(Exception):
+                    inner.set_seat(j, previous)
+            else:
+                inner.set_seat(j, previous)
+
+    with _isolated_policy_rng(model, enabled=seed is not None) as reseed:
         if reseed is not None:
             reseed(policy_sampling_seed(int(seed)))
         try:
@@ -1843,7 +2138,8 @@ def evaluate_model_vec(
                     break
                 batch_obs = _stack_obs([obs[j] for j in active])
                 batch_masks = np.stack([masks[j] for j in active]) if want_masks else None
-                active_gens = [generators[j] for j in active] if (not deterministic and seed is not None) else None
+                active_gens = [generators[j] for j in active] if seed is not None else None
+                resample = [deterministic and rejected[j] for j in active]
                 actions, diags = _predict_step(
                     model,
                     batch_obs,
@@ -1853,6 +2149,7 @@ def evaluate_model_vec(
                     batched=True,
                     generators=active_gens,
                     track_policy_health=track_policy_health,
+                    resample=resample,
                 )
                 results = inner.step({j: actions[k] for k, j in enumerate(active)})
                 finished = []
@@ -1860,7 +2157,16 @@ def evaluate_model_vec(
                     ob, reward, terminated, truncated, info, mask = results[j]
                     tracker = trackers[j]
                     assert tracker is not None
-                    tracker.on_step(actions[k], reward, terminated, truncated, info, diag=diags[k] if diags else None)
+                    rejected[j] = not info.get("valid_action", True)
+                    tracker.on_step(
+                        actions[k],
+                        reward,
+                        terminated,
+                        truncated,
+                        info,
+                        diag=diags[k] if diags else None,
+                        resampled=resample[k],
+                    )
                     if terminated or truncated:
                         record = tracker.finish(
                             info, trace_dir=trace_dir_path, trace_triggers=trace_triggers, seat_tag=seat_tag
@@ -1868,28 +2174,33 @@ def evaluate_model_vec(
                         if replay_dir_path is not None and _should_save_replay(
                             record["outcome"], record["end_reason"], replay_triggers, len(saved_replays), max_replays
                         ):
-                            replay_dir_path.mkdir(parents=True, exist_ok=True)
                             if replay_triggers is None:
                                 replay = replay_dir_path / f"evaluation_{tracker.index:04d}_{uuid4().hex}.json"
                             else:
                                 seat_part = f"_seat{tracker.seat}" if seat_tag and tracker.seat is not None else ""
                                 tag = record["end_reason"] or record["outcome"]
                                 replay = replay_dir_path / f"episode_{tracker.index:04d}{seat_part}_{tag}.json"
-                            if not inner.save_replay(j, str(replay)):
-                                raise OSError(f"Could not save evaluation replay {replay}")
-                            saved_replays.append(str(replay))
-                        records[tracker.index] = record
+                            _record_replay(saved_replays, replay, inner.save_replay(j, str(replay)))
+                        records[positions[j]] = record
                         finished.append(j)
                     else:
                         obs[j], masks[j] = ob, mask
                 if finished:
                     assign(finished)
-        finally:
-            if seats is not None:
-                for j in range(inner.num_envs):
-                    previous = probe[j]["agent_seat"]
-                    if previous is not None:
-                        inner.set_seat(j, previous)
+        except BaseException as exc:
+            in_play = [
+                f"env {j}: episode {t.index} (seed {t.seed}, seat {t.seat}) at step {t.length}"
+                for j, t in enumerate(trackers)
+                if t is not None
+            ]
+            if in_play:
+                exc.add_note("Episodes in play when the evaluation failed: " + "; ".join(in_play))
+            # Best effort: a failed restore must not replace the error that
+            # ended the evaluation (a pool whose worker failed refuses every
+            # further command).
+            restore_seats(best_effort=True)
+            raise
+        restore_seats(best_effort=False)
     done = [r for r in records if r is not None]
     assert len(done) == len(plan), "every planned episode must finish"
     return _aggregate(

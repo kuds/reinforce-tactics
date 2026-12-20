@@ -290,9 +290,8 @@ class TestAgentSeatReachesEveryEnv:
         feudal = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(feudal)
         cfg = self._cfg()
-        args = SimpleNamespace(opponent="noop", max_steps=40, map_file=MAP, max_turns=5, gamma=0.99)
-        assert feudal._env_kwargs_from_cfg(cfg.env, args)["agent_seat"] == 2
-        assert "env.agent_seat" in feudal.consumed_config_fields("feudal")
+        assert feudal.build_env_kwargs(SimpleNamespace(_cfg=cfg))["agent_seat"] == 2
+        assert "env.agent_seat" in feudal.consumed_config_fields()
 
         from reinforcetactics.rl.self_play import make_self_play_vec_env
 

@@ -21,6 +21,7 @@ from reinforcetactics.core.actions import ACTION_KINDS, ACTOR_KEYS
 from reinforcetactics.core.fog import FogOfWar
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.legal_actions import TARGET_RULES, enumerate_legal_actions
+from reinforcetactics.core.visibility import VISIBLE
 from reinforcetactics.game.bot import AdvancedBot, RandomBot
 from reinforcetactics.utils.file_io import FileIO
 
@@ -200,7 +201,7 @@ def test_restore_rebuilds_the_fog_when_a_player_is_missing(fog_game):
 
     partial = FogOfWar(fog_game, enabled=True)
     partial.restore({"1": saved["1"]})  # e.g. a version 1 save: rebuilt from the board
-    assert set(partial.maps) == {1, 2} and partial.maps[2].get_visible_mask().any()
+    assert set(partial.maps) == {1, 2} and (partial.maps[2].state == VISIBLE).any()
 
     off = FogOfWar(fog_game, enabled=False)
     off.restore(saved)

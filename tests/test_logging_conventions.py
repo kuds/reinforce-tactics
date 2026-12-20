@@ -144,10 +144,8 @@ ENTRY_POINT_CALLBACKS: dict[str, set[str]] = {}
 # so a rename cannot leave the rule checking nothing.
 PROCESS_SITES = {
     "reinforcetactics/rl/evaluation.py": "Process",  # _ProcessEvalPool, one process per eval env
-    "reinforcetactics/rl/masking.py": "SubprocVecEnv",
-    "reinforcetactics/rl/self_play.py": "SubprocVecEnv",
+    "reinforcetactics/rl/masking.py": "SubprocVecEnv",  # build_vec_env: every env factory's one pool site
     "scripts/eval/bot_ladder.py": "ProcessPoolExecutor",
-    "scripts/train/train_feudal_rl.py": "SubprocVecEnv",
 }
 # Rule 5 exemption: notebooks that never import the package (this one tests the kaggle-environments port).
 NOTEBOOKS_WITHOUT_THE_PACKAGE = {"notebooks/kaggle_environments_smoke_test.ipynb"}
@@ -160,17 +158,13 @@ ALLOWED_IGNORES = {
 }
 
 # ---- shrink-only. Lower a count when you fix some; delete the entry at zero; never raise or add one.
-KNOWN_SIGNAL_HANDLERS_THAT_LOG = {
-    ("reinforcetactics/rl/alphazero_trainer.py", "_request_stop"),
-    ("scripts/train/train_feudal_rl.py", "_request_stop"),
-}
+KNOWN_SIGNAL_HANDLERS_THAT_LOG: set[tuple[str, str]] = set()
 # print() and pprint() calls in library code (T20 per-file-ignores), converted per area.
 KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/app/action_executor.py": 9,
-    "reinforcetactics/app/bot_factory.py": 4,
-    "reinforcetactics/app/game_loop.py": 46,
-    "reinforcetactics/app/input_handler.py": 18,
-    "reinforcetactics/cli/commands.py": 34,
+    "reinforcetactics/app/game_loop.py": 41,
+    "reinforcetactics/app/input_handler.py": 15,
+    "reinforcetactics/cli/commands.py": 23,
     "reinforcetactics/cli/main.py": 1,
     "reinforcetactics/rl/bootstrap.py": 29,
     "reinforcetactics/rl/callbacks.py": 6,
@@ -182,20 +176,19 @@ KNOWN_LIBRARY_PRINTS = {
     "reinforcetactics/ui/menus/map_editor/map_editor.py": 4,
     "reinforcetactics/ui/menus/map_editor/map_editor_menu.py": 1,
     "reinforcetactics/ui/menus/save_load/load_game_menu.py": 2,
-    "reinforcetactics/ui/menus/settings/api_keys_menu.py": 1,
     "reinforcetactics/utils/dependency_checker.py": 2,
-    "reinforcetactics/utils/file_io.py": 18,
+    "reinforcetactics/utils/file_io.py": 7,
     "reinforcetactics/utils/language.py": 2,
-    "reinforcetactics/utils/settings.py": 7,
+    "reinforcetactics/utils/settings.py": 4,
     "reinforcetactics/utils/video.py": 2,
 }
 # f-string log calls (G004 per-file-ignores), converted to %-style in the tournament step.
 KNOWN_FSTRING_LOG_CALLS = {
-    "docker/tournament/run_tournament.py": 22,
-    "reinforcetactics/tournament/bots.py": 12,
+    "docker/tournament/run_tournament.py": 17,
+    "reinforcetactics/tournament/bots.py": 9,
     "reinforcetactics/tournament/results.py": 6,
     "reinforcetactics/tournament/runner.py": 18,
-    "scripts/tournament.py": 6,
+    "scripts/tournament.py": 5,
 }
 # Uses of a banned API (TID251) outside logsetup.py. Empty since the seven
 # logging.basicConfig sites became logsetup calls; kept so that a new use fails.
@@ -918,11 +911,16 @@ def _signal_handlers_that_log(path: Path) -> set[str]:
         if not (isinstance(func.value, ast.Name) and func.value.id == "signal"):
             continue
         handler = call.args[1]
-        if not isinstance(handler, ast.Name):
+        # A function (on_term) or a bound method (self._handle_signal), found by its name among the file's functions.
+        if isinstance(handler, ast.Name):
+            name = handler.id
+        elif isinstance(handler, ast.Attribute):
+            name = handler.attr
+        else:
             continue
-        for definition in functions.get(handler.id, []):
+        for definition in functions.get(name, []):
             if any(_is_print(c) or _is_log_call(c) for c in _calls(definition)):
-                found.add(handler.id)
+                found.add(name)
     return found
 
 
@@ -937,6 +935,29 @@ def test_signal_handlers_neither_log_nor_print():
     )
     fixed = KNOWN_SIGNAL_HANDLERS_THAT_LOG - found
     assert not fixed, f"fixed, so remove from KNOWN_SIGNAL_HANDLERS_THAT_LOG: {sorted(fixed)}"
+
+
+def test_the_signal_handler_check_sees_bound_methods(tmp_path):
+    """The trainers' handler is RunContext._handle_signal, registered as ``self._handle_signal``: an attribute, not a name."""
+    source = tmp_path / "handlers.py"
+    source.write_text(
+        "import logging, signal\n"
+        "logger = logging.getLogger(__name__)\n"
+        "def on_term(signum, frame):\n"
+        "    logger.warning('received %s', signum)\n"
+        "class Context:\n"
+        "    def _handle_signal(self, signum, frame):\n"
+        "        print('stopping')\n"
+        "    def _quiet(self, signum, frame):\n"
+        "        self.stop = True\n"
+        "    def install(self):\n"
+        "        signal.signal(signal.SIGTERM, on_term)\n"
+        "        signal.signal(signal.SIGINT, self._handle_signal)\n"
+        "        signal.signal(signal.SIGHUP, self._quiet)\n"
+        "        signal.signal(signal.SIGUSR1, signal.SIG_DFL)\n",
+        encoding="utf-8",
+    )
+    assert _signal_handlers_that_log(source) == {"on_term", "_handle_signal"}
 
 
 # ----------------------------------------------------------------------------- script loggers
@@ -1194,7 +1215,7 @@ def test_notebook_code_cells_parse():
 
 # A clone or an install: pip, pip3, python -m pip or uv pip, with any flags before install.
 _SETUP_COMMAND = re.compile(r"\bgit\s+clone\b|\bpip3?(?:\s+-\S+)*\s+install\b")
-# %env OPENAI_API_KEY=... (and %set_env).
+# %env WANDB_API_KEY=... (and %set_env).
 _KEY_MAGIC = re.compile(r"\s*%(?:set_)?env\s.*_API_KEY")
 _SHELL_CALLS = {"system", "run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput"}
 # Cell magics whose every line is a shell command.

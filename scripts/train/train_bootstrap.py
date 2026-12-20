@@ -36,9 +36,17 @@ was running continues from its rolling ``<stage>/latest.zip`` (written every
 Without ``--config`` the run's own ``resolved_config.yaml`` is used (a record
 written before the eval-gate change keeps its greedy gate and no stall
 retries); a config that differs from it materially (curriculum, env, ppo,
-eval, seed) is refused unless ``--force``. So is a run that was started with
-``--build-bc`` and stopped before the warm start was built (``--force``
-resumes it without one).
+eval, seed) is refused unless ``--force``. With ``--force`` the edited PPO
+hyperparameters (n_steps, batch_size, n_epochs, gamma, gae_lambda, clip_range,
+vf_coef, max_grad_norm, the learning rate and entropy settings) and the seed
+apply from the resume point on; a different ``ppo.policy`` or
+``ppo.policy_kwargs`` is refused even then, since the checkpoint's network is
+what continues. A run that was started with ``--build-bc`` and stopped before
+the warm start was built is refused too (``--force`` resumes it without one;
+``--resume-if-exists --build-bc`` builds it again instead).
+A run directory whose ``resolved_config.yaml`` was lost resumes with
+``--config <its config> --force``. The warm-start checkpoint need not exist
+any more unless stage 1 starts over.
 
 ``--resume-if-exists`` (with ``--output-dir``) makes one command serve the
 first start and every restart, which is what the seed launcher
@@ -48,7 +56,20 @@ exits 0 and a stalled one 3 without training, an interrupted one resumes
 empty or missing directory starts fresh. ``--seed N`` is ``--set seed=N``.
 
 ``--check-only`` loads, overrides and validates the config, prints the stage
-table and exits 0 without writing anything.
+table and exits 0 without writing anything. It makes every check the real
+command makes before it trains: a config that would crash when the run starts
+(no stages, an unknown device, policy or extractor class, a warm start that
+does not load into the network it builds, ``--build-bc`` scenarios that the
+first stage's env cannot use), a ``--resume`` of a
+run that cannot be resumed and an ``--output-dir`` that already holds a run
+fail here too, and with ``--resume-if-exists`` a finished or stalled directory
+gets the real command's exit code. The stage table shows, per stage, how many
+evals its promotion gate can judge within the budget against the number it
+needs; a stage that cannot reach that number is warned about (never an error).
+
+A fresh start refuses an ``--output-dir`` that already holds training output
+(``--resume`` or ``--resume-if-exists`` continue it); starting over there would
+mix two runs.
 
 One trainer per run directory: the script holds an exclusive lock on
 ``<output-dir>/.train_bootstrap.lock`` for as long as it runs (taken before
@@ -62,10 +83,21 @@ with a note.
 Exit codes (so a scheduler can tell the outcomes apart):
 
     0    every curriculum stage promoted
-    1    failure (an exception, a bad --config / --set value, a missing
-         warm_start_path, or with --strict a config field the curriculum
-         runner does not read)
-    2    command-line usage error (argparse)
+    1    failure: an exception; a config that cannot start a run (a warm
+         start that does not load into its network, or --build-bc scenarios
+         that do not fit its first stage, say); a run directory that cannot
+         be resumed or that a fresh start would overwrite
+    2    usage error, an error message on stderr (no traceback) and nothing
+         written: bad arguments (argparse, a malformed --set, flags that
+         cannot be combined), a --config / --set value that does not load
+         or validate (the run-start checks of preflight_config included:
+         no stages, an unknown device, policy or extractor class), on a
+         resume a resolved_config.yaml that does not load, a
+         warm_start_path or --bc-scenarios file that does not exist (or a
+         scenario file that does not load, or names a bot that does not
+         exist or a count that is not a positive integer), or with --strict
+         a config field the curriculum runner does not read (never for the
+         run's own record on --resume without --config)
     3    the curriculum stalled: a stage used its budget (and its retries,
          curriculum.max_retries) without promoting. Partial artifacts are
          still post-processed and uploaded.
@@ -101,18 +133,60 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from reinforcetactics import logsetup  # noqa: E402  (standard library only: --help stays light)
 
+# Present in a run directory while its --build-bc warm start is being built
+# (one definition, shared with the builder; standard library only as well).
+from reinforcetactics.experiments.run_state import BC_PENDING_MARKER  # noqa: E402
+
 # Exit codes; see the module docstring. 130/143 follow the shell's 128+signal
 # convention, which scripts/cloud/vertex_train.py also uses when it reports a
 # child killed by a signal.
 EXIT_OK = 0
+EXIT_USAGE = 2
 EXIT_STALLED = 3
 EXIT_TERMINATED = 128 + signal.SIGTERM
 
 DEFAULT_CONFIG = "configs/ppo/bootstrap.yaml"
 
-# Present in a run directory while its --build-bc warm start is being built:
-# a run stopped then has no warm_start_path in its resolved_config.yaml yet.
-BC_PENDING_MARKER = "bc_warmstart.pending"
+
+def _usage_error(message: str) -> NoReturn:
+    """End with a usage error: the message on stderr, exit code 2, no traceback."""
+    print(f"train_bootstrap.py: error: {message}", file=sys.stderr)
+    raise SystemExit(EXIT_USAGE)
+
+
+def _config_error(path: Path, exc: BaseException) -> NoReturn:
+    """End with the usage error for a config (or run record) at ``path`` that does not load or validate."""
+    from yaml import YAMLError
+
+    # A KeyError is a --set key the config does not have; str() of one is its message in quotes.
+    message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+    if isinstance(exc, YAMLError):
+        # On one line: the parser's message spreads the place it stopped over several.
+        message = " ".join(message.split())
+    _usage_error(message if str(path) in message else f"{path}: {message}")
+
+
+def _built_bc_warm_start(run_dir: Path) -> str | None:
+    """The BC warm start ``run_dir``'s record names (as recorded), when --build-bc finished writing it there.
+
+    --build-bc saves the checkpoint inside the run directory and only then
+    records it as ``warm_start_path``. A record written before the build
+    names the config's own warm start (a file outside the run) or none, so a
+    recorded path that exists inside the run directory means the build
+    finished, whatever ``BC_PENDING_MARKER`` says. None otherwise.
+    """
+    from reinforcetactics.rl.bootstrap import load_recorded_config
+
+    record = run_dir / "resolved_config.yaml"
+    if not record.is_file():
+        return None
+    recorded = load_recorded_config(record).warm_start_path
+    if not recorded:
+        return None
+    checkpoint = Path(recorded)
+    if checkpoint.is_file() and checkpoint.resolve().is_relative_to(run_dir.resolve()):
+        return str(recorded)
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -138,7 +212,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--force",
         action="store_true",
-        help="With --resume: continue even though the config differs materially from RUN_DIR/resolved_config.yaml",
+        help="With --resume: continue even though the config differs materially from RUN_DIR/resolved_config.yaml "
+        "(or, with --config, although that record is missing)",
     )
     p.add_argument(
         "--device", type=str, default=None, help="Device: cpu, cuda, or auto (default: the config's ppo.device, 'auto')"
@@ -208,73 +283,52 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _resolve_device(device: str) -> str:
-    if device != "auto":
-        return device
-    try:
-        import torch
-
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    except Exception:
-        return "cpu"
-
-
-def _apply_set_overrides(cfg, set_items):
-    """Apply ``--set key=value`` overrides (values parsed as YAML scalars/lists).
-
-    A YAML null (``null``, ``~`` or an empty value) sets the field to None.
-    ``apply_overrides`` skips None values (so argparse defaults don't clobber
-    file values) and only unsets on its ``"null"`` sentinel, which a plain
-    ``--set env.max_turns=null`` never produced: the override was dropped
-    without a word and the run kept the file's value.
-    """
-    if not set_items:
-        return cfg
-    import yaml
-
-    from reinforcetactics.rl.config import apply_overrides
-
-    overrides = {}
-    for item in set_items:
-        key, sep, raw = item.partition("=")
-        if not sep:
-            raise SystemExit(f"--set expects KEY=VALUE, got: {item!r}")
-        value = yaml.safe_load(raw)
-        overrides[key.strip()] = "null" if value is None else value
-    return apply_overrides(cfg, overrides)
-
-
-def _write_resolved_config(cfg, output_dir: Path) -> bool:
+def _write_resolved_config(cfg, output_dir: Path) -> None:
     """Record the config the run uses, with the runner's derived values filled in.
 
     ``resolve_config`` fills ``env.pad_to_size`` and
     ``env.flat_action_version`` the way ``run_curriculum`` will, so the
     record rebuilds the run's observation and action spaces; the unresolved
     dump left pad_to_size null for every mixed-size curriculum (review
-    rltrain-13). Best-effort: a dump failure must not stop the run. Returns
-    whether the record was written.
+    rltrain-13). Atomic, and not best effort: ``--resume`` checks its config
+    against this record, and a run that trained on without it could not be
+    resumed (review boot-3), so a failure stops the run before it trains.
     """
-    from reinforcetactics.rl.config import save_config
+    from reinforcetactics.rl.bootstrap import write_run_record
 
     try:
-        save_config(cfg, output_dir / "resolved_config.yaml")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  [warn] could not write resolved_config.yaml: {exc}")
-        return False
-    return True
+        write_run_record(cfg, output_dir)
+    except Exception as exc:  # noqa: BLE001 - any failure to write the record ends the run
+        raise SystemExit(
+            f"could not write {output_dir / 'resolved_config.yaml'} ({exc}); not training: without its config "
+            "record the run could not be resumed"
+        ) from None
 
 
 def _print_stage_table(cfg) -> None:
+    from reinforcetactics.rl.bootstrap import curriculum_feasibility, feasibility_warnings
+
     stages = cfg.curriculum.stages
     print(f"Config stages: {len(stages)} | enabled_units={cfg.env.enabled_units} | n_envs={cfg.env.n_envs} | seed={cfg.seed}")
-    for s in stages:
+    for s, evals in zip(stages, curriculum_feasibility(cfg), strict=True):
         gate = f" eval_opp={s.for_evaluation().opponent}" if s.eval_opponent else ""
         if s.eval_seat_aggregate:
             gate += f" seat_aggregate={s.eval_seat_aggregate}"
-        print(f"  {s.name:<30s} opp={s.opponent:<10s}{gate} WR>={s.promotion_win_rate:>4.0%} budget={s.max_timesteps:>12,}")
+        # Evals the gate can judge inside the budget (fewest-most, by where
+        # the stage starts between two evals) against the number it needs.
+        low, high = evals["gate_evals_min"], evals["gate_evals_aligned"]
+        span = f"{low}" if low == high else f"{low}-{high}"
+        print(
+            f"  {s.name:<30s} opp={s.opponent:<10s}{gate} WR>={s.promotion_win_rate:>4.0%} "
+            f"budget={s.max_timesteps:>12,} gate_evals={span} (needs {evals['needed']})"
+        )
     budget = sum(s.max_timesteps for s in stages)
     worst = sum(s.max_timesteps * (1 + s.resolve_max_retries(cfg.curriculum)) for s in stages)
     print(f"  total budget: {budget:,} env steps ({worst:,} if every stage used all its retries)")
+    # Never an error, --strict included: configs/ppo/advanced_bridge_pilot.yaml
+    # is unpromotable on purpose (review boot-2).
+    for warning in feasibility_warnings(cfg):
+        print(f"  [warn] {warning}")
 
 
 # Subdirectories a run directory may hold before training writes anything:
@@ -293,6 +347,27 @@ def _training_output(output_dir: Path) -> list[str]:
     return found
 
 
+def _recorded_stall_verdict(status: dict) -> str:
+    """Why the run stalled, as its ``run_status.json`` records it.
+
+    The ``verdict`` the runner wrote; a record from before it was written
+    gets the same sentence derived from its gate record. Printing the peak
+    point win rate next to the threshold instead read as a pass for a
+    Wilson or rolling gate that never reached it (review rep-10).
+    """
+    verdict = status.get("verdict")
+    if isinstance(verdict, str) and verdict:
+        return verdict
+    from reinforcetactics.rl.bootstrap import stall_verdict
+
+    try:
+        return stall_verdict(
+            status.get("peak_win_rate"), float(status["threshold"]), status.get("patience"), status.get("gate")
+        )
+    except (KeyError, TypeError, ValueError):
+        return "no verdict recorded"
+
+
 def _resume_if_exists(args) -> int | None:
     """Decide what ``--resume-if-exists`` does with ``--output-dir``, before any output is written.
 
@@ -300,39 +375,53 @@ def _resume_if_exists(args) -> int | None:
     0; it stalled: 3), or None to go on -- with ``args.resume`` set when the
     directory holds an interrupted run, which then resumes exactly as
     ``--resume <output-dir>`` would (the config checks against its record
-    included). A directory with training output but no
+    included). With ``--build-bc``, the command that started the run repeated:
+    a run whose warm start is built continues with the checkpoint its record
+    names, and one stopped while it was being built, before anything trained,
+    starts over and builds it. A directory with training output but no
     ``resolved_config.yaml`` is refused (SystemExit): it is not a run this
     script can continue, and starting over would mix two runs.
     """
-    import json
+    # The launcher's and the report's classifier (stdlib only), so the three
+    # cannot disagree about what a directory holds.
+    from reinforcetactics.experiments import run_state
 
     if args.resume:
-        raise SystemExit("--resume-if-exists decides by itself whether to resume; drop --resume")
+        _usage_error("--resume-if-exists decides by itself whether to resume; drop --resume")
     if not args.output_dir:
-        raise SystemExit("--resume-if-exists needs --output-dir (the run directory to start or continue)")
+        _usage_error("--resume-if-exists needs --output-dir (the run directory to start or continue)")
     output_dir = Path(args.output_dir)
-    try:
-        status = json.loads((output_dir / "run_status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        status = None
-    if not isinstance(status, dict):
-        status = {}
-    if status.get("status") == "completed_curriculum" and (output_dir / "final_model.zip").is_file():
+    state = run_state.classify_run(output_dir)
+    if state.kind == run_state.COMPLETED:
         print(f"{output_dir}: already complete (run_status.json: completed_curriculum); nothing to do")
         return EXIT_OK
-    if status.get("status") == "curriculum_stalled":
-        peak = status.get("peak_win_rate")
-        shown = "n/a" if peak is None else f"{float(peak):.1%}"
+    if state.kind == run_state.STALLED:
+        status = dict(state.evidence.status or {})
         print(
-            f"{output_dir}: stalled at stage '{status.get('stalled_stage')}' (peak gate WR {shown}, threshold "
-            f"{status.get('threshold')}, {status.get('retries_used', 0)} retry/retries); a stall is a result, "
-            f"not resumed (exit {EXIT_STALLED})"
+            f"{output_dir}: stalled at stage '{status.get('stalled_stage')}' ({_recorded_stall_verdict(status)}; "
+            f"{status.get('retries_used', 0)} retry/retries); a stall is a result, not resumed (exit {EXIT_STALLED})"
         )
         return EXIT_STALLED
-    if (output_dir / "resolved_config.yaml").is_file():
+    if state.kind == run_state.INTERRUPTED:
+        # resolved_config.yaml is there and the run did not end (or it
+        # completed and lost final_model.zip, which a resume rebuilds).
+        if (
+            args.build_bc
+            and (output_dir / BC_PENDING_MARKER).exists()
+            and not _training_output(output_dir)
+            and _built_bc_warm_start(output_dir) is None
+        ):
+            # Stopped while the warm start was being built, before anything
+            # trained: there is nothing to resume, and this command builds it.
+            print(f"{output_dir}: stopped before its --build-bc warm start was built; building it again")
+            return None
         print(f"{output_dir}: interrupted run found; resuming it")
         args.resume = str(output_dir)
         if args.build_bc:
+            # The command that started the run, repeated (run_seeds.py does):
+            # its --config names no warm start, or the one --build-bc
+            # replaced; the run's record names the one that was built.
+            args.built_bc_warm_start = _built_bc_warm_start(output_dir)
             print("  note: --build-bc ignored; the run's record already names its warm start")
             args.build_bc = False
         return None
@@ -350,9 +439,74 @@ def _resume_if_exists(args) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _check_bc_scenarios(cfg, args) -> None:
+    """Make the checks --build-bc's build makes before it plays an episode, before anything is written.
+
+    The build used to be the first to read --bc-scenarios, after the run
+    directory and its record existed: a file it could not find, or whose
+    roster, fog setting or map grid did not fit the env the first stage
+    trains in, failed the run (and every --resume-if-exists relaunch) with a
+    traceback, while --check-only said "Config OK" (review bc-1). A file
+    that does not exist or load is a usage error (exit 2), and so is one with
+    a value no episode can be played with (an unknown bot, a count that is
+    not a positive integer, a value of the wrong type); scenarios that do not
+    fit are a config the run cannot start with (exit 1), in the builder's
+    words.
+    """
+    from yaml import YAMLError
+
+    from reinforcetactics.rl.imitation import check_bc_scenarios_for_config, load_bc_scenarios_for_config
+
+    path = Path(args.bc_scenarios)
+    if not path.is_file():
+        _usage_error(f"--bc-scenarios {path} does not exist")
+    try:
+        scenarios = load_bc_scenarios_for_config(cfg, path)
+    except (OSError, TypeError, ValueError, YAMLError) as exc:
+        message = str(exc)
+        _usage_error(message if str(path) in message else f"--bc-scenarios {path}: {message}")
+    try:
+        check_bc_scenarios_for_config(cfg, scenarios, seed=args.bc_seed)
+    except TypeError as exc:
+        # A value of a type the loader does not check (enabled_units: 5, say).
+        _usage_error(f"--bc-scenarios {path}: {exc}")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"--bc-scenarios {path}: {exc}") from None
+
+
+def _check_warm_start_loads(cfg, stage, config_path: Path) -> None:
+    """Load ``cfg.warm_start_path`` as the run will, into the model it builds for ``stage``, before anything is written.
+
+    The run builds its model from ``cfg.ppo`` on the stage's env and loads
+    the warm start with ``set_parameters(exact_match=True)``. A checkpoint
+    of another grid, action space or network failed there with a torch
+    traceback once the run directory had been written, and on every
+    relaunch, while --check-only passed it (review bc-2). Built on the CPU,
+    which is enough to compare the parameters (a second or two). Exit 1, a
+    config the run cannot start with, when it does not load.
+    """
+    from reinforcetactics.rl.bootstrap import make_stage_env
+    from reinforcetactics.rl.runtime import build_ppo
+
+    env = make_stage_env(stage, cfg.env, seed=cfg.seed, gamma=cfg.ppo.gamma)
+    try:
+        model = build_ppo(cfg.ppo, env, seed=cfg.seed, device="cpu")
+        try:
+            model.set_parameters(str(cfg.warm_start_path), exact_match=True, device="cpu")
+        except Exception as exc:  # noqa: BLE001 - whatever the run's own load would raise
+            detail = " ".join(str(exc).split())
+            detail = detail if len(detail) <= 600 else detail[:600] + " ..."
+            raise SystemExit(
+                f"{config_path}: warm_start_path '{cfg.warm_start_path}' does not load into the network this config "
+                f"trains in stage '{stage.name}': {type(exc).__name__}: {detail}"
+            ) from None
+    finally:
+        env.close()
+
+
 def _bc_build(cfg, output_dir: Path, args):
     """Build a BC warm-start checkpoint and point cfg.warm_start_path at it."""
-    from reinforcetactics.rl.imitation import build_bc_warmstart_for_config
+    from reinforcetactics.rl.imitation import BC_VAL_FRACTION, build_bc_warmstart_for_config
 
     bc_model, bc_dataset, bc_stats, _checkpoint = build_bc_warmstart_for_config(
         cfg,
@@ -363,41 +517,57 @@ def _bc_build(cfg, output_dir: Path, args):
         learning_rate=args.bc_learning_rate,
         seed=args.bc_seed,
         end_turn_weight=args.bc_end_turn_weight,
+        val_fraction=BC_VAL_FRACTION,
     )
     return bc_model, bc_dataset, bc_stats
 
 
-def _bc_diagnostics(bc_dataset, bc_stats, charts_dir: Path, plt) -> None:
-    """BC training-curve + demo-outcome charts (notebook section 3d)."""
+def _bc_config(args, config_path: Path) -> dict:
+    """The build's arguments, under the names scripts/build_bc_warmstart.py records them (charts/bc/*.json)."""
+    from reinforcetactics.rl.imitation import BC_VAL_FRACTION, bc_config_record
+
+    return bc_config_record(
+        curriculum_config=config_path,
+        scenarios=args.bc_scenarios,
+        n_epochs=args.bc_epochs,
+        batch_size=args.bc_batch_size,
+        learning_rate=args.bc_learning_rate,
+        seed=args.bc_seed,
+        end_turn_weight=args.bc_end_turn_weight,
+        val_fraction=BC_VAL_FRACTION,
+    )
+
+
+def _bc_diagnostics(bc_dataset, bc_stats, charts_dir: Path, plt, bc_config: dict) -> None:
+    """BC statistics under charts/bc (always), with the training-curve and demo-outcome charts unless ``plt`` is None.
+
+    The JSON carries the held-out and per-seat numbers; --skip-plots used to
+    drop it with the charts (review bc-4).
+    """
     from reinforcetactics.rl.imitation import save_bc_diagnostics
-    from reinforcetactics.rl.viz import plot_bc_demo_outcomes, plot_bc_training_curves
 
-    saved = save_bc_diagnostics(bc_dataset, bc_stats, charts_dir)
+    saved = save_bc_diagnostics(bc_dataset, bc_stats, charts_dir, bc_config=bc_config)
     bc_charts = saved["charts_dir"]
-    if bc_stats:
-        _close(plot_bc_training_curves(bc_stats, charts_dir=bc_charts), plt)
-    if getattr(bc_dataset, "scenario_stats", None):
-        _close(plot_bc_demo_outcomes(bc_dataset.scenario_stats, charts_dir=bc_charts), plt)
-    print(f"BC: diagnostics charts -> {bc_charts}")
+    if plt is not None:
+        from reinforcetactics.rl.viz import plot_bc_demo_outcomes, plot_bc_training_curves
+
+        if bc_stats:
+            _close(plot_bc_training_curves(bc_stats, charts_dir=bc_charts), plt)
+        if getattr(bc_dataset, "scenario_stats", None):
+            _close(plot_bc_demo_outcomes(bc_dataset.scenario_stats, charts_dir=bc_charts), plt)
+    print(f"BC: statistics{'' if plt is None else ' and charts'} -> {bc_charts}")
 
 
-def _bc_sanity_eval(cfg, bc_model) -> None:
-    """Greedy + sampling eval of the warm-start vs the bot ladder (notebook section 3e)."""
+def _bc_sanity_eval(cfg, bc_model, charts_dir: Path, bc_config: dict) -> None:
+    """Greedy + sampling eval of the warm-start vs the bot ladder (notebook section 3e), recorded under charts/bc."""
     from reinforcetactics.rl.imitation import run_bc_sanity_eval
 
-    run_bc_sanity_eval(bc_model, cfg, n_episodes=30)
+    run_bc_sanity_eval(bc_model, cfg, n_episodes=30, charts_dir=charts_dir, bc_config=bc_config)
 
 
 # ---------------------------------------------------------------------------
 # Curriculum post-processing (notebook sections 4b-9)
 # ---------------------------------------------------------------------------
-
-
-def _copy_atomically(src: Path, dst: Path) -> None:
-    """``shutil.copy2`` via a ``.partial`` sibling, so ``dst`` is never a partial copy."""
-    from reinforcetactics.rl.bootstrap import copy_file_atomically
-
-    copy_file_atomically(src, dst)
 
 
 def _snapshot_stage_checkpoints(result, cfg, output_dir: Path):
@@ -407,6 +577,18 @@ def _snapshot_stage_checkpoints(result, cfg, output_dir: Path):
     stage_checkpoints = snapshot_stage_checkpoints(result, cfg, output_dir)
     print(f"Snapshotted {len(stage_checkpoints)} stage checkpoints -> {output_dir / 'checkpoints'}")
     return stage_checkpoints
+
+
+def _import_pyplot():
+    """``matplotlib.pyplot`` for the run's charts, or a SystemExit that says how to run without it."""
+    try:
+        import matplotlib.pyplot as plt  # MPLBACKEND=Agg set at the top of this file
+    except ImportError as exc:
+        raise SystemExit(
+            f"the run's charts need matplotlib, which cannot be imported ({exc}). Install it "
+            "(pip install matplotlib), or pass --skip-plots to train without charts."
+        ) from None
+    return plt
 
 
 def _close(fig, plt) -> None:
@@ -463,11 +645,11 @@ def _curriculum_plots(result, cfg, charts_dir: Path, plt, *, output_dir: Path | 
     print(f"Plots: charts written under {charts_dir}")
 
 
-def _final_sanity_eval(result, cfg, episodes: int) -> None:
-    """Evaluate the final checkpoint on the last trained stage (notebook section 6)."""
+def _final_sanity_eval(result, cfg, episodes: int, output_dir: Path | None = None) -> None:
+    """Evaluate the final checkpoint on the last trained stage and record it in ``output_dir/sanity_eval.json``."""
     from reinforcetactics.rl.bootstrap import run_final_sanity_eval
 
-    run_final_sanity_eval(result, cfg, episodes=episodes)
+    run_final_sanity_eval(result, cfg, episodes=episodes, output_dir=output_dir)
 
 
 def _record_videos(result, cfg, output_dir: Path, stage_checkpoints):
@@ -564,7 +746,14 @@ def _lock_run_dir(run_dir: Path) -> int | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """The CLI (see the module docstring); the run dir's lock is held until it returns."""
+    """The CLI (see the module docstring); the run dir's lock is held until it returns.
+
+    ``_main`` installs its own SIGTERM handling (raise, then ignore during the
+    final upload). The caller's handler is put back on return, so an in-process
+    caller (a notebook, a test) is not left ignoring SIGTERM, a disposition
+    every child process it starts afterwards would inherit.
+    """
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
         return _main(argv)
     finally:
@@ -572,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
 
         while _LOCKED_DIRS:
             release_run_lock(_LOCKED_DIRS.pop())
+        signal.signal(signal.SIGTERM, previous_sigterm if previous_sigterm is not None else signal.SIG_DFL)
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -582,9 +772,9 @@ def _main(argv: list[str] | None = None) -> int:
     logsetup.configure_logging(args.log_level, default="INFO")
     set_keys = [item.partition("=")[0].strip() for item in (args.set or [])]
     if args.seed is not None and "seed" in set_keys:
-        raise SystemExit("--seed and --set seed=... both set the seed; use one of them")
+        _usage_error("--seed and --set seed=... both set the seed; use one of them")
     if args.torch_threads is not None and args.torch_threads < 1:
-        raise SystemExit(f"--torch-threads must be >= 1, got {args.torch_threads}")
+        _usage_error(f"--torch-threads must be >= 1, got {args.torch_threads}")
     # The run dir's lock, before anything reads the directory. A directory
     # that does not exist yet is locked when it is created, below (so a run
     # refused before then writes nothing), still before anything is written
@@ -594,7 +784,9 @@ def _main(argv: list[str] | None = None) -> int:
     if not args.check_only and early and Path(early).is_dir():
         _lock_run_dir(Path(early))
         lock_taken = True
-    if args.resume_if_exists and not args.check_only:
+    if args.resume_if_exists:
+        # Under --check-only too (it only reads): the preflight then answers
+        # as the real command would for a finished or stalled directory.
         decided = _resume_if_exists(args)
         if decided is not None:
             return decided
@@ -604,26 +796,42 @@ def _main(argv: list[str] | None = None) -> int:
 
     # Heavy imports are deferred until after arg parsing so --help works without
     # torch / sb3 / the rest of the package installed.
-    import matplotlib.pyplot as plt  # MPLBACKEND=Agg set above
+    from yaml import YAMLError
 
     import reinforcetactics.rl.bootstrap as bootstrap
     from reinforcetactics.rl.bootstrap import CurriculumStalled
+    from reinforcetactics.rl.cli_config import parse_set_items
     from reinforcetactics.rl.config import (
         IgnoredConfigFieldWarning,
         apply_overrides,
         check_ignored_config_fields,
         load_config,
     )
+    from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device
 
     resume_dir = Path(args.resume) if args.resume else None
+    stale_bc_marker: Path | None = None
     if resume_dir is not None:
         if args.build_bc:
-            raise SystemExit("--resume continues a run; it cannot be combined with --build-bc")
+            _usage_error("--resume continues a run; it cannot be combined with --build-bc")
         if args.output_dir and Path(args.output_dir).resolve() != resume_dir.resolve():
-            raise SystemExit(f"--resume {resume_dir} writes into that directory; drop --output-dir {args.output_dir}")
-        if not (resume_dir / "resolved_config.yaml").is_file():
-            raise SystemExit(f"--resume {resume_dir}: no resolved_config.yaml there (not a train_bootstrap.py run directory)")
-        if (resume_dir / BC_PENDING_MARKER).exists():
+            _usage_error(f"--resume {resume_dir} writes into that directory; drop --output-dir {args.output_dir}")
+        has_record = (resume_dir / "resolved_config.yaml").is_file()
+        if not has_record and not (args.config and args.force):
+            raise SystemExit(
+                f"--resume {resume_dir}: no resolved_config.yaml there (not a train_bootstrap.py run directory, or its "
+                "config record was lost). To resume a run whose record is gone, pass its config with --config and "
+                "--force; that config becomes the record."
+            )
+        if (resume_dir / BC_PENDING_MARKER).exists() and has_record and _built_bc_warm_start(resume_dir) is not None:
+            # The build finished: the record names the warm start and it is
+            # there. The marker is a leftover (a run directory restored from
+            # a bucket that still held it, or a kill between the record's
+            # write and the marker's removal); removed below, once the run
+            # is validated and --check-only has returned.
+            stale_bc_marker = resume_dir / BC_PENDING_MARKER
+            print(f"  note: {stale_bc_marker} is left over from a finished --build-bc; the record names the warm start")
+        elif (resume_dir / BC_PENDING_MARKER).exists():
             if not args.force:
                 raise SystemExit(
                     f"--resume {resume_dir}: this run was started with --build-bc and stopped before the BC warm start "
@@ -632,77 +840,158 @@ def _main(argv: list[str] | None = None) -> int:
                 )
             print(f"  [warn] {resume_dir} never finished its --build-bc warm start; resuming without one (--force)")
     elif args.force:
-        raise SystemExit("--force only applies to --resume")
+        _usage_error("--force only applies to --resume")
+    # The run's own record, read back: --resume without --config.
+    from_record = not args.config and resume_dir is not None
     if args.config:
         config_path = Path(args.config)
-        cfg = load_config(config_path)
     elif resume_dir is not None:
         config_path = resume_dir / "resolved_config.yaml"
-        # With the meaning it had when written (a pre-change record gated on
-        # the greedy policy and had no stall retries).
-        cfg = bootstrap.load_recorded_config(config_path)
     else:
         config_path = Path(DEFAULT_CONFIG)
-        cfg = load_config(config_path)
-    cfg = _apply_set_overrides(cfg, args.set)
-    if args.seed is not None:
-        # After --set, as --set seed=N would be; on a resume the check below
-        # refuses a seed that differs from the run's record (unless --force).
-        cfg = apply_overrides(cfg, {"seed": args.seed})
-    cfg.ppo.device = _resolve_device(args.device or cfg.ppo.device)
-    # Fail before any output or training on a warm-start checkpoint that is
-    # not there (--build-bc writes its own), and report the fields the
-    # curriculum runner does not read (an error with --strict).
-    cfg.validate(check_files=not args.build_bc)
-    check_ignored_config_fields(
-        cfg,
-        bootstrap.CONSUMED_CONFIG_FIELDS,
-        entry_point="train_bootstrap.py",
-        strict=args.strict,
-        algorithms=bootstrap.CONSUMED_ALGORITHMS,
-        hints=bootstrap.IGNORED_FIELD_HINTS,
-    )
-    # pad_to_size and flat_action_version exactly as run_curriculum will
-    # resolve them, so the record written below (and every post-run stage
-    # env: sanity eval, replays) matches training. Re-resolved after
-    # --build-bc sets warm_start_path.
-    cfg = bootstrap.resolve_config(cfg)
+    try:
+        # Values are YAML scalars / lists; a YAML null unsets the field.
+        set_overrides = parse_set_items(args.set)
+    except ValueError as exc:
+        _usage_error(str(exc))
+    except YAMLError as exc:
+        _usage_error(f"--set: a value is not YAML ({' '.join(str(exc).split())})")
+    # A config that does not load or validate, with the overrides given, is
+    # a usage error: one line and exit 2 before anything is written, not a
+    # traceback.
+    try:
+        if from_record:
+            # With the meaning it had when written (a pre-change record gated
+            # on the greedy policy and had no stall retries).
+            cfg = bootstrap.load_recorded_config(config_path)
+        else:
+            cfg = load_config(config_path)
+        if getattr(args, "built_bc_warm_start", None):
+            # --resume-if-exists --build-bc continuing a run whose warm start is
+            # built: without this the --config above differs from the run's record
+            # at warm_start_path, and the resume is refused.
+            cfg = apply_overrides(cfg, {"warm_start_path": args.built_bc_warm_start})
+        if set_overrides:
+            cfg = apply_overrides(cfg, set_overrides)
+        if args.seed is not None:
+            # After --set, as --set seed=N would be; on a resume the check below
+            # refuses a seed that differs from the run's record (unless --force).
+            cfg = apply_overrides(cfg, {"seed": args.seed})
+        if args.device:
+            # Recorded, like any other override. Without the flag the config's
+            # own ppo.device is recorded as written: an ``auto`` stays ``auto``
+            # in resolved_config.yaml, so a resume on another machine picks that
+            # machine's device instead of the first one's (review cfg-13).
+            cfg.ppo.device = args.device
+        device = resolve_device(cfg.ppo.device)
+        if args.build_bc and cfg.warm_start_path:
+            # --build-bc replaces it, so it is not read: resolve_config below
+            # would look for a flat_discrete table version inside it, and a
+            # placeholder path names no file yet.
+            print(f"BC: NOTE -- --build-bc replaces the configured warm_start_path {cfg.warm_start_path!r}")
+            cfg.warm_start_path = None
+        # Fail before any output or training on a warm-start checkpoint that is
+        # not there (--build-bc writes its own; a resume reads it only when
+        # stage 1 starts over, which the plan below checks), on a config that
+        # would crash when the run starts, and report the fields the curriculum
+        # runner does not read (an error with --strict).
+        cfg.validate(check_files=not args.build_bc and resume_dir is None)
+        bootstrap.preflight_config(cfg)
+        if not from_record:
+            # Not for the run's own record: it is a full dump, checked when the
+            # run was created, and what it holds in the sections this runner
+            # does not read are the defaults of the code that wrote it. Where
+            # one of those defaults has changed since, the report named it as
+            # a field "this config sets" and --strict refused the resume.
+            check_ignored_config_fields(
+                cfg,
+                bootstrap.CONSUMED_CONFIG_FIELDS,
+                entry_point="train_bootstrap.py",
+                strict=args.strict,
+                algorithms=bootstrap.CONSUMED_ALGORITHMS,
+                hints=bootstrap.IGNORED_FIELD_HINTS,
+            )
+        # pad_to_size and flat_action_version exactly as run_curriculum will
+        # resolve them, so the record written below (and every post-run stage
+        # env: sanity eval, replays) matches training. Re-resolved after
+        # --build-bc sets warm_start_path.
+        cfg = bootstrap.resolve_config(cfg)
+    except (KeyError, OSError, TypeError, ValueError, YAMLError) as exc:
+        _config_error(config_path, exc)
 
     if resume_dir is not None:
         # Refuse to continue a run with a config that trains or measures
         # something else (a different curriculum, env, gate, ...) unless told to.
         try:
-            differences = bootstrap.resume_config_differences(cfg, resume_dir)
-            if args.force:
-                # Check saved gate evidence while the original resolved config is
-                # still in place, before creating charts or replacing run records.
-                bootstrap._plan_resume(cfg, resume_dir, force=True)
+            differences = bootstrap.resume_config_differences(cfg, resume_dir) if has_record else []
         except bootstrap.ResumeError as exc:
             raise SystemExit(f"--resume {resume_dir}: {exc}") from None
-        if differences and not args.force:
-            listed = "\n".join(f"  {d}" for d in differences[:40])
-            raise SystemExit(
-                f"--resume {resume_dir}: the config differs from the run's resolved_config.yaml at:\n{listed}\n"
-                "Resume with the run's own config (omit --config), or pass --force to continue with this one."
-            )
+        except (KeyError, OSError, TypeError, ValueError, YAMLError) as exc:
+            # With --config, the first read of the run's record (cut short by a
+            # sync, say): what --resume without --config says about the same file.
+            _config_error(resume_dir / "resolved_config.yaml", exc)
+        try:
+            fixed = bootstrap.fixed_resume_differences(differences)
+            if fixed:
+                raise SystemExit(f"--resume {resume_dir}: {bootstrap.fixed_resume_message(fixed)}")
+            if differences and not args.force:
+                listed = "\n".join(f"  {d}" for d in differences[:40])
+                raise SystemExit(
+                    f"--resume {resume_dir}: the config differs from the run's resolved_config.yaml at:\n{listed}\n"
+                    "Resume with the run's own config (omit --config), or pass --force to continue with this one."
+                )
+            # What run_curriculum will decide, made here so that --check-only
+            # gives the real answer and a run that cannot be resumed (it
+            # stalled, a record is lost) is refused before anything is written.
+            # With --force this also checks the saved gate evidence while the
+            # original resolved config is still in place.
+            plan = bootstrap._plan_resume(cfg, resume_dir, force=args.force)
+            bootstrap.check_resume_warm_start(cfg, plan, resume_dir)
+        except bootstrap.ResumeError as exc:
+            raise SystemExit(f"--resume {resume_dir}: {exc}") from None
+        # A resume reads the warm start only when it has no checkpoint to continue from.
+        warm_start_stage = None
+        if plan.model_path is None and not plan.completed and plan.start_index < len(cfg.curriculum.stages):
+            warm_start_stage = cfg.curriculum.stages[plan.start_index]
         run_id = resume_dir.name
         output_dir = resume_dir
     else:
+        warm_start_stage = cfg.curriculum.stages[0]
         differences = []
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_dir = Path(args.output_dir) if args.output_dir else Path("benchmarks") / "bootstrap" / run_id
+        # A fresh start inside an existing run reset its manifest, appended to
+        # its train_metrics.csv and TensorBoard curve and left its other
+        # stages' output beside the new run's (review boot-v1).
+        found = _training_output(output_dir)
+        if found:
+            raise SystemExit(
+                f"--output-dir {output_dir} already holds a training run ({', '.join(found[:8])}); starting over "
+                f"there would mix the two runs. Continue it with --resume {output_dir} (or --resume-if-exists), or "
+                "pick a new --output-dir."
+            )
+    # What the run reads before it trains, read here as it will be, so that
+    # --check-only gives the real answer and a run that would fail on it
+    # fails before anything is written: --build-bc's scenarios, or the warm
+    # start a freshly built model loads.
+    if args.build_bc:
+        _check_bc_scenarios(cfg, args)
+    elif cfg.warm_start_path and warm_start_stage is not None:
+        _check_warm_start_loads(cfg, warm_start_stage, config_path)
     if args.check_only:
         print(f"Config OK: {config_path}" + (f" (resuming {resume_dir})" if resume_dir is not None else ""))
         _print_stage_table(cfg)
         return EXIT_OK
+    # Only the charts need matplotlib, so --check-only and --skip-plots run
+    # without it; a run that will plot finds out now, not after training.
+    plt = None if args.skip_plots else _import_pyplot()
     if args.torch_threads is not None:
-        import torch
-
-        torch.set_num_threads(args.torch_threads)
-        print(f"torch threads: {torch.get_num_threads()}")
+        print(f"torch threads: {limit_torch_threads(args.torch_threads)}")
     output_dir.mkdir(parents=True, exist_ok=True)
     if not lock_taken:
         _lock_run_dir(output_dir)
+    if stale_bc_marker is not None:
+        stale_bc_marker.unlink(missing_ok=True)
     # Log context and the run log, once the run is validated and its directory
     # locked (the records since configure_logging go into the file first). A
     # run and seed passed down by the launcher (RT_LOG_CONTEXT) are kept.
@@ -717,9 +1006,9 @@ def _main(argv: list[str] | None = None) -> int:
     if resume_dir is None:
         # The source YAML, for provenance...
         shutil.copy2(config_path, output_dir / config_path.name)
-        # ...and the config actually used. ``_apply_set_overrides`` and the
-        # device resolution above already mutated ``cfg``, so the copied YAML
-        # alone would record ``gamma: 0.99`` for a run launched with
+        # ...and the config actually used. The ``--set`` / ``--seed`` /
+        # ``--device`` overrides above already changed ``cfg``, so the copied
+        # YAML alone would record ``gamma: 0.99`` for a run launched with
         # ``--set ppo.gamma=0.997``; without this a --set sweep is
         # unreproducible from its own record.
         _write_resolved_config(cfg, output_dir)
@@ -729,9 +1018,11 @@ def _main(argv: list[str] | None = None) -> int:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         shutil.copy2(output_dir / "resolved_config.yaml", output_dir / f"resolved_config.before_resume_{stamp}.yaml")
         _write_resolved_config(cfg, output_dir)
+    # (A forced resume of a run whose record was lost: run_curriculum writes
+    # the record, after it has planned from what is left of the old ones.)
 
     verb = "Resuming bootstrap run" if resume_dir is not None else "Bootstrap run"
-    print(f"\n🚀 {verb} {run_id} on {cfg.ppo.device}")
+    print(f"\n🚀 {verb} {run_id} on {device}")
     print(f"Output dir: {output_dir}")
     _print_stage_table(cfg)
 
@@ -744,11 +1035,11 @@ def _main(argv: list[str] | None = None) -> int:
             marker.write_text("--build-bc started; removed once resolved_config.yaml names the warm start\n")
             bc_model, bc_dataset, bc_stats = _bc_build(cfg, output_dir, args)
             cfg = bootstrap.resolve_config(cfg)
-            if _write_resolved_config(cfg, output_dir):
-                marker.unlink(missing_ok=True)
-            if not args.skip_plots:
-                _bc_diagnostics(bc_dataset, bc_stats, charts_dir, plt)
-            _bc_sanity_eval(cfg, bc_model)
+            _write_resolved_config(cfg, output_dir)
+            marker.unlink(missing_ok=True)
+            bc_config = _bc_config(args, config_path)
+            _bc_diagnostics(bc_dataset, bc_stats, charts_dir, plt, bc_config)
+            _bc_sanity_eval(cfg, bc_model, charts_dir, bc_config)
 
         try:
             with warnings.catch_warnings():
@@ -781,7 +1072,7 @@ def _main(argv: list[str] | None = None) -> int:
                 except Exception as exc:  # noqa: BLE001 - best-effort post-processing
                     print(f"⚠️  Post-run curriculum plots failed (continuing): {exc}", file=sys.stderr)
             try:
-                _final_sanity_eval(result, cfg, args.sanity_episodes)
+                _final_sanity_eval(result, cfg, args.sanity_episodes, output_dir)
             except Exception as exc:  # noqa: BLE001 - best-effort post-processing
                 print(f"⚠️  Post-run sanity eval failed (continuing): {exc}", file=sys.stderr)
             video_summary = []

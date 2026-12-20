@@ -18,12 +18,16 @@ Review findings covered here:
 
 from __future__ import annotations
 
+import inspect
+import math
+from statistics import NormalDist
 from typing import Any
 
 import pytest
 
-from reinforcetactics.rl.callbacks import PeriodicEvalCallback, PromotionCallback, gate_statistic
-from reinforcetactics.rl.evaluation import evaluate_model, wilson_lower_bound, z_for_confidence
+from reinforcetactics.experiments import stats
+from reinforcetactics.rl.callbacks import PeriodicEvalCallback, PromotionCallback, gate_statistic, gate_upper_bound
+from reinforcetactics.rl.evaluation import evaluate_model, wilson_lower_bound, wilson_upper_bound, z_for_confidence
 
 # ---------------------------------------------------------------------------
 # Wilson score bound
@@ -61,6 +65,76 @@ class TestWilsonLowerBound:
         # A draw scored as half a win.
         assert wilson_lower_bound(7.5, 10, 0.0) == pytest.approx(0.75)
         assert wilson_lower_bound(0, 0, 1.96) == 0.0
+
+
+def _reference_wilson_lower(successes: float, n: int, z: float) -> float:
+    """``evaluation.wilson_lower_bound`` as it was before the formula moved to ``experiments.stats``."""
+    if n <= 0:
+        return 0.0
+    p = min(max(float(successes) / n, 0.0), 1.0)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    centre = p + z2 / (2.0 * n)
+    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
+    return max(0.0, (centre - margin) / denom)
+
+
+def _reference_wilson_upper(successes: float, n: int, z: float) -> float:
+    """``evaluation.wilson_upper_bound`` as it was before the formula moved to ``experiments.stats``."""
+    if n <= 0:
+        return 1.0
+    p = min(max(float(successes) / n, 0.0), 1.0)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    centre = p + z2 / (2.0 * n)
+    margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
+    return min(1.0, (centre + margin) / denom)
+
+
+class TestOneWilsonImplementation:
+    """The gate's bound is ``experiments.stats.wilson_bounds``; its numbers are the old function's, bit for bit."""
+
+    CONFIDENCES = (0.5, 0.8, 0.9, 0.95, 0.975, 0.99, 0.999)
+
+    def test_quantile_is_the_old_expression(self):
+        for confidence in self.CONFIDENCES:
+            old = float(NormalDist().inv_cdf(confidence))
+            assert z_for_confidence(confidence) == old == stats.z_one_sided(confidence)
+
+    def test_bounds_are_bit_identical_over_a_grid(self):
+        zs = [0.0, 1.0, 1.645, 1.959964, 1.6448536269514722, 2.3263478740408408]
+        zs += [z_for_confidence(c) for c in self.CONFIDENCES] + [stats.z_two_sided(0.95), stats.z_two_sided(0.975)]
+        compared = 0
+        for n in [*range(0, 61), 80, 100, 120, 160, 200, 240, 400, 1000]:
+            # Whole wins, wins plus half-draws, and counts outside [0, n] (clamped).
+            for successes in [k / 2 for k in range(-2, 2 * n + 5)]:
+                for z in zs:
+                    lower, upper = stats.wilson_bounds(successes, n, z)
+                    assert lower == _reference_wilson_lower(successes, n, z) == wilson_lower_bound(successes, n, z)
+                    assert upper == _reference_wilson_upper(successes, n, z) == wilson_upper_bound(successes, n, z)
+                    compared += 1
+        assert compared > 50_000
+
+    def test_two_sided_interval_is_the_same_bound(self):
+        for wins, n in [(0, 10), (7, 10), (10, 10), (45, 120), (0, 0)]:
+            z = stats.z_two_sided(0.95)
+            assert stats.wilson_interval(wins, n) == (_reference_wilson_lower(wins, n, z), _reference_wilson_upper(wins, n, z))
+
+    def test_gate_statistics_with_an_explicit_z_are_unchanged(self):
+        for confidence in (0.9, 0.95, 0.99):
+            z = z_for_confidence(confidence)
+            for wins, draws, n in [(96, 10, 120), (60, 0, 80), (31, 9, 40), (0, 0, 20), (20, 0, 20)]:
+                row = {"wins": wins, "draws": draws, "episodes": n, "win_rate": wins / n}
+                assert gate_statistic(row, criterion="wilson", z=z) == _reference_wilson_lower(wins, n, z)
+                half = gate_statistic(row, criterion="wilson", score="win_plus_half_draw", z=z)
+                assert half == _reference_wilson_lower(wins + 0.5 * draws, n, z)
+                assert gate_upper_bound(row, z=z) == _reference_wilson_upper(wins, n, z)
+
+    def test_default_quantiles_come_from_the_shared_function(self):
+        # The literals they replace differed from it in the last bit (1.6448536269514722).
+        assert inspect.signature(gate_statistic).parameters["z"].default == z_for_confidence(0.95)
+        assert inspect.signature(gate_upper_bound).parameters["z"].default == z_for_confidence(0.99)
+        assert z_for_confidence(0.95) == pytest.approx(1.6448536269514722, abs=1e-14)
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +394,8 @@ class TestPeriodicEvalMeasures:
         assert row["win_rate_stochastic"] == pytest.approx(0.6)
         assert row["win_rate_greedy"] == pytest.approx(0.9)
         assert row["other_mode"]["deterministic"] is True and row["other_mode"]["wins"] == 9
+        # Its per-seat counts too: the seed report's paired-seat interval is computed from them.
+        assert row["other_mode"]["by_seat"] == {"1": {"wins": 9, "losses": 1, "draws": 0, "episodes": 10}}
         # Draws are reported on their own, not folded into losses.
         assert row["draw_rate"] == pytest.approx(0.1) and row["loss_rate"] == pytest.approx(0.3)
         records = cb.model.logger.records

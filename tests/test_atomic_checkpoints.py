@@ -127,7 +127,7 @@ def test_interrupted_checkpoint_snapshot_leaves_no_truncated_copy(train_bootstra
         Path(dst).write_bytes(b"PK half")
         raise SystemExit(143)
 
-    monkeypatch.setattr(shutil, "copy2", interrupted_copy)
+    monkeypatch.setattr(shutil, "copyfile", interrupted_copy)
     result = {"history": [{"stage": "stage_1", "promoted": True, "best_win_rate": 0.9}]}
     cfg = SimpleNamespace(curriculum=SimpleNamespace(stages=[SimpleNamespace(name="stage_1", map_file="m", opponent="o")]))
     with pytest.raises(SystemExit):

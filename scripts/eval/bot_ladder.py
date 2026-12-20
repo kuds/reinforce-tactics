@@ -49,14 +49,32 @@ Seeding
     different streams. The other bot is part of the seed so a MixedBot's
     coin flips are independent across its pairings: seeded on ``k`` alone,
     it would play the same inner bot against every opponent at seed ``k``
-    and its realised mix would rest on ``--seeds`` flips in all. A game's
+    and its realised mix would rest on ``--seeds`` flips in all. A model
+    bot's sampling generator and an AlphaZero bot's search are seeded from
+    the same rng. A game's
     result depends only on the map, max_turns, the two bots, the seat
     assignment and ``k``: not on the opponent list, its order or
     ``--workers``.
 
     A bot that fails to end its turn has it ended for it (counted as
     ``forced_end_turns``). A bot that raises loses nothing: the game is
-    recorded as an error, left out of W/D/L, and the script exits 1.
+    recorded as an error, left out of W/D/L, and the script exits 1. So is
+    a game in which a model bot gave up a turn on an exception (it ends the
+    turn itself instead of raising), and one whose bot could not be built.
+
+Model checkpoints
+    ``model:<path>[,deterministic=false,strict=true,label=..]`` and
+    ``alphazero:<path>[,..]`` play a trained checkpoint. A stochastic model
+    samples from its own generator, seeded from the bot's rng, so its games
+    are as reproducible as a scripted bot's. ``ladder.json`` records each
+    checkpoint under ``meta.models``: resolved path, sha256, the training
+    metadata it carries, and how each board differs from the settings it
+    was trained with (roster, turn clock, rules). Those differences are
+    warnings; with ``strict=true`` the checkpoint refuses such a board and
+    its games there are errors. A worker loads a checkpoint from the bytes
+    it hashes: if the file no longer has the recorded sha256 (a trainer
+    rewrote ``best_model.zip`` after the ladder started), its games in that
+    worker are errors naming both hashes.
 
 Examples::
 
@@ -73,6 +91,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import inspect
 import json
 import math
@@ -99,13 +118,15 @@ import yaml  # noqa: E402
 
 from reinforcetactics import logsetup  # noqa: E402
 from reinforcetactics.core.game_state import GameState  # noqa: E402
+from reinforcetactics.core.setup import GameSetup, load_map_file, new_game, resolve_map_path  # noqa: E402
 from reinforcetactics.game.bot_registry import (  # noqa: E402
+    build_model_bot,
     build_scripted,
     canonical_name,
+    load_model_file,
     resolve_scripted,
     validate_scripted_kwargs,
 )
-from reinforcetactics.utils.file_io import FileIO  # noqa: E402
 
 # The plain tiers every default ladder includes, weakest-intended first.
 BASE_TIERS: tuple[str, ...] = ("noop", "balanced_random", "random", "simple", "medium", "advanced", "master")
@@ -141,6 +162,7 @@ def _constructor_defaults(name: str) -> dict[str, Any]:
 _MODEL_SPEC_DEFAULTS: dict[str, Any] = {
     "deterministic": True,
     "max_invalid_actions_per_turn": 3,
+    "strict": False,
 }
 _MODEL_SPEC_ALLOWED_KEYS = frozenset({"path", "label", *_MODEL_SPEC_DEFAULTS})
 
@@ -150,6 +172,7 @@ _ALPHAZERO_SPEC_DEFAULTS: dict[str, Any] = {
     "c_puct": 1.5,
     "eval_batch_size": 8,
     "reuse_tree": True,
+    "strict": False,
 }
 _ALPHAZERO_SPEC_ALLOWED_KEYS = frozenset({"path", "label", *_ALPHAZERO_SPEC_DEFAULTS})
 
@@ -165,24 +188,16 @@ def _resolve_model_path(path_text: str) -> Path:
 
 
 @lru_cache(maxsize=16)
-def _load_model_artifact(resolved_path: str) -> tuple[str, Any]:
-    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process."""
-    path = Path(resolved_path)
-    if path.suffix == ".pt":
-        from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
+def _load_model_artifact(resolved_path: str) -> tuple[str, Any, str]:
+    """Load an SB3 (.zip), Feudal (.pt), or AlphaZero (.pt) checkpoint once per worker process.
 
-        kind, ckpt = inspect_pt_checkpoint(path)
-        if kind == "alphazero":
-            from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-            net, _ = AlphaZeroBot.load_network_from_checkpoint(ckpt, device="cpu")
-            return ("alphazero", net)
-        if kind == "feudal":
-            return ("feudal", ckpt)
-        raise ValueError(f"Unrecognized .pt checkpoint format: {path}")
-    from reinforcetactics.rl.saved_policy import load_saved_policy
-
-    return ("sb3", load_saved_policy(path, device="cpu"))
+    Returns ``(kind, model, sha256)`` (``load_model_file``). The file is read
+    once and the model is loaded from those bytes, so ``sha256`` is the hash
+    of what is played even if the file is overwritten meanwhile.
+    """
+    data = Path(resolved_path).read_bytes()
+    kind, model = load_model_file(resolved_path, data=data)
+    return kind, model, hashlib.sha256(data).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -229,6 +244,8 @@ class OpponentSpec:
                 kw["c_puct"] = float(cp)
             if "reuse_tree" in kw and not isinstance(kw["reuse_tree"], bool):
                 raise ValueError(f"alphazero 'reuse_tree' must be a bool, got {kw['reuse_tree']!r}")
+            if "strict" in kw and not isinstance(kw["strict"], bool):
+                raise ValueError(f"alphazero 'strict' must be a bool, got {kw['strict']!r}")
             if "label" in kw and (not isinstance(kw["label"], str) or not kw["label"].strip()):
                 raise ValueError(f"alphazero 'label' must be a non-empty string, got {kw['label']!r}")
             kw = {k: v for k, v in kw.items() if not (k in _ALPHAZERO_SPEC_DEFAULTS and _ALPHAZERO_SPEC_DEFAULTS[k] == v)}
@@ -244,6 +261,8 @@ class OpponentSpec:
             kw["path"] = path.strip()
             if "deterministic" in kw and not isinstance(kw["deterministic"], bool):
                 raise ValueError(f"model 'deterministic' must be a bool, got {kw['deterministic']!r}")
+            if "strict" in kw and not isinstance(kw["strict"], bool):
+                raise ValueError(f"model 'strict' must be a bool, got {kw['strict']!r}")
             if "max_invalid_actions_per_turn" in kw:
                 mi = kw["max_invalid_actions_per_turn"]
                 if isinstance(mi, bool) or not isinstance(mi, int) or mi < 1:
@@ -262,8 +281,8 @@ class OpponentSpec:
     @classmethod
     def parse(cls, text: str) -> OpponentSpec:
         """``name``, ``name:key=value,key=value`` (values as YAML), ``name:{json}``,
-        ``model:/path/to/ckpt.zip[,deterministic=false,label=ppo]``, or
-        ``alphazero:/path/to/ckpt.pt[,num_simulations=50,temperature=0.0,label=az]``.
+        ``model:/path/to/ckpt.zip[,deterministic=false,strict=true,label=ppo]``, or
+        ``alphazero:/path/to/ckpt.pt[,num_simulations=50,temperature=0.0,strict=true,label=az]``.
 
         ``random_<n>`` (the label :attr:`label` gives RandomBot) also reads
         as ``random:max_actions=<n>``.
@@ -316,56 +335,42 @@ class OpponentSpec:
             inner |= {kw.get("easy", "simple"), kw.get("hard", "medium")}
         return bool(inner & _SLOW_BOTS)
 
-    def build(self, game: GameState, player: int, rng: random.Random) -> Any:
+    def build(self, game: GameState, player: int, rng: random.Random, pinned_sha256: Mapping[str, str] | None = None) -> Any:
+        """The bot for ``player``. ``pinned_sha256``: see :func:`run_ladder`."""
+        if self.name not in ("alphazero", "model"):
+            return build_scripted(self.name, game, player=player, rng=rng, **self.kwargs)
+        kw = self.kwargs
+        resolved = str(_resolve_model_path(kw["path"]).resolve())
+        kind, artifact, digest = _load_model_artifact(resolved)
+        expected = (pinned_sha256 or {}).get(resolved)
+        if expected is not None and digest != expected:
+            raise ValueError(
+                f"{resolved} was overwritten after the ladder hashed it: meta.models records sha256 {expected}, "
+                f"the file this worker loaded has sha256 {digest}"
+            )
+        # Which class plays the file is bot_registry.build_model_bot's to
+        # decide; what the spec says is put in the terms of that class.
         if self.name == "alphazero":
-            from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-            kw = self.kwargs
-            resolved = str(_resolve_model_path(kw["path"]).resolve())
-            kind, artifact = _load_model_artifact(resolved)
             if kind != "alphazero":
                 raise ValueError(f"Expected an AlphaZero .pt checkpoint for {self.label!r}, got {kind!r}")
-            return AlphaZeroBot(
-                game,
-                player=player,
-                model_path=resolved,
-                num_simulations=kw.get("num_simulations", _ALPHAZERO_SPEC_DEFAULTS["num_simulations"]),
-                c_puct=kw.get("c_puct", _ALPHAZERO_SPEC_DEFAULTS["c_puct"]),
-                temperature=kw.get("temperature", _ALPHAZERO_SPEC_DEFAULTS["temperature"]),
-                eval_batch_size=kw.get("eval_batch_size", _ALPHAZERO_SPEC_DEFAULTS["eval_batch_size"]),
-                reuse_tree=kw.get("reuse_tree", _ALPHAZERO_SPEC_DEFAULTS["reuse_tree"]),
-                seed=rng.getrandbits(64),
-                preloaded_network=artifact,
-            )
-        if self.name == "model":
-            kw = self.kwargs
-            resolved = str(_resolve_model_path(kw["path"]).resolve())
-            kind, artifact = _load_model_artifact(resolved)
-            if kind == "alphazero":
-                from reinforcetactics.game.alphazero_bot import AlphaZeroBot
-
-                return AlphaZeroBot(
-                    game,
-                    player=player,
-                    model_path=resolved,
-                    num_simulations=_ALPHAZERO_SPEC_DEFAULTS["num_simulations"],
-                    temperature=0.0 if kw.get("deterministic", True) else 1.0,
-                    seed=rng.getrandbits(64),
-                    preloaded_network=artifact,
-                )
-            from reinforcetactics.game.model_bot import ModelBot
-
             bot_kwargs: dict[str, Any] = {
-                "model_path": resolved,
+                key: kw.get(key, _ALPHAZERO_SPEC_DEFAULTS[key])
+                for key in ("num_simulations", "c_puct", "temperature", "eval_batch_size", "reuse_tree")
+            }
+        elif kind == "alphazero":
+            bot_kwargs = {
+                "num_simulations": _ALPHAZERO_SPEC_DEFAULTS["num_simulations"],
+                "temperature": 0.0 if kw.get("deterministic", True) else 1.0,
+            }
+        else:
+            bot_kwargs = {
                 "deterministic": kw.get("deterministic", True),
                 "max_invalid_actions_per_turn": kw.get("max_invalid_actions_per_turn", 3),
             }
-            if kind == "feudal":
-                bot_kwargs["preloaded_feudal_ckpt"] = artifact
-            else:
-                bot_kwargs["preloaded_model"] = artifact
-            return ModelBot(game, player=player, **bot_kwargs)
-        return build_scripted(self.name, game, player=player, rng=rng, **self.kwargs)
+        bot_kwargs["strict"] = kw.get("strict", False)
+        # A stochastic policy or search samples from its own stream (see Seeding).
+        bot_kwargs["seed"] = rng.getrandbits(64)
+        return build_model_bot(game, player, resolved, preloaded=(kind, artifact), **bot_kwargs)
 
 
 def _label(name: str, kwargs: Mapping[str, Any]) -> str:
@@ -440,22 +445,11 @@ class Board:
         return json.loads(self.engine_overrides_json) if self.engine_overrides_json else None
 
 
-def resolve_map_path(map_file: str) -> Path:
-    """``map_file`` as given if it exists, else relative to the repository root."""
-    path = Path(map_file)
-    if path.is_file():
-        return path
-    candidate = REPO_ROOT / map_file
-    if candidate.is_file():
-        return candidate
-    raise FileNotFoundError(f"map file not found: {map_file}")
-
-
 @lru_cache(maxsize=32)
 def _map_data(map_file: str) -> Any:
     # GameState copies the tile codes into its own grid, so one DataFrame per
     # map serves every game in the worker (the gym env reuses it the same way).
-    return FileIO.load_map(str(resolve_map_path(map_file)))
+    return load_map_file(map_file)
 
 
 def bot_rng(seed: int, spec: OpponentSpec, other: OpponentSpec, mirror_seat: int | None = None) -> random.Random:
@@ -480,25 +474,44 @@ class GameRecord:
         return [self.seed, self.a_seat, self.winner, self.end_reason, self.turns, self.forced_end_turns, self.error]
 
 
-def play_game(board: Board, a: OpponentSpec, b: OpponentSpec, seed: int, a_seat: int) -> GameRecord:
-    """Play one seeded game with ``a`` in seat ``a_seat`` and ``b`` in the other."""
-    game = GameState(
-        _map_data(board.map_file),
-        num_players=2,
-        max_turns=board.max_turns,
-        enabled_units=list(board.enabled_units) if board.enabled_units is not None else None,
-        fog_of_war=board.fog_of_war,
-        engine_overrides=board.engine_overrides,
-        seed=seed,
+def _new_game(board: Board, seed: int) -> GameState:
+    return new_game(
+        GameSetup(
+            map_data=_map_data(board.map_file),
+            map_file=board.map_file,
+            num_players=2,
+            max_turns=board.max_turns,
+            enabled_units=board.enabled_units,
+            fog_of_war=board.fog_of_war,
+            engine_overrides=board.engine_overrides,
+            seed=seed,
+        )
     )
+
+
+def play_game(
+    board: Board,
+    a: OpponentSpec,
+    b: OpponentSpec,
+    seed: int,
+    a_seat: int,
+    pinned_sha256: Mapping[str, str] | None = None,
+) -> GameRecord:
+    """Play one seeded game with ``a`` in seat ``a_seat`` and ``b`` in the other (``pinned_sha256``: :func:`run_ladder`)."""
+    game = _new_game(board, seed)
     mirror = a == b
     seats = {a_seat: a, 3 - a_seat: b}
-    bots = {
-        seat: spec.build(game, seat, bot_rng(seed, spec, seats[3 - seat], mirror_seat=seat if mirror else None))
-        for seat, spec in seats.items()
-    }
     forced = 0
     try:
+        # Built inside the try: a checkpoint that does not fit the board (or
+        # refuses it, with strict=true), or is no longer the file the ladder
+        # hashed, is an errored game, not a crash.
+        bots = {
+            seat: spec.build(
+                game, seat, bot_rng(seed, spec, seats[3 - seat], mirror_seat=seat if mirror else None), pinned_sha256
+            )
+            for seat, spec in seats.items()
+        }
         # max_turns ends the game at the end of a full round; the bound is a
         # guard against an engine change that stops doing so.
         for _ in range(2 * board.max_turns + 2):
@@ -506,6 +519,13 @@ def play_game(board: Board, a: OpponentSpec, b: OpponentSpec, seed: int, a_seat:
                 break
             player = game.current_player
             bots[player].take_turn()
+            if getattr(bots[player], "turn_errors", 0):
+                # A model bot ends its turn on an exception instead of
+                # raising it: the game would go on and look like a result.
+                detail = (
+                    f"{seats[player].label} gave up its turn on an exception: {getattr(bots[player], 'last_turn_error', None)}"
+                )
+                return GameRecord(seed, a_seat, None, "error", game.turn_number, forced, error=detail)
             if not game.game_over and game.current_player == player:
                 forced += 1
                 game.end_turn()
@@ -533,11 +553,11 @@ class Job:
         return self.board.max_turns * len(self.seeds) * (1 + 4 * slow)
 
 
-def run_job(job: Job) -> tuple[Job, list[GameRecord]]:
+def run_job(job: Job, pinned_sha256: Mapping[str, str] | None = None) -> tuple[Job, list[GameRecord]]:
     records = []
     for seed in job.seeds:
         for a_seat in (1, 2):
-            records.append(play_game(job.board, job.a, job.b, seed, a_seat))
+            records.append(play_game(job.board, job.a, job.b, seed, a_seat, pinned_sha256))
     return job, records
 
 
@@ -876,11 +896,18 @@ def run_ladder(
     chunk: int = DEFAULT_CHUNK,
     prior: float = 1.0,
     progress: Callable[[int, int, float], None] | None = None,
+    pinned_sha256: Mapping[str, str] | None = None,
 ) -> LadderResult:
     """Play every pairing of ``opponents`` on every board and rate the results.
 
     ``workers > 1`` plays the games in a process pool; the results are the
     same for any ``workers`` (each game is seeded on its own).
+
+    ``pinned_sha256`` maps a checkpoint's resolved path to the sha256 it
+    must have (``model_identity``'s ``path`` and ``sha256``). Each worker
+    hashes the bytes it loads a checkpoint from; when they differ (the file
+    was overwritten after it was hashed) every game of that checkpoint in
+    that worker is an error naming both hashes, not a result.
     """
     opponents = dedupe(opponents)
     if len(opponents) < 2 and not mirrors:
@@ -898,7 +925,7 @@ def run_ladder(
     done = 0
     if workers <= 1:
         for job in jobs:
-            collect(*run_job(job))
+            collect(*run_job(job, pinned_sha256))
             done += 1
             if progress:
                 progress(done, len(jobs), time.monotonic() - started)
@@ -906,7 +933,7 @@ def run_ladder(
         with ProcessPoolExecutor(
             max_workers=workers, initializer=logsetup.worker_init, initargs=(logsetup.worker_spec(),)
         ) as pool:
-            futures = [pool.submit(run_job, job) for job in jobs]
+            futures = [pool.submit(run_job, job, pinned_sha256) for job in jobs]
             for future in as_completed(futures):
                 collect(*future.result())
                 done += 1
@@ -1341,6 +1368,110 @@ def _spec_json(spec: OpponentSpec) -> dict[str, Any]:
     return {"label": spec.label, "name": spec.name, "kwargs": spec.kwargs}
 
 
+def _json_safe(value: Any) -> Any:
+    """``value`` if JSON can carry it (containers checked through), else its ``str``."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def model_identity(spec: OpponentSpec, boards: Sequence[Board]) -> dict[str, Any]:
+    """What ``ladder.json`` records about a ``model`` / ``alphazero`` opponent's checkpoint.
+
+    ``best_model.zip`` and ``final_model.zip`` are overwritten during and
+    between runs, so the path alone does not say which policy was rated:
+
+    * ``path`` (resolved) and ``sha256`` of the file that is played;
+    * ``kind`` (``sb3``, ``feudal``, ``alphazero``) and ``training``: the
+      metadata the checkpoint carries (an SB3 archive's ``num_timesteps``
+      and seed and the env settings stamped on its action space; a ``.pt``
+      checkpoint's iteration and hyperparameters);
+    * ``training_record``: the config next to it that its env settings were
+      read from (``saved_policy.recorded_env_kwargs``), if any;
+    * ``board_mismatches``: per board, how the game differs from the
+      settings the checkpoint was trained with
+      (``model_bot.board_mismatches``; boards that match are left out).
+
+    Reads the checkpoint's metadata only; the policy is loaded by the
+    workers, which refuse a file whose sha256 is no longer this one
+    (``run_ladder``'s ``pinned_sha256``).
+    """
+    from reinforcetactics.game.model_bot import board_mismatches
+    from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint, recorded_env_kwargs
+
+    path = _resolve_model_path(spec.kwargs["path"]).resolve()
+    with path.open("rb") as fh:
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
+    recorded: dict[str, Any] = {}
+    training: dict[str, Any] = {}
+    if path.suffix == ".pt":
+        kind, ckpt = inspect_pt_checkpoint(path)
+        if "iteration" in ckpt:
+            training["iteration"] = ckpt["iteration"]
+        hyperparams = ckpt.get("hyperparams")
+        if isinstance(hyperparams, Mapping):
+            training["hyperparams"] = dict(hyperparams)
+    else:
+        from stable_baselines3.common.save_util import json_to_data
+
+        from reinforcetactics.rl.gym_env import checkpoint_metadata
+
+        kind = "sb3"
+        entries = checkpoint_metadata(path)
+        training = {key: entries[key] for key in ("num_timesteps", "seed") if key in entries}
+        # The action space alone: the other pickled entries need not be importable here.
+        space = json_to_data(json.dumps({"action_space": entries.get("action_space")})).get("action_space")
+        stamp = getattr(space, "policy_env_settings", None)
+        if isinstance(stamp, Mapping):
+            training["policy_env_settings"] = dict(stamp)
+            recorded.update(stamp)
+    try:
+        record, source = recorded_env_kwargs(path)
+    except Exception as exc:  # noqa: BLE001 -- recorded, not fatal: the identity is the path and the hash
+        record, source = {}, None
+        training["training_record_error"] = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+    recorded = {**record, **recorded}
+    mismatches = {}
+    for board in boards:
+        found = board_mismatches(recorded, _new_game(board, seed=0))
+        if found:
+            mismatches[board.label] = found
+    return {
+        "path": str(path),
+        "sha256": digest,
+        "kind": kind,
+        "training": _json_safe(training),
+        "training_record": str(source) if source is not None else None,
+        "board_mismatches": mismatches,
+    }
+
+
+def model_identities(opponents: Sequence[OpponentSpec], boards: Sequence[Board]) -> dict[str, dict[str, Any]]:
+    """:func:`model_identity` of every checkpoint opponent, by label ({} for a ladder of scripted bots).
+
+    Two checkpoints with one label (two runs' ``best_model.zip`` under the
+    default ``model:best_model``) are refused: the ladder's tables could not
+    tell them apart, and ``meta.models`` and the workers' sha256 check would
+    cover only one of them (review r4-tet-1).
+    """
+    identities: dict[str, dict[str, Any]] = {}
+    for spec in opponents:
+        if spec.name not in ("model", "alphazero"):
+            continue
+        identity = model_identity(spec, boards)
+        if spec.label in identities:
+            raise ValueError(
+                f"two checkpoint opponents are both labelled {spec.label!r} ({identities[spec.label]['path']} and "
+                f"{identity['path']}): give each its own label, e.g. {spec.name}:<path>,label=<name>"
+            )
+        identities[spec.label] = identity
+    return identities
+
+
 def _stage_json(stage: StageRef | None) -> dict[str, Any] | None:
     if stage is None:
         return None
@@ -1549,7 +1680,7 @@ def resolve_inputs(args: argparse.Namespace) -> tuple[list[Board], list[Opponent
     opponents += [OpponentSpec.parse(text) for text in args.add_opponents]
     opponents = dedupe(opponents)
     for spec in opponents:
-        if spec.name == "model":
+        if spec.name in ("model", "alphazero"):
             _resolve_model_path(spec.kwargs["path"])
     return boards, opponents, stages
 
@@ -1575,10 +1706,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
             result = load_json(data, prior=args.prior)
             provenance = {"from_json": args.from_json, "source_meta": data.get("meta", {})}
+            if "models" in provenance["source_meta"]:
+                # The checkpoints that were played, not whatever is at those paths now.
+                provenance["models"] = provenance["source_meta"]["models"]
             cfg = _load_config(args.config) if args.config else None
             stages = stages_from_config(cfg, args.max_turns, args.default_max_turns) if cfg is not None else []
         else:
             boards, opponents, stages = resolve_inputs(args)
+            # Hashed here, before the workers start: the file may be overwritten during
+            # the run, so the workers play it only while it still has this hash.
+            models = model_identities(opponents, boards)
+            if models:
+                provenance["models"] = models
+                for label, identity in models.items():
+                    for board_label, found in identity["board_mismatches"].items():
+                        for difference in found:
+                            print(f"bot_ladder: warning: {label} on {board_label}: {difference}", file=sys.stderr)
     except (ValueError, KeyError, TypeError, FileNotFoundError) as exc:
         print(f"bot_ladder: {exc}", file=sys.stderr)
         return EXIT_ERRORS
@@ -1601,6 +1744,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chunk=args.chunk,
             prior=args.prior,
             progress=None if args.quiet else _progress,
+            pinned_sha256={identity["path"]: identity["sha256"] for identity in models.values()},
         )
     # Stages on a map the ladder did not play (left out by --maps) are not checked.
     played = {br.board.map_file for br in result.boards}

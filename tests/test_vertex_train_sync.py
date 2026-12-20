@@ -8,17 +8,20 @@ upload (preemption, cancel, the grace period running out) lost the whole run.
 
 import functools
 import importlib.util
+import json
 import os
 import signal
 import sys
 import threading
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from reinforcetactics.cloud import storage
-from reinforcetactics.cloud.storage import DEFAULT_OUTPUT_DIRS, WRAPPER_SYNC_ENV
+from reinforcetactics.cloud.storage import DEFAULT_OUTPUT_DIRS, WRAPPER_SYNC_ENV, SyncResult
+from reinforcetactics.experiments import seed_runs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -52,6 +55,16 @@ def _load_script(monkeypatch, relative: str):
 @pytest.fixture
 def vertex_train(monkeypatch):
     return _load_script(monkeypatch, "scripts/cloud/vertex_train.py")
+
+
+@pytest.fixture
+def gcs_library(monkeypatch):
+    """The image installs google-cloud-storage; CI does not.
+
+    main() refuses to start with a sync target it cannot reach, so the tests
+    that run it with one (and fake the sync itself) say the library is there.
+    """
+    monkeypatch.setattr(storage, "is_available", lambda: True)
 
 
 def test_default_sync_dirs_include_the_bootstrap_runs(vertex_train):
@@ -116,7 +129,9 @@ def restore_signal_handlers():
         signal.signal(signum, handler)
 
 
-def test_bootstrap_leaves_its_upload_to_the_wrappers_final_sync(vertex_train, monkeypatch, tmp_path, restore_signal_handlers):
+def test_bootstrap_leaves_its_upload_to_the_wrappers_final_sync(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library
+):
     """The run directory is uploaded once, by the wrapper, not re-sent in full by the child first.
 
     On a SIGTERM the child's upload_tree re-uploaded every file of the run
@@ -243,7 +258,9 @@ def _restore_env(monkeypatch, tmp_path, vertex_train):
     return events
 
 
-def test_restore_happens_before_the_command_and_the_sync_thread(vertex_train, monkeypatch, tmp_path, restore_signal_handlers):
+def test_restore_happens_before_the_command_and_the_sync_thread(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library
+):
     events = _restore_env(monkeypatch, tmp_path, vertex_train)
 
     def download_tree(src, local, *, exclude=None, credentials_file=None, client=None):
@@ -264,7 +281,9 @@ def test_restore_happens_before_the_command_and_the_sync_thread(vertex_train, mo
     assert (tmp_path / "child_saw").read_text() == "True"
 
 
-def test_a_failed_restore_does_not_start_the_command(vertex_train, monkeypatch, tmp_path, restore_signal_handlers):
+def test_a_failed_restore_does_not_start_the_command(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library
+):
     events = _restore_env(monkeypatch, tmp_path, vertex_train)
 
     def broken(*args, **kwargs):
@@ -274,3 +293,274 @@ def test_a_failed_restore_does_not_start_the_command(vertex_train, monkeypatch, 
     assert vertex_train.main() == 1
     assert not (tmp_path / "child_saw").exists()
     assert events == []  # nothing uploaded over the stored run either
+
+
+def test_an_empty_restore_is_a_first_submission(vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library):
+    """run_seeds sets GCS_RESTORE_DIRS on every submission: nothing stored yet means start fresh, not fail."""
+    _restore_env(monkeypatch, tmp_path, vertex_train)
+    monkeypatch.setattr(vertex_train, "download_tree", lambda src, local, **kwargs: 0)
+    assert vertex_train.main() == 0
+    assert (tmp_path / "child_saw").read_text() == "False"
+
+
+# ---------------------------------------------------------------------------
+# GCS failures are not silent (they used to end in exit 0 with nothing stored)
+# ---------------------------------------------------------------------------
+
+
+class _RefusingClient:
+    """Every upload raises, as a bucket the job's service account may not write to does."""
+
+    def __init__(self):
+        self.attempts: list[str] = []
+
+    def bucket(self, name):
+        def refuse(blob_name):
+            self.attempts.append(blob_name)
+            raise RuntimeError("403 POST: caller does not have storage.objects.create access")
+
+        return SimpleNamespace(blob=lambda blob_name: SimpleNamespace(upload_from_filename=lambda path: refuse(blob_name)))
+
+
+def _run_env(monkeypatch, tmp_path, child: str, base: str = "gs://bucket/jobs/j1") -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GCS_OUTPUT_URI", base)
+    monkeypatch.setenv("GCS_SYNC_INTERVAL", "0")
+    for name in ("GCS_SYNC_DIRS", "GCS_RESTORE_DIRS", "AIP_MODEL_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "argv", ["vertex_train.py", sys.executable, "-c", child])
+
+
+_CHILD_WRITES_A_MODEL = "import pathlib, sys; pathlib.Path('models/final.zip').write_bytes(b'weights'); sys.exit({code})"
+
+
+def test_a_job_whose_uploads_all_fail_does_not_exit_0(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library, caplog
+):
+    """Every upload raising 403 used to end in two WARNINGs and exit 0: a succeeded job with an empty bucket."""
+    _run_env(monkeypatch, tmp_path, _CHILD_WRITES_A_MODEL.format(code=0))
+    client = _RefusingClient()
+    monkeypatch.setattr(vertex_train, "sync_directories", functools.partial(storage.sync_directories, client=client))
+
+    # run_seeds.py reads this code in the failed job's message (seed_runs.EXIT_UPLOAD_INCOMPLETE).
+    assert vertex_train.main() == vertex_train.EXIT_SYNC_INCOMPLETE == seed_runs.EXIT_UPLOAD_INCOMPLETE == 74
+    # The final sync and one retry both tried the model.
+    assert client.attempts.count("jobs/j1/models/final.zip") == 2
+    log = caplog.text
+    assert "Training process exited with code 0" in log
+    assert "is incomplete: 1 file(s) failed to upload" in log and "storage.objects.create" in log
+    assert "exited 0 but its output is not fully stored" in log
+
+
+def test_a_failed_upload_that_the_retry_stores_is_a_success(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library
+):
+    _run_env(monkeypatch, tmp_path, _CHILD_WRITES_A_MODEL.format(code=0))
+    refusing, working = _RefusingClient(), _FakeClient()
+    clients = [refusing, working]
+    monkeypatch.setattr(
+        vertex_train,
+        "sync_directories",
+        lambda base, **kwargs: storage.sync_directories(base, client=clients.pop(0), **kwargs),
+    )
+    assert vertex_train.main() == 0
+    assert "jobs/j1/models/final.zip" in refusing.attempts and "jobs/j1/models/final.zip" in working.uploaded
+
+
+def test_the_commands_own_failure_is_reported_over_a_failed_sync(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library
+):
+    """143 (preempted) must stay 143: run_seeds resubmits on it, and would not on 74."""
+    _run_env(monkeypatch, tmp_path, _CHILD_WRITES_A_MODEL.format(code=143))
+    monkeypatch.setattr(
+        vertex_train, "sync_directories", functools.partial(storage.sync_directories, client=_RefusingClient())
+    )
+    assert vertex_train.main() == 143
+
+
+@pytest.mark.parametrize(
+    ("base", "library", "why"),
+    [
+        ("my-bucket/jobs/j1", True, "Not a GCS URI"),
+        ("gs://bucket/jobs/j1", False, "google-cloud-storage is not installed"),
+    ],
+)
+def test_an_unusable_sync_target_stops_the_job_before_the_command(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, caplog, base, library, why
+):
+    """Both used to run the whole command, promise the child the wrapper's sync, upload nothing and exit 0."""
+    _run_env(monkeypatch, tmp_path, "import pathlib; pathlib.Path('child_ran').write_text('1')", base=base)
+    monkeypatch.setattr(storage, "is_available", lambda: library)
+    assert vertex_train.main() == vertex_train.EXIT_BAD_DESTINATION == 2
+    assert not (tmp_path / "child_ran").exists()
+    assert why in caplog.text and "not starting the command" in caplog.text
+
+
+def test_a_malformed_sync_interval_is_reported(vertex_train, monkeypatch, tmp_path, restore_signal_handlers, caplog):
+    monkeypatch.chdir(tmp_path)
+    for name in ("GCS_OUTPUT_URI", "AIP_MODEL_DIR", "GCS_RESTORE_DIRS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GCS_SYNC_INTERVAL", "5m")
+    monkeypatch.setattr(sys, "argv", ["vertex_train.py", sys.executable, "-c", "pass"])
+    assert vertex_train.main() == 0
+    assert "GCS_SYNC_INTERVAL='5m' is not a number of seconds; using 300" in caplog.text
+
+
+def test_sync_reports_what_was_not_stored(vertex_train, monkeypatch, tmp_path):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "a.zip").write_bytes(b"x")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        vertex_train, "sync_directories", functools.partial(storage.sync_directories, client=_RefusingClient())
+    )
+    results = vertex_train._sync("gs://bucket/jobs/j", None, threading.Lock(), {}, {"models": "models"})
+    assert results == {"models": SyncResult(failed=1, first_error=results["models"].first_error)}
+    assert vertex_train._not_stored(results) == (1, 0)
+
+
+# ---------------------------------------------------------------------------
+# A restored run whose manifest is ahead of its checkpoint (stored by a sync that was cut short)
+# ---------------------------------------------------------------------------
+
+
+def _stored_run(run: Path, *, manifest_steps: int | None, zip_steps: int | None, stage: str = "starter_simple") -> None:
+    """A run dir as a restore leaves it: run_manifest.json and an SB3-style <stage>/latest.zip (its ``data`` entry)."""
+    (run / stage).mkdir(parents=True, exist_ok=True)
+    current = {"stage": stage, "attempt": 0, "latest_timesteps": manifest_steps}
+    (run / "run_manifest.json").write_text(json.dumps({"completed": [], "current": current}))
+    if zip_steps is not None:
+        with zipfile.ZipFile(run / stage / "latest.zip", "w") as archive:
+            archive.writestr("data", json.dumps({"num_timesteps": zip_steps, "policy_class": "x"}))
+            archive.writestr("policy.pth", b"weights")
+
+
+def test_checkpoint_behind_manifest(vertex_train, tmp_path):
+    check = vertex_train.checkpoint_behind_manifest
+    _stored_run(tmp_path / "behind", manifest_steps=6400, zip_steps=3072)
+    assert check(tmp_path / "behind") == ("starter_simple", 6400, 3072)
+    # The zip at or ahead of the manifest is what a kill between the two writes leaves: the resume handles it.
+    _stored_run(tmp_path / "level", manifest_steps=6400, zip_steps=6400)
+    _stored_run(tmp_path / "ahead", manifest_steps=3072, zip_steps=6400)
+    assert check(tmp_path / "level") is None and check(tmp_path / "ahead") is None
+    # Nothing to compare: no run, no stage in progress, no checkpoint yet, an unreadable zip or manifest.
+    assert check(tmp_path / "missing") is None
+    _stored_run(tmp_path / "no_step", manifest_steps=None, zip_steps=3072)
+    _stored_run(tmp_path / "no_zip", manifest_steps=6400, zip_steps=None)
+    _stored_run(tmp_path / "bad_zip", manifest_steps=6400, zip_steps=None)
+    (tmp_path / "bad_zip" / "starter_simple" / "latest.zip").write_bytes(b"not a zip")
+    _stored_run(tmp_path / "torn", manifest_steps=6400, zip_steps=3072)
+    (tmp_path / "torn" / "run_manifest.json").write_text("{torn")
+    (tmp_path / "finished").mkdir()
+    (tmp_path / "finished" / "run_manifest.json").write_text(json.dumps({"completed": [], "current": None}))
+    for name in ("no_step", "no_zip", "bad_zip", "torn", "finished"):
+        assert check(tmp_path / name) is None, name
+
+
+def test_a_restored_manifest_ahead_of_its_checkpoint_is_reported(
+    vertex_train, monkeypatch, tmp_path, restore_signal_handlers, gcs_library, caplog
+):
+    """The resume used to go on from the older zip without a word, keeping the evals of the later steps."""
+    _restore_env(monkeypatch, tmp_path, vertex_train)
+
+    def download_tree(src, local, *, exclude=None, credentials_file=None, client=None):
+        _stored_run(Path(local), manifest_steps=6400, zip_steps=3072)
+        (Path(local) / "resolved_config.yaml").write_text("seed: 42\n")
+        return 3
+
+    monkeypatch.setattr(vertex_train, "download_tree", download_tree)
+    assert vertex_train.main() == 0
+    assert (tmp_path / "child_saw").read_text() == "True"  # the command still runs
+    log = caplog.text
+    assert "Restored benchmarks/bootstrap/g_s42 is inconsistent" in log
+    assert "'starter_simple' is at step 6400 but its latest.zip holds step 3072" in log
+
+
+# ---------------------------------------------------------------------------
+# What the run removed is not restored by the job that continues it
+# ---------------------------------------------------------------------------
+
+
+class _DictBucket:
+    """An in-memory bucket for the real sync_directories / download_tree: upload, delete, list, download."""
+
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def bucket(self, name):
+        return self
+
+    def blob(self, name):
+        objects = self.objects
+
+        def upload(path):
+            objects[name] = Path(path).read_bytes()
+
+        return SimpleNamespace(upload_from_filename=upload, delete=lambda: objects.pop(name))
+
+    def list_blobs(self, bucket, prefix=""):
+        def stored(name):
+            return SimpleNamespace(name=name, download_to_filename=lambda path: Path(path).write_bytes(self.objects[name]))
+
+        return [stored(name) for name in sorted(self.objects) if name.startswith(prefix)]
+
+
+def test_files_the_run_removed_are_not_restored_by_a_resubmitted_job(vertex_train, monkeypatch, tmp_path, caplog):
+    """A --build-bc seed could not be resumed after a preemption.
+
+    A periodic sync during the BC build stored bc_warmstart.pending; the
+    trainer removed it once the warm start was recorded, and the upload-only
+    sync left it in the bucket. The resubmitted job restored it, and
+    train_bootstrap.py --resume-if-exists refused the run (exit 1) on every
+    retry. The same went for a promoted stage's latest.zip.
+    """
+    base = "gs://bucket/jobs/g"
+    client = _DictBucket()
+    monkeypatch.setattr(vertex_train, "sync_directories", functools.partial(storage.sync_directories, client=client))
+    sync_dirs = vertex_train.resolve_sync_dirs({})
+    restore_dirs = {"benchmarks/bootstrap/g_s42": "g_s42"}
+
+    first_job = tmp_path / "job1"
+    run = first_job / "benchmarks" / "bootstrap" / "g_s42"
+    (run / "stage_1").mkdir(parents=True)
+    (run / "resolved_config.yaml").write_text("seed: 42\n")
+    (run / "bc_warmstart.pending").write_text("--build-bc started\n")
+    monkeypatch.chdir(first_job)
+    manifest: dict = {}
+    lock = threading.Lock()
+    vertex_train._sync(base, None, lock, manifest, sync_dirs)  # a periodic sync while the warm start is being built
+    assert "jobs/g/g_s42/bc_warmstart.pending" in client.objects
+
+    # The build finishes and stage 1 trains; the next sync runs, then the job is preempted.
+    (run / "bc_warmstart.zip").write_bytes(b"bc")
+    (run / "resolved_config.yaml").write_text("seed: 42\nwarm_start_path: benchmarks/bootstrap/g_s42/bc_warmstart.zip\n")
+    (run / "bc_warmstart.pending").unlink()
+    (run / "stage_1" / "latest.zip").write_bytes(b"weights")
+    with caplog.at_level("INFO"):
+        vertex_train._sync(base, None, lock, manifest, sync_dirs)
+    assert "jobs/g/g_s42/bc_warmstart.pending" not in client.objects  # it used to stay
+    assert "Deleted 1 object(s) from gs://bucket/jobs/g" in caplog.text
+
+    # The resubmitted job, on a new machine: restore, then seed the manifest as main() does.
+    second_job = tmp_path / "job2"
+    second_job.mkdir()
+    monkeypatch.chdir(second_job)
+    restored = vertex_train.restore_directories(base, restore_dirs, client=client)
+    assert restored == {"benchmarks/bootstrap/g_s42": 3}
+    resumed = Path("benchmarks/bootstrap/g_s42")
+    assert not (resumed / "bc_warmstart.pending").exists()
+    assert sorted(p.name for p in resumed.rglob("*") if p.is_file()) == [
+        "bc_warmstart.zip",
+        "latest.zip",
+        "resolved_config.yaml",
+    ]
+
+    # A file that came with the restore and that this job's run removes (the stage promotes) goes too.
+    manifest = storage.seed_sync_manifest(base, sync_dirs, restore_dirs)
+    (resumed / "stage_1" / "latest.zip").unlink()
+    (resumed / "stage_1" / "stage_final.zip").write_bytes(b"final")
+    vertex_train._sync(base, None, threading.Lock(), manifest, sync_dirs)
+    assert sorted(client.objects) == [
+        "jobs/g/g_s42/bc_warmstart.zip",
+        "jobs/g/g_s42/resolved_config.yaml",
+        "jobs/g/g_s42/stage_1/stage_final.zip",
+    ]

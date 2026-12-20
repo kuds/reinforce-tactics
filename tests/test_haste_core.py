@@ -1,7 +1,7 @@
 """Haste is an engine rule: one extra full action, the same on every path (review core-8).
 
 The extra action used to be granted only by ``end_unit_turn``, which the GUI
-and the rule bots call after an action and the RL env, MCTS and LLM bots never
+and the rule bots call after an action and the RL env and MCTS never
 do. So a hasted unit acted twice for a bot, once for an RL agent, and three
 times in the GUI when it was hasted after acting. Now the engine grants it as
 the hasted unit's action is spent (``GameState._consume_action``).
@@ -10,7 +10,7 @@ the hasted unit's action is spent (``GameState._consume_action``).
 import numpy as np
 import pytest
 
-from reinforcetactics.app.action_executor import execute_unit_action
+from reinforcetactics.app.action_executor import run_unit_action
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.bot import SimpleBot
 from reinforcetactics.utils.replay_actions import execute_replay_action
@@ -49,7 +49,7 @@ class TestEnginePath:
         assert game.move_unit(warrior, 4, 4)
         assert game.attack(warrior, enemy)["damage"] > 0
         # The extra action: a fresh move and a fresh attack, without any
-        # end_unit_turn from the caller (the RL env / MCTS / LLM path).
+        # end_unit_turn from the caller (the RL env / MCTS path).
         assert warrior.can_move and warrior.can_attack and not warrior.is_hasted
         assert game.move_unit(warrior, 5, 3)
         assert game.attack(warrior, enemy)["damage"] > 0
@@ -147,13 +147,13 @@ class TestCallerPaths:
         sorcerer, warrior, enemy = _setup(game)
         game.haste(sorcerer, warrior)
         game.move_unit(warrior, 4, 4)
-        selected = [None]
+        attack = {"type": "attack", "targets": [enemy]}
 
-        _mode, _action, still = execute_unit_action(game, {"type": "attack", "targets": [enemy]}, warrior, selected)
-        assert still is warrior and selected[0] is warrior
+        first = run_unit_action(game, attack, warrior, selected_unit=None)
+        assert first.target_selection_unit is warrior and first.selected_unit is warrior
 
-        _mode, _action, still = execute_unit_action(game, {"type": "attack", "targets": [enemy]}, warrior, selected)
-        assert still is None and selected[0] is None
+        second = run_unit_action(game, attack, warrior, selected_unit=first.selected_unit)
+        assert second.target_selection_unit is None and second.selected_unit is None
         assert _unit_actions(game, warrior) == ["move", "attack", "attack"]
 
     def test_scripted_bot_uses_the_extra_action(self, game):
@@ -199,7 +199,7 @@ def test_replay_reproduces_haste(game):
     replay = GameState(grid, num_players=2)
     _setup(replay)  # same units, same ids
     for action in game.action_history:
-        execute_replay_action(replay, action, lambda x, y: (x, y), schema_version=3)
+        execute_replay_action(replay, action, lambda x, y: (x, y))
 
     assert sorted((u.type, u.x, u.y, u.health) for u in replay.units) == sorted(
         (u.type, u.x, u.y, u.health) for u in game.units

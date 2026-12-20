@@ -56,6 +56,7 @@ def get_player_display_name(player_configs: list[dict], player_idx: int) -> str:
     if player_type == "human":
         return "Human"
     elif player_type == "llm":
+        # Replays recorded before the LLM bots were removed: name the model.
         name = config.get("name", "")
         if name:
             return name

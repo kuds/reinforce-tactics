@@ -503,7 +503,9 @@ set `win_speed_bonus: 0` and `enemy_owned_capture: 0` and
 neutral-contested maps, or be zeroed for minimalism. This is the
 basis for `configs/ppo/bootstrap_sweep/v28_production_reward_fixed.yaml`
 (full 33-stage production curriculum, modern intended balance — see
-its header for the balance-vs-trainability note).
+its header for the balance-vs-trainability note; the sweep archive was
+removed after commit `8d9b90e`:
+`git show 8d9b90e:configs/ppo/bootstrap_sweep/v28_production_reward_fixed.yaml`).
 
 Lesson reinforced: "faithful repro" must be verified key-by-key
 against the original, not assumed from "same economy + roster." A
@@ -735,7 +737,8 @@ are both retained as historical records ("no gate" and
 ## The curriculum-tuning sweep (v15–v23): what 9 variants taught us
 
 After the original 6-stage layout shipped, a long sweep
-(`configs/ppo/bootstrap_sweep/v15…v23`) tried to push the agent past the
+(`configs/ppo/bootstrap_sweep/v15…v23`, removed after commit `8d9b90e`;
+`git show 8d9b90e:configs/ppo/bootstrap_sweep/<file>`) tried to push the agent past the
 `beginner_random_*` stages on a longer curriculum that adds
 `balanced_random` stepping stones, a `consolidate` stage, and a tail
 of intermediate / skirmish / corner_points maps. **Every run since v17
@@ -1285,6 +1288,29 @@ have a specific shape we now understand:
 **Implication for `BC_EPOCHS`**: stop tuning by action_type_acc — it
 caps fast on diversified data. 8 epochs is fine; 16 mostly helps
 full_action_acc and at diminishing returns.
+
+Two things about these numbers changed after the paragraphs above were
+written:
+
+- For a `flat_discrete` config, `action_type_acc` used to be the
+  exact-match number under another name (the label is one table index,
+  and index equality was reported twice). It is now the accuracy of the
+  action *type* the predicted index decodes to, so flat runs from
+  before that change show `action_type_acc == full_action_acc` and are
+  not comparable with later ones.
+- The builder holds a tenth of every scenario's episodes out of training
+  (whole episodes, per scenario and seat, before the scenario weights
+  are applied) and reports `val_loss`, `val_accuracy_*`,
+  `val_end_turn_recall`, `val_end_turn_precision` and the predicted
+  end_turn share next to the labels' (`val_end_turn_predicted_share`,
+  `val_end_turn_label_share`) for them after each epoch, overall and per
+  demonstrator seat. Recall alone is 1.0 for a clone that always ends
+  its turn; its precision is then the label share and its predicted
+  share 1.0, so read the three together. Read those rather than the
+  training-set numbers: the training rows of one episode are highly
+  correlated.
+  `scenario_stats.json` also carries, per scenario, the number of unique
+  games and of engine-accepted actions that could not be recorded.
 
 ### What BC's value head doesn't learn
 
@@ -2073,7 +2099,8 @@ are relative to the archived run directory `benchmarks/bootstrap/20260601_172412
   outcome unknown. Its saved `best_model.zip` records 5,850,008 steps, so
   evaluating that file measures the policy at stage entry.
   See `skirmish_random_20/traces/`, `skirmish_random_20/best_model.zip`,
-  and the [stage budget](../configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml).
+  and the stage budget in the sweep archive that was removed after commit
+  `8d9b90e` (`git show 8d9b90e:configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml`).
 - **The 512-action cap bound on some decisions.** The reported warning counts
   of 513–744 legal actions imply 1–232 omitted actions on those decisions
   (0.2–31.2% of the legal set). Estimating how often the cap bound also

@@ -258,10 +258,7 @@ class TestMasterBotSorcererHasteTargeting:
 
 class TestBotFactoryMasterBot:
     def test_factory_creates_masterbot(self, simple_game):
-        from reinforcetactics.utils.settings import get_settings
-
-        settings = get_settings()
-        bot = create_bot(simple_game, 2, "MasterBot", settings)
+        bot = create_bot(simple_game, 2, "MasterBot")
         assert isinstance(bot, MasterBot)
         assert bot.bot_player == 2
 

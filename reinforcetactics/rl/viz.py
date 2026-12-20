@@ -1168,34 +1168,17 @@ def plot_curriculum_metrics(
 
 
 def load_train_metrics_csv(csv_path: str | Path) -> list[dict[str, Any]]:
-    """Load a ``train_metrics.csv`` written by :class:`TrainingMetricsCallback` for plotting."""
-    import csv as _csv
+    """Load a ``train_metrics.csv`` written by :class:`TrainingMetricsCallback` for plotting.
 
-    path = Path(csv_path)
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        for raw in _csv.DictReader(fh):
-            rec: dict[str, Any] = {}
-            for k, v in raw.items():
-                if v is None or v == "":
-                    continue
-                if k == "stage":
-                    rec[k] = v
-                elif k in ("timesteps", "attempt"):
-                    try:
-                        rec[k] = int(float(v))
-                    except ValueError:
-                        continue
-                else:
-                    try:
-                        rec[k] = float(v)
-                    except ValueError:
-                        continue
-            if "timesteps" in rec:
-                records.append(rec)
-    return records
+    The file's one reader is ``experiments.artifacts.read_train_metrics_csv``
+    (torch-free, shared with the seed report), so a plot and the report see
+    the same rows: NaN / inf cells are kept, a row without ``timesteps`` is
+    dropped, and a file damaged part-way gives the rows before the damage
+    with a logged warning.
+    """
+    from reinforcetactics.experiments.artifacts import read_train_metrics_csv
+
+    return read_train_metrics_csv(csv_path)
 
 
 def plot_curriculum_composition_summary(
@@ -1430,6 +1413,11 @@ def plot_bc_training_curves(
     right. action_type_acc is the easier metric (10-way); full_action_acc
     requires all 6 dims to match and is structurally much lower -- both
     are plotted so trend (rising) and ceiling are visible.
+
+    When BC was given held-out episodes, their ``val_*`` metrics are drawn
+    dashed in the colour of the training metric they repeat (and the
+    end_turn recall dotted), so a widening gap reads as over-fitting. An
+    epoch without a value is left out of that series.
     """
     if not bc_stats:
         fig, ax = plt.subplots(figsize=(8, 4))
@@ -1455,12 +1443,32 @@ def plot_bc_training_curves(
     ax_acc.tick_params(axis="y", labelcolor="#1565c0")
     ax_acc.set_ylim(0.0, 1.0)
 
+    held_out = False
+    for ax, attr, color, linestyle, marker, label in (
+        (ax_loss, "val_loss", "#d32f2f", "--", "o", "val loss"),
+        (ax_acc, "val_accuracy_action_type", "#2e7d32", "--", "s", "val action_type acc"),
+        (ax_acc, "val_accuracy_full", "#1565c0", "--", "^", "val full_action acc"),
+        (ax_acc, "val_end_turn_recall", "#6a1b9a", ":", "d", "val end_turn recall"),
+    ):
+        points = [(s.epoch, value) for s in bc_stats if (value := getattr(s, attr, None)) is not None]
+        if points:
+            held_out = True
+            ax.plot(
+                [e for e, _ in points],
+                [v for _, v in points],
+                color=color,
+                linestyle=linestyle,
+                marker=marker,
+                markerfacecolor="none",
+                label=label,
+            )
+
     # Combined legend across both axes so the panel reads cleanly.
     lines_loss, labels_loss = ax_loss.get_legend_handles_labels()
     lines_acc, labels_acc = ax_acc.get_legend_handles_labels()
     ax_loss.legend(lines_loss + lines_acc, labels_loss + labels_acc, loc="center right")
 
-    ax_loss.set_title(f"BC training -- {len(bc_stats)} epochs")
+    ax_loss.set_title(f"BC training -- {len(bc_stats)} epochs" + (" (dashed: held-out episodes)" if held_out else ""))
     fig.tight_layout()
     return _save_and_return(fig, charts_dir, name)
 

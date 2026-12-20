@@ -5,7 +5,6 @@ This module provides a standard Elo rating implementation for tracking
 bot performance across tournament games.
 """
 
-import json
 from typing import Self
 
 
@@ -150,51 +149,6 @@ class EloRatingSystem:
         current = self.ratings.get(bot_name, float(self.starting_elo))
         return current - initial
 
-    def get_rankings(self) -> list[tuple[str, float]]:
-        """
-        Get all bots ranked by Elo rating.
-
-        Returns:
-            List of (bot_name, rating) tuples, sorted by rating descending
-        """
-        return sorted(self.ratings.items(), key=lambda x: x[1], reverse=True)
-
-    def save_ratings(self, filepath: str) -> None:
-        """
-        Save ratings to a JSON file.
-
-        Args:
-            filepath: Path to save ratings
-        """
-        data = {
-            "ratings": self.ratings,
-            "rating_history": self.rating_history,
-            "starting_elo": self.starting_elo,
-            "k_factor": self.k_factor,
-        }
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-
-    def load_ratings(self, filepath: str) -> None:
-        """
-        Load ratings from a JSON file.
-
-        When loading, initial_ratings is set to current ratings so that
-        rating changes track from this load point forward.
-
-        Args:
-            filepath: Path to load ratings from
-        """
-        with open(filepath, encoding="utf-8") as f:
-            data = json.load(f)
-
-        self.ratings = data["ratings"]
-        self.rating_history = data["rating_history"]
-        self.starting_elo = data.get("starting_elo", 1500)
-        self.k_factor = data.get("k_factor", 32)
-        # Set initial ratings to current ratings when loading
-        self.initial_ratings = self.ratings.copy()
-
     def to_dict(self) -> dict:
         """
         Convert rating system state to dictionary.
@@ -229,31 +183,3 @@ class EloRatingSystem:
         system.initial_ratings = data.get("initial_ratings", {})
         system.rating_history = data.get("rating_history", {})
         return system
-
-    def merge_from(self, other: "EloRatingSystem", strategy: str = "latest") -> None:
-        """
-        Merge ratings from another EloRatingSystem.
-
-        Useful for combining results from resumed tournaments.
-
-        Args:
-            other: Another EloRatingSystem to merge from
-            strategy: How to handle conflicts
-                - "latest": Use the other system's values
-                - "average": Average the ratings
-        """
-        for bot_name, rating in other.ratings.items():
-            if bot_name in self.ratings:
-                if strategy == "average":
-                    self.ratings[bot_name] = (self.ratings[bot_name] + rating) / 2
-                else:  # latest
-                    self.ratings[bot_name] = rating
-            else:
-                self.ratings[bot_name] = rating
-                self.initial_ratings[bot_name] = other.initial_ratings.get(bot_name, float(self.starting_elo))
-
-            # Extend history
-            if bot_name in other.rating_history:
-                if bot_name not in self.rating_history:
-                    self.rating_history[bot_name] = []
-                self.rating_history[bot_name].extend(other.rating_history[bot_name])

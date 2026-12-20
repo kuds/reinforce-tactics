@@ -2,9 +2,8 @@
 Board art for the Pygame interface: colours, sprite files and animation layout.
 
 Keyed by the engine's tile and unit codes (:mod:`reinforcetactics.rules`).
-Plain data with no pygame import, so it loads in headless installs too
-(:mod:`reinforcetactics.constants` re-exports it). Menu chrome colours live
-in :mod:`reinforcetactics.ui.theme`.
+Plain data with no pygame import, so it loads in headless installs too.
+Menu chrome colours live in :mod:`reinforcetactics.ui.theme`.
 """
 
 from typing import TypedDict

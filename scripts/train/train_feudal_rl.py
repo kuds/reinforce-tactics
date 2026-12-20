@@ -1,288 +1,165 @@
 """
-Training script for Feudal RL agent on GCP.
-Supports distributed training with multiple seeds.
-
-Supports both regular PPO and MaskablePPO (sb3-contrib) for action masking.
-Action masking significantly improves training efficiency by preventing
-the agent from wasting samples on invalid actions.
+Train the feudal (manager-worker) agent.
 
 Usage:
-    # Train with action masking (recommended)
-    python train_feudal_rl.py --mode flat --use-action-masking
+    # The shipped config
+    python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml
 
-    # Train without action masking (baseline)
-    python train_feudal_rl.py --mode flat
+    # Flags only, against the scripted bot on one map
+    python scripts/train/train_feudal_rl.py --map-file maps/1v1/beginner.csv --total-timesteps 1000000
+
+    # Self-play against snapshots of the agent, then continue the run
+    python scripts/train/train_feudal_rl.py --opponent self --map-file maps/1v1/beginner.csv
+    python scripts/train/train_feudal_rl.py --opponent self --resume logs/feudal_rl_<run>/final_model.pt
+
+This script trains the feudal agent only. Flat MaskablePPO is trained by
+scripts/train/train_bootstrap.py (configs/ppo/maskable_ppo.yaml is a
+one-stage starter config for it).
+
+``--total-timesteps`` is the step count the run ends at. A ``--resume``
+checkpoint brings its own count, so resuming trains the steps that are left
+(none, if the checkpoint already reached the total). It also brings the
+reward settings it was trained with (:data:`REWARD_SETTINGS`, from its
+``training_state`` or its run's ``config.json``): they replace the defaults
+and the ``--config`` file's values, and only a flag on the command line
+changes them. Without a map file it also brings the generated map it
+trained on (:func:`follow_resume_map_seed`), whatever ``--seed`` is.
+
+Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
+(:mod:`reinforcetactics.experiments.run_context`), holding:
+
+- ``config.json``, written when the run starts: the arguments, the effective
+  config, the env settings as resolved (``env_kwargs``), and under
+  ``provenance`` the commit, library versions and command line;
+- ``run_status.json``, written when it ends: ``completed``, ``interrupted``
+  (by SIGTERM or Ctrl-C) or ``failed`` (with the exception's type), and the
+  timesteps reached. A run that was killed outright has none;
+- ``final_model.pt`` after a completed run. On SIGTERM or Ctrl-C the run
+  stops at the next env step (or minibatch), saves ``interrupted_model.pt``
+  and exits with 143 or 130; a second signal exits at once. Both files
+  resume with ``--resume``. A failed run saves neither: its periodic
+  ``checkpoints/`` and ``best_model/`` remain.
 """
 
 import argparse
-import json
-import signal
-from datetime import datetime
+import logging
+import random
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
-
-import torch
-from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import EvalCallback
-from stable_baselines3.common.utils import set_random_seed
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+from typing import Any
 
 # Local imports
 from reinforcetactics import logsetup
+from reinforcetactics.experiments.run_context import RunContext, checkpoint_run_record, new_run_dir, resume_settings
+from reinforcetactics.experiments.seed_runs import COMPLETED
 from reinforcetactics.game.bot_registry import accepted_names
-from reinforcetactics.rl.config import EnvConfig
-from reinforcetactics.rl.gym_env import StrategyGameEnv, accepted_opponents
-from reinforcetactics.rl.masking import ActionMaskedEnv, make_maskable_env, make_maskable_vec_env
+from reinforcetactics.rl.cli_config import ResolvedCli, add_config_arguments, explicit_dests, resolve_cli_config
+from reinforcetactics.rl.config import EnvConfig, apply_overrides
+from reinforcetactics.rl.gym_env import accepted_opponents
+from reinforcetactics.rl.masking import build_env
+from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device, seed_everything
+
+logger = logsetup.script_logger(__file__)
+
+_FLAT_PPO_POINTER = (
+    "This script trains the feudal agent only. For flat MaskablePPO use scripts/train/train_bootstrap.py "
+    "(configs/ppo/maskable_ppo.yaml is a one-stage starter config for it)."
+)
+
+# Where this trainer's defaults differ from the config dataclasses', on
+# purpose: a feudal run is long (the dataclass budget is 1M steps), an episode
+# gets 500 agent steps (at the dataclass's 200 most games are cut off before
+# they are decided), and the self-play pool keeps 5 snapshots (each is a whole
+# agent held in memory). They hold with or without --config (a file that names
+# the field wins), and configs/feudal/feudal_rl.yaml states the first two.
+BASE_DEFAULTS: dict[str, Any] = {
+    "total_timesteps": 10_000_000,
+    "env.max_steps": 500,
+    "self_play.pool_size": 5,
+}
+
+FINAL_MODEL = "final_model.pt"
+# What a run stopped by SIGTERM / Ctrl-C saves instead: its directory must not look like a finished run's.
+INTERRUPTED_MODEL = "interrupted_model.pt"
+
+# EnvConfig fields the envs are not given. This trainer discounts per step, so
+# shaping must not be paid per game-turn, and its worker emits the 6-vector
+# (multi_discrete) action, so the flat_discrete settings apply to nothing.
+_ENV_FIELDS_NOT_FORWARDED = ("per_turn_potential", "include_action_descriptors", "max_flat_actions", "flat_action_version")
+
+# The settings that define the rewards the agent's value heads learn. A
+# --resume keeps the checkpoint's unless a flag names one: two of their
+# defaults changed (reward_scale 1.0 -> 0.001, intrinsic_reward_scale 1.0 ->
+# 0.1), and a run resumed with the command that started it went on against
+# value targets 1000x smaller than the ones its heads had learned, unannounced.
+REWARD_SETTINGS = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
+
+# A collapsed policy: its entropy at a small fraction of the first update's,
+# or the env rejecting most of a rollout's actions.
+ENTROPY_COLLAPSE_FRACTION = 0.1
+INVALID_RATE_LIMIT = 0.5
 
 
-def _env_kwargs_from_cfg(cfg_env: "EnvConfig | None", args, *, include_render: bool = True) -> dict:
-    """Resolve env constructor kwargs from argparse + a loaded ``cfg.env``.
+def build_env_kwargs(args) -> dict[str, Any]:
+    """The ``StrategyGameEnv`` keywords of this run's envs, from the effective config (``args._cfg``).
 
-    Scalar kwargs (``opponent``, ``max_steps``, ``map_file``, ``max_turns``)
-    come from ``args`` so the bootstrap-style precedence holds — argparse
-    defaults are seeded from YAML via ``config_to_argparse_defaults`` and
-    CLI flags override. Non-scalar / dict-shaped kwargs (``reward_config``,
-    ``engine_overrides``, ``enabled_units``, ``opponent_kwargs``, the
-    observation-scale knobs, ``pad_to_size``) come from ``cfg_env`` because
-    they can't be passed cleanly through argparse.
-
-    ``include_render`` adds ``render_mode``, which ``StrategyGameEnv``
-    accepts but the maskable factories don't. (``fog_of_war`` used to be
-    left out for the maskable factories too, so ``--use-action-masking``
-    runs trained with full information whatever the config said.)
-
-    ``gamma`` is the trainer's discount (``--gamma`` / ``ppo.gamma``): the
+    Every ``EnvConfig`` field (``EnvConfig.to_env_kwargs``) except
+    :data:`_ENV_FIELDS_NOT_FORWARDED`, plus the trainer's discount: the
     env's potential-based shaping ``gamma * Phi(s') - Phi(s)`` is only
-    policy-invariant for the discount the learner uses. It used to be left
-    out, so the envs shaped with 0.99 whatever the learner's discount was.
+    policy-invariant for the discount the learner uses.
+
+    Without a map file, ``map_seed`` names the one generated map all of the
+    run's envs play, the eval env included; left to themselves they would
+    each generate another. It is the run seed, or on a ``--resume`` the map
+    the checkpoint trained on when it records one
+    (:func:`follow_resume_map_seed`). With a map file there is no
+    ``map_seed`` (the keys stay the config's).
     """
-    kwargs: dict = {
-        "opponent": args.opponent,
-        "max_steps": args.max_steps,
-        "map_file": getattr(args, "map_file", None),
-        "max_turns": getattr(args, "max_turns", None),
-    }
-    if getattr(args, "gamma", None) is not None:
-        kwargs["gamma"] = args.gamma
-    if include_render:
-        kwargs["render_mode"] = None
-    if cfg_env is not None:
-        kwargs.update(
-            {
-                "reward_config": cfg_env.reward_config,
-                "enabled_units": cfg_env.enabled_units,
-                "action_space_type": cfg_env.action_space_type,
-                "max_flat_actions": cfg_env.max_flat_actions,
-                "max_actions_per_turn": cfg_env.max_actions_per_turn,
-                "engine_overrides": cfg_env.engine_overrides,
-                "gold_scale": cfg_env.gold_scale,
-                "turn_scale": cfg_env.turn_scale,
-                "unit_count_scale": cfg_env.unit_count_scale,
-                "opponent_kwargs": cfg_env.opponent_kwargs,
-                "pad_to_size": cfg_env.pad_to_size,
-                "fog_of_war": cfg_env.fog_of_war,
-                # 1 (default), 2 or "random": StrategyGameEnv applies it
-                # with set_agent_seat, and every maskable builder forwards it.
-                "agent_seat": cfg_env.agent_seat,
-            }
-        )
-        if cfg_env.flat_action_version is not None:
-            kwargs["flat_action_version"] = cfg_env.flat_action_version
-    return kwargs
+    cfg = args._cfg
+    generated_map: dict[str, Any] = {}
+    if cfg.env.map_file is None:
+        recorded = getattr(args, "_resume_map_seed", None)
+        generated_map["map_seed"] = cfg.seed if recorded is None else recorded
+    return cfg.env.to_env_kwargs(gamma=cfg.ppo.gamma, exclude=_ENV_FIELDS_NOT_FORWARDED, **generated_map)
 
 
-def _run_record(args) -> dict:
-    """``vars(args)`` as JSON-safe data for ``config.json``.
+def _run_record(args, env_kwargs: dict[str, Any] | None = None, resume: dict[str, Any] | None = None) -> dict:
+    """What ``config.json`` records: the arguments, the effective config and the env settings.
 
-    ``args._cfg`` (the loaded TrainingConfig) is not JSON-serializable; it is
-    recorded as ``config`` (its plain dict) instead. Dumping ``vars(args)``
-    with it raised at the very end of every ``--config`` run.
+    ``config`` is the effective config as a plain dict (``args._cfg``: the
+    defaults and the ``--config`` file with every flag written in, so it
+    agrees with the top-level values) and ``config_path`` is the ``--config``
+    path. ``env_kwargs`` is what the training envs are built with, which is
+    what a later evaluation of a checkpoint reads
+    (``saved_policy.recorded_env_kwargs``); a self-play run's leaves the
+    opponent out, so that reader falls back to ``eval_opponent``. ``resume``
+    says where a resumed run started.
     """
-    record = {k: v for k, v in vars(args).items() if k != "_cfg"}
-    cfg = getattr(args, "_cfg", None)
-    record["config"] = cfg.to_dict() if cfg is not None else None
+    record = {k: v for k, v in vars(args).items() if not k.startswith("_") and k != "config"}
+    record["config_path"] = args.config
+    record["config"] = args._cfg.to_dict()
+    env_kwargs = dict(build_env_kwargs(args) if env_kwargs is None else env_kwargs)
+    if args.opponent == "self":
+        env_kwargs.pop("opponent", None)
+        env_kwargs.pop("opponent_kwargs", None)
+    record["env_kwargs"] = env_kwargs
+    # The --config fields this run does not read (parse_args warned about them).
+    record["ignored_config_fields"] = list(getattr(args, "_ignored_config_fields", ()))
+    record["device_requested"] = getattr(args, "_device_requested", args.device)
+    record["torch_threads_in_effect"] = getattr(args, "_torch_threads_in_effect", None)
+    if resume is not None:
+        record["resume"] = resume
     return record
 
 
-def _make_strategy_env(args, *, seed: int | None = None):
-    """Build a plain :class:`StrategyGameEnv` honoring ``args._cfg.env``.
+def _make_strategy_env(args, *, seed: int | None = None, **overrides):
+    """Build a plain :class:`StrategyGameEnv` from the effective config (:func:`build_env_kwargs`).
 
-    Bridges the bare ``StrategyGameEnv(map_file=None, opponent=..., max_steps=...)``
-    construction that the feudal trainer used to do with the full env
-    schema in :class:`reinforcetactics.rl.config.EnvConfig`. Mirrors the
-    factory pattern in :func:`reinforcetactics.rl.bootstrap._default_train_env_factory`
-    so balance overrides (``engine_overrides``), reward shaping, unit
-    rosters, and observation scales are first-class for feudal runs too.
+    ``overrides`` replace env keywords (the eval env's ``opponent``). With a
+    ``seed`` the env is reset once with it.
     """
-    cfg = getattr(args, "_cfg", None)
-    cfg_env = cfg.env if cfg is not None else None
-    env = StrategyGameEnv(**_env_kwargs_from_cfg(cfg_env, args, include_render=True))
-    if seed is not None:
-        env.reset(seed=seed)
-    return env
-
-
-def make_env(rank: int, seed: int = 0, args=None, use_masking: bool = False):
-    """Utility function for multiprocessed env.
-
-    Honors ``args._cfg.env`` (set by ``main()`` when ``--config`` is
-    supplied) so reward shaping, engine overrides, enabled units, and
-    the other :class:`EnvConfig` fields propagate into the SubprocVecEnv
-    workers used by the flat baseline.
-    """
-
-    def _init():
-        env = _make_strategy_env(args, seed=seed + rank)
-        if use_masking:
-            env = ActionMaskedEnv(env)
-        return env
-
-    set_random_seed(seed)
-    return _init
-
-
-def _start_run_log(args, log_dir: Path) -> None:
-    """Put the run in the log context and open its log file under ``<run dir>/logs/``."""
-    parent = logsetup.inherited_context()  # a launcher's run and seed win
-    logsetup.set_context(run=parent.get("run", log_dir.name), seed=parent.get("seed", args.seed))
-    logsetup.add_log_file(log_dir / "logs", "train")
-
-
-def train_flat_baseline(args):
-    """Train flat PPO baseline for comparison."""
-    use_masking = getattr(args, "use_action_masking", False)
-
-    print("\n" + "=" * 60)
-    if use_masking:
-        print("Training Flat MaskablePPO (with Action Masking)")
-    else:
-        print("Training Flat PPO Baseline")
-    print("=" * 60 + "\n")
-
-    # Create output directories
-    model_name = "maskable_ppo" if use_masking else "flat_ppo"
-    log_dir = Path(args.log_dir) / f"{model_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    _start_run_log(args, log_dir)
-
-    checkpoint_dir = log_dir / "checkpoints"
-    checkpoint_dir.mkdir(exist_ok=True)
-
-    # Create vectorized environments. ``_maskable_env_kwargs_from_cfg`` /
-    # ``_env_kwargs_from_cfg`` forward every field on ``cfg.env`` (when
-    # ``--config`` was supplied), so reward_config / engine_overrides /
-    # enabled_units land in the flat-baseline envs the same way they
-    # land in the bootstrap curriculum factories.
-    cfg = getattr(args, "_cfg", None)
-    cfg_env = cfg.env if cfg is not None else None
-    if use_masking:
-        env = make_maskable_vec_env(
-            n_envs=args.n_envs,
-            seed=args.seed,
-            use_subprocess=(args.n_envs > 1),
-            **_env_kwargs_from_cfg(cfg_env, args, include_render=False),
-        )
-        eval_env = make_maskable_env(render_mode=None, **_env_kwargs_from_cfg(cfg_env, args, include_render=False))
-    else:
-        if args.n_envs > 1:
-            env_fns = [make_env(i, args.seed, args, use_masking=False) for i in range(args.n_envs)]
-            env_fns = logsetup.wrap_worker_fns(env_fns, kind="env")
-            env = SubprocVecEnv(env_fns)
-        else:
-            env = DummyVecEnv([make_env(0, args.seed, args, use_masking=False)])
-        eval_env = _make_strategy_env(args)
-
-    # Create model - use MaskablePPO if action masking is enabled
-    if use_masking:
-        try:
-            from sb3_contrib import MaskablePPO
-
-            print("Using MaskablePPO from sb3-contrib")
-        except ImportError:
-            raise ImportError("sb3-contrib is required for action masking. Install with: pip install sb3-contrib")
-
-        model = MaskablePPO(
-            "MultiInputPolicy",
-            env,
-            learning_rate=args.learning_rate,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            clip_range=args.clip_range,
-            ent_coef=args.ent_coef,
-            vf_coef=args.vf_coef,
-            max_grad_norm=args.max_grad_norm,
-            verbose=1,
-            tensorboard_log=str(log_dir / "tensorboard"),
-            device=args.device,
-        )
-    else:
-        model = PPO(
-            "MultiInputPolicy",
-            env,
-            learning_rate=args.learning_rate,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            clip_range=args.clip_range,
-            ent_coef=args.ent_coef,
-            vf_coef=args.vf_coef,
-            max_grad_norm=args.max_grad_norm,
-            verbose=1,
-            tensorboard_log=str(log_dir / "tensorboard"),
-            device=args.device,
-        )
-
-    # Callbacks. With action masking, use MaskableEvalCallback so masks are
-    # applied during evaluation — plain EvalCallback would let the policy
-    # pick invalid actions at eval time.
-    if use_masking:
-        from sb3_contrib.common.maskable.callbacks import MaskableEvalCallback
-
-        eval_callback = MaskableEvalCallback(
-            eval_env,
-            best_model_save_path=str(log_dir / "best_model"),
-            log_path=str(log_dir / "eval"),
-            eval_freq=args.eval_freq,
-            n_eval_episodes=args.n_eval_episodes,
-            deterministic=True,
-            use_masking=True,
-        )
-    else:
-        eval_callback = EvalCallback(
-            eval_env,
-            best_model_save_path=str(log_dir / "best_model"),
-            log_path=str(log_dir / "eval"),
-            eval_freq=args.eval_freq,
-            n_eval_episodes=args.n_eval_episodes,
-            deterministic=True,
-        )
-
-    from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, save_model_atomically
-
-    checkpoint_callback = AtomicCheckpointCallback(
-        save_freq=args.checkpoint_freq, save_path=str(checkpoint_dir), name_prefix="flat_ppo"
-    )
-
-    # Train
-    print(f"Training for {args.total_timesteps} timesteps...")
-    model.learn(total_timesteps=args.total_timesteps, callback=[eval_callback, checkpoint_callback], progress_bar=True)
-
-    # Save final model atomically
-    final_path = log_dir / "final_model.zip"
-    save_model_atomically(model, final_path)
-    print(f"\n✅ Training complete! Model saved to {final_path}")
-
-    # Save training config
-    config = _run_record(args)
-    config_path = log_dir / "config.json"
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-
-    return log_dir
+    return build_env(seed=seed, mask=False, **{**build_env_kwargs(args), **overrides})
 
 
 def _make_training_state(
@@ -292,14 +169,18 @@ def _make_training_state(
     last_eval_step,
     last_ckpt_step,
     last_snapshot_step=0,
+    reward_settings: dict[str, float] | None = None,
+    map_seed: int | None = None,
 ):
     """Pack the resumeable counters/best-metric state into a checkpoint dict.
 
     Including ``last_snapshot_step`` lets self-play resume cleanly: the
     snapshot cadence picks up where it left off rather than firing
-    immediately on the first post-resume update.
+    immediately on the first post-resume update. ``reward_settings`` (the
+    run's :data:`REWARD_SETTINGS`) and ``map_seed`` (its generated map's,
+    None on a map file) are what a ``--resume`` keeps.
     """
-    return {
+    state: dict[str, Any] = {
         "total_timesteps": int(total_timesteps),
         "best_eval_reward": float(best_eval_reward),
         "best_eval_win_rate": float(best_eval_win_rate),
@@ -307,34 +188,301 @@ def _make_training_state(
         "last_ckpt_step": int(last_ckpt_step),
         "last_snapshot_step": int(last_snapshot_step),
     }
+    if reward_settings is not None:
+        state["reward_settings"] = {key: float(value) for key, value in reward_settings.items()}
+    if map_seed is not None:
+        state["map_seed"] = int(map_seed)
+    return state
 
 
-def train_feudal_rl(args):
-    """Train Feudal RL agent with Manager-Worker hierarchy."""
-    import random
+def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], str] | None:
+    """The :data:`REWARD_SETTINGS` a feudal checkpoint was trained with, and the file they were read from; None if unrecorded.
 
-    import numpy as np
-    from torch.utils.tensorboard import SummaryWriter
+    A checkpoint this trainer saves carries them in its ``training_state``.
+    An older one (or a self-play snapshot) is read through the
+    ``config.json`` of its run directory, where every run of this trainer
+    has recorded them at the top level.
+    """
+    import torch
 
-    from reinforcetactics.rl.feudal_rl import FeudalRLAgent
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True).get("training_state") or {}
+    settings = state.get("reward_settings")
+    if isinstance(settings, dict):
+        return {key: float(settings[key]) for key in REWARD_SETTINGS if key in settings}, str(checkpoint)
+    found = checkpoint_run_record(checkpoint)
+    if found is not None:
+        record, path = found
+        values = {
+            key: float(record[key])
+            for key in REWARD_SETTINGS
+            if isinstance(record.get(key), (int, float)) and not isinstance(record.get(key), bool)
+        }
+        if values:
+            return values, str(path)
+    return None
 
+
+def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume`` with the :data:`REWARD_SETTINGS` its checkpoint was trained with.
+
+    A flag on the command line wins, with a warning when it differs; a
+    default or a ``--config`` value gives way to the recorded value
+    (:func:`reinforcetactics.experiments.run_context.resume_settings`).
+    Sets ``args`` and ``args._cfg``, ``args._resume_reward_settings`` (what
+    ``config.json`` records under ``resume``) and ``args._resume_notes`` (what
+    the run logs once its log is open). A file that does not load leaves
+    the settings as they are, with a warning: the run's own load of the
+    checkpoint reports what is wrong with it.
+    """
+    current = {key: getattr(args, key) for key in REWARD_SETTINGS}
+    settings = ", ".join(f"{key}={value}" for key, value in current.items())
+    args._resume_reward_settings = None
+    try:
+        found = recorded_reward_settings(args.resume)
+    except Exception as exc:  # torch.load's errors for a file that is not a checkpoint have no common base
+        args._resume_notes = [
+            (
+                logging.WARNING,
+                f"--resume: could not read the reward settings {args.resume} was trained with ({exc}): "
+                f"continuing with {settings}",
+            )
+        ]
+        return
+    if found is None:
+        args._resume_notes = [
+            (
+                logging.WARNING,
+                f"--resume: {args.resume} does not record the reward settings it was trained with (no "
+                f"training_state entry, no config.json in its run directory): continuing with {settings}. If the "
+                "run used other values, pass them",
+            )
+        ]
+        return
+    recorded, source = found
+    kept, args._resume_notes = resume_settings(
+        recorded,
+        current,
+        on_command_line=resolved.explicit,
+        options={key: "--" + key.replace("_", "-") for key in REWARD_SETTINGS},
+        source=f"recorded in {source}",
+        in_config_file=[key for key in REWARD_SETTINGS if resolved.given(key) and key not in resolved.explicit],
+    )
+    for key, value in kept.items():
+        setattr(args, key, value)
+    if kept:
+        args._cfg = apply_overrides(args._cfg, {_ARG_TO_CONFIG_PATH[key]: value for key, value in kept.items()})
+    args._resume_reward_settings = {"source": source, **recorded}
+
+
+def recorded_map_seed(checkpoint: str | Path) -> tuple[int, str] | None:
+    """The seed of the generated map a feudal checkpoint trained on, and the file it was read from; None if unrecorded.
+
+    A checkpoint this trainer saves carries it in its ``training_state``
+    when its run had no map file. An older one (or a self-play snapshot) is
+    read through the ``env_kwargs`` its run's ``config.json`` recorded. A
+    run on a map file records none, and neither did the trainer of the base
+    commit, whose envs each drew a map of their own.
+    """
+    import torch
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True).get("training_state") or {}
+    seed = state.get("map_seed")
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        return seed, str(checkpoint)
+    found = checkpoint_run_record(checkpoint)
+    if found is not None:
+        record, path = found
+        env_kwargs = record.get("env_kwargs")
+        seed = env_kwargs.get("map_seed") if isinstance(env_kwargs, dict) else None
+        if isinstance(seed, int) and not isinstance(seed, bool):
+            return seed, str(path)
+    return None
+
+
+def follow_resume_map_seed(args: argparse.Namespace) -> None:
+    """Continue a ``--resume`` without a map file on the generated map its checkpoint trained on.
+
+    The map is part of what the policy learned, as for self-play: the
+    recorded seed wins over the run seed (``--seed`` still seeds training),
+    with a warning when they differ. A map file (``--map-file`` or the
+    ``--config`` file's ``env.map_file``) wins over both; a checkpoint
+    that records no map keeps the run seed's, with a note. Called after
+    :func:`follow_resume_reward_settings`: sets ``args._resume_map_seed``
+    (what :func:`build_env_kwargs` reads) and adds to
+    ``args._resume_notes``. A file that does not load changes nothing: the
+    reward settings' note has said so.
+    """
+    args._resume_map_seed = None
+    if args._cfg.env.map_file is not None:
+        return
+    try:
+        found = recorded_map_seed(args.resume)
+    except Exception:  # torch.load's errors for a file that is not a checkpoint have no common base
+        return
+    seed = args._cfg.seed
+    if found is None:
+        args._resume_notes.append(
+            (
+                logging.INFO,
+                f"--resume: {args.resume} does not record a generated map (a run on a map file, or one from "
+                f"before map seeds were recorded): the envs play the map seed {seed} generates",
+            )
+        )
+        return
+    recorded, source = found
+    args._resume_map_seed = recorded
+    if recorded != seed:
+        args._resume_notes.append(
+            (
+                logging.WARNING,
+                f"--resume: the envs play the generated map the checkpoint trained on (map_seed {recorded}, "
+                f"recorded in {source}), not the one this run's seed {seed} would generate; pass --map-file to "
+                "train on a map file instead",
+            )
+        )
+
+
+class SnapshotPool:
+    """The self-play opponents: the newest ``size`` snapshots of the agent under training.
+
+    Each snapshot is a checkpoint file under ``directory`` (kept for the
+    record) and that file loaded once, so an env's reset builds its opponent
+    from memory. The checkpoint carries the training env's observation
+    scales and per-turn action budget, so the opponent plays under the
+    learner's settings; like the learner in a rollout, it samples its
+    actions.
+    """
+
+    def __init__(self, directory: Path, size: int) -> None:
+        self.directory = Path(directory)
+        self.size = max(int(size), 1)
+        # (file, loaded checkpoint), newest first.
+        self.snapshots: list[tuple[Path, dict[str, Any]]] = []
+        # Env slot -> the opponent of that env's current episode.
+        self._live: dict[int, Any] = {}
+        self._finished_turn_errors = 0
+
+    def add(self, agent, timestep: int) -> Path:
+        """Snapshot ``agent`` as it is now; drops the oldest snapshot beyond ``size``."""
+        import torch
+
+        path = self.directory / f"opp_{timestep}.pt"
+        agent.save_checkpoint(str(path))
+        self.snapshots.insert(0, (path, torch.load(path, map_location="cpu", weights_only=True)))
+        while len(self.snapshots) > self.size:
+            old, _ = self.snapshots.pop()
+            if old != path:
+                # Fine if it is already gone (removed by another process).
+                old.unlink(missing_ok=True)
+        return path
+
+    def factory(self, slot: int) -> Callable[[Any, int], Any]:
+        """The opponent factory for env number ``slot`` (``StrategyGameEnv.set_self_play_opponent_factory``).
+
+        Each call (one per env reset) draws a snapshot uniformly and returns
+        a fresh ``ModelBot`` for it, bound to the given game state. A
+        snapshot that does not load raises: a run must not go on against a
+        substitute opponent.
+        """
+
+        def build(game_state, opponent_player: int):
+            from reinforcetactics.game.model_bot import ModelBot
+
+            if not self.snapshots:
+                raise RuntimeError("the self-play snapshot pool is empty: add a snapshot before the first env reset")
+            previous = self._live.pop(slot, None)
+            if previous is not None:
+                self._finished_turn_errors += int(previous.turn_errors)
+            path, checkpoint = random.choice(self.snapshots)
+            bot = ModelBot(
+                game_state,
+                player=opponent_player,
+                model_path=str(path),
+                deterministic=False,
+                preloaded_feudal_ckpt=checkpoint,
+            )
+            self._live[slot] = bot
+            return bot
+
+        return build
+
+    @property
+    def turn_errors(self) -> int:
+        """Turns an opponent of this pool gave up on an exception (``ModelBot`` then only ends its turn)."""
+        return self._finished_turn_errors + sum(int(bot.turn_errors) for bot in self._live.values())
+
+
+def health_warnings(losses: dict[str, float], first: dict[str, float], invalid_rate: float) -> dict[str, str]:
+    """Signs in one update's metrics that the policy has collapsed, by kind.
+
+    ``first`` holds the first update's entropies. An entropy below
+    :data:`ENTROPY_COLLAPSE_FRACTION` of it means the policy has settled on
+    (nearly) one action; the measure is relative because the worker's and
+    the manager's entropies start at different levels. ``invalid_rate`` is
+    the fraction of the rollout's actions the env rejected.
+    """
+    found = {}
+    for key in ("worker_entropy", "manager_entropy"):
+        start, now = first.get(key, 0.0), losses.get(key, 0.0)
+        if start > 0.0 and now < ENTROPY_COLLAPSE_FRACTION * start:
+            found[key] = (
+                f"{key} fell to {now:.4f} from {start:.4f} at the first update: the policy has collapsed to "
+                "(nearly) one action. Check feudal.reward_scale and feudal.intrinsic_reward_scale against the "
+                "env's reward magnitudes (train/*_value_loss, train/*_grad_norm)"
+            )
+    if invalid_rate > INVALID_RATE_LIMIT:
+        found["invalid_action_rate"] = f"the env rejected {invalid_rate:.0%} of the rollout's actions"
+    return found
+
+
+def train_feudal_rl(args) -> Path:
+    """Train the feudal agent; returns the run directory. See :func:`run_feudal_rl`."""
+    return run_feudal_rl(args).run_dir
+
+
+def run_feudal_rl(args, *, argv: Sequence[str] | None = None) -> RunContext:
+    """
+    Train the feudal agent (manager-worker hierarchy) in a run directory of its own.
+
+    Args:
+        args: Parsed command-line arguments (:func:`parse_args`)
+        argv: The command line to record (default: ``sys.argv``)
+
+    Returns:
+        The run's context, closed: ``run_dir``, ``status`` (completed, or
+        interrupted by a stop signal) and ``exit_code``. A failure raises,
+        after ``run_status.json`` has recorded it.
+    """
     print("\n" + "=" * 60)
     print("Training Feudal RL Agent (Manager-Worker Hierarchy)")
     print("=" * 60 + "\n")
 
-    # Seed everything that drives the feudal training path. SB3's
-    # set_random_seed isn't used by collect_rollout / update, so we have to
-    # seed torch, numpy, and python directly here.
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
+    env_kwargs = build_env_kwargs(args)
+    run = RunContext(
+        new_run_dir(args.log_dir, "feudal_rl", seed=args.seed),
+        trainer="train_feudal_rl.py",
+        seed=args.seed,
+        argv=argv,
+    )
+    with run:
+        # Before any env or model exists, so a run that dies building them still says what it was.
+        run.write_config(_run_record(args, env_kwargs))
+        for level, message in getattr(args, "_resume_notes", ()):
+            logger.log(level, "%s", message)
+        _train(args, env_kwargs, run)
+    return run
 
-    # Create output directories
-    log_dir = Path(args.log_dir) / f"feudal_rl_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    _start_run_log(args, log_dir)
+
+def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
+    """Build the envs and the agent, train to ``args.total_timesteps`` (or to a stop signal), save."""
+    from torch.utils.tensorboard import SummaryWriter
+
+    from reinforcetactics.rl.feudal_rl import FeudalRLAgent, env_settings_of
+
+    log_dir = run.run_dir
+
+    # Seed everything that drives the feudal training path (python, numpy, torch).
+    seed_everything(args.seed)
 
     checkpoint_dir = log_dir / "checkpoints"
     checkpoint_dir.mkdir(exist_ok=True)
@@ -343,15 +491,22 @@ def train_feudal_rl(args):
     # Create environments. ``--n-envs > 1`` activates vectorized rollouts via
     # ``FeudalRLAgent.collect_rollout_vec``; per-env state lives inside the
     # agent so the envs themselves can be plain StrategyGameEnv instances.
-    # ``_make_strategy_env`` honours every field on ``cfg.env`` (reward_config,
-    # engine_overrides, enabled_units, ...) when ``--config`` was supplied.
-    env = _make_strategy_env(args, seed=args.seed)
-    eval_env = _make_strategy_env(args, seed=args.seed + 10_000)
+    # A self-play env is reset only once its opponent factory is set (below):
+    # until then it has no opponent at all.
+    self_play_enabled = args.opponent == "self"
+    first_seed = None if self_play_enabled else args.seed
+    env = _make_strategy_env(args, seed=first_seed)
+    # Evaluation is against a fixed scripted opponent, so its scores do not
+    # drift with the self-play opponent's strength.
+    if self_play_enabled:
+        eval_env = _make_strategy_env(args, seed=args.seed + 10_000, opponent=args.eval_opponent, opponent_kwargs=None)
+    else:
+        eval_env = _make_strategy_env(args, seed=args.seed + 10_000)
     vec_envs: list = []
     if args.n_envs > 1:
         # Each env gets a distinct seed so rollouts aren't perfectly correlated.
         for i in range(args.n_envs):
-            vec_envs.append(_make_strategy_env(args, seed=args.seed + i + 1))
+            vec_envs.append(_make_strategy_env(args, seed=None if self_play_enabled else args.seed + i + 1))
 
     # Create agent
     agent = FeudalRLAgent(
@@ -360,7 +515,6 @@ def train_feudal_rl(args):
         grid_height=env.grid_height,
         agent_player=getattr(env, "agent_player", 1),
         device=args.device,
-        autoregressive_worker=args.autoregressive_worker,
     )
     agent.manager_horizon = args.manager_horizon
 
@@ -385,85 +539,43 @@ def train_feudal_rl(args):
         resume_state = agent.load_checkpoint(args.resume) or {}
         if not resume_state:
             print("  (no training_state in checkpoint — starting counters from 0)")
+        # The record again, now that the checkpoint's step count is known.
+        resume = {
+            "from": str(args.resume),
+            "start_timesteps": int(resume_state.get("total_timesteps", 0)),
+            # What the checkpoint was trained with (parse_args kept these unless a flag differs).
+            "recorded_reward_settings": getattr(args, "_resume_reward_settings", None),
+        }
+        run.write_config(_run_record(args, env_kwargs, resume))
+    # Every checkpoint (the self-play snapshots first of all) records the
+    # settings of the env this run trains in, not a resumed checkpoint's.
+    agent.env_settings = env_settings_of(env)
+
+    total_timesteps = int(resume_state.get("total_timesteps", 0))
+    start_timesteps = total_timesteps
+    run.record(start_timesteps=start_timesteps, target_total_timesteps=int(args.total_timesteps))
 
     # ----- Self-play setup -----
     # When ``--opponent self``, the env's opponent is a snapshot of the agent
     # under training, refreshed every ``--opponent-snapshot-freq`` env steps.
     # A small rolling pool (``--opponent-pool-size`` snapshots) provides
-    # diversity — each fresh episode samples one from the pool. Bootstrapping
-    # uses RandomBot for the very first episode (no snapshot exists yet).
-    self_play_enabled = args.opponent == "self"
-    snapshot_dir = log_dir / "snapshots"
-    snapshot_pool: list = []  # list of Path, most-recent first
+    # diversity — each fresh episode samples one from the pool.
+    snapshot_pool = SnapshotPool(log_dir / "snapshots", args.opponent_pool_size)
     last_snapshot_step = int(resume_state.get("last_snapshot_step", 0))
-
-    def _add_snapshot(timestep: int) -> None:
-        snapshot_dir.mkdir(parents=True, exist_ok=True)
-        snap = snapshot_dir / f"opp_{timestep}.pt"
-        agent.save_checkpoint(str(snap))
-        snapshot_pool.insert(0, snap)
-        # Trim — drop the oldest beyond the pool budget. unlink failures are
-        # fine to swallow (e.g. file already removed by another process).
-        while len(snapshot_pool) > max(args.opponent_pool_size, 1):
-            old = snapshot_pool.pop()
-            try:
-                old.unlink()
-            except OSError:
-                pass
-
-    def _build_self_play_opponent(game_state, opponent_player):
-        """Factory passed to env.set_self_play_opponent_factory.
-
-        Returns a fresh Bot bound to the given game_state. Picks uniformly
-        from the snapshot pool; if the pool is empty (first episode) falls
-        back to RandomBot so the first agent rollout still has activity.
-        """
-        from reinforcetactics.game.bot import RandomBot  # pylint: disable=import-outside-toplevel
-        from reinforcetactics.game.model_bot import ModelBot  # pylint: disable=import-outside-toplevel
-
-        if not snapshot_pool:
-            return RandomBot(game_state, player=opponent_player)
-        snap = random.choice(snapshot_pool)
-        try:
-            return ModelBot(game_state, player=opponent_player, model_path=str(snap))
-        except Exception as exc:  # pragma: no cover — defensive
-            print(f"Failed to load self-play snapshot {snap}: {exc}; using RandomBot")
-            return RandomBot(game_state, player=opponent_player)
 
     if self_play_enabled:
         # Every env that plays episodes needs the factory: an opponent='self'
         # env without one has no opponent at all. The vectorized rollout envs
         # (n_envs > 1) used to be left out, so collect_rollout_vec trained
         # every one of them against nothing.
-        env.set_self_play_opponent_factory(_build_self_play_opponent)
-        for vec_env in vec_envs:
-            vec_env.set_self_play_opponent_factory(_build_self_play_opponent)
-        # Take an initial snapshot so episode #1 already has a real opponent
-        # (otherwise the first ``opponent_snapshot_freq`` steps would train
-        # against RandomBot only, which is the same trap the bootstrap notebook
-        # exists to escape).
-        _add_snapshot(0)
-        # Reset (with the seeds they were built with) so the first episodes
-        # bind a snapshot opponent.
+        # The first snapshot comes before the first reset, so episode #1
+        # already plays the agent itself.
+        snapshot_pool.add(agent, total_timesteps)
+        env.set_self_play_opponent_factory(snapshot_pool.factory(0))
         env.reset(seed=args.seed)
         for i, vec_env in enumerate(vec_envs):
+            vec_env.set_self_play_opponent_factory(snapshot_pool.factory(i + 1))
             vec_env.reset(seed=args.seed + i + 1)
-        # Eval keeps using the originally-requested eval opponent (typically
-        # 'random' or 'bot') — we don't want eval scores to drift with the
-        # self-play opponent strength.
-        if args.eval_opponent != "self":
-            eval_env_opp = args.eval_opponent
-            # Recreate eval env so it tracks the requested fixed opponent.
-            # Mutate the opponent locally so _make_strategy_env picks it up,
-            # then restore so downstream training keeps the requested
-            # training-time opponent. ``args.opponent`` is the only knob the
-            # helper reads from args for opponent selection.
-            orig_opp = args.opponent
-            args.opponent = eval_env_opp
-            try:
-                eval_env = _make_strategy_env(args, seed=args.seed + 10_000)  # noqa: F841 — overrides outer eval_env
-            finally:
-                args.opponent = orig_opp
         print(f"Self-play enabled: snapshot every {args.opponent_snapshot_freq:,} steps, pool={args.opponent_pool_size}")
 
     writer = SummaryWriter(str(log_dir / "tensorboard"))
@@ -493,7 +605,6 @@ def train_feudal_rl(args):
         for group in opt.param_groups:
             group.setdefault("initial_lr", group["lr"])
 
-    total_timesteps = int(resume_state.get("total_timesteps", 0))
     best_eval_reward = float(resume_state.get("best_eval_reward", float("-inf")))
     best_eval_win_rate = float(resume_state.get("best_eval_win_rate", -1.0))
     last_eval_step = int(resume_state.get("last_eval_step", total_timesteps))
@@ -508,38 +619,35 @@ def train_feudal_rl(args):
     if leftover:
         print(f"Leaving {leftover} transition(s) unused: one vector step advances {args.n_envs} environments.")
 
-    intrinsic_reward_scale = float(getattr(args, "intrinsic_reward_scale", 1.0))
-
     print(f"Manager horizon:        {args.manager_horizon}")
     print(f"Worker reward alpha:    {args.worker_reward_alpha}")
     print(f"Reward scale:           {args.reward_scale}")
-    print(f"Intrinsic reward scale: {intrinsic_reward_scale}")
-    print(f"Autoregressive worker:  {args.autoregressive_worker}")
+    print(f"Intrinsic reward scale: {args.intrinsic_reward_scale}")
     print(f"LR schedule:            {args.lr_schedule}")
     print(f"Updates to run:         {num_updates}  (starting at {total_timesteps} transitions)")
     print(f"Steps per full update:  {steps_per_update}\n")
 
-    stop_requested = False
+    def _training_state() -> dict:
+        return _make_training_state(
+            total_timesteps,
+            best_eval_reward,
+            best_eval_win_rate,
+            last_eval_step,
+            last_ckpt_step,
+            last_snapshot_step,
+            reward_settings={key: getattr(args, key) for key in REWARD_SETTINGS},
+            map_seed=env_kwargs.get("map_seed"),
+        )
 
-    def _request_stop(signum, _frame):
-        nonlocal stop_requested
-        stop_requested = True
-        print(f"\nReceived signal {signum}; finishing current update and saving checkpoint...")
+    def stop_requested() -> bool:
+        return run.stop_requested
 
-    prev_sigterm = None
-    prev_sigint = None
-    installed_signals = False
-    try:
-        prev_sigterm = signal.signal(signal.SIGTERM, _request_stop)
-        prev_sigint = signal.signal(signal.SIGINT, _request_stop)
-        installed_signals = True
-    except (ValueError, OSError):
-        # Signal handlers can only be registered on the main thread.
-        pass
+    first_entropy: dict[str, float] = {}
+    health: dict[str, str] = {}
 
     try:
         for update_idx in range(num_updates):
-            if stop_requested:
+            if run.stop_requested:
                 break
             rollout_steps = min(args.n_steps, per_env_steps - update_idx * args.n_steps)
             # Apply LR schedule based on progress through total budget.
@@ -556,7 +664,8 @@ def train_feudal_rl(args):
                     gae_lambda=args.gae_lambda,
                     worker_reward_alpha=args.worker_reward_alpha,
                     reward_scale=args.reward_scale,
-                    intrinsic_reward_scale=intrinsic_reward_scale,
+                    intrinsic_reward_scale=args.intrinsic_reward_scale,
+                    should_stop=stop_requested,
                 )
             else:
                 buf = agent.collect_rollout(
@@ -566,8 +675,17 @@ def train_feudal_rl(args):
                     gae_lambda=args.gae_lambda,
                     worker_reward_alpha=args.worker_reward_alpha,
                     reward_scale=args.reward_scale,
-                    intrinsic_reward_scale=intrinsic_reward_scale,
+                    intrinsic_reward_scale=args.intrinsic_reward_scale,
+                    should_stop=stop_requested,
                 )
+            if snapshot_pool.turn_errors:
+                raise RuntimeError(
+                    f"the self-play opponent failed on {snapshot_pool.turn_errors} of its turns in this rollout and "
+                    "only ended them (see the 'Error during model bot turn' records above)"
+                )
+            if buf.partial:
+                # A stop signal cut the rollout short: its steps are neither trained on nor counted.
+                break
             total_timesteps += rollout_steps * args.n_envs
 
             # PPO update
@@ -579,13 +697,24 @@ def train_feudal_rl(args):
                 ent_coef=args.ent_coef,
                 vf_coef=args.vf_coef,
                 max_grad_norm=args.max_grad_norm,
+                should_stop=stop_requested,
             )
+            if not agent.has_finite_weights():
+                # Nothing is saved from here: the last periodic checkpoint is the newest usable one.
+                raise FloatingPointError(
+                    f"the update at {total_timesteps:,} timesteps left NaN or inf in the agent's weights "
+                    f"(worker_value_loss={losses.get('worker_value_loss')}, "
+                    f"manager_value_loss={losses.get('manager_value_loss')})"
+                )
+            if run.stop_requested:
+                # The update was cut short too; the weights it leaves are saved below.
+                break
 
             # Self-play: take a fresh snapshot of the agent every
             # ``opponent_snapshot_freq`` steps. Future episodes (after the next
             # env reset) sample from the updated pool via the registered factory.
             if self_play_enabled and total_timesteps - last_snapshot_step >= args.opponent_snapshot_freq:
-                _add_snapshot(total_timesteps)
+                snapshot_pool.add(agent, total_timesteps)
                 last_snapshot_step = total_timesteps
 
             # Train metrics: losses + per-rollout summary diagnostics. Surface
@@ -596,6 +725,8 @@ def train_feudal_rl(args):
             metrics["train/worker_mean_reward"] = float(buf.w_rewards.mean())
             metrics["train/episode_dones"] = float(buf.w_dones.sum())
             metrics["train/lr_mult"] = lr_mult
+            invalid_rate = buf.invalid_actions / max(len(buf.w_rewards), 1)
+            metrics["train/invalid_action_rate"] = invalid_rate
             # Intrinsic / extrinsic reward split: tells us whether the worker is
             # being driven mostly by the manager's goal shaping (high intrinsic)
             # or the env's terminal/per-step reward (high extrinsic). Helps
@@ -615,6 +746,16 @@ def train_feudal_rl(args):
                 metrics[key] = metrics.get(key, 0.0) + 1.0
             _log(metrics, total_timesteps)
 
+            # A collapsed policy keeps training and keeps saving checkpoints;
+            # say so once per kind, in the log and in run_status.json.
+            if not first_entropy:
+                first_entropy = {k: float(losses.get(k, 0.0)) for k in ("worker_entropy", "manager_entropy")}
+            for kind, message in health_warnings(losses, first_entropy, invalid_rate).items():
+                if kind not in health:
+                    health[kind] = f"at {total_timesteps:,} timesteps: {message}"
+                    logger.warning("Policy health, %s", health[kind])
+                    run.record(health_warnings=list(health.values()))
+
             # Progress logging
             if (update_idx + 1) % 10 == 0:
                 reasons = getattr(buf, "end_reasons", [])
@@ -624,6 +765,7 @@ def train_feudal_rl(args):
                     f"m_policy={losses.get('manager_policy_loss', 0):.3f} "
                     f"w_entropy={losses.get('worker_entropy', 0):.3f} "
                     f"w_grad={losses.get('worker_grad_norm', 0):.2f} "
+                    f"invalid={invalid_rate:.1%} "
                     f"end={reason_str}"
                 )
 
@@ -631,19 +773,26 @@ def train_feudal_rl(args):
             # of modular arithmetic so the trigger is robust when n_steps doesn't
             # divide eval_freq cleanly (and won't repeat-fire if eval_freq < n_steps).
             if total_timesteps - last_eval_step >= args.eval_freq or update_idx == num_updates - 1:
+                eval_results = agent.evaluate(eval_env, n_episodes=args.n_eval_episodes, should_stop=stop_requested)
+                if run.stop_requested:
+                    # Cut short: scores over a part of the episodes select nothing.
+                    break
                 last_eval_step = total_timesteps
-                eval_results = agent.evaluate(eval_env, n_episodes=args.n_eval_episodes)
                 _log(
                     {
                         "eval/mean_reward": eval_results["mean_reward"],
                         "eval/std_reward": eval_results["std_reward"],
                         "eval/win_rate": eval_results["win_rate"],
+                        "eval/mean_length": eval_results["mean_length"],
+                        "eval/invalid_action_rate": eval_results["invalid_action_rate"],
                     },
                     total_timesteps,
                 )
                 print(
                     f"  EVAL [{total_timesteps:,}] reward={eval_results['mean_reward']:.1f} "
-                    f"win_rate={eval_results['win_rate']:.2f}"
+                    f"win_rate={eval_results['win_rate']:.2f} "
+                    f"length={eval_results['mean_length']:.0f} "
+                    f"invalid={eval_results['invalid_action_rate']:.1%}"
                 )
 
                 # Best-model selection: prefer higher win_rate, break ties on
@@ -655,54 +804,35 @@ def train_feudal_rl(args):
                 if improved:
                     best_eval_win_rate = wr
                     best_eval_reward = mr
-                    agent.save_checkpoint(
-                        str(log_dir / "best_model" / "best_feudal.pt"),
-                        training_state=_make_training_state(
-                            total_timesteps,
-                            best_eval_reward,
-                            best_eval_win_rate,
-                            last_eval_step,
-                            last_ckpt_step,
-                            last_snapshot_step,
-                        ),
-                    )
+                    agent.save_checkpoint(str(log_dir / "best_model" / "best_feudal.pt"), training_state=_training_state())
                     print(f"     [BEST] win_rate={best_eval_win_rate:.2f} reward={best_eval_reward:.1f}")
 
             # Periodic checkpoint (also high-watermark gated).
             if total_timesteps - last_ckpt_step >= args.checkpoint_freq:
                 last_ckpt_step = total_timesteps
-                agent.save_checkpoint(
-                    str(checkpoint_dir / f"feudal_{total_timesteps}.pt"),
-                    training_state=_make_training_state(
-                        total_timesteps,
-                        best_eval_reward,
-                        best_eval_win_rate,
-                        last_eval_step,
-                        last_ckpt_step,
-                        last_snapshot_step,
-                    ),
-                )
+                agent.save_checkpoint(str(checkpoint_dir / f"feudal_{total_timesteps}.pt"), training_state=_training_state())
+
+        # Reached only when the loop ended by itself or by a stop signal: a
+        # run that raised saves no model, so its directory cannot pass for a
+        # finished one. One read: what is saved and what is recorded agree.
+        stopped = run.stop_requested
+        model_path = log_dir / (INTERRUPTED_MODEL if stopped else FINAL_MODEL)
+        agent.save_checkpoint(str(model_path), training_state=_training_state())
+        if stopped:
+            run.record(model=model_path.name)
+            logger.warning(
+                "Training stopped by a signal at %s of %s timesteps. Model saved to %s; to continue: --resume %s",
+                f"{total_timesteps:,}",
+                f"{args.total_timesteps:,}",
+                model_path,
+                model_path,
+            )
+        else:
+            run.finish(model=model_path.name)
+            print(f"\nTraining complete! Model saved to {model_path}")
     finally:
-        if installed_signals:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            signal.signal(signal.SIGINT, prev_sigint)
-        # Always save final/preemption checkpoint and config atomically.
-        agent.save_checkpoint(
-            str(log_dir / "final_model.pt"),
-            training_state=_make_training_state(
-                total_timesteps, best_eval_reward, best_eval_win_rate, last_eval_step, last_ckpt_step, last_snapshot_step
-            ),
-        )
-        config = _run_record(args)
-        config_path = log_dir / "config.json"
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
+        run.record(total_timesteps=int(total_timesteps), trained_timesteps=int(total_timesteps - start_timesteps))
         writer.close()
-
-    status_msg = "Training interrupted cleanly!" if stop_requested else "Training complete!"
-    print(f"\n{status_msg} Model saved to {log_dir / 'final_model.pt'}")
-
-    return log_dir
 
 
 _ARG_TO_CONFIG_PATH = {
@@ -723,17 +853,14 @@ _ARG_TO_CONFIG_PATH = {
     "ent_coef": "ppo.ent_coef",
     "vf_coef": "ppo.vf_coef",
     "max_grad_norm": "ppo.max_grad_norm",
-    "use_action_masking": "ppo.use_action_masking",
     "manager_horizon": "feudal.manager_horizon",
     "worker_reward_alpha": "feudal.worker_reward_alpha",
     "manager_lr_scale": "feudal.manager_lr_scale",
     "worker_lr_scale": "feudal.worker_lr_scale",
-    "autoregressive_worker": "feudal.autoregressive_worker",
     "reward_scale": "feudal.reward_scale",
     "intrinsic_reward_scale": "feudal.intrinsic_reward_scale",
     "lr_schedule": "ppo.lr_schedule",
     "max_steps": "env.max_steps",
-    "resume": "resume",
     "opponent_snapshot_freq": "self_play.snapshot_freq",
     "opponent_pool_size": "self_play.pool_size",
     "eval_opponent": "self_play.eval_opponent",
@@ -743,297 +870,275 @@ _ARG_TO_CONFIG_PATH = {
     "log_dir": "logging.log_dir",
 }
 
-# Config fields read by both modes: the argparse-mapped ones (minus the
-# mode-specific ones below) and the env fields ``_env_kwargs_from_cfg``
-# forwards. Anything else a --config sets away from its default is reported
-# (an error with --strict).
+# Config fields the run reads: the argparse-mapped ones and the env fields
+# ``build_env_kwargs`` forwards. Anything else a --config sets away from its
+# default is reported (an error with --strict). ``env.action_space_type`` is
+# not among them: the worker emits multi_discrete actions, and
+# :func:`parse_args` refuses any other value.
 _ENV_FIELDS_FROM_CFG = frozenset(
-    {
-        "env.reward_config",
-        "env.enabled_units",
-        "env.action_space_type",
-        "env.max_flat_actions",
-        "env.flat_action_version",
-        "env.max_actions_per_turn",
-        "env.engine_overrides",
-        "env.gold_scale",
-        "env.turn_scale",
-        "env.unit_count_scale",
-        "env.opponent_kwargs",
-        "env.pad_to_size",
-        "env.fog_of_war",
-        "env.agent_seat",
-    }
+    f"env.{name}" for name in EnvConfig().to_env_kwargs(exclude=(*_ENV_FIELDS_NOT_FORWARDED, "action_space_type"))
 )
-_FLAT_ONLY_FIELDS = frozenset({"ppo.use_action_masking"})
-_FEUDAL_ONLY_FIELDS = frozenset({"feudal.*", "ppo.lr_schedule"})
-# Read only when --mode feudal runs self-play (--opponent self): the
-# snapshot cadence, the snapshot pool and the fixed eval opponent. With a
-# scripted training opponent they used to count as read, so --strict passed
-# a config whose self_play section did nothing.
+# Read only in self-play (--opponent self): the snapshot cadence, the
+# snapshot pool and the fixed eval opponent. With a scripted training
+# opponent they used to count as read, so --strict passed a config whose
+# self_play section did nothing.
 _SELF_PLAY_FIELDS = frozenset({"self_play.snapshot_freq", "self_play.pool_size", "self_play.eval_opponent"})
-_COMMON_FIELDS = (
-    frozenset(p for p in _ARG_TO_CONFIG_PATH.values() if not p.startswith("feudal."))
-    - _FLAT_ONLY_FIELDS
-    - _FEUDAL_ONLY_FIELDS
-    - _SELF_PLAY_FIELDS
-) | _ENV_FIELDS_FROM_CFG
+_COMMON_FIELDS = (frozenset(_ARG_TO_CONFIG_PATH.values()) - _SELF_PLAY_FIELDS) | _ENV_FIELDS_FROM_CFG | {"feudal.*"}
 
 
-def consumed_config_fields(mode: str, opponent: str | None = None) -> frozenset[str]:
-    """The config fields a run in ``mode`` (``'flat'`` / ``'feudal'``) against ``opponent`` reads."""
-    if mode == "flat":
-        return _COMMON_FIELDS | _FLAT_ONLY_FIELDS
-    consumed = _COMMON_FIELDS | _FEUDAL_ONLY_FIELDS
-    if opponent == "self":
-        consumed |= _SELF_PLAY_FIELDS
-    return consumed
+def consumed_config_fields(opponent: str | None = None) -> frozenset[str]:
+    """The config fields a run against ``opponent`` reads."""
+    return _COMMON_FIELDS | _SELF_PLAY_FIELDS if opponent == "self" else _COMMON_FIELDS
 
 
-# The widest set each mode reads (feudal: with --opponent self);
-# :func:`consumed_config_fields` gives a run's own.
-CONSUMED_CONFIG_FIELDS: dict[str, frozenset[str]] = {
-    "flat": consumed_config_fields("flat"),
-    "feudal": consumed_config_fields("feudal", "self"),
-}
-CONSUMED_ALGORITHMS: dict[str, tuple[str, ...]] = {"flat": ("ppo", "maskable_ppo"), "feudal": ("feudal",)}
+# The widest set a run reads (with --opponent self); :func:`consumed_config_fields` gives a run's own.
+CONSUMED_CONFIG_FIELDS: frozenset[str] = consumed_config_fields("self")
+CONSUMED_ALGORITHMS: tuple[str, ...] = ("feudal",)
 IGNORED_FIELD_HINTS: dict[str, str] = {
-    "algorithm": "selected via --mode (algorithm: feudal defaults to --mode feudal unless --mode overrides it)",
-    "warm_start_path": "use --resume (feudal mode) to continue a checkpoint",
+    "algorithm": "this script trains the feudal agent whatever the label; flat MaskablePPO is train_bootstrap.py",
+    "warm_start_path": "use --resume to continue a feudal checkpoint",
     "curriculum.*": "read only by train_bootstrap.py",
-    "env.use_subprocess": "the flat baseline uses SubprocVecEnv whenever n_envs > 1",
-    "ppo.use_action_masking": "only the flat baseline (--mode flat) chooses PPO vs MaskablePPO",
-    "ppo.lr_schedule": "only --mode feudal applies an LR schedule",
+    "env.use_subprocess": "the feudal trainer steps its envs in this process",
+    "env.action_space_type": "the feudal worker emits multi_discrete actions; any other value is refused",
+    "env.max_flat_actions": "a flat_discrete setting; the feudal worker emits multi_discrete actions",
+    "env.flat_action_version": "a flat_discrete setting; the feudal worker emits multi_discrete actions",
+    "env.per_turn_potential": "this trainer discounts per step, so shaping is paid per step too",
+    "env.include_action_descriptors": "a flat_discrete setting; the feudal worker emits multi_discrete actions",
     "ppo.policy_kwargs": "not forwarded by this script",
-    "ppo.purchase_explore_eps": "only the curriculum runner installs the purchase-exploration hook",
-    "feudal.*": "only --mode feudal trains the feudal agent",
-    "self_play.*": "only --mode feudal with --opponent self runs self-play here",
+    "self_play.*": "read only with --opponent self (snapshot_freq, pool_size, eval_opponent)",
     "eval.seed_offset": "read only by train_bootstrap.py",
     "eval.resample_eval_seeds": "read only by train_bootstrap.py",
     "eval.best_eligible_after": "read only by train_bootstrap.py",
-    "logging.tensorboard": "TensorBoard logs always go to <log-dir>/tensorboard",
     "alphazero.*": "read only by train_alphazero.py",
 }
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command line (``argv``, default ``sys.argv``) into the training args.
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser.
 
-    With ``--config``, the config's values become the defaults, the loaded
-    config rides along as ``args._cfg``, and the fields the chosen ``--mode``
-    does not read are reported (an ``IgnoredConfigFieldError`` with
-    ``--strict``).
+    The options in ``_ARG_TO_CONFIG_PATH`` declare no default here: theirs
+    is the config's value (the dataclass defaults with :data:`BASE_DEFAULTS`
+    over them, then ``--config``), which :func:`parse_args` sets before
+    parsing. ``--help`` shows the values in effect.
     """
-    # Pre-parse --config so YAML values become the parser's defaults; CLI
-    # flags still override because argparse prefers user-supplied values.
-    pre_parser = argparse.ArgumentParser(add_help=False)
-    pre_parser.add_argument("--config", type=str, default=None, help="Path to YAML/JSON training config")
-    pre_args, _ = pre_parser.parse_known_args(argv)
-
     parser = argparse.ArgumentParser(
-        description="Train RL agents for Reinforce Tactics",
-        parents=[pre_parser],
+        description="Train the feudal (manager-worker) agent for Reinforce Tactics",
+        epilog=_FLAT_PPO_POINTER,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-
-    # Training mode
-    parser.add_argument(
-        "--mode", type=str, default="flat", choices=["flat", "feudal"], help="Training mode: flat baseline or feudal RL"
-    )
-
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Make config fields this mode does not read an error (default: a warning)",
-    )
+    add_config_arguments(parser)
 
     # Environment args
     parser.add_argument(
         "--opponent",
         type=str,
-        default="bot",
         choices=accepted_opponents(),
-        help="Opponent: a scripted bot from the registry, or 'self' (self-play, --mode feudal only)",
+        help="Opponent: a scripted bot from the registry, or 'self' (self-play against snapshots of the agent)",
     )
     parser.add_argument(
         "--map-file",
         type=str,
-        default=None,
-        help="Path to map CSV. None = random map. YAML ``env.map_file`` is the more flexible knob.",
+        help="Path to map CSV. None = one random 20x20 map drawn from --seed (with --resume: the map the "
+        "checkpoint trained on). "
+        "YAML ``env.map_file`` is the more flexible knob.",
     )
     parser.add_argument(
         "--max-turns",
         type=int,
-        default=None,
         help="Max game turns before auto-draw. None = unlimited. YAML ``env.max_turns`` is the more flexible knob.",
     )
-    parser.add_argument("--n-envs", type=int, default=4, help="Number of parallel environments")
-    parser.add_argument(
-        "--use-action-masking",
-        action="store_true",
-        help="Use MaskablePPO with action masking (recommended for faster training)",
-    )
+    parser.add_argument("--n-envs", type=int, help="Number of parallel environments")
 
     # Training args
-    parser.add_argument("--total-timesteps", type=int, default=10000000, help="Total training timesteps")
-    parser.add_argument("--seed", type=int, default=0, help="Random seed")
-    parser.add_argument("--device", type=str, default="auto", help="Device: cpu, cuda, or auto")
+    parser.add_argument(
+        "--total-timesteps",
+        type=int,
+        help="Timesteps the run ends at. A --resume checkpoint's own steps count toward it",
+    )
+    parser.add_argument("--seed", type=int, help="Random seed")
+    parser.add_argument("--device", type=str, help="Device: cpu, cuda, or auto")
+    parser.add_argument(
+        "--torch-threads", type=int, default=None, help="Cap torch's intra-op threads (default: torch's own choice)"
+    )
 
     # PPO hyperparameters
-    parser.add_argument("--learning-rate", type=float, default=3e-4, help="Learning rate")
-    parser.add_argument("--n-steps", type=int, default=2048, help="Number of steps per update")
-    parser.add_argument("--batch-size", type=int, default=64, help="Batch size")
-    parser.add_argument("--n-epochs", type=int, default=10, help="Number of epochs per update")
-    parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
-    parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
-    parser.add_argument("--clip-range", type=float, default=0.2, help="PPO clip range")
-    parser.add_argument("--ent-coef", type=float, default=0.05, help="Entropy coefficient")
-    parser.add_argument("--vf-coef", type=float, default=0.5, help="Value function coefficient")
-    parser.add_argument("--max-grad-norm", type=float, default=0.5, help="Max gradient norm")
+    parser.add_argument("--learning-rate", type=float, help="Learning rate")
+    parser.add_argument("--n-steps", type=int, help="Number of steps per update")
+    parser.add_argument("--batch-size", type=int, help="Batch size")
+    parser.add_argument("--n-epochs", type=int, help="Number of epochs per update")
+    parser.add_argument("--gamma", type=float, help="Discount factor")
+    parser.add_argument("--gae-lambda", type=float, help="GAE lambda")
+    parser.add_argument("--clip-range", type=float, help="PPO clip range")
+    parser.add_argument("--ent-coef", type=float, help="Entropy coefficient")
+    parser.add_argument("--vf-coef", type=float, help="Value function coefficient")
+    parser.add_argument("--max-grad-norm", type=float, help="Max gradient norm")
 
     # Feudal RL hyperparameters
-    parser.add_argument("--manager-horizon", type=int, default=10, help="Worker steps between manager goal updates")
+    parser.add_argument("--manager-horizon", type=int, help="Worker steps between manager goal updates")
     parser.add_argument(
         "--worker-reward-alpha",
         type=float,
-        default=0.5,
-        help="Weight of extrinsic reward in worker reward (0=intrinsic only, 1=extrinsic only)",
+        help="Weight of the env (extrinsic) reward in the worker's reward, which is "
+        "intrinsic_reward_scale * intrinsic + alpha * reward_scale * extrinsic: "
+        "0 = the goal (intrinsic) reward alone, 1 = the goal reward plus the whole env reward "
+        "(with --resume: the checkpoint's, unless given here)",
     )
-    parser.add_argument(
-        "--manager-lr-scale", type=float, default=1.0, help="Manager learning rate multiplier relative to base LR"
-    )
-    parser.add_argument(
-        "--worker-lr-scale", type=float, default=1.0, help="Worker learning rate multiplier relative to base LR"
-    )
-    parser.add_argument(
-        "--autoregressive-worker",
-        action="store_true",
-        help="Use AlphaStar-style autoregressive worker head with stage-conditional masks "
-        "(requires env.structured_action_masks(); falls back to unmasked otherwise)",
-    )
+    parser.add_argument("--manager-lr-scale", type=float, help="Manager learning rate multiplier relative to base LR")
+    parser.add_argument("--worker-lr-scale", type=float, help="Worker learning rate multiplier relative to base LR")
     parser.add_argument(
         "--reward-scale",
         type=float,
-        default=1.0,
-        help="Multiplier applied to extrinsic rewards inside collect_rollout. "
-        "Set to e.g. 0.001 when terminal magnitudes (±5000) blow up value targets.",
+        help="Multiplier applied to the env (extrinsic) reward inside collect_rollout. The env pays +/-1000 at "
+        "the end of a game; at 1.0 the value losses blow up and the policy collapses within two updates "
+        "(with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument(
         "--intrinsic-reward-scale",
         type=float,
-        default=1.0,
-        help="Multiplier applied to worker intrinsic goal-shaping rewards inside collect_rollout. "
-        "Balances intrinsic shaping against scaled extrinsic rewards.",
+        help="Multiplier applied to the worker's goal (intrinsic) reward inside collect_rollout, which is paid "
+        "every step and runs from -10 to about +15 unscaled (with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument(
         "--lr-schedule",
         type=str,
-        default="constant",
         choices=["constant", "linear"],
         help="LR schedule: constant or linear-anneal-to-zero across the total budget.",
     )
-    parser.add_argument("--max-steps", type=int, default=500, help="Max env steps per episode")
+    parser.add_argument("--max-steps", type=int, help="Max env steps per episode")
     parser.add_argument(
         "--resume",
         type=str,
         default=None,
-        help="Path to a checkpoint to resume from (restores weights, optimizers, and total_timesteps / best-metric counters).",
+        help="Path to a checkpoint to resume from (restores weights, optimizers, and total_timesteps / "
+        "best-metric counters, and keeps the reward settings it was trained with unless a flag names them). "
+        "The run continues in a new run directory",
     )
     parser.add_argument(
         "--opponent-snapshot-freq",
         type=int,
-        default=10000,
         help="Self-play only: snapshot the agent every N env steps; subsequent "
         "episodes sample opponents from the rolling pool.",
     )
     parser.add_argument(
         "--opponent-pool-size",
         type=int,
-        default=5,
         help="Self-play only: max number of agent snapshots kept as opponents. Each episode samples one uniformly at reset.",
     )
     parser.add_argument(
         "--eval-opponent",
         type=str,
-        default="random",
         choices=accepted_names(),
-        help="Self-play only: scripted opponent to use for periodic evaluation. "
-        "Defaults to 'random' so eval scores don't drift with training opponent strength.",
+        help="Self-play only: scripted opponent to use for periodic evaluation, "
+        "so eval scores don't drift with training opponent strength.",
     )
 
     # Evaluation args
-    parser.add_argument("--eval-freq", type=int, default=10000, help="Evaluation frequency")
-    parser.add_argument("--n-eval-episodes", type=int, default=10, help="Number of evaluation episodes")
-    parser.add_argument("--checkpoint-freq", type=int, default=50000, help="Checkpoint save frequency")
+    parser.add_argument("--eval-freq", type=int, help="Evaluation frequency")
+    parser.add_argument("--n-eval-episodes", type=int, help="Number of evaluation episodes")
+    parser.add_argument("--checkpoint-freq", type=int, help="Checkpoint save frequency")
 
     # Logging args
-    parser.add_argument("--log-dir", type=str, default="./logs", help="Logging directory")
+    parser.add_argument("--log-dir", type=str, help="Directory the run's own directory is created in")
     logsetup.add_log_level_argument(parser)
+    return parser
 
-    loaded_cfg = None
-    if pre_args.config:
-        from reinforcetactics.rl.config import config_to_argparse_defaults, load_config
 
-        loaded_cfg = load_config(pre_args.config)
-        defaults = config_to_argparse_defaults(loaded_cfg, _ARG_TO_CONFIG_PATH)
-        if loaded_cfg.algorithm == "feudal":
-            defaults["mode"] = "feudal"
-        parser.set_defaults(**defaults)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line (``argv``, default ``sys.argv``) into the training args.
 
-    args = parser.parse_args(argv)
-    # An opponent='self' env without the feudal trainer's snapshot factory
-    # has no opponent at all: the flat baseline would train against nothing.
-    if args.opponent == "self" and args.mode != "feudal":
-        parser.error("--opponent self is only supported with --mode feudal (the flat baseline has no self-play opponent)")
-    from reinforcetactics.rl.config import check_ignored_config_fields, effective_config
+    One path for every setting (:func:`reinforcetactics.rl.cli_config.resolve_cli_config`):
+    the config dataclass defaults with :data:`BASE_DEFAULTS` over them, then
+    ``--config``, then the flags. So ``parse_args([])`` and ``--config`` with
+    an empty file give the same settings. The fields of a ``--config`` file
+    the run does not read are reported (an ``IgnoredConfigFieldError`` with
+    ``--strict``). The effective config rides along as ``args._cfg``.
 
-    if loaded_cfg is not None:
-        check_ignored_config_fields(
-            loaded_cfg,
-            consumed_config_fields(args.mode, args.opponent),
-            entry_point=f"train_feudal_rl.py --mode {args.mode}",
-            strict=args.strict,
-            algorithms=CONSUMED_ALGORITHMS[args.mode],
-            hints=IGNORED_FIELD_HINTS,
+    Usage errors: a flag the run would never read (the self-play flags
+    without ``--opponent self``), a ``--resume`` path that does not exist,
+    and an ``env.action_space_type`` other than
+    ``multi_discrete`` (the worker emits 6-vector actions only; it used to
+    fail on the first env step, after the run directory existed).
+
+    With ``--resume`` the reward settings are the checkpoint's
+    (:func:`follow_resume_reward_settings`) unless a flag names them, and
+    without a map file so is the generated map (:func:`follow_resume_map_seed`).
+    """
+    parser = build_parser()
+
+    def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+        # A flag the run never reads is a usage error, as a config field it never
+        # reads is reported: these used to be accepted and dropped without a word.
+        if args.opponent != "self":
+            given = explicit_dests(parser, argv)
+            unread = sorted(
+                option
+                for action in parser._actions
+                if action.dest in given and _ARG_TO_CONFIG_PATH.get(action.dest) in _SELF_PLAY_FIELDS
+                for option in action.option_strings[:1]
+            )
+            if unread:
+                parser.error(
+                    f"{', '.join(unread)}: read only in self-play (--opponent self); this run trains against "
+                    f"--opponent {args.opponent}"
+                )
+        if args.resume and not Path(args.resume).is_file():
+            parser.error(f"--resume: checkpoint not found: {args.resume}")
+        if args.torch_threads is not None and args.torch_threads < 1:
+            parser.error("--torch-threads must be >= 1")
+
+    resolved = resolve_cli_config(
+        parser,
+        argv,
+        arg_to_config=_ARG_TO_CONFIG_PATH,
+        base_defaults=BASE_DEFAULTS,
+        entry_point="train_feudal_rl.py",
+        consumed=lambda a: consumed_config_fields(a.opponent),
+        algorithms=CONSUMED_ALGORITHMS,
+        hints=IGNORED_FIELD_HINTS,
+        check_args=check_args,
+        validate_as="feudal",
+    )
+    args = resolved.args
+    if resolved.config.env.action_space_type != "multi_discrete":
+        parser.error(
+            f"env.action_space_type is {resolved.config.env.action_space_type!r}: the feudal worker emits "
+            "multi_discrete (6-vector) actions and cannot train on another action space"
         )
-    # The flags override the validated config's values: validate what the
-    # run will actually use (a bad value is a usage error), and run with the
-    # validated values as coerced (write_back).
-    try:
-        effective_config(loaded_cfg, args, _ARG_TO_CONFIG_PATH, write_back=True)
-    except (TypeError, ValueError) as exc:
-        parser.error(str(exc))
-    # Carry the typed cfg through so env constructors can read non-scalar
-    # fields (reward_config, engine_overrides, enabled_units, opponent_kwargs)
-    # that argparse can't easily express. ``_make_strategy_env`` and the
-    # maskable factories both consult ``args._cfg.env`` when present.
-    args._cfg = loaded_cfg
+    # Carry the effective config (the defaults and the file with every flag
+    # written in): the envs are built from it, and config.json records it.
+    # ``algorithm`` is a label; this script trains one thing.
+    args._cfg = apply_overrides(resolved.config, {"algorithm": "feudal"})
+    args._ignored_config_fields = resolved.ignored
+    if args.resume:
+        follow_resume_reward_settings(args, resolved)
+        follow_resume_map_seed(args)
     return args
 
 
-def main(argv: list[str] | None = None):
-    """Main entry point for training script."""
+def main(argv: list[str] | None = None) -> int:
+    """Main entry point. Returns the exit code: 0, or ``128 + signal`` for a run a signal stopped."""
     args = parse_args(argv)
     logsetup.configure_logging(args.log_level, default="INFO")
 
     # Set device
-    if args.device == "auto":
-        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    args._device_requested = args.device
+    args.device = resolve_device(args.device)
+    args._cfg.ppo.device = args.device  # config.json records the device that ran
+    args._torch_threads_in_effect = limit_torch_threads(args.torch_threads)
 
-    print(f"\n🚀 Starting training on {args.device}")
-    print(f"Mode: {args.mode}")
-    print(f"Action masking: {'enabled (MaskablePPO)' if args.use_action_masking else 'disabled (standard PPO)'}")
+    print(f"\n🚀 Starting feudal training on {args.device} ({args._torch_threads_in_effect} torch threads)")
     print(f"Total timesteps: {args.total_timesteps:,}")
     print(f"Parallel envs: {args.n_envs}")
 
-    # Train
-    if args.mode == "flat":
-        log_dir = train_flat_baseline(args)
-    elif args.mode == "feudal":
-        log_dir = train_feudal_rl(args)
+    run = run_feudal_rl(args, argv=sys.argv if argv is None else [Path(__file__).name, *argv])
 
-    print("\n✅ Training complete!")
-    print(f"Logs saved to: {log_dir}")
+    if run.status == COMPLETED:
+        print("\n✅ Training complete!")
+        print(f"Logs saved to: {run.run_dir}")
+    else:
+        logger.warning("Training %s (exit code %d). Logs saved to: %s", run.status, run.exit_code, run.run_dir)
+    return run.exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

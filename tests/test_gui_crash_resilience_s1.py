@@ -157,10 +157,10 @@ class TestSessionCrashIsContained:
         """E.g. a loaded save whose ModelBot model file has since moved."""
         real_create_bot = bot_factory.create_bot
 
-        def create_bot(game, player_num, bot_type, settings, model_path=None):
+        def create_bot(game, player_num, bot_type, model_path=None):
             if bot_type == "ModelBot":
                 raise FileNotFoundError(f"Model file not found: {model_path}")
-            return real_create_bot(game, player_num, bot_type, settings, model_path)
+            return real_create_bot(game, player_num, bot_type, model_path)
 
         monkeypatch.setattr(bot_factory, "create_bot", create_bot)
         game = GameState(FileIO.load_map(str(BEGINNER_MAP)), num_players=2)
@@ -168,12 +168,12 @@ class TestSessionCrashIsContained:
         def configs():
             return [{"type": "human"}, {"type": "computer", "bot_type": "ModelBot", "model_path": "/moved/agent.zip"}]
 
-        bots = bot_factory.create_bots_from_config(game, configs(), settings_module.get_settings())
+        bots = bot_factory.create_bots_from_config(game, configs())
         assert isinstance(bots[2], SimpleBot)
 
         # The GUI collects the reason to show it on screen.
         notices = []
-        bot_factory.create_bots_from_config(game, configs(), settings_module.get_settings(), notices=notices)
+        bot_factory.create_bots_from_config(game, configs(), notices=notices)
         assert len(notices) == 1 and "Model file not found" in notices[0]
 
 

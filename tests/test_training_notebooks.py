@@ -9,6 +9,7 @@ import pytest
 
 from reinforcetactics.experiments.seed_runs import run_lock_held
 from reinforcetactics.rl.bootstrap import load_recorded_config
+from reinforcetactics.rl.config import save_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,7 +66,7 @@ def test_bootstrap_notebook_records_overrides_and_reopens(tmp_path, monkeypatch,
     exec(imports, first)
     if use_prior_config:
         prior_config = tmp_path / "resolved_config.yaml"
-        first["save_config"](first["resolve_config"](first["load_config"]("configs/ppo/bootstrap.yaml")), prior_config)
+        save_config(first["resolve_config"](first["load_config"]("configs/ppo/bootstrap.yaml")), prior_config)
         configure = configure.replace('Path("configs/ppo/bootstrap.yaml")', f"Path({str(prior_config)!r})")
     exec(configure, first)
     first["cfg"].ppo.gamma = 0.91

@@ -17,10 +17,9 @@ import pytest
 from reinforcetactics.app import game_loop
 from reinforcetactics.app import input_handler as input_handler_module
 from reinforcetactics.app.input_handler import InputHandler
-from reinforcetactics.constants import TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.ui import theme
-from reinforcetactics.ui.assets import PLAYER_COLORS
+from reinforcetactics.ui.assets import PLAYER_COLORS, TILE_SIZE
 from reinforcetactics.ui.renderer import Renderer
 from reinforcetactics.utils import settings as settings_module
 from reinforcetactics.utils.file_io import FileIO
@@ -41,11 +40,12 @@ def display(tmp_path, monkeypatch):
 
 
 def _mountain_snipers(fog_of_war=False):
-    """The map as the GUI loads it, and the (x, y) of every tile of the map file."""
-    meta = FileIO.load_map_with_metadata(str(MOUNTAIN_SNIPERS), for_ui=True)
-    game = GameState(meta["map_data"], num_players=2, fog_of_war=fog_of_war)
-    ox, oy = meta["padding_offset_x"], meta["padding_offset_y"]
-    playable = [(ox + x, oy + y) for y in range(meta["original_height"]) for x in range(meta["original_width"])]
+    """The map padded for display, and the (x, y) of every tile of the map file."""
+    map_file = FileIO.load_map(str(MOUNTAIN_SNIPERS))
+    padded, ox, oy = FileIO.pad_for_display(map_file)
+    game = GameState(padded, num_players=2, fog_of_war=fog_of_war)
+    height, width = map_file.shape
+    playable = [(ox + x, oy + y) for y in range(height) for x in range(width)]
     return game, playable
 
 

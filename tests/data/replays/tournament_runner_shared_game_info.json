@@ -1,0 +1,1367 @@
+{
+  "timestamp": "2026-12-19T07:50:49.125912",
+  "game_info": {
+    "num_players": 2,
+    "max_turns": 60,
+    "total_turns": 8,
+    "winner": 1,
+    "game_over": true,
+    "end_reason": "elimination",
+    "winning_action_index": 77,
+    "start_time": "2026-12-19T07:50:49.122329",
+    "end_time": "2026-12-19T07:50:49.125879",
+    "map_file": "maps/1v1/starter.csv",
+    "initial_map": [
+      [
+        "o",
+        "o",
+        "o",
+        "o",
+        "o",
+        "o"
+      ],
+      [
+        "o",
+        "h_1",
+        "b_1",
+        "p",
+        "p",
+        "o"
+      ],
+      [
+        "o",
+        "b_1",
+        "p",
+        "t",
+        "p",
+        "o"
+      ],
+      [
+        "o",
+        "p",
+        "t",
+        "p",
+        "b_2",
+        "o"
+      ],
+      [
+        "o",
+        "p",
+        "p",
+        "b_2",
+        "h_2",
+        "o"
+      ],
+      [
+        "o",
+        "o",
+        "o",
+        "o",
+        "o",
+        "o"
+      ]
+    ],
+    "player_configs": [
+      {
+        "player_no": 1,
+        "type": "bot",
+        "name": "AdvancedBot"
+      },
+      {
+        "player_no": 2,
+        "type": "bot",
+        "name": "SimpleBot"
+      }
+    ],
+    "enabled_units": [
+      "W",
+      "A",
+      "M"
+    ],
+    "fog_of_war": false,
+    "fog_of_war_method": "none",
+    "seed": 4982136416535574293,
+    "library_version": "0.3.3",
+    "replay_schema_version": 3,
+    "final_unit_counts": {
+      "1": 6
+    },
+    "final_hp_totals": {
+      "1": 62
+    },
+    "final_structure_checksum": "a351bfc5dccb6a12",
+    "healing_totals": {
+      "1": {
+        "hp": 3,
+        "gold": 50
+      },
+      "2": {
+        "hp": 5,
+        "gold": 67
+      }
+    },
+    "engine_overrides": {},
+    "begin_first_turn": false,
+    "teams": {
+      "1": 1,
+      "2": 2
+    },
+    "eliminated_players": [
+      2
+    ],
+    "bot1": "AdvancedBot",
+    "bot2": "SimpleBot",
+    "bot1_player": 1,
+    "bot2_player": 2,
+    "winner_name": "AdvancedBot",
+    "capabilities_p1": {
+      "buy_W": 2,
+      "buy_A": 2,
+      "buy_M": 2,
+      "retreat_to_heal": 2
+    },
+    "capabilities_p2": {
+      "buy_W": 5,
+      "warrior_cap_hit": 2,
+      "buy_A": 2
+    },
+    "turns": 8,
+    "map": "maps/1v1/starter.csv",
+    "final_units_p1": 6,
+    "final_units_p2": 0,
+    "final_hp_total_p1": 62,
+    "final_hp_total_p2": 0,
+    "heal_hp_p1": 3,
+    "heal_gold_p1": 50,
+    "heal_hp_p2": 5,
+    "heal_gold_p2": 67
+  },
+  "actions": [
+    {
+      "turn": 0,
+      "player": 1,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.122462",
+      "unit_type": "W",
+      "x": 2,
+      "y": 1,
+      "unit_id": 0
+    },
+    {
+      "turn": 0,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.122484"
+    },
+    {
+      "turn": 0,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.122538",
+      "unit_type": "W",
+      "x": 3,
+      "y": 4,
+      "unit_id": 1
+    },
+    {
+      "turn": 0,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.122555",
+      "unit_type": "W",
+      "x": 4,
+      "y": 3,
+      "unit_id": 2
+    },
+    {
+      "turn": 0,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.122566"
+    },
+    {
+      "turn": 1,
+      "player": 1,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.122615",
+      "unit_type": "A",
+      "x": 1,
+      "y": 2,
+      "unit_id": 3
+    },
+    {
+      "turn": 1,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.122776",
+      "unit_type": "W",
+      "from_x": 2,
+      "from_y": 1,
+      "to_x": 2,
+      "to_y": 3,
+      "actor_unit_id": 0
+    },
+    {
+      "turn": 1,
+      "player": 1,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.122791",
+      "unit_type": "W",
+      "position": [
+        2,
+        3
+      ],
+      "structure_type": "t",
+      "captured": false,
+      "tile_hp_after": 15,
+      "tile_owner_after": null,
+      "actor_unit_id": 0
+    },
+    {
+      "turn": 1,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.122800"
+    },
+    {
+      "turn": 1,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.122878",
+      "unit_type": "W",
+      "from_x": 3,
+      "from_y": 4,
+      "to_x": 2,
+      "to_y": 4,
+      "actor_unit_id": 1
+    },
+    {
+      "turn": 1,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.122921",
+      "unit_type": "W",
+      "from_x": 4,
+      "from_y": 3,
+      "to_x": 3,
+      "to_y": 2,
+      "actor_unit_id": 2
+    },
+    {
+      "turn": 1,
+      "player": 2,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.122928",
+      "unit_type": "W",
+      "position": [
+        3,
+        2
+      ],
+      "structure_type": "t",
+      "captured": false,
+      "tile_hp_after": 15,
+      "tile_owner_after": null,
+      "actor_unit_id": 2
+    },
+    {
+      "turn": 1,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.122935"
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.122980",
+      "unit_type": "M",
+      "x": 2,
+      "y": 1,
+      "unit_id": 4
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.122993",
+      "unit_type": "W",
+      "position": [
+        2,
+        3
+      ],
+      "structure_type": "t",
+      "captured": true,
+      "tile_hp_after": 30,
+      "tile_owner_after": 1,
+      "actor_unit_id": 0
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.123041",
+      "attacker_type": "A",
+      "attacker_pos": [
+        1,
+        2
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        2
+      ],
+      "damage": 3,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 15,
+      "attacker_hp_after": 15,
+      "target_hp_after": 12,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 3,
+      "target_unit_id": 2
+    },
+    {
+      "turn": 2,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.123047"
+    },
+    {
+      "turn": 2,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.123081",
+      "unit_type": "W",
+      "x": 4,
+      "y": 3,
+      "unit_id": 5
+    },
+    {
+      "turn": 2,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.123097",
+      "unit_type": "A",
+      "x": 3,
+      "y": 4,
+      "unit_id": 6
+    },
+    {
+      "turn": 2,
+      "player": 2,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.123138",
+      "unit_type": "W",
+      "position": [
+        3,
+        2
+      ],
+      "structure_type": "t",
+      "captured": false,
+      "tile_hp_after": 3,
+      "tile_owner_after": null,
+      "actor_unit_id": 2
+    },
+    {
+      "turn": 2,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.123143"
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.123296",
+      "attacker_type": "M",
+      "attacker_pos": [
+        2,
+        1
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        2
+      ],
+      "damage": 8,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 10,
+      "target_hp_before": 12,
+      "attacker_hp_after": 10,
+      "target_hp_after": 4,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 4,
+      "target_unit_id": 2
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.123338",
+      "unit_type": "W",
+      "from_x": 2,
+      "from_y": 3,
+      "to_x": 2,
+      "to_y": 2,
+      "actor_unit_id": 0
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.123351",
+      "attacker_type": "W",
+      "attacker_pos": [
+        2,
+        2
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        2
+      ],
+      "damage": 7,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 4,
+      "attacker_hp_after": 15,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 0,
+      "target_unit_id": 2
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.123436",
+      "unit_type": "A",
+      "from_x": 1,
+      "from_y": 2,
+      "to_x": 3,
+      "to_y": 2,
+      "actor_unit_id": 3
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.123444",
+      "unit_type": "A",
+      "position": [
+        3,
+        2
+      ],
+      "structure_type": "t",
+      "captured": true,
+      "tile_hp_after": 30,
+      "tile_owner_after": 1,
+      "actor_unit_id": 3
+    },
+    {
+      "turn": 3,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.123449"
+    },
+    {
+      "turn": 3,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.123513",
+      "unit_type": "W",
+      "from_x": 2,
+      "from_y": 4,
+      "to_x": 2,
+      "to_y": 3,
+      "actor_unit_id": 1
+    },
+    {
+      "turn": 3,
+      "player": 2,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.123520",
+      "unit_type": "W",
+      "position": [
+        2,
+        3
+      ],
+      "structure_type": "t",
+      "captured": false,
+      "tile_hp_after": 15,
+      "tile_owner_after": 1,
+      "actor_unit_id": 1
+    },
+    {
+      "turn": 3,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.123635",
+      "unit_type": "W",
+      "from_x": 4,
+      "from_y": 3,
+      "to_x": 1,
+      "to_y": 3,
+      "actor_unit_id": 5
+    },
+    {
+      "turn": 3,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.123683",
+      "unit_type": "A",
+      "from_x": 3,
+      "from_y": 4,
+      "to_x": 3,
+      "to_y": 3,
+      "actor_unit_id": 6
+    },
+    {
+      "turn": 3,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.123688"
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.123754",
+      "unit_type": "A",
+      "x": 1,
+      "y": 2,
+      "unit_id": 7
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.123861",
+      "attacker_type": "M",
+      "attacker_pos": [
+        2,
+        1
+      ],
+      "target_type": "W",
+      "target_pos": [
+        2,
+        3
+      ],
+      "damage": 8,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 10,
+      "target_hp_before": 15,
+      "attacker_hp_after": 10,
+      "target_hp_after": 7,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 4,
+      "target_unit_id": 1
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.123873",
+      "attacker_type": "W",
+      "attacker_pos": [
+        2,
+        2
+      ],
+      "target_type": "W",
+      "target_pos": [
+        2,
+        3
+      ],
+      "damage": 7,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 7,
+      "attacker_hp_after": 15,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 0,
+      "target_unit_id": 1
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.123952",
+      "attacker_type": "A",
+      "attacker_pos": [
+        3,
+        2
+      ],
+      "target_type": "W",
+      "target_pos": [
+        1,
+        3
+      ],
+      "damage": 3,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 15,
+      "attacker_hp_after": 15,
+      "target_hp_after": 12,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 3,
+      "target_unit_id": 5
+    },
+    {
+      "turn": 4,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.123958"
+    },
+    {
+      "turn": 4,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.123992",
+      "unit_type": "W",
+      "x": 4,
+      "y": 3,
+      "unit_id": 8
+    },
+    {
+      "turn": 4,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.124007",
+      "unit_type": "A",
+      "x": 3,
+      "y": 4,
+      "unit_id": 9
+    },
+    {
+      "turn": 4,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.124052",
+      "unit_type": "W",
+      "from_x": 1,
+      "from_y": 3,
+      "to_x": 2,
+      "to_y": 3,
+      "actor_unit_id": 5
+    },
+    {
+      "turn": 4,
+      "player": 2,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.124059",
+      "unit_type": "W",
+      "position": [
+        2,
+        3
+      ],
+      "structure_type": "t",
+      "captured": false,
+      "tile_hp_after": 18,
+      "tile_owner_after": 1,
+      "actor_unit_id": 5
+    },
+    {
+      "turn": 4,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.124093"
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124263",
+      "attacker_type": "M",
+      "attacker_pos": [
+        2,
+        1
+      ],
+      "target_type": "W",
+      "target_pos": [
+        2,
+        3
+      ],
+      "damage": 8,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 10,
+      "target_hp_before": 12,
+      "attacker_hp_after": 10,
+      "target_hp_after": 4,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 4,
+      "target_unit_id": 5
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124275",
+      "attacker_type": "W",
+      "attacker_pos": [
+        2,
+        2
+      ],
+      "target_type": "W",
+      "target_pos": [
+        2,
+        3
+      ],
+      "damage": 7,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 4,
+      "attacker_hp_after": 15,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 0,
+      "target_unit_id": 5
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.124386",
+      "unit_type": "A",
+      "from_x": 3,
+      "from_y": 2,
+      "to_x": 2,
+      "to_y": 4,
+      "actor_unit_id": 3
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124411",
+      "attacker_type": "A",
+      "attacker_pos": [
+        2,
+        4
+      ],
+      "target_type": "W",
+      "target_pos": [
+        4,
+        3
+      ],
+      "damage": 3,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 15,
+      "attacker_hp_after": 15,
+      "target_hp_after": 12,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 3,
+      "target_unit_id": 8
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.124462",
+      "unit_type": "A",
+      "from_x": 1,
+      "from_y": 2,
+      "to_x": 4,
+      "to_y": 2,
+      "actor_unit_id": 7
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124486",
+      "attacker_type": "A",
+      "attacker_pos": [
+        4,
+        2
+      ],
+      "target_type": "A",
+      "target_pos": [
+        3,
+        3
+      ],
+      "damage": 4,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 3,
+      "attacker_hp_before": 15,
+      "target_hp_before": 15,
+      "attacker_hp_after": 12,
+      "target_hp_after": 11,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 7,
+      "target_unit_id": 6
+    },
+    {
+      "turn": 5,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.124491"
+    },
+    {
+      "turn": 5,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.124573",
+      "unit_type": "A",
+      "from_x": 3,
+      "from_y": 3,
+      "to_x": 2,
+      "to_y": 3,
+      "actor_unit_id": 6
+    },
+    {
+      "turn": 5,
+      "player": 2,
+      "type": "seize",
+      "timestamp": "2026-12-19T07:50:49.124580",
+      "unit_type": "A",
+      "position": [
+        2,
+        3
+      ],
+      "structure_type": "t",
+      "captured": false,
+      "tile_hp_after": 19,
+      "tile_owner_after": 1,
+      "actor_unit_id": 6
+    },
+    {
+      "turn": 5,
+      "player": 2,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124607",
+      "attacker_type": "W",
+      "attacker_pos": [
+        4,
+        3
+      ],
+      "target_type": "A",
+      "target_pos": [
+        4,
+        2
+      ],
+      "damage": 9,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 14,
+      "target_hp_before": 12,
+      "attacker_hp_after": 14,
+      "target_hp_after": 3,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 8,
+      "target_unit_id": 7
+    },
+    {
+      "turn": 5,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.124653",
+      "unit_type": "A",
+      "from_x": 3,
+      "from_y": 4,
+      "to_x": 3,
+      "to_y": 2,
+      "actor_unit_id": 9
+    },
+    {
+      "turn": 5,
+      "player": 2,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124667",
+      "attacker_type": "A",
+      "attacker_pos": [
+        3,
+        2
+      ],
+      "target_type": "A",
+      "target_pos": [
+        2,
+        4
+      ],
+      "damage": 4,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 3,
+      "attacker_hp_before": 15,
+      "target_hp_before": 15,
+      "attacker_hp_after": 12,
+      "target_hp_after": 11,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 9,
+      "target_unit_id": 3
+    },
+    {
+      "turn": 5,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.124672"
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.124716",
+      "unit_type": "W",
+      "x": 1,
+      "y": 2,
+      "unit_id": 10
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124848",
+      "attacker_type": "M",
+      "attacker_pos": [
+        2,
+        1
+      ],
+      "target_type": "A",
+      "target_pos": [
+        2,
+        3
+      ],
+      "damage": 11,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 10,
+      "target_hp_before": 11,
+      "attacker_hp_after": 10,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 4,
+      "target_unit_id": 6
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124917",
+      "attacker_type": "W",
+      "attacker_pos": [
+        2,
+        2
+      ],
+      "target_type": "A",
+      "target_pos": [
+        3,
+        2
+      ],
+      "damage": 9,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 12,
+      "attacker_hp_after": 15,
+      "target_hp_after": 3,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 0,
+      "target_unit_id": 9
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.124930",
+      "attacker_type": "A",
+      "attacker_pos": [
+        2,
+        4
+      ],
+      "target_type": "A",
+      "target_pos": [
+        3,
+        2
+      ],
+      "damage": 4,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 11,
+      "target_hp_before": 3,
+      "attacker_hp_after": 11,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 3,
+      "target_unit_id": 9
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.124999",
+      "unit_type": "A",
+      "from_x": 4,
+      "from_y": 2,
+      "to_x": 3,
+      "to_y": 2,
+      "actor_unit_id": 7
+    },
+    {
+      "turn": 6,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.125005"
+    },
+    {
+      "turn": 6,
+      "player": 2,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.125043",
+      "unit_type": "W",
+      "x": 3,
+      "y": 4,
+      "unit_id": 11
+    },
+    {
+      "turn": 6,
+      "player": 2,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125095",
+      "unit_type": "W",
+      "from_x": 4,
+      "from_y": 3,
+      "to_x": 3,
+      "to_y": 3,
+      "actor_unit_id": 8
+    },
+    {
+      "turn": 6,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.125100"
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125274",
+      "unit_type": "M",
+      "from_x": 2,
+      "from_y": 1,
+      "to_x": 3,
+      "to_y": 1,
+      "actor_unit_id": 4
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.125287",
+      "attacker_type": "M",
+      "attacker_pos": [
+        3,
+        1
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        3
+      ],
+      "damage": 8,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 10,
+      "target_hp_before": 15,
+      "attacker_hp_after": 10,
+      "target_hp_after": 7,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 4,
+      "target_unit_id": 8
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125322",
+      "unit_type": "W",
+      "from_x": 1,
+      "from_y": 2,
+      "to_x": 2,
+      "to_y": 3,
+      "actor_unit_id": 10
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.125334",
+      "attacker_type": "W",
+      "attacker_pos": [
+        2,
+        3
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        3
+      ],
+      "damage": 7,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 15,
+      "target_hp_before": 7,
+      "attacker_hp_after": 15,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 10,
+      "target_unit_id": 8
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125422",
+      "unit_type": "W",
+      "from_x": 2,
+      "from_y": 2,
+      "to_x": 3,
+      "to_y": 3,
+      "actor_unit_id": 0
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.125452",
+      "attacker_type": "W",
+      "attacker_pos": [
+        3,
+        3
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        4
+      ],
+      "damage": 7,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 5,
+      "attacker_hp_before": 15,
+      "target_hp_before": 15,
+      "attacker_hp_after": 10,
+      "target_hp_after": 8,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 0,
+      "target_unit_id": 11
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125498",
+      "unit_type": "A",
+      "from_x": 2,
+      "from_y": 4,
+      "to_x": 4,
+      "to_y": 3,
+      "actor_unit_id": 3
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.125519",
+      "attacker_type": "A",
+      "attacker_pos": [
+        4,
+        3
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        4
+      ],
+      "damage": 3,
+      "target_killed": false,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 11,
+      "target_hp_before": 8,
+      "attacker_hp_after": 11,
+      "target_hp_after": 5,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 3,
+      "target_unit_id": 11
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125574",
+      "unit_type": "A",
+      "from_x": 3,
+      "from_y": 2,
+      "to_x": 1,
+      "to_y": 2,
+      "actor_unit_id": 7
+    },
+    {
+      "turn": 7,
+      "player": 1,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.125580"
+    },
+    {
+      "turn": 7,
+      "player": 2,
+      "type": "end_turn",
+      "timestamp": "2026-12-19T07:50:49.125613"
+    },
+    {
+      "turn": 8,
+      "player": 1,
+      "type": "create_unit",
+      "timestamp": "2026-12-19T07:50:49.125657",
+      "unit_type": "M",
+      "x": 2,
+      "y": 1,
+      "unit_id": 12
+    },
+    {
+      "turn": 8,
+      "player": 1,
+      "type": "move",
+      "timestamp": "2026-12-19T07:50:49.125778",
+      "unit_type": "M",
+      "from_x": 3,
+      "from_y": 1,
+      "to_x": 3,
+      "to_y": 2,
+      "actor_unit_id": 4
+    },
+    {
+      "turn": 8,
+      "player": 1,
+      "type": "attack",
+      "timestamp": "2026-12-19T07:50:49.125791",
+      "attacker_type": "M",
+      "attacker_pos": [
+        3,
+        2
+      ],
+      "target_type": "W",
+      "target_pos": [
+        3,
+        4
+      ],
+      "damage": 8,
+      "target_killed": true,
+      "attacker_killed": false,
+      "counter_damage": 0,
+      "attacker_hp_before": 10,
+      "target_hp_before": 7,
+      "attacker_hp_after": 10,
+      "target_hp_after": 0,
+      "evade": false,
+      "charge_bonus": false,
+      "flank_bonus": false,
+      "attack_buff": false,
+      "defence_buff": false,
+      "attacker_unit_id": 4,
+      "target_unit_id": 11
+    }
+  ]
+}

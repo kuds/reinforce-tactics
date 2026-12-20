@@ -15,9 +15,9 @@ import pygame
 import pytest
 
 from reinforcetactics.app.game_loop import GameSession
-from reinforcetactics.constants import TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.ui import theme
+from reinforcetactics.ui.assets import TILE_SIZE
 from reinforcetactics.ui.menus.in_game.unit_action_menu import UnitActionMenu
 from reinforcetactics.ui.renderer import Renderer
 from reinforcetactics.ui.sprite_animator import animation_key

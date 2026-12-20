@@ -31,16 +31,6 @@
           "default": "all",
           "description": "Map selection mode: 'all' plays every map, 'cycle' rotates through, 'random' picks randomly"
         },
-        "should_reason": {
-          "type": "boolean",
-          "default": false,
-          "description": "Enable reasoning output for LLM bots"
-        },
-        "log_conversations": {
-          "type": "boolean",
-          "default": false,
-          "description": "Enable conversation logging for LLM bots"
-        },
         "save_replays": {
           "type": "boolean",
           "default": false,
@@ -52,13 +42,6 @@
           "maximum": 32,
           "default": 1,
           "description": "Number of games to run concurrently. Set to 1 for sequential execution. Upper bounded by games per round."
-        },
-        "llm_api_delay": {
-          "type": "number",
-          "minimum": 0,
-          "maximum": 60,
-          "default": 1.0,
-          "description": "Delay in seconds between LLM API calls to avoid rate limits"
         }
       }
     },
@@ -69,10 +52,6 @@
         "results_dir": {
           "type": "string",
           "description": "Directory for tournament results (JSON, CSV)"
-        },
-        "conversation_log_dir": {
-          "type": "string",
-          "description": "Directory for LLM conversation logs"
         },
         "replay_dir": {
           "type": "string",
@@ -87,7 +66,7 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable GCS upload for replays and conversation logs"
+          "description": "Enable GCS upload for results and replays"
         },
         "bucket": {
           "type": "string",
@@ -153,35 +132,28 @@
               "medium",
               "advanced",
               "master",
+              "mixed",
+              "random",
+              "balanced_random",
+              "noop",
               "difficulty_beginner",
               "difficulty_medium",
               "difficulty_advanced",
               "difficulty_master",
-              "llm",
               "model",
               "alphazero"
             ],
             "description": "Bot type"
           },
-          "provider": {
-            "type": "string",
-            "enum": ["openai", "anthropic", "google"],
-            "description": "LLM provider (required for type='llm')"
-          },
-          "model": {
-            "type": "string",
-            "description": "Model name/ID (required for type='llm')"
+          "extra_kwargs": {
+            "type": "object",
+            "description": "Constructor arguments for a scripted bot, e.g. {\"easy\": \"simple\", \"hard\": \"medium\", \"p_hard\": 0.5} for type='mixed' or {\"max_actions\": 10} for type='random'. An argument the bot does not take is an error."
           },
           "temperature": {
             "type": "number",
             "minimum": 0,
             "maximum": 2,
-            "description": "Temperature for LLM or AlphaZero sampling"
-          },
-          "max_tokens": {
-            "type": "integer",
-            "minimum": 100,
-            "description": "Maximum tokens for LLM response"
+            "description": "Action selection temperature for AlphaZero (0 = greedy)"
           },
           "model_path": {
             "type": "string",
@@ -194,14 +166,6 @@
           }
         },
         "allOf": [
-          {
-            "if": {
-              "properties": { "type": { "const": "llm" } }
-            },
-            "then": {
-              "required": ["provider", "model"]
-            }
-          },
           {
             "if": {
               "properties": { "type": { "const": "model" } }

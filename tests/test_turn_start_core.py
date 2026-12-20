@@ -13,8 +13,8 @@ import json
 import numpy as np
 import pytest
 
-from reinforcetactics.constants import BUILDING_INCOME, HEADQUARTERS_INCOME, UNIT_DATA
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.rules import BUILDING_INCOME, HEADQUARTERS_INCOME, UNIT_DATA
 from reinforcetactics.utils import replay_actions
 from reinforcetactics.utils.replay_actions import execute_replay_action
 
@@ -92,6 +92,6 @@ def test_replay_game_info_records_it_and_the_replay_reproduces_it(monkeypatch):
     assert captured["engine_overrides"] == overrides
     replay = GameState(_grid(), **replay_actions.replay_game_state_kwargs(captured))
     for action in game.action_history:
-        execute_replay_action(replay, action, lambda x, y: (x, y), schema_version=3)
+        execute_replay_action(replay, action, lambda x, y: (x, y))
     assert [(u.type, u.x, u.y) for u in replay.units] == [("W", 1, 0)]
     assert replay.player_gold == game.player_gold

@@ -66,7 +66,7 @@ class ScreenBootstrapMixin:
     """Shared pygame screen bootstrap for top-level screens.
 
     ``Menu`` and the standalone screens (``PlayerConfigMenu``,
-    ``APIKeysMenu``, ``MapEditor``) all need the same init dance —
+    ``MapEditor``) all need the same init dance —
     ensure pygame, create-or-borrow the display surface, set the
     caption — and the same window-close contract. Each used to copy
     it, and the copies drifted (two screens swallowed the window

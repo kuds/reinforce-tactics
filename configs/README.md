@@ -9,27 +9,50 @@ Configs are grouped by algorithm:
 
 | Path | Algorithm | Notes |
 |------|-----------|-------|
-| `ppo/maskable_ppo.yaml` | MaskablePPO | Default recommended setup |
-| `ppo/ppo_baseline.yaml` | PPO | Vanilla baseline, no masking |
+| `ppo/maskable_ppo.yaml` | MaskablePPO | Starter: the curriculum's first stage on its own (SimpleBot on the 6x6 starter map), for `train_bootstrap.py` |
 | `ppo/bootstrap.yaml` | MaskablePPO | Full multi-stage curriculum (entry point for production training) |
 | [`ppo/bootstrap_advanced_bridge.yaml`](ppo/bootstrap_advanced_bridge.yaml) | MaskablePPO | Full curriculum with a 25% public Advanced bridge on Beginner and a pure-Advanced promotion gate |
 | [`ppo/advanced_bridge_handoff.yaml`](ppo/advanced_bridge_handoff.yaml) | MaskablePPO | Start at the bridge from a confirmed Beginner checkpoint and train the remaining 15 stages with their full budgets |
 | [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |
-| `ppo/bootstrap_sweep/v*.yaml` | MaskablePPO | Per-axis sweep variants of `ppo/bootstrap.yaml` (entropy schedule, etc.) |
 | `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
 | `alphazero/alphazero.yaml` | AlphaZero | MCTS + policy/value network |
-| `imitation/bc_scenarios.yaml` | Behavior cloning | Demonstration scenario mix for BC warm-start |
+| `imitation/bc_beginner_warmstart.yaml` | Behavior cloning | Demonstration scenarios on the 6x6 maps; the default of `train_bootstrap.py --build-bc` |
+| `imitation/bc_skirmish_warmstart.yaml` | Behavior cloning | Demonstration scenarios on Skirmish (8x8), for `ppo/skirmish_bc_selfplay.yaml` |
+| `imitation/bc_scenarios.yaml` | Behavior cloning | Ability-focused scenarios on Crossroads (15x15) with restricted rosters; multi_discrete configs only |
+
+The sweep archive `ppo/bootstrap_sweep/` (59 per-experiment variants, v01 to
+v54) was removed. The files had stopped reproducing the runs they were named
+after, because the schema defaults they relied on have since changed; the
+record of a run is its own `resolved_config.yaml`. The last commit that
+contains the archive is `8d9b90e`
+(`git show 8d9b90e:configs/ppo/bootstrap_sweep/v52a_maxturn_scaled_draw.yaml`).
 
 ## Usage
 
 Training scripts accept `--config` and any CLI flag overrides:
 
 ```bash
-python scripts/train/train_feudal_rl.py --config configs/ppo/maskable_ppo.yaml
-python scripts/train/train_feudal_rl.py --config configs/ppo/maskable_ppo.yaml \
+# Starter: one MaskablePPO stage (exit 0 = promoted, 3 = out of budget)
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml \
+    --strict --output-dir runs/maskable_ppo_starter
+# The same on a 2-core machine, with another seed
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml \
+    --strict --output-dir runs/maskable_ppo_seed42 --seed 42 \
+    --set env.n_envs=2 --set eval.n_eval_envs=2
+
+python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
     --total-timesteps 50000 --seed 42
 ```
+
+MaskablePPO is trained by `train_bootstrap.py` (a curriculum of one or more
+stages) and `train_self_play.py`; `train_feudal_rl.py` trains the feudal
+agent only. The unmasked PPO baseline (`ppo/ppo_baseline.yaml`,
+`train_feudal_rl.py --mode flat`) was removed: without masks it spent its
+evaluation episodes on invalid actions. `main.py --mode train` (unmasked
+PPO/A2C/DQN from flags, with no config, seed or run directory) was removed
+too. The starter command above is what the training image and
+`scripts/cloud/submit_vertex_job.sh` run when no command is given.
 
 Load programmatically:
 
@@ -57,22 +80,48 @@ Top-level sections: `env`, `ppo`, `feudal`, `self_play`, `alphazero`,
   (RandomBot's `max_actions` is an integer >= 1).
 - `env.enabled_units` is `null` (all units) or a non-empty list of unit codes,
   and `env.engine_overrides` is resolved the way every game will resolve it.
+- `env.per_turn_potential` and `ppo.turn_discounting` must be set together
+  (both `true` or both `false`) unless every potential weight (`income_diff`,
+  `unit_diff`, `structure_control`, `seize_progress_potential`) is 0 in the
+  reward config every env runs with: each stage's (its `reward_config` over
+  `env.reward_config`) for a curriculum config with stages, and
+  `env.reward_config` for every other config: the shaping is only
+  policy-invariant when the env pays it on the boundary the learner
+  discounts on. An error for the curriculum, PPO, self-play and mixed
+  trainers; for `train_feudal_rl.py` and `train_alphazero.py`, which read
+  neither setting whatever the config's `algorithm` label, a warning, and
+  the setting is reported as a field the run ignores.
+
+`env.map_file: null` means one random 20x20 map, generated once and kept for
+every episode, not a new map per episode. The env factories draw it from the
+run seed (`masking.make_env_fn`), so all workers of a run share it and the
+same seed gives the same map; the seed is saved with the policy
+(`policy_env_settings["map_seed"]`; a feudal checkpoint's `training_state`),
+and a resumed self-play or feudal run keeps the generated map its checkpoint
+recorded, whatever its own seed.
 
 No training script reads every field. Each one reports the fields a config
 sets away from their defaults that the run ignores (for example
-`total_timesteps` or `logging.*` for `train_bootstrap.py`, `feudal.*` for
-`train_feudal_rl.py --mode flat`, the pool settings for a
+`total_timesteps` or `logging.*` for `train_bootstrap.py`, `curriculum.*` for
+`train_feudal_rl.py`, the pool settings for a
 `train_self_play.py` run without `use_opponent_pool`), as a warning by default
 and as an error with `--strict`. The report follows the run's mode:
 `train_self_play.py` reads `env.opponent` / `self_play.bot_ratio` only in
 mixed mode, and `train_feudal_rl.py` reads `self_play.*` only with
-`--opponent self`. `run_curriculum` (the notebook path) warns too. Every
-config here except the `ppo/bootstrap_sweep` archive (which keeps an
-informational `total_timesteps`) runs under `--strict`.
+`--opponent self` (its self-play flags without `--opponent self`, a
+`--resume` path that does not exist, and an `env.action_space_type` other than
+`multi_discrete` are usage errors). `run_curriculum` (the notebook path) warns too. Every
+config here runs under `--strict`.
 
 Command-line flags that override a config value are validated like the
 config itself, so `--gamma 1.5` is a usage error. In
-`train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field.
+`train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field, and a config
+or `--set` value that does not load or validate (or names a
+`warm_start_path` or `--bc-scenarios` file that does not exist) is a usage
+error: an error message, exit 2, nothing written. A `warm_start_path` that
+does not load into the network the config builds, or `--build-bc`
+scenarios the first stage's env cannot use, ends with exit 1, also before
+anything is written (and under `--check-only`).
 
 ### Stage evaluation opponents
 

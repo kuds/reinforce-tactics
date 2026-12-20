@@ -6,11 +6,10 @@ import torch
 from gymnasium import spaces
 from torch import nn
 
+from reinforcetactics.rl.extractors import SpatialFeatureExtractor
 from reinforcetactics.rl.feudal_rl import (
     FeudalRolloutBuffer,
     ManagerNetwork,
-    SpatialFeatureExtractor,
-    WorkerNetwork,
     _compute_gae,
     compute_intrinsic_reward,
 )
@@ -21,12 +20,14 @@ from reinforcetactics.rl.observation import (
     NUM_UNIT_TYPES,
     UNIT_CHANNELS,
 )
+from tests.helpers.feudal import step_masks
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
 GRID_H, GRID_W = 8, 8
+MASKS = step_masks(GRID_H, GRID_W)
 
 
 @pytest.fixture
@@ -49,11 +50,6 @@ def feature_extractor(obs_space):
 @pytest.fixture
 def manager():
     return ManagerNetwork(feature_dim=64, grid_width=GRID_W, grid_height=GRID_H, num_goal_types=4)
-
-
-@pytest.fixture
-def worker():
-    return WorkerNetwork(feature_dim=64, goal_embedding_dim=32, action_space_dims=[10, 8, GRID_W, GRID_H, GRID_W, GRID_H])
 
 
 @pytest.fixture
@@ -287,47 +283,6 @@ class TestManagerNetwork:
 
 
 # ---------------------------------------------------------------------------
-# WorkerNetwork
-# ---------------------------------------------------------------------------
-
-
-class TestWorkerNetwork:
-    def test_forward_shapes(self, worker):
-        features = torch.rand(2, 64)
-        goal = torch.tensor([[1, 2, 0], [3, 4, 1]]).float()
-        action_logits, value = worker(features, goal)
-        assert len(action_logits) == 6
-        assert action_logits[0].shape == (2, 10)
-        assert action_logits[1].shape == (2, 8)
-        assert value.shape == (2, 1)
-
-    def test_sample_action_shapes(self, worker):
-        features = torch.rand(3, 64)
-        goal = torch.rand(3, 3)
-        action, log_prob, value = worker.sample_action(features, goal)
-        assert action.shape == (3, 6)
-        assert log_prob.shape == (3,)
-        assert value.shape == (3, 1)
-
-    def test_evaluate_action_shapes(self, worker):
-        features = torch.rand(2, 64)
-        goal = torch.rand(2, 3)
-        action = torch.zeros(2, 6).long()
-        log_prob, entropy, value = worker.evaluate_action(features, goal, action)
-        assert log_prob.shape == (2,)
-        assert entropy.shape == (2,)
-        assert value.shape == (2, 1)
-
-    def test_evaluate_matches_sample(self, worker):
-        torch.manual_seed(0)
-        features = torch.rand(1, 64)
-        goal = torch.rand(1, 3)
-        action, sample_lp, _ = worker.sample_action(features, goal)
-        eval_lp, _, _ = worker.evaluate_action(features, goal, action)
-        assert torch.allclose(sample_lp, eval_lp, atol=1e-5)
-
-
-# ---------------------------------------------------------------------------
 # _compute_gae
 # ---------------------------------------------------------------------------
 
@@ -500,6 +455,7 @@ class TestFeudalRolloutBuffer:
                 intrinsic_reward=0.5,
                 done=False,
                 worker_reward_alpha=0.5,
+                masks=MASKS,
             )
         buf.finalize()
         assert buf.w_obs_grid.shape == (5, GRID_H, GRID_W, GRID_CHANNELS)
@@ -520,6 +476,7 @@ class TestFeudalRolloutBuffer:
             intrinsic_reward=3.0,
             done=False,
             worker_reward_alpha=0.7,
+            masks=MASKS,
         )
         buf.finalize()
         # 3.0 + 0.7 * 2.0 = 4.4
@@ -529,7 +486,7 @@ class TestFeudalRolloutBuffer:
         buf = FeudalRolloutBuffer()
         buf.add_manager_step(self._make_obs(), goal=np.array([1.0, 2.0, 0.0]), log_prob=-0.5, value=1.0)
         # Need at least one worker step for finalize to work
-        buf.add_worker_step(self._make_obs(), np.zeros(6), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5)
+        buf.add_worker_step(self._make_obs(), np.zeros(6), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5, masks=MASKS)
         buf.end_manager_segment(cumulative_reward=10.0, done=False, segment_length=5)
         assert buf.has_manager_data
         buf.finalize()
@@ -539,7 +496,7 @@ class TestFeudalRolloutBuffer:
 
     def test_no_manager_data(self):
         buf = FeudalRolloutBuffer()
-        buf.add_worker_step(self._make_obs(), np.zeros(6), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5)
+        buf.add_worker_step(self._make_obs(), np.zeros(6), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5, masks=MASKS)
         assert not buf.has_manager_data
         buf.finalize()
         assert len(buf.m_rewards) == 0
@@ -548,7 +505,7 @@ class TestFeudalRolloutBuffer:
     def test_compute_advantages(self):
         buf = FeudalRolloutBuffer()
         for _ in range(4):
-            buf.add_worker_step(self._make_obs(), np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5)
+            buf.add_worker_step(self._make_obs(), np.zeros(6), -1.0, 0.5, np.zeros(3), 1.0, 0.5, False, 0.5, masks=MASKS)
         buf.add_manager_step(self._make_obs(), np.zeros(3), -0.5, 1.0)
         buf.end_manager_segment(4.0, False, 4)
         buf.finalize()
@@ -560,7 +517,7 @@ class TestFeudalRolloutBuffer:
 
     def test_reset(self):
         buf = FeudalRolloutBuffer()
-        buf.add_worker_step(self._make_obs(), np.zeros(6), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5)
+        buf.add_worker_step(self._make_obs(), np.zeros(6), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5, masks=MASKS)
         buf.reset()
         assert len(buf.w_obs_grid) == 0
         assert len(buf.m_obs_grid) == 0

@@ -3,8 +3,8 @@ critic-integration-3, pygame-12).
 
 ``GameState.known_structure`` is the one engine view of what a player knows
 about a structure: live while in sight, as last seen once out of sight, and
-every HQ from the start. The RL observation, the renderer and the LLM prompt
-all read it, so a capture made out of sight reaches none of them. Pathfinding
+every HQ from the start. The RL observation and the renderer both read it,
+so a capture made out of sight reaches neither of them. Pathfinding
 plans around the units a player can see, so a hidden enemy no longer shapes
 the move mask; a move that runs into one is ambushed and stops short.
 """
@@ -16,11 +16,11 @@ import pygame
 import pytest
 
 from reinforcetactics.app.input_handler import InputHandler
-from reinforcetactics.constants import BUILDING_MAX_HEALTH, TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
-from reinforcetactics.game.llm_bot import LLMBot
 from reinforcetactics.rl.observation import build_observation
+from reinforcetactics.rules import BUILDING_MAX_HEALTH
+from reinforcetactics.ui.assets import TILE_SIZE
 from reinforcetactics.ui.menus.in_game.unit_action_menu import UnitActionMenu
 from reinforcetactics.ui.renderer import Renderer
 from reinforcetactics.utils import settings as settings_module
@@ -383,87 +383,6 @@ class TestVisibilityUpdateCost:
         fow_game.visibility_maps[1].update(fow_game)
 
         assert len(calls) <= len(fow_game.units)  # one terrain lookup per own unit at most
-
-
-class _SilentLLMBot(LLMBot):
-    def _get_api_key_from_env(self):
-        return "test-key"
-
-    def _get_env_var_name(self):
-        return "TEST_API_KEY"
-
-    def _get_default_model(self):
-        return "test-model"
-
-    def _get_supported_models(self):
-        return ["test-model"]
-
-    def _call_llm(self, messages):
-        return '{"actions": []}'
-
-    def _get_llm_sdk_version(self):
-        return "test-sdk-1.0.0"
-
-
-def _buildings(state, key):
-    return {tuple(b["position"]): b for b in state[key]}
-
-
-class TestLLMPromptUsesTheSameView:
-    """critic-integration-3: the LLM serializer reported the live owner of shrouded structures."""
-
-    def test_a_capture_out_of_sight_is_not_reported(self, fow_game):
-        _scout_building_then_leave(fow_game)
-        tile = _tile(fow_game, BUILDING)
-        tile.player, tile.health = 2, 12
-
-        state = _SilentLLMBot(fow_game, player=1, api_key="test-key")._serialize_game_state()
-
-        assert BUILDING not in _buildings(state, "enemy_buildings")
-        entry = _buildings(state, "neutral_buildings")[BUILDING]
-        assert (entry["last_seen"], entry["turn_seen"], entry["hp"]) == (True, 0, BUILDING_MAX_HEALTH)
-
-    def test_the_enemy_hq_is_known_from_the_start(self, fow_game):
-        state = _SilentLLMBot(fow_game, player=1, api_key="test-key")._serialize_game_state()
-
-        assert _buildings(state, "enemy_buildings")[(11, 11)]["last_seen"] is True
-        assert TOWER not in _buildings(state, "neutral_buildings")  # never seen
-
-    def test_without_fog_the_prompt_is_unchanged(self):
-        game = GameState(_map(), num_players=2)
-        _tile(game, TOWER).player = 2
-
-        state = _SilentLLMBot(game, player=1, api_key="test-key")._serialize_game_state()
-
-        assert _buildings(state, "enemy_buildings")[TOWER] == {"type": "t", "position": [1, 8], "income": 50}
-
-    @staticmethod
-    def _seize_offers(game):
-        state = _SilentLLMBot(game, player=1, api_key="test-key")._serialize_game_state()
-        return {tuple(a["move_to"]) for a in state["legal_actions"]["move_then_seize"]}
-
-    def test_move_then_seize_is_not_offered_on_a_structure_never_seen(self, fow_game):
-        """The move set reaches tiles the bot has never seen; a then_seize hint there revealed the structure."""
-        fow_game.place_unit("B", 4, 7, player=1)  # moves 5, sees 2: TOWER is reachable but unexplored
-        assert fow_game.known_structure(1, *TOWER) is None
-        assert TOWER in {(m[2], m[3]) for m in _moves(fow_game, 1)}
-
-        assert TOWER not in self._seize_offers(fow_game)
-
-    def test_move_then_seize_follows_the_known_owner(self, fow_game):
-        fow_game.place_unit("B", 4, 7, player=1)
-        fow_game.place_unit("A", TOWER[0], TOWER[1] - 3, player=1)  # vision 4: sees the tower
-        assert fow_game.known_structure(1, *TOWER).owner is None
-
-        assert TOWER in self._seize_offers(fow_game)  # a known neutral tower
-        _tile(fow_game, TOWER).player = 1
-        assert TOWER not in self._seize_offers(fow_game)  # its own
-
-    def test_without_fog_move_then_seize_is_unchanged(self):
-        game = GameState(_map(), num_players=2)
-        game.place_unit("B", 4, 7, player=1)
-
-        assert TOWER in self._seize_offers(game)
 
 
 @pytest.fixture

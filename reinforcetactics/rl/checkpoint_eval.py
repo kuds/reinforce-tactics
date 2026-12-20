@@ -1,10 +1,16 @@
-"""Evaluate a frozen bootstrap policy on held-out episodes, including earlier curriculum stages."""
+"""Evaluate a frozen bootstrap policy on held-out episodes, including earlier curriculum stages.
+
+The report (:func:`evaluate_checkpoint`) and the trainer's final sanity eval
+(:func:`sanity_eval_record`) share one record shape: checkpoint identity at the
+top, then one entry per stage whose ``scores`` map a policy mode to
+:func:`score_from_result`'s block. ``kind`` tells them apart.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -12,8 +18,9 @@ from typing import Any
 
 from stable_baselines3.common.utils import check_for_correct_spaces
 
+from reinforcetactics.experiments.artifacts import read_json, write_json_atomic
 from reinforcetactics.experiments.seed_runs import confirmation_seed_ranges, git_info, seed_streams
-from reinforcetactics.experiments.stats import wilson_interval
+from reinforcetactics.experiments.stats import paired_seat_interval, wilson_interval
 from reinforcetactics.rl.bootstrap import (
     _handoff_checkpoint,
     _stage_env_kwargs,
@@ -53,25 +60,29 @@ def _check_seeds(cfg: TrainingConfig, seed: int, n_episodes: int, *, resample: b
         raise ValueError(f"Held-out episode seeds overlap gate seeds starting at {start}")
 
 
-def score_checkpoint(model: Any, env: Any, *, n_episodes: int, seed: int, deterministic: bool) -> dict[str, Any]:
-    """Play paired seeds in both seats, retaining outcomes, tactical diagnostics, and uncertainty."""
-    check_for_correct_spaces(env, model.observation_space, model.action_space)
-    result = evaluate_model(
-        model,
-        env,
-        n_episodes=n_episodes,
-        seed=seed,
-        deterministic=deterministic,
-        seats=(1, 2),
-        track_breakdown=True,
-        track_policy_health=True,
-    )
-    by_seat = result["by_seat"]
+PAIRED_INTERVAL_METHOD = "Two-sided Wilson 95% by seat. Pooled bounds average the Bonferroni-adjusted seat bounds."
+POOLED_INTERVAL_METHOD = "Two-sided Wilson 95% by seat, and of the pooled episodes (each seat played its own seeds)."
+
+# Run-level file the trainer's final sanity eval is written to. Not under
+# ``evals/``: the seed report reads every JSON there as a held-out evaluation,
+# and the sanity eval's seeds are not checked against the gate's.
+SANITY_EVAL_NAME = "sanity_eval.json"
+
+
+def score_from_result(
+    result: Mapping[str, Any], *, n_episodes: int, seed: int, pair_seat_seeds: bool = True
+) -> dict[str, Any]:
+    """One policy mode's block of an eval record, from an :func:`evaluate_model` result.
+
+    ``n_episodes`` is per seat and ``pair_seat_seeds`` is how the evaluation
+    assigned seeds: paired seats replay the same seeds, so their pooled
+    interval combines the seat intervals with a Bonferroni adjustment instead
+    of assuming independent episodes; unpaired seats (and a single seat) get
+    the plain Wilson interval of the pooled episodes.
+    """
+    by_seat = {seat: dict(counts) for seat, counts in (result.get("by_seat") or {}).items()}
     for counts in by_seat.values():
         counts["win_rate_ci95"] = wilson_interval(counts["wins"], counts["episodes"])
-    # The same episode seed drives both seats. Combining the two seat
-    # intervals with a Bonferroni adjustment avoids assuming independent seats.
-    bounds = [wilson_interval(c["wins"], c["episodes"], 0.975) for c in by_seat.values()]
     pooled: dict[str, Any] = {
         k: result[k]
         for k in (
@@ -88,32 +99,133 @@ def score_checkpoint(model: Any, env: Any, *, n_episodes: int, seed: int, determ
         )
         if k in result
     }
-    pooled["win_rate_ci95"] = [sum(b[i] for b in bounds) / len(bounds) for i in (0, 1)]
+    paired = paired_seat_interval([(c["wins"], c["episodes"]) for c in by_seat.values()]) if pair_seat_seeds else None
+    interval = paired if paired is not None else wilson_interval(result.get("wins", 0), result.get("episodes", 0))
+    pooled["win_rate_ci95"] = list(interval)
+    seats = result.get("seats") or []
+    outcomes = result.get("outcomes") or []
     out: dict[str, Any] = {
         "pooled": pooled,
         "by_seat": by_seat,
         "by_seat_details": result.get("by_seat_details", {}),
-        "end_reasons": result["end_reasons"],
-        "outcome_reasons": result["outcome_reasons"],
+        "end_reasons": result.get("end_reasons", {}),
+        "outcome_reasons": result.get("outcome_reasons", {}),
         "units_built": result.get("units_built", {}),
         "combat_stats": result.get("combat_stats", {}),
         "ability_stats": result.get("ability_stats", {}),
-        "captures_by_type": result["captures_by_type"],
+        "captures_by_type": result.get("captures_by_type", {}),
         "action_counts": result.get("action_counts", {}),
         "reward_components": result.get("reward_components", {}),
         "seize_available_rate": result.get("seize_available_rate", 0.0),
-        "flat_truncated_rate": result["flat_truncated_rate"],
+        "flat_truncated_rate": result.get("flat_truncated_rate", 0.0),
         "passive_turn_rate": result.get("passive_turn_rate", 0.0),
         "ep_mean_own_units": result.get("ep_mean_own_units", 0.0),
         "ep_mean_gold_banked": result.get("ep_mean_gold_banked", 0.0),
         "episode_outcomes": [
-            {"seat": seat, "seed": seed + (i % n_episodes), "outcome": outcome}
-            for i, (seat, outcome) in enumerate(zip(result["seats"], result["outcomes"], strict=True))
+            # Episodes are in seat-major order: paired seats replay seeds
+            # seed..seed+n-1, unpaired seats continue the sequence.
+            {"seat": seat, "seed": seed + (i % n_episodes if pair_seat_seeds else i), "outcome": outcome}
+            for i, (seat, outcome) in enumerate(zip(seats, outcomes, strict=True))
         ],
     }
     if "policy_health" in result:
         out["policy_health"] = result["policy_health"]
     return out
+
+
+def score_checkpoint(model: Any, env: Any, *, n_episodes: int, seed: int, deterministic: bool) -> dict[str, Any]:
+    """Play paired seeds in both seats, retaining outcomes, tactical diagnostics, and uncertainty."""
+    check_for_correct_spaces(env, model.observation_space, model.action_space)
+    result = evaluate_model(
+        model,
+        env,
+        n_episodes=n_episodes,
+        seed=seed,
+        deterministic=deterministic,
+        seats=(1, 2),
+        track_breakdown=True,
+        track_policy_health=True,
+    )
+    return score_from_result(result, n_episodes=n_episodes, seed=seed)
+
+
+def _resolved_config_sha256(cfg: TrainingConfig) -> str:
+    resolved_json = json.dumps(cfg.to_dict(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(resolved_json.encode("utf-8")).hexdigest()
+
+
+def _stage_entry(cfg: TrainingConfig, stage: CurriculumStage, scores: Mapping[str, Any]) -> dict[str, Any]:
+    """The per-stage part of an eval record: which board and opponent ``scores`` were measured on."""
+    eval_stage = stage.for_evaluation()
+    return {
+        "stage": stage.name,
+        "map_sha256": hashlib.sha256(Path(stage.map_file).read_bytes()).hexdigest(),
+        "training_opponent": stage.opponent,
+        "training_opponent_kwargs": stage.opponent_kwargs,
+        "gate_seat_aggregate": stage.resolve_seat_aggregate(cfg.eval),
+        "env": _stage_env_kwargs(eval_stage, cfg.env),
+        "scores": dict(scores),
+    }
+
+
+def sanity_eval_record(
+    cfg: TrainingConfig,
+    stage: CurriculumStage,
+    checkpoint: str | Path,
+    model: Any,
+    results: Mapping[bool, Mapping[str, Any]],
+    *,
+    n_episodes: int,
+    seed: int,
+    seats: Sequence[int] | None,
+    pair_seat_seeds: bool,
+    gate: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The trainer's final sanity eval of ``checkpoint`` on ``stage``, in the held-out report's shape.
+
+    ``results`` maps ``deterministic`` to the :func:`evaluate_model` result of
+    that mode. ``gate`` is the stage's promotion rule with the sanity eval's
+    own ``mode``, ``score`` and ``below_threshold`` (None for a rolling gate,
+    which one block cannot decide). ``kind`` is ``"sanity"``: the episodes are
+    not held out from the gate's seeds the way :func:`evaluate_checkpoint`
+    checks, so the record must not be pooled with held-out reports.
+    """
+    checkpoint = Path(checkpoint)
+    with checkpoint.open("rb") as archive:
+        digest = hashlib.file_digest(archive, "sha256").hexdigest()
+    scores = {
+        "greedy" if deterministic else "stochastic": score_from_result(
+            result, n_episodes=n_episodes, seed=seed, pair_seat_seeds=pair_seat_seeds
+        )
+        for deterministic, result in results.items()
+    }
+    paired = pair_seat_seeds and seats is not None and len(seats) > 1
+    return {
+        "schema_version": 1,
+        "kind": "sanity",
+        "checkpoint": str(checkpoint.resolve()),
+        "checkpoint_sha256": digest,
+        "checkpoint_timesteps": int(getattr(model, "num_timesteps", 0) or 0),
+        "flat_action_version": cfg.env.flat_action_version if cfg.env.action_space_type == "flat_discrete" else None,
+        "resolved_config_sha256": _resolved_config_sha256(cfg),
+        "evaluation_git": git_info(),
+        "device": str(getattr(model, "device", cfg.ppo.device)),
+        "algorithm": type(model).__name__,
+        "gamma": cfg.ppo.gamma,
+        "seed": seed,
+        "episodes_per_seat": n_episodes,
+        "seats": [int(s) for s in seats] if seats is not None else None,
+        "pair_seat_seeds": bool(pair_seat_seeds),
+        "interval_method": PAIRED_INTERVAL_METHOD if paired else POOLED_INTERVAL_METHOD,
+        "stages": [{**_stage_entry(cfg, stage, scores), "gate": dict(gate)}],
+    }
+
+
+def write_eval_report(path: str | Path, record: Mapping[str, Any]) -> Path:
+    """Write an eval record as JSON, atomically (the previous file, or none, survives a kill)."""
+    path = Path(path)
+    write_json_atomic(path, record, default=str)
+    return path
 
 
 def _retention_stages(cfg: TrainingConfig, through_stage: str, transfer_map: Path | None) -> list[CurriculumStage]:
@@ -175,7 +287,8 @@ def evaluate_checkpoint(
         if through_stage is None or config_source != "run_resolved_config":
             raise ValueError("Supply --checkpoint, or select a promoted milestone with --run-dir and --through-stage")
         stage_dir = config_path.parent / through_stage
-        stage_record = json.loads((stage_dir / "config.json").read_text(encoding="utf-8")).get("extra", {})
+        record = read_json(stage_dir / "config.json", on_error="raise", expect=dict, default={})
+        stage_record = record.get("extra") or {}
         if not stage_record.get("promoted"):
             raise ValueError(f"Stage {through_stage!r} has no promoted checkpoint")
         checkpoint = _handoff_checkpoint(cfg, stage_dir, stage_record.get("gate"))
@@ -197,7 +310,6 @@ def evaluate_checkpoint(
         if cfg.env.flat_action_version is None:
             cfg.env.flat_action_version = flat_version
     cfg = resolve_config(cfg)
-    resolved_json = json.dumps(cfg.to_dict(), sort_keys=True, separators=(",", ":"))
     modes = ("stochastic", "greedy") if mode == "both" else (mode,)
     rows = []
     for stage in targets:
@@ -206,19 +318,10 @@ def evaluate_checkpoint(
             scores = {
                 m: score_checkpoint(model, env, n_episodes=n_episodes, seed=seed, deterministic=m == "greedy") for m in modes
             }
-        rows.append(
-            {
-                "stage": stage.name,
-                "map_sha256": hashlib.sha256(Path(stage.map_file).read_bytes()).hexdigest(),
-                "training_opponent": stage.opponent,
-                "training_opponent_kwargs": stage.opponent_kwargs,
-                "gate_seat_aggregate": stage.resolve_seat_aggregate(cfg.eval),
-                "env": _stage_env_kwargs(eval_stage, cfg.env),
-                "scores": scores,
-            }
-        )
+        rows.append(_stage_entry(cfg, stage, scores))
     return {
         "schema_version": 1,
+        "kind": "held_out",
         "checkpoint": str(checkpoint.resolve()),
         "checkpoint_sha256": digest,
         "checkpoint_timesteps": int(model.num_timesteps),
@@ -226,7 +329,7 @@ def evaluate_checkpoint(
         "config": str(config_path.resolve()),
         "config_source": config_source,
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
-        "resolved_config_sha256": hashlib.sha256(resolved_json.encode("utf-8")).hexdigest(),
+        "resolved_config_sha256": _resolved_config_sha256(cfg),
         "checked_resampled_gate_seeds": resample,
         "through_stage": through_stage,
         "evaluation_git": git_info(),
@@ -236,6 +339,7 @@ def evaluate_checkpoint(
         "seed": seed,
         "episodes_per_seat": n_episodes,
         "seats": [1, 2],
-        "interval_method": "Two-sided Wilson 95% by seat. Pooled bounds average the Bonferroni-adjusted seat bounds.",
+        "pair_seat_seeds": True,
+        "interval_method": PAIRED_INTERVAL_METHOD,
         "stages": rows,
     }

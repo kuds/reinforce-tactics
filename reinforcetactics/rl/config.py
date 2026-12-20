@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from reinforcetactics.core.engine_config import EngineConfig
+from reinforcetactics.experiments.retired_config import STAGE_SCOPE, TOP_LEVEL_SCOPE, drop_retired
 from reinforcetactics.game.bot_registry import accepted_names as accepted_bot_names
 from reinforcetactics.game.bot_registry import canonical_name as canonical_bot_name
 from reinforcetactics.game.bot_registry import resolve_scripted
@@ -49,8 +50,14 @@ from reinforcetactics.rl.env_schema import (
     validate_opponent_kwargs,
     validate_reward_config,
 )
-from reinforcetactics.rl.gym_env import AGENT_SEATS, FLAT_ACTION_VERSIONS, parse_agent_seat
-from reinforcetactics.rules import ALL_UNIT_TYPES
+from reinforcetactics.rl.gym_env import (
+    AGENT_SEATS,
+    DEFAULT_REWARD_CONFIG,
+    FLAT_ACTION_VERSIONS,
+    POTENTIAL_REWARD_KEYS,
+    parse_agent_seat,
+)
+from reinforcetactics.rules import ALL_UNIT_TYPES, unknown_unit_codes
 
 try:
     import yaml
@@ -60,13 +67,26 @@ except ImportError:  # pragma: no cover - yaml is a required dev dep
 
 ConfigPath = str | Path
 
+# EnvConfig fields that size the VecEnv; every other field is a
+# StrategyGameEnv keyword of the same name (EnvConfig.to_env_kwargs).
+ENV_CONFIG_VEC_FIELDS: frozenset[str] = frozenset({"n_envs", "use_subprocess"})
+# StrategyGameEnv keywords no EnvConfig field supplies. ``gamma`` is the
+# trainer's discount (``to_env_kwargs(gamma=...)``); ``map_seed`` is the
+# run seed for a generated map (``masking.make_env_fn`` supplies it to a
+# pool's workers; pass ``to_env_kwargs(map_seed=cfg.seed)`` for any other env
+# of the run); ``render_mode`` is chosen per env.
+ENV_KWARGS_NOT_IN_CONFIG: frozenset[str] = frozenset({"gamma", "map_seed", "render_mode"})
+
 
 @dataclass
 class EnvConfig:
     """Environment construction parameters."""
 
+    # ``null``: one random 20x20 map, generated once from the run seed and
+    # shared by the run's envs (the env's ``map_seed``); not a new map per
+    # episode.
     map_file: str | None = None
-    # ``'self'`` (train_feudal_rl.py --mode feudal only) or a bot-registry
+    # ``'self'`` (train_feudal_rl.py only) or a bot-registry
     # name, exactly as ``bot_registry.accepted_names()`` lists it; validated
     # in :meth:`TrainingConfig.validate`. ``null`` is rejected: an env built
     # with no opponent trains against nothing. Curriculum runs ignore it:
@@ -128,8 +148,8 @@ class EnvConfig:
     # Extra kwargs forwarded to ``opponent``'s constructor (e.g.
     # ``{max_actions: 10}`` for ``RandomBot``, ``{easy: simple, hard: medium,
     # p_hard: 0.5}`` for ``MixedBot``); validated against that bot. Read by
-    # the non-curriculum entry points (feudal, the flat baseline, the bot
-    # workers of train_self_play.py's mixed mode). The curriculum runner
+    # the non-curriculum entry points (feudal, the bot workers of
+    # train_self_play.py's mixed mode). The curriculum runner
     # ignores it, as it ignores ``opponent``: set
     # :attr:`CurriculumStage.opponent_kwargs` on each stage instead.
     opponent_kwargs: dict[str, Any] | None = None
@@ -144,12 +164,50 @@ class EnvConfig:
     # Apply potential-based shaping (Phi) only at game-turn boundaries
     # (end_turn / termination) instead of every intra-turn micro-action.
     # Pairs with ``ppo.turn_discounting: true`` to preserve Ng et al. (1999)
-    # invariance while removing the per-micro-action (gamma - 1) * Phi drain.
+    # invariance while removing the per-micro-action (gamma - 1) * Phi drain;
+    # validation rejects one without the other while a potential weight is
+    # non-zero (``TrainingConfig._check_turn_shaping_pairing``).
     per_turn_potential: bool = False
     # Include ``action_descriptors`` (shape ``(max_flat_actions, 6)`` int16)
     # in flat_discrete observations for action-conditioned policies such as
     # :class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`.
     include_action_descriptors: bool = False
+
+    def to_env_kwargs(self, *, gamma: float | None = None, exclude: Iterable[str] = (), **overrides: Any) -> dict[str, Any]:
+        """The ``StrategyGameEnv`` keywords this section sets: the one config-to-env mapping.
+
+        Every field except :data:`ENV_CONFIG_VEC_FIELDS`, under its own name
+        and by reference (nothing is copied). The env factories in
+        ``reinforcetactics.rl.masking`` take the result as ``**kwargs``; a
+        ``flat_action_version`` of ``None`` (not resolved yet) means the
+        env's default to them.
+
+        Args:
+            gamma: The trainer's discount (``ppo.gamma``), added as
+                ``gamma`` when given. The env's potential-based shaping is
+                only policy-invariant for the discount the learner uses.
+            exclude: Fields the caller does not take from the config: a
+                trainer that sets them itself (self-play workers and the
+                curriculum's stages choose ``opponent`` /
+                ``opponent_kwargs``) or cannot honour them (a learner that
+                discounts per step must not receive ``per_turn_potential``).
+            **overrides: Keywords set last, over the config's values (a
+                stage's ``map_file`` / ``max_steps``, an eval ``opponent``,
+                ``map_seed``, ...).
+
+        Raises:
+            ValueError: ``exclude`` names something this method does not map.
+        """
+        mapped = [f.name for f in fields(self) if f.name not in ENV_CONFIG_VEC_FIELDS]
+        excluded = set(exclude)
+        unknown = sorted(excluded - set(mapped))
+        if unknown:
+            raise ValueError(f"EnvConfig.to_env_kwargs: cannot exclude {unknown}; the mapped fields are {mapped}")
+        kwargs: dict[str, Any] = {name: getattr(self, name) for name in mapped if name not in excluded}
+        if gamma is not None:
+            kwargs["gamma"] = float(gamma)
+        kwargs.update(overrides)
+        return kwargs
 
 
 @dataclass
@@ -166,7 +224,6 @@ class PPOConfig:
     ent_coef: float = 0.05
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    use_action_masking: bool = True
     device: str = "auto"
     # Policy class or SB3 name: ``"MultiInputPolicy"`` (default),
     # ``"SpatialPointerPolicy"`` (action-conditioned spatial pointer head), or
@@ -183,15 +240,6 @@ class PPOConfig:
     # or wire in a custom features extractor. ``None`` keeps SB3's defaults
     # (MlpPolicy: ``[64, 64]``; CombinedExtractor for Dict obs spaces).
     policy_kwargs: dict[str, Any] | None = None
-    # Probability with which a sampled ``create_unit`` action has its
-    # ``unit_type`` sub-action resampled uniformly over the env's
-    # currently-legal (enabled + affordable) unit types. Pure exploration
-    # knob: ε=0 disables, ε=1 always randomizes purchases. The substituted
-    # action is what gets executed *and* what gets stored in the rollout
-    # buffer (with log-prob recomputed under the masked policy at the
-    # substituted action), so PPO's ratio stays internally consistent.
-    # Per-stage overrides live on :class:`CurriculumStage`.
-    purchase_explore_eps: float = 0.0
     # Apply gamma and gae_lambda only at game-turn boundaries
     # (``info["is_turn_end"]``), using 1.0 within a turn. Stretches credit
     # assignment from <1 turn to tens of turns on micro-action episodes.
@@ -200,7 +248,7 @@ class PPOConfig:
     def as_sb3_kwargs(self) -> dict[str, Any]:
         """Return the subset of fields accepted by PPO/MaskablePPO __init__."""
         # Non-SB3 PPO config knobs filtered before forwarding to SB3.
-        skip = {"use_action_masking", "lr_schedule", "purchase_explore_eps", "turn_discounting", "policy"}
+        skip = {"lr_schedule", "turn_discounting", "policy"}
         return {f.name: getattr(self, f.name) for f in fields(self) if f.name not in skip}
 
 
@@ -209,19 +257,23 @@ class FeudalConfig:
     """Feudal RL specific parameters."""
 
     manager_horizon: int = 10
+    # The worker's per-step reward is
+    #   intrinsic_reward_scale * intrinsic + worker_reward_alpha * reward_scale * extrinsic
+    # (a weighted sum, not a mix: alpha weighs the env reward only; 0 trains
+    # the worker on the goal reward alone). The manager's reward is
+    # reward_scale * extrinsic.
     worker_reward_alpha: float = 0.5
     manager_lr_scale: float = 1.0
     worker_lr_scale: float = 1.0
-    # AlphaStar-style autoregressive worker head with stage-conditional masking.
-    autoregressive_worker: bool = False
-    # Multiplier on extrinsic reward inside collect_rollout. Default 1.0 keeps
-    # behavior unchanged; set << 1 (e.g. 0.001 against ±5000 terminals) to
-    # keep value-target magnitudes in a sane range.
-    reward_scale: float = 1.0
-    # Multiplier on worker intrinsic goal-shaping reward inside collect_rollout.
-    # Keeps intrinsic shaping balanced with scaled extrinsic rewards when
-    # reward_scale << 1 (default 1.0 preserves legacy unscaled intrinsic rewards).
-    intrinsic_reward_scale: float = 1.0
+    # Multiplier on the env (extrinsic) reward inside collect_rollout. The env
+    # pays +/-1000 at the end of a game; unscaled, the value losses reach
+    # 1e4 and both policies collapse to one action within two updates.
+    # 0.001 puts a win or loss at +/-1.
+    reward_scale: float = 0.001
+    # Multiplier on the worker's goal (intrinsic) reward inside
+    # collect_rollout, which is paid every step and runs from -10 to about
+    # +15 unscaled. 0.1 keeps it the same order as the scaled env reward.
+    intrinsic_reward_scale: float = 0.1
 
 
 @dataclass
@@ -234,7 +286,11 @@ class SelfPlayConfig:
     pool_size: int = 10
     pool_strategy: str = "uniform"
     add_to_pool_freq: int = 50000
-    min_win_rate_for_pool: float = 0.55
+    # 0.0 admits every snapshot. The gate counts all games since the last
+    # check, and until the pool holds a snapshot those are against a near
+    # copy of the agent (expected win rate at most 0.5): a threshold above
+    # that kept the pool empty (configs/self_play/self_play.yaml).
+    min_win_rate_for_pool: float = 0.0
     # Once the opponent pool holds any snapshot, each self-play episode's
     # opponent is drawn at reset: the latest snapshot (the one
     # ``opponent_update_freq`` pushes) with this probability, otherwise a
@@ -258,24 +314,60 @@ class SelfPlayConfig:
 
 @dataclass
 class AlphaZeroConfig:
-    """AlphaZero-specific parameters."""
+    """AlphaZero-specific parameters.
+
+    Every field is an ``AlphaZeroTrainer`` argument
+    (``AlphaZeroTrainer.from_config``): a field added here reaches the
+    trainer, its checkpoints and ``train_alphazero.py --set`` with no other
+    list to update.
+    """
 
     res_blocks: int = 6
     channels: int = 128
     num_simulations: int = 100
     c_puct: float = 1.5
     dirichlet_alpha: float = 0.3
+    # Weight of the Dirichlet noise against the network prior at the search root (self-play only).
+    dirichlet_epsilon: float = 0.25
+    # Leaves evaluated per network forward pass (1: one at a time, no virtual loss).
+    eval_batch_size: int = 8
+    # Keep the searched subtree across consecutive actions.
+    reuse_tree: bool = True
+    # ``iterations`` is the run's total: a resumed run trains up to it, not that many more.
     iterations: int = 100
     games_per_iter: int = 25
+    # Full passes over the whole replay buffer per iteration; ``max_batches_per_epoch`` caps each pass.
     epochs_per_iter: int = 10
+    max_batches_per_epoch: int | None = None
     batch_size: int = 256
     buffer_size: int = 100_000
+    # Single actions, not turns: a self-play game cut here is a draw.
     max_game_steps: int = 400
     temperature_threshold: int = 30
+    # The value target of a game cut at ``max_game_steps``: ``zero`` (a draw),
+    # or ``material`` (a bounded material difference in (-0.5, 0.5), so an
+    # untrained net whose games all hit the cap still gets a value signal).
+    truncation_value: str = "zero"
+    # Arena against the best network so far: every ``eval_interval`` iterations, ``eval_games`` games (0: no arena).
     eval_games: int = 20
+    eval_interval: int = 5
     eval_threshold: float = 0.55
+    # What a score below ``eval_threshold`` does. ``promote``: training
+    # continues from the current weights and only the "best" snapshot stays
+    # behind. ``revert``: the weights, optimizer and scheduler go back to
+    # the best snapshot (an arena of draws then discards the training).
+    gate_mode: str = "promote"
+    # The first ``eval_opening_steps`` actions of an arena game are sampled at this temperature.
+    eval_opening_steps: int = 4
+    eval_opening_temperature: float = 0.25
+    # A resumable checkpoint (with the replay buffer) every this many iterations.
+    checkpoint_interval: int = 10
     lr: float = 1e-3
     weight_decay: float = 1e-4
+
+
+ALPHAZERO_GATE_MODES: tuple[str, ...] = ("promote", "revert")
+ALPHAZERO_TRUNCATION_VALUES: tuple[str, ...] = ("zero", "material")
 
 
 # The scripted opponents a curriculum stage may name: derived from the bot
@@ -471,15 +563,14 @@ def _check_schedule_mapping(
     *,
     kinds: tuple[str, ...],
     lo: float = 0.0,
-    hi: float | None = None,
     positive: bool = False,
 ) -> None:
     """Validate a ``{start, end, schedule, horizon}`` mapping (``start`` / ``end`` required).
 
-    ``start`` / ``end`` must lie in ``[lo, hi]`` (``hi=None``: unbounded),
-    strictly above ``lo`` with ``positive``; ``schedule`` (default
-    ``linear``) one of ``kinds``; ``horizon`` (optional) a positive step
-    count over which the value anneals before holding ``end``.
+    ``start`` / ``end`` must be at least ``lo``, strictly above it with
+    ``positive``; ``schedule`` (default ``linear``) one of ``kinds``;
+    ``horizon`` (optional) a positive step count over which the value
+    anneals before holding ``end``.
     """
     valid = ("start", "end", "schedule", "horizon")
     unknown = set(value.keys()) - set(valid)
@@ -490,10 +581,9 @@ def _check_schedule_mapping(
             raise ValueError(f"{where} schedule missing required key '{required}'")
         val = value[required]
         ok = isinstance(val, (int, float)) and not isinstance(val, bool)
-        ok = ok and (val > lo if positive else val >= lo) and (hi is None or val <= hi)
+        ok = ok and (val > lo if positive else val >= lo)
         if not ok:
             bound = f"> {lo}" if positive else f">= {lo}"
-            bound += f" and <= {hi}" if hi is not None else ""
             raise ValueError(f"{where}.{required} must be a number {bound}, got {val!r}")
     kind = value.get("schedule", "linear")
     if kind not in kinds:
@@ -649,10 +739,6 @@ class CurriculumStage:
     ent_coef: float | dict[str, Any] | None = None
     reward_config: dict[str, float] | None = None
     opponent_kwargs: dict[str, Any] | None = None
-    # Per-stage override for ``ppo.purchase_explore_eps``. Constant float
-    # or a ``{start, end, schedule}`` mapping (same layout as ``ent_coef``)
-    # that drives :class:`PurchaseExploreScheduleCallback`.
-    purchase_explore_eps: float | dict[str, Any] | None = None
     # Per-stage learning rate (review rltrain-8 / prior-6): a constant, or a
     # ``{start, end, schedule, horizon}`` mapping (schedule ``linear`` |
     # ``cosine`` | ``constant``) driven by ``LRScheduleCallback``. ``None``
@@ -662,7 +748,7 @@ class CurriculumStage:
     # ``num_timesteps``.
     learning_rate: float | dict[str, Any] | None = None
     # Env steps over which this stage's schedules (``ent_coef``,
-    # ``learning_rate``, ``purchase_explore_eps``, ``ppo.lr_schedule``) run
+    # ``learning_rate``, ``ppo.lr_schedule``) run
     # before holding their ``end`` value. ``None`` = ``max_timesteps``, so a
     # stage that promotes long before its budget no longer stops mid-anneal
     # when set to the steps it is expected to need. A schedule mapping's own
@@ -695,9 +781,6 @@ class CurriculumStage:
         """
         _normalize_fields(self, f"stage '{self.name}': ")
         self.ent_coef = _normalize_schedule(self.ent_coef, f"stage '{self.name}': ent_coef")
-        self.purchase_explore_eps = _normalize_schedule(
-            self.purchase_explore_eps, f"stage '{self.name}': purchase_explore_eps"
-        )
         self.learning_rate = _normalize_schedule(self.learning_rate, f"stage '{self.name}': learning_rate")
         if not self.name:
             raise ValueError("stage.name must be non-empty")
@@ -742,19 +825,6 @@ class CurriculumStage:
                 raise TypeError(
                     f"{where}: ent_coef must be a number or a "
                     f"{{start, end, schedule}} mapping, got {type(self.ent_coef).__name__}"
-                )
-        if self.purchase_explore_eps is not None:
-            if isinstance(self.purchase_explore_eps, Mapping):
-                _check_schedule_mapping(
-                    self.purchase_explore_eps, f"{where}: purchase_explore_eps", kinds=_ANNEAL_SCHEDULES, hi=1.0
-                )
-            elif isinstance(self.purchase_explore_eps, (int, float)):
-                if not 0.0 <= float(self.purchase_explore_eps) <= 1.0:
-                    raise ValueError(f"{where}: purchase_explore_eps override must be in [0, 1]")
-            else:
-                raise TypeError(
-                    f"{where}: purchase_explore_eps must be a number or a "
-                    f"{{start, end, schedule}} mapping, got {type(self.purchase_explore_eps).__name__}"
                 )
         if self.learning_rate is not None:
             if isinstance(self.learning_rate, Mapping):
@@ -878,26 +948,6 @@ class CurriculumStage:
         """
         if isinstance(self.ent_coef, Mapping):
             return _schedule_descriptor(self.ent_coef)
-        return None
-
-    def resolve_purchase_explore_eps(self, ppo: PPOConfig) -> float:
-        """Return the *initial* purchase-exploration ε for the stage.
-
-        Mirrors :meth:`resolve_ent_coef`: a constant override returns its
-        own value; a ``{start, end, schedule}`` mapping returns ``start``
-        so the model attribute is seeded before the schedule callback
-        takes over; ``None`` falls back to ``ppo.purchase_explore_eps``.
-        """
-        if self.purchase_explore_eps is None:
-            return ppo.purchase_explore_eps
-        if isinstance(self.purchase_explore_eps, Mapping):
-            return float(self.purchase_explore_eps["start"])
-        return float(self.purchase_explore_eps)
-
-    def resolve_purchase_explore_eps_schedule(self) -> dict[str, Any] | None:
-        """Return ``{start, end, schedule}`` if the override is a mapping, else ``None``."""
-        if isinstance(self.purchase_explore_eps, Mapping):
-            return _schedule_descriptor(self.purchase_explore_eps)
         return None
 
     def resolve_horizon(self, schedule: Mapping[str, Any] | None = None) -> int:
@@ -1098,8 +1148,11 @@ class EvalConfig:
     resample_eval_seeds: bool = False
     # Stage-relative env steps before an eval may claim ``best_model.zip``.
     # ``None`` resolves to ``eval_freq`` (skip the stage-entry warm eval and
-    # any block-boundary eval immediately after it). Set 0 to let the carry-in
-    # policy compete for the stage's best checkpoint, as it used to.
+    # any block-boundary eval immediately after it), or to the stage's
+    # ``min_timesteps_before_promotion`` when that is longer, so an eval the
+    # promotion gate ignores cannot claim the checkpoint the stage hands on.
+    # An explicit value is used as given: set 0 to let the carry-in policy
+    # compete for the stage's best checkpoint, as it used to.
     best_eligible_after: int | None = None
     # Which policy the promotion gate, best_model.zip and the stall verdict
     # measure (review rltrain-4 / prior-5): False (default) samples actions
@@ -1143,7 +1196,6 @@ class LoggingConfig:
     """Logging and experiment tracking."""
 
     log_dir: str = "./logs"
-    tensorboard: bool = True
 
 
 @dataclass
@@ -1172,6 +1224,13 @@ class TrainingConfig:
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
     KNOWN_ALGORITHMS = ("ppo", "maskable_ppo", "feudal", "self_play", "mixed", "alphazero")
+    # Algorithms whose trainers read neither env.per_turn_potential nor
+    # ppo.turn_discounting (see _check_turn_shaping_pairing).
+    TURN_SHAPING_IGNORED_BY = ("feudal", "alphazero")
+    # The label of a config whose curriculum stages are what runs
+    # (train_bootstrap.py's, bootstrap.CONSUMED_ALGORITHMS); the other
+    # trainers run env.reward_config and ignore the stages.
+    CURRICULUM_ALGORITHMS = ("maskable_ppo",)
 
     def validate(self, *, check_files: bool = False) -> None:
         """Coerce every field to its annotated type, then check ranges and cross-field rules.
@@ -1241,7 +1300,7 @@ class TrainingConfig:
             # (a bare KeyError, a broken pipe inside a SubprocVecEnv worker),
             # and [] meant "buy nothing" to one trainer and "buy anything"
             # to another.
-            unknown_units = [u for u in env.enabled_units if u not in ALL_UNIT_TYPES]
+            unknown_units = unknown_unit_codes(env.enabled_units)
             _require(
                 bool(env.enabled_units) and not unknown_units,
                 f"env.enabled_units must be null (all units) or a non-empty list of unit codes from "
@@ -1297,10 +1356,6 @@ class TrainingConfig:
         _require(
             ppo.lr_schedule in ("constant", "linear"),
             f"ppo.lr_schedule must be 'constant' or 'linear', got {ppo.lr_schedule!r}",
-        )
-        _require(
-            0.0 <= ppo.purchase_explore_eps <= 1.0,
-            f"ppo.purchase_explore_eps must be in [0, 1], got {ppo.purchase_explore_eps}",
         )
 
         # -- eval -----------------------------------------------------------
@@ -1367,11 +1422,27 @@ class TrainingConfig:
             "batch_size",
             "buffer_size",
             "max_game_steps",
-            "eval_games",
+            "eval_batch_size",
+            "eval_interval",
+            "checkpoint_interval",
         ):
             _require(getattr(az, name) > 0, f"alphazero.{name} must be positive, got {getattr(az, name)}")
+        for name in ("temperature_threshold", "eval_games", "eval_opening_steps", "eval_opening_temperature"):
+            _require(getattr(az, name) >= 0, f"alphazero.{name} must be >= 0, got {getattr(az, name)}")
         _require(
-            az.temperature_threshold >= 0, f"alphazero.temperature_threshold must be >= 0, got {az.temperature_threshold}"
+            az.max_batches_per_epoch is None or az.max_batches_per_epoch > 0,
+            f"alphazero.max_batches_per_epoch must be positive (or null for whole epochs), got {az.max_batches_per_epoch}",
+        )
+        _require(
+            0.0 <= az.dirichlet_epsilon <= 1.0, f"alphazero.dirichlet_epsilon must be in [0, 1], got {az.dirichlet_epsilon}"
+        )
+        _require(
+            az.gate_mode in ALPHAZERO_GATE_MODES,
+            f"alphazero.gate_mode must be one of {ALPHAZERO_GATE_MODES}, got {az.gate_mode!r}",
+        )
+        _require(
+            az.truncation_value in ALPHAZERO_TRUNCATION_VALUES,
+            f"alphazero.truncation_value must be one of {ALPHAZERO_TRUNCATION_VALUES}, got {az.truncation_value!r}",
         )
         _require(az.c_puct > 0, f"alphazero.c_puct must be > 0, got {az.c_puct}")
         _require(az.dirichlet_alpha > 0, f"alphazero.dirichlet_alpha must be > 0, got {az.dirichlet_alpha}")
@@ -1380,22 +1451,63 @@ class TrainingConfig:
         _require(az.weight_decay >= 0, f"alphazero.weight_decay must be >= 0, got {az.weight_decay}")
 
         self.curriculum.validate()
+        self._check_turn_shaping_pairing()
 
-        # Purchase exploration resamples the ``unit_type`` sub-action of a
-        # multi_discrete create_unit; a flat_discrete action has none, so the
-        # hook would silently do nothing (review rltrain-10).
-        if env.action_space_type == "flat_discrete":
-            offenders = ["ppo"] if ppo.purchase_explore_eps > 0 else []
-            for stage in self.curriculum.stages:
-                eps = stage.purchase_explore_eps
-                values = [eps.get("start", 0.0), eps.get("end", 0.0)] if isinstance(eps, Mapping) else [eps or 0.0]
-                if any(float(v) > 0 for v in values):
-                    offenders.append(f"stage '{stage.name}'")
-            if offenders:
-                raise ValueError(
-                    f"purchase_explore_eps > 0 ({', '.join(offenders)}) needs action_space_type='multi_discrete': "
-                    "it resamples the unit_type sub-action, which flat_discrete does not have"
-                )
+    def _check_turn_shaping_pairing(self) -> None:
+        """Require ``env.per_turn_potential`` and ``ppo.turn_discounting`` to be set together.
+
+        The env pays the potential-based shaping delta once per step or once
+        per game turn; the learner discounts once per step or once per game
+        turn. Only when the two agree does the shaping telescope to
+        ``-Phi(s0)`` and leave the optimal policy alone (Ng et al., 1999);
+        either mismatch adds a policy-dependent return.
+
+        Nothing to check when every potential weight
+        (:data:`~reinforcetactics.rl.gym_env.POTENTIAL_REWARD_KEYS`) is 0 in
+        the reward config every env would run with: the defaults overlaid
+        with each stage's resolved overlay (``env.reward_config`` under the
+        stage's own) for a curriculum config
+        (:attr:`CURRICULUM_ALGORITHMS`) with stages, and with
+        ``env.reward_config`` itself otherwise. No curriculum env runs on
+        ``env.reward_config`` alone, so a curriculum whose every stage zeroes
+        the weights is not held to a shaping only the env-level overlay
+        would have paid; the other trainers run ``env.reward_config`` and
+        ignore the stages.
+
+        A ``ValueError`` for the algorithms whose trainers read both
+        settings; a warning for the others (:attr:`TURN_SHAPING_IGNORED_BY`),
+        whose runs neither setting changes.
+        """
+        env, ppo = self.env, self.ppo
+        if env.per_turn_potential == ppo.turn_discounting:
+            return
+        overlays: dict[str, Mapping[str, Any]] = {}
+        if not self.curriculum.stages or self.algorithm not in self.CURRICULUM_ALGORITHMS:
+            overlays["env.reward_config"] = env.reward_config or {}
+        for stage in self.curriculum.stages:
+            overlays[f"stage '{stage.name}'"] = stage.resolve_reward_config(env) or {}
+        shaped = [
+            where
+            for where, overlay in overlays.items()
+            if any({**DEFAULT_REWARD_CONFIG, **overlay}[key] != 0 for key in POTENTIAL_REWARD_KEYS)
+        ]
+        if not shaped:
+            return
+        message = (
+            f"env.per_turn_potential={env.per_turn_potential} and ppo.turn_discounting={ppo.turn_discounting} "
+            "must be set together: potential-based shaping only leaves the optimal policy unchanged when the env "
+            "pays the potential on the boundary the learner discounts on (every step, or every game turn). "
+            f"Set both to the same value, or set the potential weights {list(POTENTIAL_REWARD_KEYS)} to 0 "
+            f"(non-zero in: {', '.join(shaped)})."
+        )
+        if self.algorithm in self.TURN_SHAPING_IGNORED_BY:
+            warnings.warn(
+                f"{message} The '{self.algorithm}' trainer reads neither setting, so this run is not affected.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return
+        raise ValueError(message)
 
     def _normalize(self) -> None:
         _normalize_fields(self, "")
@@ -1444,6 +1556,7 @@ def _stage_defaults(raw: Mapping[str, Any]) -> dict[str, Any]:
     stage_fields = {f.name for f in fields(CurriculumStage)}
     if "name" in defaults:
         raise ValueError("'curriculum.stage_defaults' cannot set 'name': every stage names itself")
+    defaults = drop_retired(STAGE_SCOPE, defaults, where="curriculum.stage_defaults")
     unknown = set(defaults) - stage_fields
     if unknown:
         raise ValueError(
@@ -1466,6 +1579,7 @@ def _build_curriculum(raw: Any) -> CurriculumConfig:
         return CurriculumConfig()
     if not isinstance(raw, Mapping):
         raise TypeError(f"Section 'curriculum' must be a mapping, got {type(raw).__name__}")
+    raw = drop_retired("curriculum", raw, where="curriculum")
     valid_fields = {f.name for f in fields(CurriculumConfig)} | {"stage_defaults"}
     unknown = set(raw.keys()) - valid_fields
     if unknown:
@@ -1479,6 +1593,7 @@ def _build_curriculum(raw: Any) -> CurriculumConfig:
     for i, s in enumerate(raw_stages):
         if not isinstance(s, Mapping):
             raise TypeError(f"curriculum.stages[{i}] must be a mapping, got {type(s).__name__}")
+        s = drop_retired(STAGE_SCOPE, s, where=f"curriculum.stages[{i}]")
         unknown_stage = set(s.keys()) - stage_fields
         if unknown_stage:
             raise ValueError(
@@ -1505,6 +1620,7 @@ def _build_section(section_name: str, raw: Any):
     if not isinstance(raw, Mapping):
         raise TypeError(f"Section '{section_name}' must be a mapping, got {type(raw).__name__}")
     cls = _SECTION_TYPES[section_name]
+    raw = drop_retired(section_name, raw, where=section_name)
     valid_fields = {f.name for f in fields(cls)}
     unknown = set(raw.keys()) - valid_fields
     if unknown:
@@ -1531,6 +1647,7 @@ def config_from_dict(data: Mapping[str, Any]) -> TrainingConfig:
         _apply_stage_directives(curriculum, where="curriculum")
         data = {**data, "curriculum": curriculum}
 
+    data = drop_retired(TOP_LEVEL_SCOPE, data, where="config")
     top_level_scalars = {"algorithm", "total_timesteps", "seed", "warm_start_path"}
     valid_keys = top_level_scalars | set(_SECTION_TYPES)
     unknown = set(data.keys()) - valid_keys
@@ -2067,6 +2184,30 @@ def _matches(path: str, patterns: Iterable[str]) -> bool:
     """``path`` equals a pattern, or a pattern is ``"<section>.*"`` for its section."""
     section = path.split(".", 1)[0]
     return any(p == path or p == f"{section}.*" for p in patterns)
+
+
+def select_config_fields(data: Mapping[str, Any], consumed: Iterable[str]) -> dict[str, Any]:
+    """The part of a :meth:`TrainingConfig.to_dict` tree that the ``consumed`` paths name.
+
+    ``consumed`` is what an entry point reads, as for
+    :func:`ignored_config_fields`: exact paths (``"env.max_steps"``,
+    ``"seed"``) or a whole section (``"curriculum.*"``). A section with no
+    consumed field is left out altogether. Two configs of one trainer are
+    compared on this view (a resume against the run's record, a relaunch
+    against its seed group), so that a field no code of that trainer reads
+    -- another trainer's section, whose defaults and fields change with that
+    trainer -- never makes them differ.
+    """
+    consumed = tuple(consumed)
+    selected: dict[str, Any] = {}
+    for name, value in data.items():
+        if name in _SECTION_TYPES and isinstance(value, Mapping):
+            kept = {key: item for key, item in value.items() if _matches(f"{name}.{key}", consumed)}
+            if kept:
+                selected[name] = kept
+        elif _matches(str(name), consumed):
+            selected[name] = value
+    return selected
 
 
 def ignored_config_fields(

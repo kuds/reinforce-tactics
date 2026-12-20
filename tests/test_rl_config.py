@@ -43,7 +43,7 @@ class TestDefaultConfig:
     def test_ppo_as_sb3_kwargs_excludes_non_sb3_fields(self):
         cfg = PPOConfig()
         kwargs = cfg.as_sb3_kwargs()
-        assert "use_action_masking" not in kwargs
+        assert not {"lr_schedule", "turn_discounting", "policy"} & set(kwargs)
         assert "learning_rate" in kwargs
         assert "device" in kwargs
 
@@ -300,13 +300,17 @@ class TestOverrides:
 
     def test_string_coerced_to_bool(self):
         cfg = TrainingConfig()
-        new_cfg = apply_overrides(cfg, {"ppo.use_action_masking": "false"})
-        assert new_cfg.ppo.use_action_masking is False
+        # The two turn-level flags are only valid together (TrainingConfig._check_turn_shaping_pairing).
+        overrides = {"ppo.turn_discounting": "true", "env.per_turn_potential": "true", "env.use_subprocess": "false"}
+        new_cfg = apply_overrides(cfg, overrides)
+        assert new_cfg.ppo.turn_discounting is True
+        assert new_cfg.env.per_turn_potential is True
+        assert new_cfg.env.use_subprocess is False
 
     def test_invalid_bool_string_raises(self):
         cfg = TrainingConfig()
         with pytest.raises(ValueError, match="Cannot parse"):
-            apply_overrides(cfg, {"ppo.use_action_masking": "maybe"})
+            apply_overrides(cfg, {"ppo.turn_discounting": "maybe"})
 
     def test_unknown_key_raises(self):
         cfg = TrainingConfig()
@@ -371,7 +375,6 @@ class TestShippedConfigs:
         "path",
         [
             "configs/ppo/maskable_ppo.yaml",
-            "configs/ppo/ppo_baseline.yaml",
             "configs/feudal/feudal_rl.yaml",
             "configs/self_play/self_play.yaml",
             "configs/alphazero/alphazero.yaml",

@@ -10,7 +10,6 @@ one-hots, and fog of war correctly hides enemy info.
 import numpy as np
 import pytest
 
-from reinforcetactics.constants import PARALYZE_DURATION, SORCERER_BUFF_DURATION
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.rl.observation import (
     GLOBAL_FEATURES_DIM,
@@ -27,6 +26,7 @@ from reinforcetactics.rl.observation import (
     UNIT_COUNT_SCALE,
     build_observation,
 )
+from reinforcetactics.rules import PARALYZE_DURATION, SORCERER_BUFF_DURATION
 from reinforcetactics.utils.file_io import FileIO
 
 
@@ -169,8 +169,8 @@ def test_grid_shape_matches_map(game):
 
 def test_units_one_hot_and_agent_relative_owner(game):
     """Unit type is one-hot; owner channels flip with perspective."""
-    from reinforcetactics.constants import ALL_UNIT_TYPES
     from reinforcetactics.core.unit import Unit
+    from reinforcetactics.rules import ALL_UNIT_TYPES
 
     game.units = [Unit("M", 3, 4, player=1), Unit("K", 5, 6, player=2)]
 
@@ -369,8 +369,8 @@ def test_paralyze_channel_is_normalised_by_duration(game):
 
     A fresh paralysis stores PARALYZE_DURATION + 1: the constant counts the
     victim's lost turns, the counter its turn starts until it is free
-    (constants.py). Normalised values are what they were when the constant
-    was 3.
+    (reinforcetactics/rules.py). Normalised values are what they were when
+    the constant was 3.
     """
     from reinforcetactics.core.unit import Unit
 
@@ -595,3 +595,16 @@ def test_build_observation_rejects_invalid_perspective(game):
     """perspective_player must be 1 or 2 under the 1v1 contract."""
     with pytest.raises(ValueError, match="perspective_player must be 1 or 2"):
         build_observation(game, perspective_player=3)
+
+
+def test_a_raw_unit_tensor_of_another_width_is_rejected(game, monkeypatch):
+    """The status channels used to be skipped silently for a narrower tensor, leaving them all zero."""
+    to_numpy = game.to_numpy
+
+    def four_channels(**kwargs):
+        arrays = to_numpy(**kwargs)
+        return {**arrays, "units": arrays["units"][..., :4]}
+
+    monkeypatch.setattr(game, "to_numpy", four_channels)
+    with pytest.raises(ValueError, match="4 unit channels; build_observation reads 8"):
+        build_observation(game, perspective_player=1)

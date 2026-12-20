@@ -46,7 +46,7 @@ from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
 from stable_baselines3.common.save_util import load_from_zip_file
 from stable_baselines3.common.utils import safe_mean
 
-from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
+from reinforcetactics.experiments.artifacts import TRAIN_METRICS_COLUMNS, atomic_path
 from reinforcetactics.rl.evaluation import (
     EvalEnvPool,
     evaluate_model,
@@ -75,13 +75,8 @@ def save_model_atomically(model: Any, path: str | os.PathLike[str]) -> None:
     final = Path(path)
     if not final.suffix:  # SB3 appends ".zip" to a suffix-less path
         final = final.with_name(final.name + ".zip")
-    partial = final.with_name(final.name + PARTIAL_SUFFIX)
-    try:
+    with atomic_path(final) as partial:
         model.save(str(partial))
-        os.replace(partial, final)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
 
 
 def _report_write_failure(hook: Callable[[str], None] | None, what: str) -> None:
@@ -138,6 +133,22 @@ class SaveModelAtomicallyCallback(BaseCallback):
         return True
 
 
+class StopTrainingCallback(BaseCallback):
+    """End ``model.learn()`` at the next env step once ``should_stop()`` is true.
+
+    For a trainer's stop signal: pass ``lambda: run.stop_requested`` (a
+    ``RunContext``). ``learn()`` then returns normally, with
+    ``num_timesteps`` at the steps taken, and the trainer saves.
+    """
+
+    def __init__(self, should_stop: Callable[[], bool], verbose: int = 0):
+        super().__init__(verbose)
+        self._should_stop = should_stop
+
+    def _on_step(self) -> bool:
+        return not self._should_stop()
+
+
 class TrainingMetricsCallback(BaseCallback):
     """Capture per-rollout PPO training metrics during ``model.learn()``.
 
@@ -175,19 +186,11 @@ class TrainingMetricsCallback(BaseCallback):
         "train/value_loss",
     )
 
-    # Fixed CSV schema: identity/context first, then rollout/* and train/*.
+    # The CSV schema is ``artifacts.TRAIN_METRICS_COLUMNS`` (shared with the
+    # file's reader): identity/context first, then rollout/* and train/*.
     # ``train/ent_coef`` is read live off the model (schedules mutate the
     # attribute) because the logger copy is cleared by dump() before the
     # commit hook runs.
-    _CSV_COLUMNS = (
-        "timesteps",
-        "stage",
-        "attempt",
-        "rollout/ep_rew_mean",
-        "rollout/ep_len_mean",
-        *TRAIN_KEYS,
-        "train/ent_coef",
-    )
 
     def __init__(self, csv_path: str | Path | None = None) -> None:
         super().__init__()
@@ -223,13 +226,11 @@ class TrainingMetricsCallback(BaseCallback):
                         continue
                     if ts_val <= limit:
                         kept.append(row)
-            partial = self.csv_path.with_name(self.csv_path.name + PARTIAL_SUFFIX)
-            with partial.open("w", encoding="utf-8", newline="") as fh:
-                writer = csv.DictWriter(fh, fieldnames=list(self._CSV_COLUMNS))
+            with atomic_path(self.csv_path) as partial, partial.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(TRAIN_METRICS_COLUMNS))
                 writer.writeheader()
                 for row in kept:
-                    writer.writerow({col: row.get(col, "") for col in self._CSV_COLUMNS})
-            os.replace(partial, self.csv_path)
+                    writer.writerow({col: row.get(col, "") for col in TRAIN_METRICS_COLUMNS})
         except Exception:  # noqa: BLE001 - best effort; reported, never raised
             _report_write_failure(self.on_write_failure, f"truncate {self.csv_path} at timestep {limit}")
 
@@ -285,10 +286,10 @@ class TrainingMetricsCallback(BaseCallback):
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
             write_header = not self.csv_path.exists()
             with self.csv_path.open("a", newline="", encoding="utf-8") as fh:
-                writer = csv.DictWriter(fh, fieldnames=list(self._CSV_COLUMNS))
+                writer = csv.DictWriter(fh, fieldnames=list(TRAIN_METRICS_COLUMNS))
                 if write_header:
                     writer.writeheader()
-                writer.writerow({col: record.get(col, "") for col in self._CSV_COLUMNS})
+                writer.writerow({col: record.get(col, "") for col in TRAIN_METRICS_COLUMNS})
         except Exception:  # noqa: BLE001 - best effort; reported, never raised
             _report_write_failure(self.on_write_failure, f"append a row to {self.csv_path}")
 
@@ -554,7 +555,16 @@ class PeriodicEvalCallback(BaseCallback):
         n_episodes: int | None = None,
         model: Any = None,
         replay_dir: Path | None = None,
+        index_offset: int = 0,
+        max_replays: int | None = None,
     ) -> dict:
+        """One evaluation call.
+
+        ``index_offset`` and ``max_replays`` are for an eval split over two
+        calls (progressive screening): the second call numbers its trace and
+        replay files after the first call's episodes and gets what is left of
+        the replay cap.
+        """
         kwargs: dict[str, Any] = {
             "n_episodes": self.n_eval_episodes if n_episodes is None else n_episodes,
             "seed": seed,
@@ -573,8 +583,12 @@ class PeriodicEvalCallback(BaseCallback):
             kwargs["replay_dir"] = replay_dir
             if self.replay_end_reasons is not None:
                 kwargs["replay_end_reasons"] = self.replay_end_reasons
-            if self.max_replays is not None:
-                kwargs["max_replays"] = self.max_replays
+            if max_replays is None:
+                max_replays = self.max_replays
+            if max_replays is not None:
+                kwargs["max_replays"] = max_replays
+        if index_offset:
+            kwargs["index_offset"] = index_offset
         policy = self.model if model is None else model
         if isinstance(self.eval_env, EvalEnvPool):
             return evaluate_model_vec(policy, self.eval_env, **kwargs)
@@ -686,13 +700,21 @@ class PeriodicEvalCallback(BaseCallback):
                     if (self.pair_seat_seeds or not self.seats)
                     else len(self.seats) * self.screen_episodes
                 )
+                rest_kw = dict(replay_kw)
+                if replay_kw and self.max_replays is not None:
+                    # One cap for the whole eval, not one per block.
+                    rest_kw["max_replays"] = max(0, self.max_replays - len(screen_m.get("replays") or ()))
                 rest_m = self._evaluate(
                     deterministic=self.deterministic,
                     seed=eval_seed + seed_step,
                     trace_dir=trace_dir,
                     track_breakdown=self.track_breakdown,
                     n_episodes=remaining,
-                    **replay_kw,
+                    # The two blocks share one trace / replay directory:
+                    # number the rest block's files after the screen block's
+                    # episodes, or it would overwrite them.
+                    index_offset=len(self.seats or (None,)) * self.screen_episodes,
+                    **rest_kw,
                 )
                 m = merge_eval_results(screen_m, rest_m)
         else:
@@ -738,6 +760,11 @@ class PeriodicEvalCallback(BaseCallback):
                     if k in other
                 },
                 "win_rate_by_seat": {s: v["win_rate"] for s, v in (other.get("by_seat") or {}).items()},
+                # Per-seat counts: the report's paired-seat interval needs them for this mode too.
+                "by_seat": {
+                    s: {k: v[k] for k in ("wins", "losses", "draws", "episodes") if k in v}
+                    for s, v in (other.get("by_seat") or {}).items()
+                },
             }
         m["win_rate_stochastic"] = mode_wr.get(False)
         m["win_rate_greedy"] = mode_wr.get(True)
@@ -969,7 +996,7 @@ def gate_statistic(
     *,
     criterion: str = "point",
     score: str = "win_rate",
-    z: float = 1.6448536269514722,
+    z: float = z_for_confidence(0.95),
     seat_aggregate: str = "mean",
 ) -> float:
     """The per-eval number a promotion criterion compares to the threshold.
@@ -994,7 +1021,7 @@ def gate_upper_bound(
     row: Mapping[str, Any],
     *,
     score: str = "win_rate",
-    z: float = 2.3263478740408408,
+    z: float = z_for_confidence(0.99),
     seat_aggregate: str = "mean",
 ) -> float:
     """Upper Wilson confidence bound matching :func:`gate_statistic`'s score and seat rule.
@@ -1585,11 +1612,7 @@ class ScheduledAttrCallback(BaseCallback):
     Subclasses set ``_target_attr`` (the ``model`` attribute written every
     step), ``_tb_key`` (the tensorboard series name), and override
     ``_validate_range`` for their domain. Concrete schedules:
-    :class:`EntropyScheduleCallback`, :class:`LRScheduleCallback` and
-    :class:`~reinforcetactics.rl.purchase_exploration.PurchaseExploreScheduleCallback`.
-    Deliberately a common base rather than sibling subclassing so
-    ``isinstance(cb, EntropyScheduleCallback)`` stays False for the
-    purchase-ε schedule (the bootstrap tests rely on that).
+    :class:`EntropyScheduleCallback` and :class:`LRScheduleCallback`.
 
     Progress is computed against ``total_timesteps`` (the stage's own
     budget, or a shorter anneal horizon), starting from whatever

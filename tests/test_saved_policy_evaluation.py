@@ -154,6 +154,36 @@ def test_run_level_final_checkpoint_selects_source_stage(tmp_path):
         assert settings["max_steps"] == stage.resolve_max_steps(cfg.env)
 
 
+def test_final_checkpoint_stage_survives_a_torn_status_and_a_manifest_without_promoted(tmp_path, caplog):
+    """A kill mid-write left run_status.json unparseable (a JSONDecodeError), and a manifest entry without
+    ``promoted`` raised KeyError; both now fall through to what the records do say."""
+    from reinforcetactics.rl.saved_policy import _final_stage_name
+
+    names = ["a", "b", "c"]
+    (tmp_path / "run_status.json").write_text('{"status": "completed_curr')
+    manifest = tmp_path / "run_manifest.json"
+    manifest.write_text(json.dumps({"completed": [{"stage": "a", "promoted": True}, {"stage": "b", "promoted": False}]}))
+    with caplog.at_level("WARNING"):
+        assert _final_stage_name(tmp_path, names) == "b"  # the stage that did not promote ended the run
+    assert "run_status.json" in caplog.text and "not valid JSON" in caplog.text
+
+    manifest.write_text(json.dumps({"completed": [{"stage": "a", "promoted": True}, {"stage": "c"}]}))
+    assert _final_stage_name(tmp_path, names) == "c"  # the last stage, whatever its record says
+    for unknown in ({"completed": [{"stage": "a"}]}, {"completed": ["a"]}, {"completed": [{"stage": "a", "promoted": True}]}):
+        manifest.write_text(json.dumps(unknown))
+        with pytest.raises(ValueError, match="--stage"):
+            _final_stage_name(tmp_path, names)
+    manifest.write_text('{"completed": [')  # torn too: nothing identifies the stage
+    with pytest.raises(ValueError, match="--stage"):
+        _final_stage_name(tmp_path, names)
+
+
+def test_a_torn_training_record_is_named(tmp_path):
+    (tmp_path / "config.json").write_text('{"env_config": {"map_file"')
+    with pytest.raises(ValueError, match=r"config\.json: is not valid JSON"):
+        recorded_env_kwargs(tmp_path / "model.zip")
+
+
 def test_seeded_checkpoint_eval_uses_reproducible_random_terrain(tmp_path):
     env = StrategyGameEnv(action_space_type="flat_discrete", max_flat_actions=32)
     model = MaskablePPO("MultiInputPolicy", env)
@@ -173,3 +203,51 @@ def test_seeded_checkpoint_eval_uses_reproducible_random_terrain(tmp_path):
             evaluate_saved_policy(path, 1, seed=seed)
     np.testing.assert_array_equal(grids[0], grids[1])
     assert not np.array_equal(grids[0], grids[2])
+
+
+def test_a_recorded_map_seed_is_the_map_the_checkpoint_is_evaluated_on(tmp_path):
+    """The eval seed picks a generated map only when the checkpoint recorded none (it used to replace the record)."""
+    from reinforcetactics.rl.saved_policy import resolve_saved_policy_env
+
+    env = StrategyGameEnv(map_seed=7, action_space_type="flat_discrete", max_flat_actions=32, max_steps=1, opponent="noop")
+    trained_grid = env.reset(seed=0)[0]["grid"].copy()
+    model = MaskablePPO("MultiInputPolicy", env)
+    path = tmp_path / "model.zip"
+    model.save(path)
+    env.close()
+    saved = load_saved_policy(path)
+    assert saved.action_space.policy_env_settings["map_seed"] == 7
+    for seed in (42, 43):
+        kwargs, report = resolve_saved_policy_env(saved, env_kwargs={}, seed=seed)
+        assert kwargs["map_seed"] == 7 and report["effective_kwargs"]["map_seed"] == 7
+    unrecorded = MaskablePPO("MultiInputPolicy", StrategyGameEnv(action_space_type="flat_discrete", max_flat_actions=32))
+    assert resolve_saved_policy_env(unrecorded, env_kwargs={}, seed=42)[0]["map_seed"] == 42
+    # An explicit map file still replaces the generated map.
+    assert resolve_saved_policy_env(saved, env_kwargs={}, map_file=MAP, seed=42)[0]["map_file"] == MAP
+
+    grids = []
+    predict = MaskablePPO.predict
+
+    def capture_grid(self, obs, **kwargs):
+        grids.append(obs["grid"].copy())
+        return predict(self, obs, **kwargs)
+
+    with patch.object(MaskablePPO, "predict", capture_grid):
+        for seed in (42, 43):
+            evaluate_saved_policy(path, 1, seed=seed, opponent="noop")
+    np.testing.assert_array_equal(grids[0], trained_grid)
+    np.testing.assert_array_equal(grids[1], trained_grid)
+
+
+def test_a_snapshot_archive_reads_the_run_record_one_level_up(tmp_path):
+    """The feudal trainer's self-play snapshots live in <run>/snapshots/, its record in <run>/config.json."""
+    run = tmp_path / "feudal_run"
+    (run / "snapshots").mkdir(parents=True)
+    record = {"env_kwargs": {"map_file": MAP, "max_turns": 40, "opponent": "simple"}}
+    (run / "config.json").write_text(json.dumps(record))
+    settings, source = recorded_env_kwargs(run / "snapshots" / "opp_2048.pt")
+    assert source == run / "config.json"
+    assert settings["map_file"] == MAP and settings["max_turns"] == 40 and settings["opponent"] == "simple"
+    # Any other folder is not paired with the config.json above it.
+    (run / "exports").mkdir()
+    assert recorded_env_kwargs(run / "exports" / "opp_2048.pt") == ({}, None)

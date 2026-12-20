@@ -2,7 +2,7 @@
 
 GameState records every coordinate on the grid it was built from, and a
 replay stores that grid as its ``initial_map``. Older GUI games were played on the
-UI-padded map (``FileIO.load_map(for_ui=True)``), so their replays carry the
+UI-padded map (the map file through ``FileIO.pad_for_display``), so their replays carry the
 padding and still play back exactly, whichever padding the viewer or the
 video exporter adds for display. That padding is ``FileIO.pad_for_display``
 everywhere; it used to be written out three times.
@@ -16,9 +16,9 @@ import pandas as pd
 import pygame
 import pytest
 
-from reinforcetactics.constants import MIN_MAP_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.grid import TileGrid
+from reinforcetactics.rules import MIN_MAP_SIZE
 from reinforcetactics.utils import video
 from reinforcetactics.utils.file_io import FileIO
 
@@ -74,26 +74,26 @@ class TestPadForDisplay:
         assert set(padded.values[:2].ravel()) == {"o"}
 
     @pytest.mark.parametrize("shape", [(6, 6), (10, 25)])
-    def test_ui_load_offsets_locate_the_map_file(self, tmp_path, shape):
+    def test_the_offsets_locate_a_loaded_map_file(self, tmp_path, shape):
         terrain = _terrain(*shape)
         path = tmp_path / "map.csv"
         pd.DataFrame(terrain).to_csv(path, header=False, index=False)
 
-        loaded = FileIO.load_map_with_metadata(str(path), for_ui=True, border_size=2)
+        loaded = FileIO.load_map(str(path))
+        padded, ox, oy = FileIO.pad_for_display(loaded, MIN_MAP_SIZE, 2)
 
-        ox, oy = loaded["padding_offset_x"], loaded["padding_offset_y"]
         height, width = shape
-        assert loaded["map_data"].values[oy : oy + height, ox : ox + width].tolist() == terrain.tolist()
-        assert loaded["original_map_data"] == terrain.tolist()
-        # A 25-wide, 10-high map used to fail to load for the UI: the
+        assert loaded.values.tolist() == terrain.tolist()  # the file as written: no padding from the loader
+        assert padded.values[oy : oy + height, ox : ox + width].tolist() == terrain.tolist()
+        # A 25-wide, 10-high map used to fail to pad for the UI: the
         # minimum-size padding assumed both sides were short.
-        assert loaded["map_data"].shape == (max(height, MIN_MAP_SIZE) + 4, max(width, MIN_MAP_SIZE) + 4)
+        assert padded.shape == (max(height, MIN_MAP_SIZE) + 4, max(width, MIN_MAP_SIZE) + 4)
 
-    def test_a_gui_map_is_still_padded_to_the_minimum_with_a_border(self):
-        loaded = FileIO.load_map_with_metadata(BEGINNER_MAP, for_ui=True, border_size=2)
+    def test_a_small_map_is_padded_to_the_minimum_with_a_border(self):
+        padded, ox, oy = FileIO.pad_for_display(FileIO.load_map(BEGINNER_MAP))
 
-        assert loaded["map_data"].shape == (24, 24)
-        assert (loaded["padding_offset_x"], loaded["padding_offset_y"]) == (9, 9)
+        assert padded.shape == (24, 24)
+        assert (ox, oy) == (9, 9)
 
 
 class TestMapInput:
@@ -125,7 +125,7 @@ def _play_gui_game():
     the map is centred in 20x20 and bordered, so file (0, 0) is grid (9, 9).
     """
     game = GameState(
-        FileIO.load_map(BEGINNER_MAP, for_ui=True, border_size=2),
+        FileIO.pad_for_display(FileIO.load_map(BEGINNER_MAP))[0],
         num_players=2,
         engine_overrides={"starting_gold": 3000},
         seed=7,

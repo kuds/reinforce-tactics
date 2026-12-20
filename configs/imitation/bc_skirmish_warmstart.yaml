@@ -12,9 +12,10 @@
 # map_file=maps/1v1/skirmish.csv so DemonstrationDataset stacks cleanly
 # without pad_to_size.
 #
-# Roster: [W, M, C, A, K] -- same proven set used by the beginner
-# warmstart. Skirmish supports all of them (no spawn constraints that
-# rule any out).
+# Roster and seats: the curriculum config's (env.enabled_units, and the
+# seats env.agent_seat trains). The scenarios set neither, so
+# imitation.build_bc_warmstart_for_config fills them in:
+# configs/ppo/skirmish_bc_selfplay.yaml gives [W, M, C, A, K] and seat 1.
 #
 # Demonstrator mix: prioritises AdvancedBot as the demonstrator because
 # we're aiming to *beat* AdvancedBot. BC ceiling is roughly the
@@ -44,7 +45,8 @@ scenarios:
   # behaviour around neutral towers / neutral buildings that scripted
   # MediumBot may underuse.
   #
-  # demonstrator_player defaults to 1. The earlier 20260524_190214
+  # demonstrator_player is left to the curriculum (seat 1 for
+  # skirmish_bc_selfplay.yaml). The earlier 20260524_190214
   # run reported 0/60 from player 1's perspective on this matchup
   # and we flipped to player 2 thinking the map favoured side 2 --
   # but that 0/60 was a deterministic-tiebreak artifact. With
@@ -55,7 +57,6 @@ scenarios:
   # "Failure mode B" for the full diagnosis.
   - name: advanced_vs_advanced
     map_file: maps/1v1/skirmish.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: advanced
     n_episodes: 60
@@ -69,7 +70,6 @@ scenarios:
   # map.
   - name: advanced_vs_medium
     map_file: maps/1v1/skirmish.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: medium
     n_episodes: 60
@@ -83,7 +83,6 @@ scenarios:
   # policy overfits to deterministic medium/advanced play.
   - name: advanced_vs_random
     map_file: maps/1v1/skirmish.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: random
     n_episodes: 50
@@ -105,7 +104,6 @@ scenarios:
   # = ~2k demos, ~3-4% of the corpus).
   - name: advanced_vs_simple
     map_file: maps/1v1/skirmish.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: simple
     n_episodes: 40
@@ -115,7 +113,6 @@ scenarios:
 
   - name: advanced_vs_balanced_random
     map_file: maps/1v1/skirmish.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: balanced_random
     n_episodes: 40
@@ -130,7 +127,6 @@ scenarios:
   # a weaker teacher.
   - name: medium_vs_medium
     map_file: maps/1v1/skirmish.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: medium
     n_episodes: 40

@@ -9,8 +9,7 @@ Key design decisions:
 - Each legal action gets a collision-free canonical ``ActionKey`` edge in
   the search tree (distinguishing all 8 unit types on ``create_unit``,
   separating ``heal`` from ``cure``, and preserving distinct source units
-  targeting the same tile), mapped onto either the rich 18-plane policy
-  layout or the legacy 10-plane layout.
+  targeting the same tile), mapped onto the 18-plane policy layout.
 - Cloned search states are re-seeded with an independent search RNG so MCTS
   never peeks at the live game's future combat rolls, and hidden enemy units
   / unexplored structure owners are scrubbed under fog of war.
@@ -27,18 +26,13 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
-from reinforcetactics.rl.alphazero_net import (
-    LEGACY_END_TURN_PLANE,
-    LEGACY_NUM_ACTION_PLANES,
-    RICH_END_TURN_PLANE,
-    RICH_NUM_ACTION_PLANES,
-)
-from reinforcetactics.rl.gym_env import ACTION_KEY_MAP, UNIT_TYPE_TO_IDX, _action_pos, build_per_dim_masks
+from reinforcetactics.rl.alphazero_net import RICH_END_TURN_PLANE, RICH_NUM_ACTION_PLANES
+from reinforcetactics.rl.gym_env import ACTION_KEY_MAP, UNIT_TYPE_TO_IDX, _action_pos
 from reinforcetactics.rl.observation import build_observation
 
 logger = logging.getLogger(__name__)
 
-# Rich 18-plane layout:
+# The 18-plane policy layout:
 #   0..7:  create_unit (one plane per unit type in ALL_UNIT_TYPES order)
 #   8:     move
 #   9:     attack
@@ -66,21 +60,16 @@ RICH_ACTION_PLANE_MAP: dict[str, int] = {
 ActionKey = tuple[Any, ...]
 
 
-def end_turn_flat_index(grid_width: int, grid_height: int, num_action_types: int = LEGACY_NUM_ACTION_PLANES) -> int:
+def end_turn_flat_index(grid_width: int, grid_height: int) -> int:
     """Return the canonical flat action index for ``end_turn``."""
-    plane = RICH_END_TURN_PLANE if num_action_types == RICH_NUM_ACTION_PLANES else LEGACY_END_TURN_PLANE
-    return plane * grid_width * grid_height
+    return RICH_END_TURN_PLANE * grid_width * grid_height
 
 
-def _action_plane(key: str, action: dict[str, Any], num_action_types: int) -> int:
+def _action_plane(key: str, action: dict[str, Any]) -> int:
     """Map a legal action to its spatial policy plane index."""
-    if num_action_types == RICH_NUM_ACTION_PLANES:
-        if key == "create_unit":
-            return UNIT_TYPE_TO_IDX.get(str(action.get("unit_type", "W")), 0)
-        return RICH_ACTION_PLANE_MAP[key]
-    if key == "end_turn":
-        return LEGACY_END_TURN_PLANE
-    return ACTION_KEY_MAP[key][0]
+    if key == "create_unit":
+        return UNIT_TYPE_TO_IDX.get(str(action.get("unit_type", "W")), 0)
+    return RICH_ACTION_PLANE_MAP[key]
 
 
 def _make_action_key(key: str, action: dict[str, Any], src_fields: Any, tgt_fields: Any) -> ActionKey:
@@ -172,7 +161,6 @@ class MCTSNode:
         "player",
         "is_terminal",
         "failed_action",
-        "_legal_actions_cache",
         "_legal_entries_cache",
         "_action_info",
     ]
@@ -198,7 +186,6 @@ class MCTSNode:
         self.player: int = game_state.current_player if game_state else 0
         self.is_terminal: bool = game_state.game_over if game_state else False
         self.failed_action: bool = False
-        self._legal_actions_cache: dict[int, dict] | None = None
         self._legal_entries_cache: list[tuple[ActionKey, int, dict]] | None = None
         self._action_info: dict[str, Any] | None = None
 
@@ -217,7 +204,6 @@ class MCTSNode:
         self,
         grid_width: int,
         grid_height: int,
-        num_action_types: int = LEGACY_NUM_ACTION_PLANES,
     ) -> list[tuple[ActionKey, int, dict[str, Any]]]:
         """Return all legal actions as collision-free ``(action_key, flat_idx, info)`` tuples.
 
@@ -232,7 +218,7 @@ class MCTSNode:
         entries: list[tuple[ActionKey, int, dict[str, Any]]] = []
         seen_keys: set[ActionKey] = set()
 
-        for key, (_legacy_idx, src_fields, tgt_fields) in ACTION_KEY_MAP.items():
+        for key, (_env_action_type, src_fields, tgt_fields) in ACTION_KEY_MAP.items():
             for action in legal_actions.get(key, []):
                 tx, ty = _action_pos(action, tgt_fields)
                 if not (0 <= tx < grid_width and 0 <= ty < grid_height):
@@ -241,40 +227,16 @@ class MCTSNode:
                 if akey in seen_keys:
                     continue
                 seen_keys.add(akey)
-                plane = _action_plane(key, action, num_action_types)
+                plane = _action_plane(key, action)
                 flat_idx = plane * area + ty * grid_width + tx
                 entries.append((akey, flat_idx, {"key": key, "action": action}))
 
         # End turn is always legal at the canonical (0, 0) index of the end-turn plane.
-        et_idx = end_turn_flat_index(grid_width, grid_height, num_action_types)
+        et_idx = end_turn_flat_index(grid_width, grid_height)
         entries.append((("end_turn",), et_idx, {"key": "end_turn", "action": {}}))
 
         self._legal_entries_cache = entries
         return entries
-
-    def get_legal_flat_actions(
-        self,
-        grid_width: int,
-        grid_height: int,
-        num_action_types: int = LEGACY_NUM_ACTION_PLANES,
-    ) -> dict[int, dict]:
-        """
-        Get legal actions mapped to flat action indices.
-
-        Returns:
-            Dict mapping flat_index -> first legal action dict for that index.
-            Each action dict has 'key' (action type string) and 'action' (details).
-        """
-        if self._legal_actions_cache is not None:
-            return self._legal_actions_cache
-
-        flat_map: dict[int, dict] = {}
-        for _akey, flat_idx, info in self.get_legal_action_entries(grid_width, grid_height, num_action_types=num_action_types):
-            if flat_idx not in flat_map:
-                flat_map[flat_idx] = info
-
-        self._legal_actions_cache = flat_map
-        return flat_map
 
 
 def _find_unit_at(game_state, x: int, y: int):
@@ -363,41 +325,22 @@ def _execute_action_on_state(game_state, action_key: str, action_data: dict) -> 
     return bool(result.accepted)
 
 
-def _build_flat_action_mask(
-    game_state,
-    grid_width: int,
-    grid_height: int,
-    num_action_types: int = LEGACY_NUM_ACTION_PLANES,
-) -> np.ndarray:
-    """Build a flat binary mask over ``num_action_types * grid_width * grid_height``."""
+def _build_flat_action_mask(game_state, grid_width: int, grid_height: int) -> np.ndarray:
+    """Build a flat binary mask over ``RICH_NUM_ACTION_PLANES * grid_width * grid_height``."""
     area = grid_width * grid_height
-    if num_action_types == LEGACY_NUM_ACTION_PLANES:
-        mask, *_ = build_per_dim_masks(
-            game_state,
-            grid_width,
-            grid_height,
-            flat_action_size=num_action_types * area,
-        )
-        return mask
-
-    mask = np.zeros(num_action_types * area, dtype=np.float32)
+    mask = np.zeros(RICH_NUM_ACTION_PLANES * area, dtype=np.float32)
     legal_actions = game_state.get_legal_actions(player=game_state.current_player)
-    for key, (_legacy_idx, _src_fields, tgt_fields) in ACTION_KEY_MAP.items():
+    for key, (_env_action_type, _src_fields, tgt_fields) in ACTION_KEY_MAP.items():
         for action in legal_actions.get(key, []):
             tx, ty = _action_pos(action, tgt_fields)
             if 0 <= tx < grid_width and 0 <= ty < grid_height:
-                plane = _action_plane(key, action, num_action_types)
+                plane = _action_plane(key, action)
                 mask[plane * area + ty * grid_width + tx] = 1.0
-    mask[end_turn_flat_index(grid_width, grid_height, num_action_types)] = 1.0
+    mask[end_turn_flat_index(grid_width, grid_height)] = 1.0
     return mask
 
 
-def _obs_from_game_state(
-    game_state,
-    grid_width: int,
-    grid_height: int,
-    num_action_types: int = LEGACY_NUM_ACTION_PLANES,
-):
+def _obs_with_visibility_from_game_state(game_state, grid_width: int, grid_height: int):
     """
     Extract observation tensors from a GameState for neural network evaluation.
 
@@ -407,25 +350,10 @@ def _obs_from_game_state(
     player's perspective.
 
     Returns:
-        (grid, units, global_features, action_mask) as numpy arrays.
+        (grid, units, global_features, action_mask, visibility) as numpy
+        arrays; ``visibility`` is None unless the game has fog of war.
     """
-    mask = _build_flat_action_mask(game_state, grid_width, grid_height, num_action_types=num_action_types)
-    obs = build_observation(
-        game_state,
-        perspective_player=game_state.current_player,
-        action_mask=mask,
-    )
-    return obs["grid"], obs["units"], obs["global_features"], obs["action_mask"]
-
-
-def _obs_with_visibility_from_game_state(
-    game_state,
-    grid_width: int,
-    grid_height: int,
-    num_action_types: int = LEGACY_NUM_ACTION_PLANES,
-):
-    """Like ``_obs_from_game_state`` but also returns the optional FOW ``visibility`` plane."""
-    mask = _build_flat_action_mask(game_state, grid_width, grid_height, num_action_types=num_action_types)
+    mask = _build_flat_action_mask(game_state, grid_width, grid_height)
     obs = build_observation(
         game_state,
         perspective_player=game_state.current_player,
@@ -457,7 +385,6 @@ class MCTS:
         dirichlet_alpha: float = 0.3,
         dirichlet_epsilon: float = 0.25,
         device: str = "cpu",
-        num_action_types: int | None = None,
         eval_batch_size: int = 1,
         virtual_loss: float = 1.0,
         reuse_tree: bool = False,
@@ -473,7 +400,6 @@ class MCTS:
             dirichlet_alpha: Alpha parameter for Dirichlet noise at root.
             dirichlet_epsilon: Weight of Dirichlet noise vs. network prior.
             device: Torch device ('cpu' or 'cuda').
-            num_action_types: Policy plane count (inferred from ``network`` if None).
             eval_batch_size: Number of leaves to batch per neural network forward pass.
             virtual_loss: Virtual loss applied to in-flight paths during batched eval.
             reuse_tree: Retain and advance search subtree across consecutive moves.
@@ -487,11 +413,6 @@ class MCTS:
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_epsilon = dirichlet_epsilon
         self.device = device
-        self.num_action_types = int(
-            num_action_types
-            if num_action_types is not None
-            else getattr(network, "num_action_types", LEGACY_NUM_ACTION_PLANES)
-        )
         self.fog_of_war = bool(getattr(network, "fog_of_war", False))
         self.eval_batch_size = max(1, int(eval_batch_size))
         self.virtual_loss = float(virtual_loss)
@@ -560,12 +481,7 @@ class MCTS:
         use_vis = self.fog_of_war
 
         for gs in game_states:
-            grid, units, gf, mask, vis = _obs_with_visibility_from_game_state(
-                gs,
-                self.grid_width,
-                self.grid_height,
-                num_action_types=self.num_action_types,
-            )
+            grid, units, gf, mask, vis = _obs_with_visibility_from_game_state(gs, self.grid_width, self.grid_height)
             grids.append(grid)
             units_list.append(units)
             gfs.append(gf)
@@ -611,18 +527,13 @@ class MCTS:
         if self.reuse_tree and self._root is not None and self._can_reuse_root(self._root, sanitized):
             root = self._root
             root.game_state = sanitized
-            root._legal_actions_cache = None  # noqa: SLF001
             root._legal_entries_cache = None  # noqa: SLF001
         else:
             root = MCTSNode(game_state=sanitized)
 
         if not root.is_expanded and not root.is_terminal:
             policy_probs, _ = self._evaluate(root.game_state)
-            legal_entries = root.get_legal_action_entries(
-                self.grid_width,
-                self.grid_height,
-                num_action_types=self.num_action_types,
-            )
+            legal_entries = root.get_legal_action_entries(self.grid_width, self.grid_height)
             self._expand_node(root, policy_probs, legal_entries)
 
         # Reset priors to base priors, then optionally mix Dirichlet noise at root.
@@ -663,7 +574,7 @@ class MCTS:
             self._root = root
 
         # Aggregate visit counts by flat policy index for network training targets.
-        action_space_size = self.num_action_types * self.grid_width * self.grid_height
+        action_space_size = RICH_NUM_ACTION_PLANES * self.grid_width * self.grid_height
         action_probs = np.zeros(action_space_size, dtype=np.float32)
         total_visits = sum(c.visit_count for c in root.children.values())
         if total_visits > 0:
@@ -690,11 +601,7 @@ class MCTS:
                 value = self._terminal_value(node, root.player)
             else:
                 policy_probs, value = self._evaluate(node.game_state)
-                legal_entries = node.get_legal_action_entries(
-                    self.grid_width,
-                    self.grid_height,
-                    num_action_types=self.num_action_types,
-                )
+                legal_entries = node.get_legal_action_entries(self.grid_width, self.grid_height)
                 if legal_entries:
                     self._expand_node(node, policy_probs, legal_entries)
                 if node.player != root.player:
@@ -742,11 +649,7 @@ class MCTS:
 
                 for leaf_idx, leaf in enumerate(unique_leaves):
                     if not leaf.is_expanded and not leaf.is_terminal:
-                        legal_entries = leaf.get_legal_action_entries(
-                            self.grid_width,
-                            self.grid_height,
-                            num_action_types=self.num_action_types,
-                        )
+                        legal_entries = leaf.get_legal_action_entries(self.grid_width, self.grid_height)
                         if legal_entries:
                             self._expand_node(leaf, probs_batch[leaf_idx], legal_entries)
 
@@ -765,24 +668,16 @@ class MCTS:
         self,
         node: MCTSNode,
         policy_probs: np.ndarray,
-        legal_entries: list[tuple[ActionKey, int, dict[str, Any]]] | dict[int, dict],
+        legal_entries: list[tuple[ActionKey, int, dict[str, Any]]],
     ) -> None:
         """Expand a node by creating child nodes for all legal actions."""
-        # Accept either collision-free entry list or legacy dict[int, dict].
-        if isinstance(legal_entries, dict):
-            entries: list[tuple[ActionKey, int, dict[str, Any]]] = [
-                (("flat", flat_idx), flat_idx, info) for flat_idx, info in legal_entries.items()
-            ]
-        else:
-            entries = legal_entries
-
         # When multiple distinct legal actions share a policy index (e.g. two
-        # friendly units able to attack the same cell, or 8 unit types under
-        # the legacy 10-plane head), divide that plane cell's prior equally so
-        # every legal edge receives non-zero prior mass and priors sum to ~1.
-        flat_counts = Counter(flat_idx for _akey, flat_idx, _info in entries)
+        # friendly units able to attack the same cell), divide that plane
+        # cell's prior equally so every legal edge receives non-zero prior
+        # mass and priors sum to ~1.
+        flat_counts = Counter(flat_idx for _akey, flat_idx, _info in legal_entries)
 
-        for action_key, flat_idx, action_info in entries:
+        for action_key, flat_idx, action_info in legal_entries:
             raw_prior = float(policy_probs[flat_idx]) if flat_idx < len(policy_probs) else 0.0
             prior = raw_prior / max(flat_counts[flat_idx], 1)
             child = MCTSNode(
@@ -886,14 +781,24 @@ class MCTS:
     ) -> tuple[int, np.ndarray, dict[str, Any] | None]:
         """Run MCTS and return ``(flat_action, action_probs, resolved_action_info)``.
 
-        Unlike ``select_action`` + ``get_action_info``, ``resolved_action_info``
-        points directly to the exact collision-free edge chosen by MCTS (exact
-        unit type on ``create_unit``, ``cure`` vs ``heal``, and exact source
-        unit), resolved against the live ``game_state``.
+        ``resolved_action_info`` points directly to the exact collision-free
+        edge chosen by MCTS (exact unit type on ``create_unit``, ``cure`` vs
+        ``heal``, and exact source unit), resolved against the live
+        ``game_state``. ``flat_action`` is that edge's policy index: it alone
+        cannot say which unit acts.
+
+        Args:
+            game_state: Current GameState.
+            temperature: >0 samples an edge in proportion to visit counts
+                (sharpened by ``1 / temperature``). 0 is greedy: the policy
+                index with the most visits summed over its edges,
+                ``argmax(action_probs)`` (ties: the lower index), then the
+                most-visited edge on that index (ties: the higher prior).
+            add_noise: Whether to add Dirichlet noise at root.
         """
         action_probs, _ = self.search(game_state, add_noise=add_noise)
         root = self._last_root
-        et_idx = end_turn_flat_index(self.grid_width, self.grid_height, self.num_action_types)
+        et_idx = end_turn_flat_index(self.grid_width, self.grid_height)
 
         if root is None or not root.children:
             self._last_action_key = ("end_turn",)
@@ -904,9 +809,15 @@ class MCTS:
         chosen_child: MCTSNode
 
         if temperature == 0:
-            # Pick the flat index with the highest total visit probability so
-            # ``flat_action == int(np.argmax(action_probs))`` always holds, then
-            # select the highest-visit collision-free edge within that index.
+            # The policy index with the most visits over its edges -- the
+            # distribution ``action_probs`` holds and the policy head is
+            # trained on -- then that index's most-visited edge. Not the
+            # single most-visited edge: expansion splits an index's prior
+            # among the edges that share it (two units that can reach one
+            # cell), so each collects only part of the index's visits and a
+            # lone edge, end_turn above all, would win far too often. Index
+            # ties go to the lower index, so end_turn (the last plane) loses
+            # them; breaking them by prior instead measured clearly weaker.
             best_flat = int(np.argmax(action_probs))
             matching = [(k, c) for k, c in children_items if c.action == best_flat]
             if matching:
@@ -946,31 +857,12 @@ class MCTS:
                 resolved_info = self.get_action_info(game_state, flat_action)
         return flat_action, action_probs, resolved_info
 
-    def select_action(self, game_state, temperature: float = 1.0, add_noise: bool = True) -> tuple[int, np.ndarray]:
-        """
-        Run MCTS and select an action.
-
-        Args:
-            game_state: Current GameState.
-            temperature: Controls exploration vs. exploitation.
-                         >0 for proportional to visit counts,
-                         0 for greedy (argmax).
-            add_noise: Whether to add Dirichlet noise at root.
-
-        Returns:
-            (selected_flat_action, action_probs) where action_probs is the
-            full MCTS policy distribution.
-        """
-        flat_action, action_probs, _info = self.select_action_with_info(
-            game_state,
-            temperature=temperature,
-            add_noise=add_noise,
-        )
-        return flat_action, action_probs
-
     def get_action_info(self, game_state, flat_action: int) -> dict | None:
         """
         Resolve a flat action index to a structured action using legal actions.
+
+        Several legal actions can share one flat index (the index names the
+        target cell, not the acting unit); the first one enumerated is returned.
 
         Args:
             game_state: Current GameState.
@@ -980,9 +872,7 @@ class MCTS:
             Dict with 'key' and 'action', or None if not found.
         """
         node = MCTSNode(game_state=game_state)
-        legal_flat = node.get_legal_flat_actions(
-            self.grid_width,
-            self.grid_height,
-            num_action_types=self.num_action_types,
-        )
-        return legal_flat.get(flat_action)
+        for _akey, flat_idx, info in node.get_legal_action_entries(self.grid_width, self.grid_height):
+            if flat_idx == flat_action:
+                return info
+        return None

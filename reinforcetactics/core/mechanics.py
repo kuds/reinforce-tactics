@@ -265,48 +265,6 @@ class GameMechanics:
         return GameMechanics._is_ally_in_ability_range("attack_buff", sorcerer, unit, teams) and not unit.has_attack_buff()
 
     @staticmethod
-    def get_hasteable_allies(sorcerer, units):
-        """
-        Get list of friendly units that can receive Haste from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units (excluding sorcerer) within the haste range that haven't been hasted
-        """
-        return [unit for unit in units if GameMechanics.is_hasteable_ally(sorcerer, unit)]
-
-    @staticmethod
-    def get_defence_buffable_allies(sorcerer, units, teams=None):
-        """
-        Get list of friendly units that can receive Defence Buff from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units within the buff range that don't have defence buff
-        """
-        return [unit for unit in units if GameMechanics.is_defence_buffable_ally(sorcerer, unit, teams)]
-
-    @staticmethod
-    def get_attack_buffable_allies(sorcerer, units, teams=None):
-        """
-        Get list of friendly units that can receive Attack Buff from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units within the buff range that don't have attack buff
-        """
-        return [unit for unit in units if GameMechanics.is_attack_buffable_ally(sorcerer, unit, teams)]
-
-    @staticmethod
     def apply_defence_reduction(base_damage, target_defence):
         """
         Apply defence reduction to damage using percentage reduction.
@@ -848,22 +806,34 @@ class GameMechanics:
         }
 
     @staticmethod
-    def reset_structure_if_vacated(tile, units):
-        """Reset structure HP if no unit is on it."""
-        if not tile.is_capturable():
-            return False
+    def reset_vacated_structures(grid, units):
+        """Restore full HP to every half-seized structure nobody stands on.
 
-        # Check if any unit is on this tile
-        for unit in units:
-            if unit.x == tile.x and unit.y == tile.y:
-                return False
+        The rule: a structure a unit seized without capturing returns to
+        full HP at the end of the turn in which it is left empty. It is
+        read off the board (capturable, damaged, unoccupied, not
+        regenerating) and not off per-unit move bookkeeping, which
+        ``Unit.end_unit_turn`` and haste clear before the turn ends, so
+        every driver of the engine plays the same rule. A tile whose seizer
+        was killed is ``regenerating`` and is left to
+        ``regenerate_structures``.
 
-        if tile.health < tile.max_health:
-            tile.health = tile.max_health
-            tile.regenerating = False
-            return True
-
-        return False
+        Returns:
+            The tiles that were restored.
+        """
+        occupied = {(unit.x, unit.y) for unit in units}
+        restored = []
+        for row in grid.tiles:
+            for tile in row:
+                if (
+                    tile.is_capturable()
+                    and tile.health < tile.max_health
+                    and not tile.regenerating
+                    and (tile.x, tile.y) not in occupied
+                ):
+                    tile.health = tile.max_health
+                    restored.append(tile)
+        return restored
 
     @staticmethod
     def regenerate_structures(grid, units):

@@ -25,11 +25,7 @@ from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
-from reinforcetactics.utils.replay_actions import (
-    execute_replay_action,
-    get_schema_version,
-    replay_game_state_kwargs,
-)
+from reinforcetactics.utils.replay_actions import execute_replay_action, get_schema_version, new_replay_game
 
 # Default border size for replay padding (same as UI)
 REPLAY_BORDER_SIZE = 2
@@ -49,6 +45,9 @@ class ReplayPlayer:
         self.replay_data = replay_data
         self.actions = replay_data.get("actions", [])
         self.game_info = replay_data.get("game_info", {})
+        # Refuse a replay in a schema playback no longer supports (ValueError
+        # with the reason) before anything is built from it.
+        get_schema_version(self.game_info)
 
         # Frame the map for display the way UI games are (minimum size plus a
         # water border); _translate_coords maps the recorded coordinates in.
@@ -61,11 +60,6 @@ class ReplayPlayer:
         self.paused = True
         # True while the progress bar is being dragged (scrubbing)
         self.scrubbing = False
-
-        # v2 replays carry per-action outcome data so we can apply
-        # recorded effects directly instead of re-calling the engine.
-        # v1 (legacy) replays fall through to the recompute path.
-        self.schema_version = get_schema_version(self.game_info)
 
         # Actions record 0-based turn numbers; the in-game HUD shows 1-based
         # ("Turn 1" on the opening move), so the info panel displays 1-based
@@ -90,9 +84,7 @@ class ReplayPlayer:
         self.current_action_description = ""
 
         # Create initial game state with padded map
-        from reinforcetactics.core.game_state import GameState
-
-        self.game_state = GameState(padded_map, **replay_game_state_kwargs(self.game_info))
+        self.game_state = new_replay_game(self.game_info, padded_map, self._translate_coords)
 
         # Create renderer with 100px reserved below the board for the 40px info
         # bar + 60px control bar so bottom map rows are never obscured, and a
@@ -209,7 +201,7 @@ class ReplayPlayer:
         Args:
             action: Action dictionary to execute
         """
-        execute_replay_action(self.game_state, action, self._translate_coords, self.schema_version)
+        execute_replay_action(self.game_state, action, self._translate_coords)
 
     def update(self):
         """Update replay playback."""
@@ -246,9 +238,7 @@ class ReplayPlayer:
         reloads every sprite from disk, which made each backward step,
         turn skip, and seek visibly hitch.
         """
-        from reinforcetactics.core.game_state import GameState
-
-        self.game_state = GameState(self.initial_map_data, **replay_game_state_kwargs(self.game_info))
+        self.game_state = new_replay_game(self.game_info, self.initial_map_data, self._translate_coords)
         self.renderer.game_state = self.game_state
 
     def toggle_pause(self):

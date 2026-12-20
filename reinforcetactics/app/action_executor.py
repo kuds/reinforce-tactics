@@ -130,29 +130,3 @@ def resolve_action_menu_result(
         return run_unit_action(game, menu_result["action"], unit, selected_unit=selected_unit)
 
     return None
-
-
-def handle_action_menu_result(game, menu_result, active_menu_ref, target_selection_unit_ref, selected_unit_ref):
-    """Backward-compatible wrapper around :func:`resolve_action_menu_result`."""
-    outcome = resolve_action_menu_result(
-        game,
-        menu_result,
-        target_selection_unit_ref[0],
-        selected_unit=selected_unit_ref[0],
-    )
-    if outcome is None:
-        return None
-    if outcome.close_menu:
-        active_menu_ref[0] = None
-    target_selection_unit_ref[0] = outcome.target_selection_unit
-    selected_unit_ref[0] = outcome.selected_unit
-    if menu_result.get("type") == "action_selected":
-        return (outcome.target_selection_mode, outcome.target_selection_action)
-    return None
-
-
-def execute_unit_action(game, action, unit, selected_unit_ref):
-    """Backward-compatible wrapper around :func:`run_unit_action`."""
-    outcome = run_unit_action(game, action, unit, selected_unit=selected_unit_ref[0])
-    selected_unit_ref[0] = outcome.selected_unit
-    return (outcome.target_selection_mode, outcome.target_selection_action, outcome.target_selection_unit)

@@ -10,20 +10,17 @@ services:
       # Configuration file
       - ./config.json:/app/config/config.json:ro
 
-      # Output directories (results, conversations, replays)
+      # Output directories (results, replays)
       - ./output:/app/output
 
       # Maps directory (read-only)
       - ../../maps:/app/maps:ro
 
-    # Environment variables for API keys
+    # Environment variables (optional)
     # Set these in your shell or .env file before running
     environment:
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
-      # Logging (optional): RT_LOG_LEVEL is a level SPEC such as DEBUG or
-      # INFO,reinforcetactics.game.llm_bot=DEBUG (default INFO); RT_LOG_FORMAT=json
+      # Logging: RT_LOG_LEVEL is a level SPEC such as DEBUG or
+      # INFO,reinforcetactics.tournament=DEBUG (default INFO); RT_LOG_FORMAT=json
       # prints JSON lines on the console (docker logs) instead of text
       - RT_LOG_LEVEL=${RT_LOG_LEVEL:-}
       - RT_LOG_FORMAT=${RT_LOG_FORMAT:-}

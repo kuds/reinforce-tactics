@@ -71,13 +71,13 @@ class TestWandbRemovalAndCloudScripts:
         assert proc.returncode != 0
         assert "REPLICA_COUNT" in (proc.stdout + proc.stderr)
 
-    def test_train_feudal_rl_auto_selects_feudal_mode_and_omits_wandb(self):
+    def test_train_feudal_rl_omits_wandb(self):
         mod = _load_script_module("scripts/train/train_feudal_rl.py", "train_feudal_rl_phase_a")
         with pytest.raises(SystemExit):
             mod.parse_args(["--wandb"])
 
         args = mod.parse_args(["--config", "configs/feudal/feudal_rl.yaml"])
-        assert args.mode == "feudal"
+        assert args._cfg.algorithm == "feudal"
 
 
 # ---------------------------------------------------------------------------
@@ -102,8 +102,8 @@ class TestCloudStorageAndVertexSync:
         uploaded: list[str] = []
         uploader.upload_file = lambda local, remote: uploaded.append(remote) or f"gs://b/{remote}"  # type: ignore[method-assign]
 
-        count = uploader.upload_directory(str(tmp_path), remote_prefix="run1")
-        assert count == 2
+        result = uploader.upload_directory(str(tmp_path), remote_prefix="run1")
+        assert result.uploaded == 2 and result.complete
         assert sorted(uploaded) == ["run1/nested/config.json", "run1/stage_final.zip"]
 
     def test_seed_sync_manifest_skips_unchanged_restored_files(self, tmp_path):
@@ -154,13 +154,14 @@ class TestCloudStorageAndVertexSync:
 
         # Modifying the file (new size) triggers an upload on the next sync.
         ckpt.write_bytes(b"updated-weights-longer")
-        assert sync_directories(
+        synced = sync_directories(
             "gs://bucket/prefix",
             {"models": "models"},
             root=str(tmp_path),
             manifest=manifest,
             client=_FakeClient(),
-        ) == {"models": 1}
+        )
+        assert {name: result.uploaded for name, result in synced.items()} == {"models": 1}
         assert uploaded == ["prefix/models/stage1.zip"]
 
 
@@ -696,9 +697,9 @@ class TestCallbacksBootstrapSummaryAndSeeds:
         eff_b = apply_overrides(base_cfg, {"ppo.ent_coef": 0.02})
         assert sr.config_digest(eff_a) != sr.config_digest(eff_b)
 
-        # Verify scripts/train/run_seeds.py uses sr.config_digest(effective) rather than base cfg.
+        # Verify scripts/train/run_seeds.py digests the effective config (the part the runner reads) rather than base cfg.
         source = (REPO_ROOT / "scripts/train/run_seeds.py").read_text(encoding="utf-8")
-        assert "sr.config_digest(effective)" in source
+        assert "sr.config_digest(_consumed(effective))" in source
         assert "sr.config_digest(cfg)" not in source
 
 

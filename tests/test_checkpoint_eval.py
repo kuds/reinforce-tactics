@@ -266,3 +266,10 @@ def test_milestone_scores_the_recorded_handoff_weights(run, tmp_path):
     (stage / "config.json").write_text(json.dumps({"extra": record}))
     with pytest.raises(ValueError, match="no promoted checkpoint"):
         evaluate_checkpoint(None, config, [], **options)
+    # A stage record cut short by a kill is named; a missing one is a stage that never promoted.
+    (stage / "config.json").write_text('{"extra": {"promoted": tr')
+    with pytest.raises(ValueError, match=r"starter/config\.json: is not valid JSON"):
+        evaluate_checkpoint(None, config, [], **options)
+    (stage / "config.json").unlink()
+    with pytest.raises(ValueError, match="no promoted checkpoint"):
+        evaluate_checkpoint(None, config, [], **options)

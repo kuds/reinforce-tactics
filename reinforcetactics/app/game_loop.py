@@ -7,6 +7,7 @@ This module manages the main game loop, game session, and game modes.
 
 import logging
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 
 import pygame
@@ -14,6 +15,7 @@ import pygame
 from reinforcetactics.app.bot_factory import create_bots_from_config
 from reinforcetactics.app.input_handler import InputHandler
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.core.setup import GameSetup, load_map_data, new_game
 from reinforcetactics.game.bot_registry import DEFAULT_DIFFICULTY
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import PLAYER_COLORS
@@ -255,7 +257,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
 
         # Auto-save replay on mid-game quit
         if self.game.action_history:
-            replay_path = self.game.save_replay_to_file()
+            replay_path = _autosave_replay(self.game)
             if replay_path:
                 print(f"Replay saved to {replay_path}")
 
@@ -540,7 +542,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
         print(f"\n🎉 Game Over! {_winner_text(self.game)}")
 
         # Automatically save replay
-        replay_path = self.game.save_replay_to_file()
+        replay_path = _autosave_replay(self.game)
         if replay_path:
             print(f"📼 Replay saved to {replay_path}")
 
@@ -554,6 +556,20 @@ class GameSession:  # pylint: disable=too-few-public-methods
         result = game_over_menu.run()
 
         return result if result else "main_menu"
+
+
+def _autosave_replay(game):
+    """Save the game's replay; the path, or None if it could not be written.
+
+    A failed write (a full disk, a read-only folder) is logged rather than
+    raised: it must not take the game-over screen or the way back to the
+    menu with it.
+    """
+    try:
+        return game.save_replay_to_file()
+    except OSError:
+        logger.exception("Could not save the replay")
+        return None
 
 
 def _winner_text(game):
@@ -641,12 +657,13 @@ def _launch_session(game, renderer, bots, bot_notices, num_players=None):
 
 
 def start_new_game(
-    mode="human_vs_computer",
+    mode="1v1",
     selected_map=None,
     player_configs=None,
     fog_of_war=False,
     num_players=None,
     max_turns=None,
+    engine_overrides=None,
 ):
     """
     Start a new game with the specified mode, map, and player configurations.
@@ -660,6 +677,9 @@ def start_new_game(
             seat count of the chosen mode. When omitted it is the number of
             player_configs, else the seat count of ``mode``, else 2.
         max_turns: Optional turn limit for the match (``None`` for unlimited).
+        engine_overrides: Optional rule variant for the match (see
+            ``GameState``), as the env, the tournament runner and the bot
+            ladder take it.
 
     Returns:
         'new_game', 'main_menu' or 'quit' for the caller's navigation, or
@@ -691,14 +711,16 @@ def start_new_game(
     try:
         # Play on the same coordinates used by training and saved policies.
         # The renderer sizes its board and HUD independently.
-        map_data = FileIO.map_for_new_game(selected_map, num_players)
-        if map_data is None:
-            print("Failed to load map")
-            return "main_menu"
-
-        # Get settings for enabled units
         settings = get_settings()
-        enabled_units = settings.get_enabled_units()
+        setup = GameSetup(
+            map_file=None if selected_map == "random" else selected_map,
+            num_players=num_players,
+            max_turns=max_turns,
+            enabled_units=settings.get_enabled_units(),
+            fog_of_war=fog_of_war,
+            engine_overrides=engine_overrides,
+        )
+        map_data = load_map_data(setup)
 
         # Teams (review core-4): a map declares its own on its HQ codes, and
         # GameState derives them; for a map that declares none (e.g. a random
@@ -707,23 +729,13 @@ def start_new_game(
         if teams and GameState.map_team_declarations(map_data, num_players):
             teams = None
 
-        # Create game state with enabled units from settings
-        game = GameState(
-            map_data,
-            num_players=num_players,
-            enabled_units=enabled_units,
-            fog_of_war=fog_of_war,
-            teams=teams,
-            max_turns=max_turns,
-        )
+        # A map the seats do not fit, or a missing file, raises here and is
+        # reported below.
+        game = new_game(replace(setup, map_data=map_data, teams=teams))
 
         # GameState computes fog-of-war visibility itself
         if fog_of_war:
             print("Fog of war enabled!")
-
-        # Store map file for saving
-        if selected_map != "random":
-            game.map_file_used = selected_map
 
         # Set player configurations
         if player_configs:
@@ -740,14 +752,7 @@ def start_new_game(
         # Create renderer (resizable viewport with camera panning & zoom for large maps)
         renderer = Renderer(game, frame_board=True, resizable=True)
         bot_notices = []
-        bots = create_bots_from_config(game, game.player_configs, settings, notices=bot_notices)
-
-        # Legacy mode: Ensure bot for player 2 in human_vs_computer
-        if mode == "human_vs_computer" and 2 not in bots:
-            from reinforcetactics.game.bot import SimpleBot
-
-            bots[2] = SimpleBot(game, player=2)
-            print("Bot created for Player 2")
+        bots = create_bots_from_config(game, game.player_configs, notices=bot_notices)
 
         return _launch_session(game, renderer, bots, bot_notices, num_players=num_players)
 
@@ -762,50 +767,6 @@ def start_new_game(
         # Standalone callers release Pygame on exit; play_mode keeps one
         # display session alive across matches via managed_display_session().
         _quit_display_if_unmanaged()
-
-
-def _map_data_for_save(save_data):
-    """
-    Rebuild the map a save's unit and structure coordinates refer to.
-
-    The terrain a save records (``GameState.to_dict`` writes ``map_data``) is
-    used first: it is exactly the grid the game was played on. Older saves
-    only name their map file and use the historically padded GUI grid.
-
-    Args:
-        save_data: Parsed save dictionary
-
-    Returns:
-        The map data, or None if the save records neither terrain nor a map
-        file (a random-map save written before the terrain was recorded).
-        A freshly generated random map would put the saved units on
-        different terrain, so there is no such fallback.
-    """
-    map_data = GameState.saved_map_data(save_data)
-    if map_data is not None:
-        return map_data
-
-    map_file = save_data.get("map_file")
-    if map_file:
-        return FileIO.load_map(map_file, for_ui=True, border_size=2)
-
-    return None
-
-
-def restore_saved_game(save_data):
-    """
-    Rebuild the GameState of a parsed save, the way Load Game does.
-
-    Args:
-        save_data: Parsed save dictionary (as returned by LoadGameMenu)
-
-    Returns:
-        The restored GameState, or None if the save's map can't be rebuilt
-    """
-    map_data = _map_data_for_save(save_data)
-    if map_data is None:
-        return None
-    return GameState.from_dict(save_data, map_data)
 
 
 def load_saved_game(save_data=None):
@@ -832,16 +793,12 @@ def load_saved_game(save_data=None):
         return
 
     try:
-        # Restore game state
-        game = restore_saved_game(save_data)
-        if game is None:
-            if save_data.get("map_file"):
-                print(f"❌ This save can't be loaded: its map file {save_data['map_file']} could not be read.")
-            else:
-                print("❌ This save can't be loaded: it was made on a random map before saves recorded their terrain.")
-            return "main_menu"
+        # Restore game state on the terrain the save recorded. A save in a
+        # format the game no longer loads raises ValueError with the reason,
+        # reported below.
+        game = GameState.from_dict(save_data)
 
-        # from_dict restores the saved fog of war (or rebuilds it for an old save)
+        # from_dict restores the saved fog of war
         if game.fog_of_war:
             print("Fog of war enabled!")
 
@@ -856,18 +813,8 @@ def load_saved_game(save_data=None):
             return result if result else "quit"
 
         # Create bots
-        settings = get_settings()
-        bots = {}
         bot_notices = []
-        if game.player_configs:
-            bots = create_bots_from_config(game, game.player_configs, settings, notices=bot_notices)
-        else:
-            # Fallback for old saves
-            from reinforcetactics.game.bot import SimpleBot
-
-            for player_num in range(2, game.num_players + 1):
-                bots[player_num] = SimpleBot(game, player=player_num)
-                print(f"Bot created for Player {player_num} (loaded game - legacy)")
+        bots = create_bots_from_config(game, game.player_configs, notices=bot_notices)
 
         print(f"\n✅ Game loaded! Turn {game.turn_number}, Player {game.current_player}'s turn")
         print("\nControls:")

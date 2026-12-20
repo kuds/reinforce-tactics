@@ -177,19 +177,25 @@ class TestMapSelectionMenu:
         # Skirmish has a scenario save AND works as an ordinary new game.
         assert {"random", "skirmish", "beginner"} <= offered
 
-    def test_custom_new_game_maps_need_an_owned_building_per_seat(self, pygame_init, tmp_path):
+    def test_custom_new_game_maps_need_a_headquarters_and_a_building_per_seat(self, pygame_init, tmp_path):
         mode_dir = tmp_path / "2v2"
         mode_dir.mkdir()
         playable = mode_dir / "custom.csv"
-        playable.write_text("b_1_1,b_2_2,b_3_1,b_4_2\n")
-        incomplete = mode_dir / "in_progress.csv"
-        incomplete.write_text("b_1_1,b_2_2,b_3_1,h_4_2,b\n")
+        playable.write_text("h_1_1,h_2_2,h_3_1,h_4_2\nb_1_1,b_2_2,b_3_1,b_4_2\n")
+        # Seat 4 cannot recruit, seat 1 has no headquarters, a fifth player has no seat.
+        unfinished = {
+            "in_progress.csv": "h_1_1,h_2_2,h_3_1,h_4_2\nb_1_1,b_2_2,b_3_1,b\n",
+            "no_headquarters.csv": "b_1_1,h_2_2,h_3_1,h_4_2\nb_1_1,b_2_2,b_3_1,b_4_2\n",
+            "five_players.csv": "h_1_1,h_2_2,h_3_1,h_4_2\nb_1_1,b_2_2,b_3_1,b_4_2\nt_5,p,p,p\n",
+        }
+        for name, text in unfinished.items():
+            (mode_dir / name).write_text(text)
 
         menu = MapSelectionMenu(maps_dir=str(tmp_path), game_mode="2v2")
         assert menu.available_maps == ["random", str(playable)]
         assert menu.options[1][1]() == str(playable)
         editor = MapSelectionMenu(maps_dir=str(tmp_path), game_mode="2v2", for_editor=True)
-        assert str(incomplete) in editor.available_maps
+        assert {str(mode_dir / name) for name in unfinished} <= set(editor.available_maps)
 
     def test_map_selection_returns_full_path(self, pygame_init):
         """Test that selecting a map returns the full path."""
@@ -448,7 +454,6 @@ class TestPlayerConfigMenu:
 
         menu = PlayerConfigMenu()
         menu.lang = Language("french")
-        menu.available_llm_bots = {}
         menu.modelbot_available = False
         expected = [
             ("difficulty_beginner", "Débutant"),

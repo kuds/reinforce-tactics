@@ -49,7 +49,7 @@ build/
 # benchmarks/ stay tracked.
 /benchmarks/bootstrap/
 
-# Secrets: provider API keys in .env files and GCP credential JSON, anywhere
+# Secrets: API keys in .env files and GCP credential JSON, anywhere
 # in the tree (docker/tournament/.gitignore only covers its own directory).
 .env
 .env.*
