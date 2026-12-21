@@ -271,6 +271,7 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
             n_epochs=1,
             gamma=0.97,
             ent_coef=0.01,
+            seed=42,  # a curriculum's: the archive stores it
             device="cpu",
             policy_kwargs={"channels": 8, "num_res_blocks": 1, "global_hidden_dim": 16, "action_hidden_dim": 8},
         )
@@ -311,6 +312,7 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
     ns_ho["eval_env"].close()
     assert isinstance(ns_ho["model"], TurnDiscountedMaskablePPO)
     assert isinstance(ns_ho["model"].policy, SpatialPointerPolicy)
+    assert ns_ho["model"].seed == cfg.seed == 0  # the run's own
     # The envs pay the shaping reward as the checkpoint's critic discounts it (they paid it on every step).
     for env in (ns_ho["vec_env"].unwrapped.envs[0], ns_ho["eval_env"]):
         assert (env.unwrapped.per_turn_potential, env.unwrapped.gamma) == (True, 0.97)
