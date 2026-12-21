@@ -171,7 +171,9 @@ def test_ppo_bootstrap_unlocks_flat_bc_confirmed_snapshot_and_resume_train_metri
 
 
 def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, monkeypatch):
-    """Execute ppo_training.ipynb cells end-to-end: cold self-play, resume, and SpatialPointerPolicy hand-off."""
+    """Execute ppo_training.ipynb cells end-to-end: cold self-play, resume, SpatialPointerPolicy hand-off, its resume."""
+    from stable_baselines3.common.callbacks import BaseCallback
+
     from reinforcetactics.rl.callbacks import save_model_atomically
     from reinforcetactics.rl.config import load_config, save_config
     from reinforcetactics.rl.masking import make_maskable_vec_env
@@ -272,6 +274,7 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
             device="cpu",
             policy_kwargs={"channels": 8, "num_res_blocks": 1, "global_hidden_dim": 16, "action_hidden_dim": 8},
         )
+        ptr_model.num_timesteps = 5000  # a curriculum's steps: far past the self-play budget below
         handoff_ckpt = tmp_path / "bootstrap_phase_b_final.zip"
         save_model_atomically(ptr_model, handoff_ckpt)
     finally:
@@ -280,6 +283,7 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
     # As the shipped self_play.yaml, the config does not say how to discount (a saved config names every field).
     raw = cfg.to_dict()
     del raw["ppo"]["turn_discounting"], raw["env"]["per_turn_potential"]
+    raw["total_timesteps"] = 64
     handoff_cfg_path = tmp_path / "tiny_handoff.json"
     handoff_cfg_path.write_text(json.dumps(raw), encoding="utf-8")
 
@@ -292,8 +296,19 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
     assert ns_ho["INCLUDE_ACTION_DESCRIPTORS"] is True
     exec(envs_src, ns_ho)
     exec(model_src, ns_ho)
-    exec(train_src, ns_ho)
-    exec(save_src, ns_ho)
+
+    # Killed after its first checkpoint, pool snapshot and eval, at step 5,032 of 5,064.
+    class Disconnect(BaseCallback):
+        def _on_step(self) -> bool:
+            if self.num_timesteps > 5040:
+                raise KeyboardInterrupt
+            return True
+
+    ns_ho["Disconnect"] = Disconnect
+    with pytest.raises(KeyboardInterrupt):
+        exec(train_src.replace("CallbackList(callbacks)", "CallbackList([*callbacks, Disconnect()])"), ns_ho)
+    ns_ho["vec_env"].close()
+    ns_ho["eval_env"].close()
     assert isinstance(ns_ho["model"], TurnDiscountedMaskablePPO)
     assert isinstance(ns_ho["model"].policy, SpatialPointerPolicy)
     # The envs pay the shaping reward as the checkpoint's critic discounts it (they paid it on every step).
@@ -301,8 +316,35 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
         assert (env.unwrapped.per_turn_potential, env.unwrapped.gamma) == (True, 0.97)
     handed_off = load_config(ns_ho["RUN_DIR"] / "resolved_config.yaml")
     assert (handed_off.ppo.turn_discounting, handed_off.env.per_turn_potential) == (True, True)
+
+    # 4. Resume the hand-off. Say its best model won every game: the resumed run's evals win none.
+    ho_dir = ns_ho["RUN_DIR"]
+    rows = [json.loads(line) for line in (ho_dir / "eval_results.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row["saved_best"] for row in rows)
+    for row in rows:
+        row["gate_win_rate"] = 1.0 if row["saved_best"] else 0.5
+    (ho_dir / "eval_results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    best_model = (ho_dir / "best_model.zip").read_bytes()
+
+    ns_ho_res: dict = {"SAVE_DIR": tmp_path / "out_ho", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(imports_src, ns_ho_res)
+    cfg_ho_res_src = configure_src.replace("RESUME_DIR = None", f"RESUME_DIR = {str(ho_dir)!r}")
+    exec(cfg_ho_res_src, ns_ho_res)
+    exec(envs_src, ns_ho_res)
+    # The workers' pool already holds the snapshot on disk (it started empty).
+    assert [d["pool_size"] for d in ns_ho_res["vec_env"].env_method("describe_opponent")] == [1, 1]
+    exec(model_src, ns_ho_res)
+    assert ns_ho_res["model"].num_timesteps == 5032
+    exec(train_src, ns_ho_res)
+    exec(save_src, ns_ho_res)
+    # The rest of the budget is trained (none was: the curriculum's 5,000 steps counted against it).
+    assert ns_ho_res["model"].num_timesteps == 5064
+    # An eval ran, and it did not replace the better model (the first one after a resume always did).
+    assert len(ns_ho_res["results"]) > len(rows)
+    assert ns_ho_res["eval_callback"].best_win_rate == 1.0
+    assert (ho_dir / "best_model.zip").read_bytes() == best_model
     # The record holds the settings that trained, which are the checkpoint's (it held the config's).
-    record = json.loads((ns_ho["RUN_DIR"] / "config.json").read_text(encoding="utf-8"))
+    record = json.loads((ho_dir / "config.json").read_text(encoding="utf-8"))
     assert (record["extra"]["policy"], record["extra"]["turn_discounting"]) == ("SpatialPointerPolicy", True)
     trained = record["hyperparams"]
     assert (
@@ -314,6 +356,21 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
             cfg.ppo.ent_coef,
         )
     )
+
+    # 5. The budget is used up now, so another resume stops before it builds or writes anything.
+    final_model = (ho_dir / "final_model.zip").stat().st_mtime_ns
+    ns_done: dict = {"SAVE_DIR": tmp_path / "out_ho", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(imports_src, ns_done)
+    with pytest.raises(ValueError, match="Nothing left to train.*step 5,064.*started at step 5,000.*budget of 64") as stop:
+        exec(cfg_ho_res_src, ns_done)
+    assert "is missing" not in str(stop.value)
+    # A hand-off from before the start step was recorded counts from 0, and the error says what to set.
+    (ho_dir / "run_start.json").unlink()
+    with pytest.raises(ValueError, match="started at step 0 with a budget of 64") as stop:
+        exec(cfg_ho_res_src, ns_done)
+    assert "run_start.json is missing" in str(stop.value)
+    exec(cfg_ho_res_src.replace("OVERRIDE_TOTAL_TIMESTEPS = None", "OVERRIDE_TOTAL_TIMESTEPS = 5096"), ns_done)
+    assert (ho_dir / "final_model.zip").stat().st_mtime_ns == final_model
 
 
 @pytest.mark.parametrize("label", ["feudal", "alphazero"])
