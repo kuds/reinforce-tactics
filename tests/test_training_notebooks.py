@@ -374,6 +374,17 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
     exec(cfg_ho_res_src.replace("OVERRIDE_TOTAL_TIMESTEPS = None", "OVERRIDE_TOTAL_TIMESTEPS = 5096"), ns_done)
     assert (ho_dir / "final_model.zip").stat().st_mtime_ns == final_model
 
+    # 6. Against another eval opponent the old score says nothing, so the first eval's model becomes the best.
+    ns_opp: dict = {"SAVE_DIR": tmp_path / "out_ho", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(imports_src, ns_opp)
+    cfg_opp_src = cfg_ho_res_src.replace("OVERRIDE_TOTAL_TIMESTEPS = None", "OVERRIDE_TOTAL_TIMESTEPS = 5096").replace(
+        "OVERRIDE_EVAL_OPPONENT = None", 'OVERRIDE_EVAL_OPPONENT = "simple"'
+    )
+    for source in (cfg_opp_src, envs_src, model_src, train_src, save_src):
+        exec(source, ns_opp)
+    assert [row["eval_opponent"] for row in ns_opp["results"]][-2:] == ["random", "simple"]
+    assert ns_opp["results"][-1]["saved_best"] and (ho_dir / "best_model.zip").read_bytes() != best_model
+
 
 @pytest.mark.parametrize("label", ["feudal", "alphazero"])
 def test_ppo_training_notebook_judges_the_pairing_for_what_it_trains(tmp_path, monkeypatch, label):
