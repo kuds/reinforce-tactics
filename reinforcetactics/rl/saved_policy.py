@@ -141,11 +141,13 @@ def reward_config_warnings(path: str | Path, reward_config: Mapping[str, float] 
     the ones in the checkpoint's training record. Empty when they are the
     same, or when there is no record to compare with.
     """
+    from yaml import YAMLError
+
     from reinforcetactics.rl.gym_env import DEFAULT_REWARD_CONFIG
 
     try:
         recorded, source = recorded_env_kwargs(path)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, YAMLError) as exc:
         message = (
             f"Could not read the rewards the checkpoint was trained with, so they were not compared with this run's: {exc}"
         )

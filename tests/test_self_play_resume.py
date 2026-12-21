@@ -623,9 +623,11 @@ class TestResumeFollowsTheCheckpointsDiscounting:
         assert "seize_progress 0.0 -> 5.0, seize_progress_potential 1.5 -> 0.0" in message
         assert str(phase_b_checkpoint.parent / "config.json") in message
 
-    def test_a_record_that_cannot_be_read_is_said_so(self, train_script, phase_b_checkpoint, tmp_path):
+    @pytest.mark.parametrize("record", ["config.json", "resolved_config.yaml"])
+    def test_a_record_that_cannot_be_read_is_said_so(self, train_script, phase_b_checkpoint, tmp_path, record):
+        """The YAML one is what a stage that has not finished has; its parse error ended the script."""
         (tmp_path / "final_model.zip").write_bytes(phase_b_checkpoint.read_bytes())
-        (tmp_path / "config.json").write_text("{", encoding="utf-8")
+        (tmp_path / record).write_text("{", encoding="utf-8")
         args = self._args(train_script, tmp_path / "final_model.zip", tmp_path)
         assert (args.turn_discounting, args.per_turn_potential) == (True, True)  # from the archive
         assert "Could not read the rewards the checkpoint was trained with" in args._resume_notes[-1][1]
