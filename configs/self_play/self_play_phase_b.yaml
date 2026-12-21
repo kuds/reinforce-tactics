@@ -1,0 +1,36 @@
+# Self-play for a phase B checkpoint: extends self_play.yaml with the policy,
+# the discounting and the seize rewards of configs/ppo/bootstrap_phase_b.yaml
+# (what each one does is explained there), so the run trains the MDP that
+# curriculum trains. The opponent pool, the map, the clock and the PPO
+# settings are self_play.yaml's.
+#
+# With self_play.yaml instead, --resume-from still takes the policy and the
+# discounting from the checkpoint, but the env pays the flat seize_progress
+# reward (with a warning in the log).
+#
+# Run with:
+#   python scripts/train/train_self_play.py --config configs/self_play/self_play_phase_b.yaml --strict \
+#       --resume-from <the curriculum's final_model.zip>
+extends: self_play.yaml
+
+env:
+  # Shaping is paid at game-turn boundaries, where ppo.turn_discounting discounts.
+  per_turn_potential: true
+  include_action_descriptors: true
+  reward_config:
+    seize_progress: 0.0
+    seize_progress_potential: 1.5
+
+ppo:
+  # A cold start builds this policy; --resume-from keeps the checkpoint's own.
+  policy: SpatialPointerPolicy
+  turn_discounting: true
+  policy_kwargs:
+    __replace__: true
+    channels: 64
+    num_res_blocks: 4
+    global_hidden_dim: 128
+    action_hidden_dim: 64
+    coord_conv: true
+    net_arch:
+      vf: [128, 128]

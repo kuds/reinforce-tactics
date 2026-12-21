@@ -6,15 +6,19 @@ import inspect
 import json
 import logging
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from io import BufferedIOBase
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from gymnasium import spaces
 
 from reinforcetactics.experiments.artifacts import read_json
+from reinforcetactics.experiments.run_context import checkpoint_run_record
+
+if TYPE_CHECKING:
+    from reinforcetactics.rl.config import TrainingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,9 @@ logger = logging.getLogger(__name__)
 # training record, the checkpoint nor the caller supplies one, the env's
 # default applies and the settings report says so.
 MATCH_SETTINGS = ("map_file", "opponent", "max_steps", "max_turns", "agent_seat")
+
+# The rollout buffer an archive of TurnDiscountedMaskablePPO names.
+TURN_DISCOUNTED_BUFFER = "TurnDiscountedRolloutBuffer"
 
 
 def inspect_pt_checkpoint(path_or_ckpt: str | Path | BinaryIO | dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -67,6 +74,131 @@ def checkpoint_has_action_descriptors(path: str | Path) -> bool:
     return isinstance(obs_space, spaces.Dict) and "action_descriptors" in obs_space.spaces
 
 
+def checkpoint_turn_discounting(path: str | Path) -> tuple[bool, str]:
+    """Whether an SB3 checkpoint's learner discounted at game-turn boundaries, and where that was read.
+
+    The archive says so through its rollout buffer class, but only when the
+    run that saved it used that buffer: ``train_self_play.py`` used to
+    continue a turn-discounted checkpoint as plain ``MaskablePPO``, which
+    discounts every step, and saved archives that still name
+    ``TurnDiscountedRolloutBuffer``. Its ``config.json`` records the learner
+    that ran (``turn_discounting``), so that record is preferred where the
+    checkpoint's run directory has one.
+    """
+    from reinforcetactics.rl.gym_env import checkpoint_metadata
+
+    found = checkpoint_run_record(path)
+    if found is not None and isinstance(found[0].get("turn_discounting"), bool):
+        record, source = found
+        return record["turn_discounting"], f"recorded in {source}"
+    archived = TURN_DISCOUNTED_BUFFER in str(checkpoint_metadata(path).get("rollout_buffer_class", ""))
+    return archived, "from the archive's rollout buffer class"
+
+
+def follow_checkpoint_discounting(
+    cfg: TrainingConfig, path: str | Path, *, given: Collection[str] = ()
+) -> list[tuple[int, str]]:
+    """Set ``cfg`` to continue the checkpoint at ``path`` with the discounting it was trained with.
+
+    Its critic predicts returns under that discounting, so
+    ``ppo.turn_discounting`` follows the checkpoint
+    (:func:`checkpoint_turn_discounting`) and ``env.per_turn_potential``
+    follows ``ppo.turn_discounting``, which it must agree with
+    (:meth:`~reinforcetactics.rl.config.TrainingConfig.check_turn_shaping_pairing`,
+    which the caller runs afterwards). A setting whose dotted path is in
+    ``given`` was chosen by the user and stays. Call it before the envs are
+    built: they pay the shaping reward per step or per turn accordingly.
+
+    Returns:
+        ``(logging level, message)`` pairs for the caller to log: what
+        changed, or that the user's choice differs from the checkpoint.
+    """
+    before = (cfg.ppo.turn_discounting, cfg.env.per_turn_potential)
+    trained, source = checkpoint_turn_discounting(path)
+    how = "at game-turn boundaries" if trained else "on every step"
+    if "ppo.turn_discounting" not in given:
+        cfg.ppo.turn_discounting = trained
+    if "env.per_turn_potential" not in given:
+        cfg.env.per_turn_potential = cfg.ppo.turn_discounting
+    settings = f"ppo.turn_discounting={cfg.ppo.turn_discounting}, env.per_turn_potential={cfg.env.per_turn_potential}"
+    if cfg.ppo.turn_discounting != trained:
+        return [
+            (
+                logging.WARNING,
+                f"The checkpoint was trained discounting {how} ({source}), but this run sets {settings}: "
+                "its critic predicts returns under the other discount",
+            )
+        ]
+    if (cfg.ppo.turn_discounting, cfg.env.per_turn_potential) != before:
+        return [(logging.INFO, f"The checkpoint was trained discounting {how} ({source}): continuing with {settings}")]
+    return []
+
+
+def reward_config_warnings(path: str | Path, reward_config: Mapping[str, float] | None) -> list[tuple[int, str]]:
+    """What to log when envs with ``reward_config`` pay other rewards than the checkpoint at ``path`` was trained on.
+
+    Compares the weights in effect (the overlay on the env's defaults) with
+    the ones in the checkpoint's training record. Empty when they are the
+    same, or when there is no record to compare with.
+    """
+    from reinforcetactics.rl.gym_env import DEFAULT_REWARD_CONFIG
+
+    try:
+        recorded, source = recorded_env_kwargs(path)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        message = (
+            f"Could not read the rewards the checkpoint was trained with, so they were not compared with this run's: {exc}"
+        )
+        return [(logging.WARNING, message)]
+    if "reward_config" not in recorded:
+        return []
+    old = {**DEFAULT_REWARD_CONFIG, **(recorded["reward_config"] or {})}
+    new = {**DEFAULT_REWARD_CONFIG, **(reward_config or {})}
+    changed = [f"{key} {old.get(key)} -> {new.get(key)}" for key in {**old, **new} if old.get(key) != new.get(key)]
+    if not changed:
+        return []
+    message = (
+        f"This run pays other rewards than the checkpoint was trained with ({source}): {', '.join(changed)}. "
+        "Its critic predicts returns under the old ones. Set env.reward_config to keep them; for a "
+        "configs/ppo/bootstrap_phase_b.yaml checkpoint, configs/self_play/self_play_phase_b.yaml does"
+    )
+    return [(logging.WARNING, message)]
+
+
+# The PPO settings a checkpoint carries: a run that continues it trains with
+# these, not with its config's, unless it sets them on the loaded model.
+MODEL_PPO_SETTINGS = (
+    "learning_rate",
+    "n_steps",
+    "batch_size",
+    "n_epochs",
+    "gamma",
+    "gae_lambda",
+    "clip_range",
+    "ent_coef",
+    "vf_coef",
+    "max_grad_norm",
+    "policy_kwargs",
+)
+
+
+def model_ppo_settings(model: Any) -> dict[str, Any]:
+    """The policy and :data:`MODEL_PPO_SETTINGS` ``model`` trains with, for the record of a run that continues it.
+
+    ``policy`` is the class as ``ppo.policy`` spells it (an SB3 name, an
+    alias or a dotted path). A schedule is recorded as its current value.
+    """
+    from reinforcetactics.rl.pointer_policy import KNOWN_POLICY_ALIASES
+
+    policy = type(model.policy)
+    names = {cls: name for name, cls in {**type(model).policy_aliases, **KNOWN_POLICY_ALIASES}.items()}
+    settings: dict[str, Any] = {"policy": names.get(policy, f"{policy.__module__}.{policy.__qualname__}")}
+    for key in MODEL_PPO_SETTINGS:
+        value = getattr(model, key)
+        settings[key] = value(model._current_progress_remaining) if callable(value) else value
+    return settings
+
+
 def load_saved_policy(
     path: str | Path | BufferedIOBase,
     *,
@@ -84,6 +216,10 @@ def load_saved_policy(
     ``tensorboard_log`` and ``turn_discounting``. When ``turn_discounting`` is
     ``None`` and the saved archive recorded ``TurnDiscountedRolloutBuffer``,
     loads as :class:`~reinforcetactics.rl.ppo_extensions.TurnDiscountedMaskablePPO`.
+    A run that continues training resolves it first, before it builds the envs
+    (:func:`follow_checkpoint_discounting`), and passes the result: with
+    ``False`` the model does not keep the archive's turn-discounted buffer,
+    so what it saves does not claim a discount it was not trained with.
 
     SB3 seeds Python, NumPy, torch and the env as it loads, with the seed the
     archive stored unless ``seed`` gives another. A run that continues a
@@ -104,6 +240,7 @@ def load_saved_policy(
         archive_context = filename.open("rb")
     else:
         archive_context = nullcontext(path)
+    load_kwargs: dict[str, Any] = {"device": device}
     with archive_context as archive:
         with zipfile.ZipFile(archive) as checkpoint:
             data = json.loads(checkpoint.read("data"))
@@ -119,19 +256,17 @@ def load_saved_policy(
 
             if not issubclass(policy, MaskableActorCriticPolicy):
                 raise ValueError(f"Unsupported policy class {policy} in {path}")
-            use_turn_disc = (
-                bool(turn_discounting)
-                if turn_discounting is not None
-                else "TurnDiscountedRolloutBuffer" in str(data.get("rollout_buffer_class", ""))
-            )
+            archived_turn_disc = TURN_DISCOUNTED_BUFFER in str(data.get("rollout_buffer_class", ""))
+            use_turn_disc = archived_turn_disc if turn_discounting is None else bool(turn_discounting)
             if use_turn_disc:
                 from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
 
                 cls = TurnDiscountedMaskablePPO
             else:
                 cls = MaskablePPO
+                if archived_turn_disc:
+                    load_kwargs["rollout_buffer_class"] = None  # MaskablePPO's own
         archive.seek(0)
-        load_kwargs: dict[str, Any] = {"device": device}
         if env is not None:
             load_kwargs["env"] = env
         if tensorboard_log is not None:

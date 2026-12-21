@@ -10,6 +10,8 @@
   multi_discrete, no map, no turn limit).
 - ``--seed`` had no effect on a run started from a curriculum checkpoint:
   loading it reseeded everything with the seed the checkpoint stored.
+- A checkpoint trained with turn-level discounting was continued with
+  per-step discounting and per-step shaping, without a word.
 """
 
 import importlib.util
@@ -22,8 +24,8 @@ import pytest
 import torch
 
 from reinforcetactics.rl.config import TrainingConfig
-from reinforcetactics.rl.gym_env import StrategyGameEnv
-from reinforcetactics.rl.saved_policy import load_saved_policy
+from reinforcetactics.rl.gym_env import StrategyGameEnv, checkpoint_metadata
+from reinforcetactics.rl.saved_policy import checkpoint_turn_discounting, load_saved_policy
 from reinforcetactics.rl.self_play import (
     OpponentPool,
     SelfPlayCallback,
@@ -539,6 +541,139 @@ class TestSeedOfAContinuedCheckpoint:
         assert (model.seed, vec_env._seeds) == (7, [7, 8])
         assert load_saved_policy(seeded_checkpoint).seed == 0  # the archive's own, when none is given
         vec_env.close()
+
+
+PHASE_B_REWARDS = {"seize_progress": 0.0, "seize_progress_potential": 1.5}
+
+
+@pytest.fixture(scope="module")
+def phase_b_checkpoint(tmp_path_factory):
+    """A curriculum stage's checkpoint as bootstrap_phase_b.yaml trains it, next to the record its runner writes."""
+    from reinforcetactics.rl.pointer_policy import SpatialPointerPolicy
+    from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
+
+    stage_dir = tmp_path_factory.mktemp("phase_b") / "starter_simple"
+    stage_dir.mkdir()
+    env = _flat_env(swap_players=False, include_action_descriptors=True, per_turn_potential=True)
+    TurnDiscountedMaskablePPO(
+        SpatialPointerPolicy,
+        env,
+        n_steps=32,
+        batch_size=32,
+        n_epochs=1,
+        policy_kwargs={"channels": 8, "num_res_blocks": 1, "global_hidden_dim": 16, "action_hidden_dim": 8},
+        seed=0,
+        device="cpu",
+    ).save(stage_dir / "stage_final.zip")
+    env.close()
+    record = {"run_type": "ppo_bootstrap", "env_config": {"per_turn_potential": True, "reward_config": PHASE_B_REWARDS}}
+    (stage_dir / "config.json").write_text(json.dumps(record), encoding="utf-8")
+    return stage_dir / "stage_final.zip"
+
+
+def _archived_buffer(path) -> str:
+    return str(checkpoint_metadata(path)["rollout_buffer_class"])
+
+
+class TestResumeFollowsTheCheckpointsDiscounting:
+    """ppo.turn_discounting and env.per_turn_potential came from the config alone: phase B ended at the hand-off."""
+
+    def _args(self, train_script, checkpoint, tmp_path, *extra):
+        return train_script.parse_args(
+            [
+                *TINY_RUN,
+                "--resume-from",
+                str(checkpoint),
+                "--total-timesteps",
+                "32",
+                "--log-dir",
+                str(tmp_path / "logs"),
+                *extra,
+            ]
+        )
+
+    def test_a_turn_discounted_checkpoint_is_continued_that_way(
+        self, train_script, phase_b_checkpoint, tmp_path, monkeypatch, caplog
+    ):
+        args = self._args(train_script, phase_b_checkpoint, tmp_path, "--reward-config", json.dumps(PHASE_B_REWARDS))
+        assert (args.turn_discounting, args.per_turn_potential) == (True, True)
+        ((level, message),) = args._resume_notes  # and nothing about the rewards, which are the recorded ones
+        assert level == logging.INFO and "trained discounting at game-turn boundaries" in message
+
+        envs = []
+        build = train_script.make_self_play_vec_env
+        monkeypatch.setattr(train_script, "make_self_play_vec_env", lambda **kw: envs.append(build(**kw)) or envs[-1])
+        with caplog.at_level("INFO"):
+            run = train_script.run_self_play(args)
+        assert "Using TurnDiscountedMaskablePPO" in caplog.text and message in caplog.text
+        assert envs[0].envs[0].unwrapped.per_turn_potential is True
+        record = _json(run.run_dir / "config.json")
+        assert record["turn_discounting"] is record["env_kwargs"]["per_turn_potential"] is True
+        # The policy that trained, not the config's.
+        assert (record["policy"], record["requested_ppo"]["policy"]) == ("SpatialPointerPolicy", "MultiInputPolicy")
+        # And the next hand-off reads the same.
+        assert checkpoint_turn_discounting(run.run_dir / "final_model.zip")[0] is True
+
+    def test_other_rewards_than_the_recorded_ones_are_warned_about(self, train_script, phase_b_checkpoint, tmp_path):
+        args = self._args(train_script, phase_b_checkpoint, tmp_path)  # the env's defaults, like self_play.yaml's block
+        assert args.reward_config is None  # not replaced: only the discounting follows the checkpoint
+        (_, (level, message)) = args._resume_notes
+        assert level == logging.WARNING
+        assert "seize_progress 0.0 -> 5.0, seize_progress_potential 1.5 -> 0.0" in message
+        assert str(phase_b_checkpoint.parent / "config.json") in message
+
+    def test_a_record_that_cannot_be_read_is_said_so(self, train_script, phase_b_checkpoint, tmp_path):
+        (tmp_path / "final_model.zip").write_bytes(phase_b_checkpoint.read_bytes())
+        (tmp_path / "config.json").write_text("{", encoding="utf-8")
+        args = self._args(train_script, tmp_path / "final_model.zip", tmp_path)
+        assert (args.turn_discounting, args.per_turn_potential) == (True, True)  # from the archive
+        assert "Could not read the rewards the checkpoint was trained with" in args._resume_notes[-1][1]
+
+    def test_the_users_choice_wins_with_a_warning(self, train_script, phase_b_checkpoint, tmp_path):
+        args = self._args(train_script, phase_b_checkpoint, tmp_path, "--no-turn-discounting")
+        assert (args.turn_discounting, args.per_turn_potential) == (False, False)
+        (level, message) = args._resume_notes[0]
+        assert level == logging.WARNING and "this run sets ppo.turn_discounting=False" in message
+
+        run = train_script.run_self_play(args)
+        # Trained as plain MaskablePPO, so the archive must not claim turn-level discounting (it used to).
+        assert "TurnDiscountedRolloutBuffer" in _archived_buffer(phase_b_checkpoint)
+        assert "TurnDiscountedRolloutBuffer" not in _archived_buffer(run.run_dir / "final_model.zip")
+        assert type(load_saved_policy(run.run_dir / "final_model.zip")) is MaskablePPO
+
+    def test_a_choice_that_breaks_the_pairing_is_a_usage_error(self, train_script, phase_b_checkpoint, tmp_path, capsys):
+        config = tmp_path / "per_step.yaml"
+        config.write_text("env:\n  per_turn_potential: false\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exit_info:
+            self._args(train_script, phase_b_checkpoint, tmp_path, "--config", str(config))
+        assert exit_info.value.code == 2
+        error = capsys.readouterr().err
+        assert "error: --resume-from: with the discounting the checkpoint was trained with" in error
+        assert "must be set together" in error and not (tmp_path / "logs").exists()
+
+    def test_an_archive_that_claims_a_discount_its_run_never_used(self, train_script, phase_b_checkpoint, tmp_path):
+        """Written by the old hand-off: the buffer class was kept, but MaskablePPO trained. The run's record says so."""
+        old_run = tmp_path / "self_play_20261201_000000_s0"
+        (old_run / "checkpoints").mkdir(parents=True)
+        for name in ("final_model.zip", "checkpoints/self_play_64_steps.zip"):
+            (old_run / name).write_bytes(phase_b_checkpoint.read_bytes())
+        (old_run / "config.json").write_text(json.dumps({"mode": "self-play", "turn_discounting": False}), encoding="utf-8")
+        for name in ("final_model.zip", "checkpoints/self_play_64_steps.zip"):
+            assert checkpoint_turn_discounting(old_run / name) == (False, f"recorded in {old_run / 'config.json'}")
+            args = self._args(train_script, old_run / name, tmp_path)
+            assert (args.turn_discounting, args.per_turn_potential, args._resume_notes) == (False, False, [])
+
+        # load_saved_policy believes the archive unless told; told, it drops the buffer too.
+        told = load_saved_policy(old_run / "final_model.zip", turn_discounting=False)
+        assert type(told) is MaskablePPO and type(told.rollout_buffer).__name__ == "MaskableDictRolloutBuffer"
+
+    def test_a_per_step_checkpoint_changes_nothing(self, train_script, seeded_checkpoint, tmp_path):
+        args = self._args(train_script, seeded_checkpoint, tmp_path)
+        assert (args.turn_discounting, args.per_turn_potential, args._resume_notes) == (False, False, [])
+        both = self._args(train_script, seeded_checkpoint, tmp_path, "--turn-discounting", "--per-turn-potential")
+        assert (both.turn_discounting, both.per_turn_potential) == (True, True)
+        ((level, message),) = both._resume_notes
+        assert level == logging.WARNING and "trained discounting on every step" in message
 
 
 def _map(env) -> list:

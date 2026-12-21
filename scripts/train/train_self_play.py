@@ -50,6 +50,14 @@ it: the newest ``--pool-size`` snapshots saved up to the checkpoint's step,
 copied into the new run's own ``opponent_pool/``. Otherwise the pool starts
 empty, with a warning. ``config.json`` records which under ``resume``.
 
+A resumed run also keeps the checkpoint's action space and discounting:
+``ppo.turn_discounting`` and ``env.per_turn_potential`` are the ones it was
+trained with unless the command line or the ``--config`` file sets them. The
+rewards are this run's own, and the log warns when they differ from the ones
+the checkpoint's run recorded. A checkpoint of
+``configs/ppo/bootstrap_phase_b.yaml`` continues with
+``configs/self_play/self_play_phase_b.yaml``, which has the same rewards.
+
 Each run gets its own directory ``<log-dir>/{self_play,mixed_training}_<UTC>_s<seed>``
 (:mod:`reinforcetactics.experiments.run_context`), holding:
 
@@ -120,6 +128,7 @@ from reinforcetactics.rl.gym_env import (
 from reinforcetactics.rl.masking import make_maskable_env
 from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 from reinforcetactics.rl.runtime import build_ppo, limit_torch_threads, ppo_class, resolve_device, seed_everything
+from reinforcetactics.rl.saved_policy import follow_checkpoint_discounting, model_ppo_settings, reward_config_warnings
 
 # Local imports
 from reinforcetactics.rl.self_play import (
@@ -328,6 +337,29 @@ def follow_resume_recorded_settings(args: argparse.Namespace, resolved: Resolved
     args._resume_recorded_settings = {"source": str(path), **recorded}
 
 
+def follow_resume_discounting(parser: argparse.ArgumentParser, args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume-from`` checkpoint with the discounting it was trained with, unless the user set it.
+
+    :func:`reinforcetactics.rl.saved_policy.follow_checkpoint_discounting`
+    decides ``turn_discounting`` and ``per_turn_potential``; a pair that
+    then disagrees (one of them was set) is a usage error. The rewards stay
+    this run's: a difference from the ones the checkpoint's run recorded is
+    noted. Adds to ``args._resume_notes``, which
+    :func:`follow_resume_recorded_settings` starts.
+    """
+    cfg = training_config(args)
+    dests = ("turn_discounting", "per_turn_potential")
+    given = [_ARG_TO_CONFIG_PATH[dest] for dest in dests if resolved.given(dest)]
+    args._resume_notes += follow_checkpoint_discounting(cfg, args.resume_from, given=given)
+    args.turn_discounting = cfg.ppo.turn_discounting
+    args.per_turn_potential = cfg.env.per_turn_potential
+    try:
+        training_config(args)
+    except ValueError as exc:
+        usage_error(parser, f"--resume-from: with the discounting the checkpoint was trained with: {exc}")
+    args._resume_notes += reward_config_warnings(args.resume_from, cfg.env.reward_config)
+
+
 def checkpoint_map_seed(path: str | Path) -> int | None:
     """The seed of the generated map an SB3 archive's policy trained on, when its env recorded one."""
     settings = getattr(checkpoint_action_space(path), "policy_env_settings", None) or {}
@@ -449,27 +481,11 @@ def run_record(args, env_kwargs: dict[str, Any], model=None, *, restored_pool: d
         if recorded:
             # What the resumed run recorded (parse_args kept these unless a flag differs).
             record["resume"]["recorded_settings"] = recorded
-        # A continuation inherits PPO settings from the archive unless explicitly
-        # overridden via CLI/config. Retain the requested values separately.
-        keys = (
-            "learning_rate",
-            "n_steps",
-            "batch_size",
-            "n_epochs",
-            "gamma",
-            "gae_lambda",
-            "clip_range",
-            "ent_coef",
-            "vf_coef",
-            "max_grad_norm",
-            "policy_kwargs",
-        )
-        record["requested_ppo"] = {key: record[key] for key in keys}
-        for key in keys:
-            value = getattr(model, key)
-            if callable(value):
-                value = value(model._current_progress_remaining)
-            record[key] = value
+        # A continuation inherits the policy and PPO settings from the archive unless
+        # explicitly overridden via CLI/config. Retain the requested values separately.
+        in_effect = model_ppo_settings(model)
+        record["requested_ppo"] = {key: record[key] for key in in_effect}
+        record.update(in_effect)
         record["ppo_schedule_progress_remaining_at_resume"] = model._current_progress_remaining
     return record
 
@@ -645,13 +661,16 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
             logger.info("Resuming from checkpoint: %s", args.resume_from)
             # With this run's seed: SB3 reseeds the global RNGs and the envs as
             # it loads, with the seed the archive stored (a curriculum's 42,
-            # say) unless given another, which undid --seed.
+            # say) unless given another, which undid --seed. And with the
+            # learner's own rollout buffer: MaskablePPO kept the archive's
+            # turn-discounted one, so its checkpoints claimed that discount.
             model = algo_cls.load(
                 args.resume_from,
                 env=vec_env,
                 device=args.device,
                 tensorboard_log=str(log_dir / "tensorboard"),
                 seed=args.seed,
+                rollout_buffer_class=None,
             )
             explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
             if explicit_ppo:
@@ -1063,7 +1082,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--per-turn-potential",
         action=argparse.BooleanOptionalAction,
-        help="Apply potential-based shaping only at game-turn boundaries",
+        help="Apply potential-based shaping only at game-turn boundaries (with --resume-from: as the checkpoint "
+        "was trained, unless set)",
     )
     parser.add_argument(
         "--include-action-descriptors",
@@ -1102,7 +1122,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--turn-discounting",
         action=argparse.BooleanOptionalAction,
-        help="Discount PPO returns and GAE only at game-turn boundaries (TurnDiscountedMaskablePPO)",
+        help="Discount PPO returns and GAE only at game-turn boundaries (TurnDiscountedMaskablePPO; with "
+        "--resume-from: as the checkpoint was trained, unless set)",
     )
     parser.add_argument("--learning-rate", type=float, help="Learning rate")
     parser.add_argument("--n-steps", type=int, help="Number of steps per update")
@@ -1188,7 +1209,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     (:func:`follow_resume_action_space`): it replaces the default, and a
     different one given on the command line or in the file is a usage error.
     The pool gate is the resumed run's (:func:`follow_resume_recorded_settings`)
-    unless ``--min-win-rate-for-pool`` is given.
+    unless ``--min-win-rate-for-pool`` is given, and the discounting is the
+    one the checkpoint was trained with (:func:`follow_resume_discounting`)
+    unless it is set on the command line or in the file.
     """
     parser = build_parser()
     resolved = resolve_cli_config(
@@ -1236,6 +1259,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.resume_from:
         follow_resume_action_space(parser, args, resolved)
         follow_resume_recorded_settings(args, resolved)
+        follow_resume_discounting(parser, args, resolved)
     return args
 
 
