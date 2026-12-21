@@ -77,18 +77,22 @@ afterwards. Expected here, and not a problem:
   the current bridge, `corner_points_mixed_random_medium`. In the September smoke
   test the earlier bridge, `corner_points_mixed_50`, and Balanced Random produced
   770–805 legal actions at peak. The table cut 15–17% of decision points to 512 (§5).
-- `draw_breakeven` on the first corner_points stages (for example
-  `corner_points_balanced_random`, +450 to +560 per draw in the smoke
-  test): over 200 turns an untrained policy's seize stream alone pays more
-  than the draw costs. It is the `seize_progress` farm that
+- `draw_breakeven` on the first corner_points stages (in the 2026-12-21
+  smoke report, +521 and +580 per draw on `corner_points_balanced_random`
+  and +277 and +342 on `corner_points_mixed_random_medium`; one seed also
+  flagged `beginner_random_10`, at +2.4): an untrained policy's seize stream
+  alone pays more than the draw costs, most of all over corner_points' 200
+  turns. It is the `seize_progress` farm that
   [validation_run_config.md §10.1](validation_run_config.md) keeps for
   archive parity; in the real run, act on it only if it persists once the
-  stage is trained (the first follow-up arm is `seize_progress: 1.0`);
-- once per stage in each seed's log, `[warn] no best_model.zip for
-  '<stage>'; carrying end-of-stage policy forward`: a stage that promotes
-  at its first eval never saves a best model.
+  stage is trained (the first follow-up arm is `seize_progress: 1.0`).
 
-The 2026-09-28 smoke test (2 seeds, `--parallel 2`, 4 CPUs) took 685 s.
+The 2026-12-21 smoke test (2 seeds, `--parallel 2`, 4 CPUs, commit
+`d8918b8`) took 1117 s. Evals are most of it: each seed's gate evals took
+369–379 s, and each stage's confirmation plays as many games again (4 per
+seat). Of the gate-eval time, 67–73% (249–276 s per seed) is
+`corner_points_balanced_random` and `corner_points_mixed_random_medium`,
+where the untrained policy's games run 3200–6300 agent steps.
 
 ### 3.1 The slice (about 2 h)
 
@@ -119,9 +123,15 @@ TensorBoard's `time/fps` and the stage wall-times mix training, PPO updates
 and evals, so neither measures either rate, and the slice never runs a
 serial eval to compare the ×2.5 against. Also read the per-seat win rates on
 `starter_mixed_random_medium` and `starter_medium`, `avg_turns` against
-`max_turns`, and `flat_truncated_rate`. A stall ends the slice (exit 3);
-that is a finding to diagnose before the three-seed launch, not a reason to
-extend its budget.
+`max_turns`, `flat_truncated_rate`, and each eval row's
+`policy_health.mean_norm_entropy` and `policy_health.greedy_disagreement_rate`.
+On stages 2–3 entropy should fall as `ent_coef` does (a stage can promote
+before it falls far); a stall with entropy at 0.83–0.89 and rising is the
+old failure. On stage 4 it should not climb back toward 0.87 with seat-1
+draws
+([`validation_run_config.md`](validation_run_config.md) §6.1). A stall ends
+the slice (exit 3); that is a finding to diagnose before the three-seed
+launch, not a reason to extend its budget.
 
 ## 4. Launch
 
