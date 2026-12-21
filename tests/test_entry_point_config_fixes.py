@@ -515,6 +515,28 @@ class TestSelfPlayRunsWhatItValidated:
         assert env.unwrapped.reward_config["win"] == 1000.0
         env.close()
 
+    def test_reward_config_is_laid_over_the_files_block(self, self_play_script, tmp_path, caplog, monkeypatch):
+        """It replaced the block: changing two seize weights turned the file's +/-50 win and loss into +/-1000."""
+        from reinforcetactics.rl.config import load_config
+
+        shipped = str(REPO_ROOT / "configs/self_play/self_play.yaml")
+        block = load_config(shipped).env.reward_config
+        change = {"seize_progress": 0.0, "seize_progress_potential": 1.5}
+        argv = ["--config", shipped, "--strict", "--log-dir", str(tmp_path)]
+        args = self_play_script.parse_args([*argv, "--reward-config", json.dumps(change)])
+        assert args.reward_config == {**block, **change}
+        assert self_play_script.build_env_kwargs(args)["reward_config"] == {**block, **change}
+        assert self_play_script.parse_args(argv).reward_config == block  # the flag not given
+        # Without a file there is nothing to lay it over: the env's defaults fill in the rest.
+        assert self_play_script.parse_args(["--reward-config", json.dumps(change)]).reward_config == change
+
+        # The run logs the block it trains with.
+        monkeypatch.setattr(self_play_script, "_train", lambda *a: None)
+        with caplog.at_level("INFO"):
+            self_play_script.run_self_play(args)
+        assert "Reward settings (--reward-config over the --config file's)" in caplog.text
+        assert str(args.reward_config) in caplog.text
+
     def test_every_written_flag_takes_the_validated_value(self, self_play_script):
         args = self_play_script.parse_args(
             ["--enabled-units", "W,M", "--pad-to-size", "8", "9", "--map-file", "null", "--max-turns", "7"]

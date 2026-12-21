@@ -591,6 +591,8 @@ def run_self_play(args, *, argv: Sequence[str] | None = None) -> RunContext:
         # Before any env or model exists, so a run that dies building them still says what it was.
         config_path = run.write_config(run_record(args, env_kwargs))
         logger.info("Saved config to %s", config_path)
+        if getattr(args, "_reward_config_given", False):
+            logger.info("Reward settings (--reward-config over the --config file's): %s", cfg.env.reward_config)
         for level, message in getattr(args, "_resume_notes", ()):
             logger.log(level, "%s", message)
         for warning in setting_warnings(args):
@@ -1056,7 +1058,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-turns", type=int, help="Game-turn limit before a draw (none: no limit)")
     parser.add_argument("--max-actions-per-turn", type=int, help="Per-turn action budget for both seats (none: no budget)")
-    parser.add_argument("--reward-config", type=json.loads, help="Reward weights as a JSON object (overrides env defaults)")
+    parser.add_argument(
+        "--reward-config",
+        type=json.loads,
+        help="Reward weights to change, as a JSON object. They are laid over the --config file's env.reward_config "
+        "key by key: a key that is not named keeps the file's value, and one the file does not name either keeps "
+        "the env's default",
+    )
     parser.add_argument(
         "--pad-to-size",
         type=int,
@@ -1169,6 +1177,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _merge_reward_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Lay ``--reward-config`` over the ``--config`` file's ``env.reward_config``, key by key.
+
+    The flag used to replace the block: naming one key on top of
+    configs/self_play/self_play.yaml dropped the file's +/-50 reward scale
+    for the env's default of +/-1000. The parser's default is the file's
+    block here, which is also what an absent flag parses to.
+    """
+    base = parser.get_default("reward_config")
+    if isinstance(base, dict) and isinstance(args.reward_config, dict):
+        args.reward_config = {**base, **args.reward_config}
+
+
 def _explicit_ppo_overrides(resolved: ResolvedCli) -> set[str]:
     """The PPO hyperparameters the user chose, on the command line or in the ``--config`` file's ``ppo`` section.
 
@@ -1227,6 +1248,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # ``self_play.mixed_training: true`` selects mixed mode unless
         # --mode is given on the command line.
         extra_defaults=lambda cfg: {"mode": "mixed"} if cfg.self_play.mixed_training else {},
+        check_args=_merge_reward_config,
         # Validated as self-play's whatever the file's label: the shaping/discount
         # pairing binds this trainer, which reads both settings.
         validate_as="self_play",
@@ -1235,6 +1257,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args._cfg = resolved.config
     args._ignored_config_fields = resolved.ignored
     args._explicit_ppo_overrides = _explicit_ppo_overrides(resolved)
+    args._reward_config_given = "reward_config" in resolved.explicit
     if args.torch_threads is not None and args.torch_threads < 1:
         usage_error(parser, "--torch-threads must be >= 1")
     check_run_inputs(parser, map_file=args.map_file, device=args.device)
