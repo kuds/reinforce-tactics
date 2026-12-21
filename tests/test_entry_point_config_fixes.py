@@ -18,7 +18,6 @@ from reinforcetactics.game.bot import MixedBot, RandomBot
 from reinforcetactics.game.bot_registry import accepted_names, validate_scripted_kwargs
 from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import (
-    IgnoredConfigFieldError,
     IgnoredConfigFieldWarning,
     TrainingConfig,
     check_ignored_config_fields,
@@ -58,6 +57,17 @@ def alphazero_script():
 def _yaml(path: Path, data: dict) -> str:
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return str(path)
+
+
+def _strict_refusal(script, argv: list[str], capsys) -> str:
+    """The ignored-field report ``--strict`` ends ``argv`` with: a usage error (exit 2, no traceback)."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as excinfo:
+        script.parse_args(argv)
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "does not read" in err and "Traceback" not in err and "usage:" not in err
+    return err
 
 
 def _stage(**kwargs) -> dict:
@@ -175,12 +185,11 @@ class TestModeAwareIgnoredFieldReport:
             ({"algorithm": "mixed"}, ["algorithm"]),
         ],
     )
-    def test_self_play_mode_reports_what_it_does_not_read(self, self_play_script, tmp_path, data, fields):
+    def test_self_play_mode_reports_what_it_does_not_read(self, self_play_script, tmp_path, capsys, data, fields):
         config = _yaml(tmp_path / "sp.yaml", data)
-        with pytest.raises(IgnoredConfigFieldError) as excinfo:
-            self_play_script.parse_args(["--config", config, "--strict"])
+        report = _strict_refusal(self_play_script, ["--config", config, "--strict"], capsys)
         for path in fields:
-            assert f"  {path} = " in str(excinfo.value)
+            assert f"  {path} = " in report
 
     def test_the_same_fields_are_read_in_the_mode_that_uses_them(self, self_play_script, tmp_path):
         config = _yaml(
@@ -203,11 +212,11 @@ class TestModeAwareIgnoredFieldReport:
         config = _yaml(tmp_path / "sp2.yaml", {"env": {"opponent": "medium"}})
         assert self_play_script.parse_args(["--config", config, "--strict", "--mode", "mixed"]).bot_opponent == "medium"
 
-    def test_feudal_self_play_fields_need_opponent_self(self, feudal_script, tmp_path):
+    def test_feudal_self_play_fields_need_opponent_self(self, feudal_script, tmp_path, capsys):
         data = {"algorithm": "feudal", "self_play": {"eval_opponent": "medium", "snapshot_freq": 5, "pool_size": 3}}
         config = _yaml(tmp_path / "f.yaml", data)
-        with pytest.raises(IgnoredConfigFieldError, match="(?s)self_play.snapshot_freq.*self_play.eval_opponent"):
-            feudal_script.parse_args(["--config", config, "--strict"])
+        report = _strict_refusal(feudal_script, ["--config", config, "--strict"], capsys)
+        assert re.search("(?s)self_play.snapshot_freq.*self_play.eval_opponent", report)
         args = feudal_script.parse_args(["--config", config, "--strict", "--opponent", "self"])
         assert (args.eval_opponent, args.opponent_snapshot_freq, args.opponent_pool_size) == ("medium", 5, 3)
 
@@ -683,8 +692,16 @@ class TestFeudalUnreadFlags:
             feudal_script.parse_args(["--resume", str(tmp_path / "nope.pt")])
         assert excinfo.value.code == 2
         assert "--resume: checkpoint not found" in capsys.readouterr().err
+        # A file that is there but is not a feudal checkpoint is one too (it used to fail the run, exit 1).
         checkpoint = tmp_path / "final_model.pt"
         checkpoint.write_bytes(b"")
+        with pytest.raises(SystemExit) as excinfo:
+            feudal_script.parse_args(["--resume", str(checkpoint)])
+        assert excinfo.value.code == 2
+        assert f"--resume {checkpoint}: " in capsys.readouterr().err
+        import torch
+
+        torch.save({"feature_extractor": {}, "manager": {}, "worker": {}}, checkpoint)
         assert feudal_script.parse_args(["--resume", str(checkpoint)]).resume == str(checkpoint)
 
 

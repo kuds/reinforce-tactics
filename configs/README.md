@@ -88,9 +88,10 @@ Top-level sections: `env`, `ppo`, `feudal`, `self_play`, `alphazero`,
   `env.reward_config` for every other config: the shaping is only
   policy-invariant when the env pays it on the boundary the learner
   discounts on. An error for the curriculum, PPO, self-play and mixed
-  trainers; for `train_feudal_rl.py` and `train_alphazero.py`, which read
-  neither setting whatever the config's `algorithm` label, a warning, and
-  the setting is reported as a field the run ignores.
+  trainers. `train_feudal_rl.py` and `train_alphazero.py` read neither
+  setting whatever the config's `algorithm` label, so they do not judge the
+  pair: a config of theirs that sets either one gets their report of the
+  fields the run ignores (below; an error with `--strict`).
 
 `env.map_file: null` means one random 20x20 map, generated once and kept for
 every episode, not a new map per episode. The env factories draw it from the
@@ -109,25 +110,54 @@ and as an error with `--strict`. The report follows the run's mode:
 `train_self_play.py` reads `env.opponent` / `self_play.bot_ratio` only in
 mixed mode, and `train_feudal_rl.py` reads `self_play.*` only with
 `--opponent self` (its self-play flags without `--opponent self`, a
-`--resume` path that does not exist, and an `env.action_space_type` other than
+`--resume` path that does not exist or is not a feudal checkpoint, and an
+`env.action_space_type` other than
 `multi_discrete` are usage errors). `run_curriculum` (the notebook path) warns too. Every
 config here runs under `--strict`.
 
 Command-line flags that override a config value are validated like the
-config itself, so `--gamma 1.5` is a usage error. In
-`train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field, and a config
-or `--set` value that does not load or validate (or names a
-`warm_start_path` or `--bc-scenarios` file that does not exist) is a usage
-error: an error message, exit 2, nothing written. A `warm_start_path` that
-does not load into the network the config builds, or `--build-bc`
-scenarios the first stage's env cannot use, ends with exit 1, also before
-anything is written (and under `--check-only`).
+config itself, so `--gamma 1.5` is a usage error. Every trainer
+(`train_bootstrap.py`, `train_self_play.py`, `train_feudal_rl.py`,
+`train_alphazero.py`) reports a config value that does not load or validate
+(an unknown or retired key, a value out of range, a file that is not YAML or
+not there), a `--set` value that does not (in the two that take `--set`,
+`train_bootstrap.py` and `train_alphazero.py`), and with `--strict` a field
+the run does not read, as a usage error: one `<script>: error: ...` message
+on stderr, no traceback, exit 2, nothing written. So does
+`scripts/build_bc_warmstart.py` for a curriculum config or scenario file
+that does not load or validate. `train_bootstrap.py`, `train_self_play.py`
+and `build_bc_warmstart.py` read both `env.per_turn_potential` and
+`ppo.turn_discounting` whatever the config's `algorithm` label says, so a
+config labelled `feudal` or `alphazero` that sets one without the other
+(with a potential weight left non-zero) is a usage error there too, in one
+line, also on a resume whose `--set` or `--config` makes a paired run so.
+`run_seeds.py` refuses a new group with it the same way (every seed runs
+`train_bootstrap.py`), and `run_curriculum` and, for a new run, the
+`ppo_training` notebook raise it. A run an earlier version started that
+way, whose own record has the two apart, still resumes, with one note. In
+`train_bootstrap.py`, `--set KEY=null` (or `~`) unsets a field,
+and a `warm_start_path` or `--bc-scenarios` file that does not exist is a
+usage error too. So is a map file a BC scenario names that does not exist,
+in `train_bootstrap.py --build-bc` and `build_bc_warmstart.py` alike, and in
+the other trainers a map file (`--map-file`, `env.map_file`) that does not
+exist or a device torch cannot parse. On `--resume
+RUN` without `--config`, `--strict` judges the `--set` keys (those set away
+from their defaults, as for a config's fields), not the run's own record. A
+`warm_start_path` that does not load into the network
+the config builds, or BC scenarios the first stage's env cannot use, ends
+with exit 1, also before anything is written (and under `--check-only`).
 
 ### Stage evaluation opponents
 
 A curriculum stage's `opponent` and `opponent_kwargs` select its training episodes. By default it evaluates against the same opponent with the same arguments. Set `eval_opponent` to select the opponent for checkpoint selection, promotion and fresh confirmation. Supply its constructor arguments through `eval_opponent_kwargs`. A stage can override the global `eval.seat_aggregate` with `eval_seat_aggregate: min` to require both evaluated seats to pass. Select both seats in `eval.eval_seats`. [Worked example](ppo/bootstrap_advanced_bridge.yaml)
 
 To change the measured opponent or seats after an interrupted stage has recorded evaluation results, start a fresh output directory with `warm_start_path` set to its checkpoint. This keeps the two opponents’ screening streaks and confirmations independent.
+
+### Action space
+
+`env.action_space_type` defaults to `flat_discrete`: an action is an index into the position's legal-action table, and its mask is exact, so a masked policy never plays an invalid action. `multi_discrete` is the six-dimensional space; its per-dimension masks still admit actions the engine refuses. The feudal worker emits `multi_discrete` actions, so `train_feudal_rl.py` defaults to it with or without a config.
+
+**Breaking change:** the default used to be `multi_discrete`. A config that leaves the field out now trains `flat_discrete`; to keep the old space, state `env.action_space_type: multi_discrete`. Every run record states the field, so `--resume RUN` keeps the run's space. Repeating the launch command of a run started under the old default (`--resume-if-exists`) with a config that leaves the field out is refused before anything runs, naming `env.action_space_type`; add the line to the config. `--force` does not get past it, since a resume cannot change a checkpoint's action space; the run's record is left as it was. A run whose `resolved_config.yaml` was lost resumes with `--config <its config> --force` only if that config states the run's `env.action_space_type`: the resume reads the space of the checkpoint it continues and refuses another one, naming it, before anything is written. `run_seeds.py` does the same for a seed group started that way: its launch command without `--group` is refused rather than starting a new group from step 0, and `--group G` names the field, with `--force` too (every seed's trainer would refuse the other space); add the line to the config and continue with `--group G`, or pass `--new-group` to start a `flat_discrete` group. A config that leaves the field out and sets `warm_start_path` to a `multi_discrete` checkpoint is refused before anything is written, with the same advice. A bare `StrategyGameEnv()` or `EnvConfig()` builds the latest flat table (see below). A saved policy loads with its own space and table version, and `evaluate_checkpoint.py --config` with an older YAML that leaves the field out follows the checkpoint's space. The behaviour-cloning recorders (`collect_demonstrations`, `collect_demonstrations_multi`, `record_episode`) also default to `flat_discrete`. `build_bc_warmstart.py` and `train_bootstrap.py --build-bc` take the space from the curriculum's first stage.
 
 ### Flat policy checkpoints
 

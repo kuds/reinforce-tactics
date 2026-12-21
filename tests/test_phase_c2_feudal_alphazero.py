@@ -131,6 +131,7 @@ def _save_tiny_feudal_ckpt(path: Path, map_file: str = BEGINNER_MAP, *, fog_of_w
         max_turns=5,
         fog_of_war=fog_of_war,
         enabled_units=["W", "A"],
+        action_space_type="multi_discrete",
     )
     env.reset(seed=0)
     agent = FeudalRLAgent(
@@ -381,6 +382,7 @@ class TestPhaseC2FeudalRL:
             max_turns=5,
             fog_of_war=True,
             enabled_units=["W", "A"],
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         agent = FeudalRLAgent(

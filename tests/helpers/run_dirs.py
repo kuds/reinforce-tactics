@@ -295,8 +295,15 @@ def write_run(
     resume_count: int = 0,
     metadata_write_failures: int = 0,
     source_yaml: str = "v52a_maxturn_scaled_draw.yaml",
+    resume_rollbacks: list[Any] | None = None,
 ) -> Path:
-    """Write a run directory; ``status`` completed / stalled / interrupted (legacy runs are always aborted)."""
+    """Write a run directory; ``status`` completed / stalled / interrupted (legacy runs are always aborted).
+
+    ``resume_rollbacks`` is written into ``run_manifest.json`` as given (the
+    trainer's entries: ``at``, ``stage``, ``attempt``, ``manifest_timesteps``,
+    ``checkpoint_timesteps``, ``evals_dropped``); without it the manifest has
+    no such key, as before the trainer recorded one.
+    """
     run = Path(root) / name
     run.mkdir(parents=True, exist_ok=True)
     cfg = config or make_config(stages, seed=seed, legacy=legacy)
@@ -338,6 +345,8 @@ def write_run(
         "resume_count": resume_count,
         "metadata_write_failures": metadata_write_failures,
     }
+    if resume_rollbacks is not None:
+        manifest["resume_rollbacks"] = resume_rollbacks
     in_progress = next((s for s in stages if s["promoted"] is None), None)
     if status == "interrupted" and in_progress is not None:
         manifest["current"] = {

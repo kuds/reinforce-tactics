@@ -25,10 +25,13 @@ env:
   # activate ``collect_rollout_vec`` (per-env goal/horizon state lives in
   # the agent so envs can be plain StrategyGameEnv).
   n_envs: 1
-  # Observation shape. The feudal worker emits multi_discrete (6-vector)
-  # actions only, so the action-space settings (action_space_type,
-  # max_flat_actions, flat_action_version) are not set here: any other
-  # action_space_type is refused, and the flat_discrete ones are not read.
+  # Action space. The feudal worker emits multi_discrete (6-vector) actions
+  # only: any other action_space_type is refused (the library default is
+  # flat_discrete; train_feudal_rl.py defaults to multi_discrete with or
+  # without this file), and the flat_discrete settings (max_flat_actions,
+  # flat_action_version) are not read.
+  action_space_type: multi_discrete
+  # Observation shape.
   fog_of_war: false
   enabled_units: null         # null = all unit types; list of codes (e.g. ["W", "A"]) to restrict
   # Sparse engine overrides — first-class balance sweeps without editing

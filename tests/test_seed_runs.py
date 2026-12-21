@@ -530,6 +530,27 @@ class TestManifest:
             sr.read_group(path)
 
 
+class TestStatus:
+    def test_the_resumes_column_marks_a_seed_whose_resume_rolled_back(self, run_seeds, tmp_path, capsys):
+        """It showed the resume count alone, so a seed that rolled back read as an ordinary resumed one."""
+        from tests.helpers.run_dirs import eval_row, stage, write_run
+
+        root = tmp_path / "root"
+        made = {"group": GROUP, "root": str(root), "backend": "local", "config": "c.yaml", "train_args": []}
+        sr.write_group(sr.group_manifest_path(root, GROUP), sr.new_group_manifest(digest="a" * 64, seeds=[42, 1042], **made))
+        rollback = {"stage": "B", "attempt": 0, "manifest_timesteps": 400, "checkpoint_timesteps": 300, "evals_dropped": 1}
+        for seed, rollbacks in ((42, None), (1042, [rollback])):
+            a = stage("A", [eval_row(100, 9, 1, 0), eval_row(200, 9, 1, 0)], promoted=True, start=0, end=200)
+            b = stage("B", [eval_row(300, 2, 0, 8)], promoted=None)
+            name = sr.run_dir_name(GROUP, seed)
+            write_run(root, name, [a, b], seed=seed, status="interrupted", resume_count=2, resume_rollbacks=rollbacks)
+        assert run_seeds.main(["status", "--group", GROUP, "--root", str(root)]) == 0
+        rows = {
+            line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line.split()[:1] in (["42"], ["1042"])
+        }
+        assert "2 (1 rolled back)" in rows["1042"] and "rolled back" not in rows["42"]
+
+
 # ---------------------------------------------------------------------------
 # The local scheduler, with a stub train_bootstrap.py
 # ---------------------------------------------------------------------------
@@ -757,6 +778,51 @@ class TestLocalScheduler:
         )
         assert not root.exists() and _calls(root, 0) == []
         assert run_seeds.main([*launch, "--dry-run", "--", "--set", "ppo.gamma=0.9"]) == 0
+
+    def test_a_config_that_does_not_load_with_the_set_values_is_worded_as_the_trainer_words_it(
+        self, run_seeds, stub, tmp_path, capsys
+    ):
+        """One formatter for config errors (cli_config.config_error_message): the KeyError's quotes were left in."""
+        script, _ = stub
+        config = _tiny_config(tmp_path / "tiny.yaml")
+        launch = ["--config", str(config), "--seeds", "0", "--tag", "x", "--root", str(tmp_path / "root")]
+        assert run_seeds.main([*launch, "--train-script", str(script), "--", "--set", "env.nope=1"]) == 2
+        (line,) = capsys.readouterr().err.strip().splitlines()
+        assert line.startswith(
+            f"run_seeds.py: cannot load {config} with the given --set values: Unknown config key: 'env.nope'"
+        )
+
+    @pytest.mark.parametrize("label", TrainingConfig.TURN_SHAPING_IGNORED_BY)
+    def test_a_new_group_is_judged_for_what_its_seeds_train_whatever_the_label(self, run_seeds, stub, tmp_path, capsys, label):
+        """Each seed's train_bootstrap.py trains MaskablePPO, and refuses unpaired shaping settings whatever the label.
+
+        So no group starts with them, as none starts with them unlabelled. A group that an earlier
+        version started that way still continues: each seed's trainer resumes its run with a note.
+        """
+        script, set_plan = stub
+        config = _tiny_config(tmp_path / "tiny.yaml")
+        config.write_text(yaml.safe_dump({**yaml.safe_load(config.read_text()), "algorithm": label}), encoding="utf-8")
+        root = tmp_path / "root"
+        unpaired = ["--set", "env.per_turn_potential=true"]
+        launch = ["--config", str(config), "--seeds", "0", "--tag", "x", "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*launch, "--", *unpaired]) == 2
+        (line,) = capsys.readouterr().err.strip().splitlines()
+        assert line.startswith(f"run_seeds.py: cannot load {config} with the given --set values: ")
+        assert "must be set together" in line
+        assert not root.exists() and _calls(root, 0) == []
+
+        from reinforcetactics.rl.config import apply_overrides
+
+        effective = apply_overrides(load_config(config), {"env.per_turn_potential": True})
+        made = {"group": GROUP, "root": root, "backend": "local", "config": str(config), "git": {}, "launch": {}}
+        digest = sr.config_digest(run_seeds._consumed(effective))
+        sr.write_group(
+            sr.group_manifest_path(root, GROUP), sr.new_group_manifest(digest=digest, seeds=[0], train_args=unpaired, **made)
+        )
+        set_plan({0: ["complete"]})
+        assert run_seeds.main(["--group", GROUP, "--root", str(root), "--train-script", str(script)]) == 0
+        (call,) = _calls(root, 0)
+        assert call["argv"][-2:] == unpaired
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
     @pytest.mark.parametrize(

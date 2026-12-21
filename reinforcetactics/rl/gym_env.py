@@ -374,6 +374,51 @@ def checkpoint_metadata(path: str | Any) -> dict[str, Any]:
         raise ValueError(f"'{path}' is not a Stable-Baselines3 checkpoint: {exc}") from exc
 
 
+def checkpoint_action_space(path: str | Any) -> Any:
+    """The action space an SB3 archive records (None when it records none), read without loading its weights.
+
+    Only the pickled action space in the archive's ``data`` entry is
+    deserialized: the other entries (schedules, policy classes) need not
+    even be importable here. ``path`` may leave out the ``.zip`` suffix, as
+    ``MaskablePPO.load`` allows.
+
+    Raises:
+        FileNotFoundError: Neither ``path`` nor ``path + '.zip'`` exists.
+        ValueError: ``path`` is not an SB3 checkpoint.
+    """
+    import json
+
+    from stable_baselines3.common.save_util import json_to_data
+
+    entries = checkpoint_metadata(path)
+    return json_to_data(json.dumps({"action_space": entries.get("action_space")})).get("action_space")
+
+
+def action_space_kind(space: Any) -> str | None:
+    """The ``env.action_space_type`` a policy of ``space`` plays: ``Discrete`` is flat_discrete, ``MultiDiscrete`` multi_discrete.
+
+    None for any other space (or none).
+    """
+    if isinstance(space, spaces.Discrete):
+        return "flat_discrete"
+    if isinstance(space, spaces.MultiDiscrete):
+        return "multi_discrete"
+    return None
+
+
+def checkpoint_action_space_kind(path: str | Any) -> str | None:
+    """:func:`action_space_kind` of the checkpoint at ``path``; None when it cannot be read (missing, torn, a test fake)."""
+    import warnings
+
+    try:
+        with warnings.catch_warnings():
+            # SB3's "Could not deserialize object": the caller's own load says so.
+            warnings.simplefilter("ignore")
+            return action_space_kind(checkpoint_action_space(path))
+    except Exception:  # noqa: BLE001 - unpickling the space can raise anything; the caller's own load reports it
+        return None
+
+
 def checkpoint_flat_action_version(path: str | Any) -> int:
     """The flat policy encoding version an SB3 ``.zip`` checkpoint was trained with.
 
@@ -389,14 +434,7 @@ def checkpoint_flat_action_version(path: str | Any) -> int:
         FileNotFoundError: Neither ``path`` nor ``path + '.zip'`` exists.
         ValueError: ``path`` is not an SB3 checkpoint with an action space.
     """
-    import json
-
-    from stable_baselines3.common.save_util import json_to_data
-
-    entries = checkpoint_metadata(path)
-    # Deserialize the action space alone: the other entries (schedules,
-    # policy classes) need not even be importable here.
-    space = json_to_data(json.dumps({"action_space": entries.get("action_space")})).get("action_space")
+    space = checkpoint_action_space(path)
     if not isinstance(space, spaces.Space):
         raise ValueError(f"checkpoint '{path}' records no action space")
     return flat_action_version_of(space)
@@ -909,10 +947,9 @@ class StrategyGameEnv(gym.Env):
         MaskablePPO and are not part of the policy observation.
 
     Action Space (``action_space_type``):
-        ``'multi_discrete'`` (the constructor default): MultiDiscrete with 6
-        dimensions. The per-dimension masks over-approximate the legal set,
-        so a masked sample can still be refused by the engine (an invalid
-        action).
+        ``'multi_discrete'``: MultiDiscrete with 6 dimensions. The
+        per-dimension masks over-approximate the legal set, so a masked
+        sample can still be refused by the engine (an invalid action).
         - action_type: [0=create_unit, 1=move, 2=attack, 3=seize, 4=heal, 5=end_turn,
                         6=paralyze, 7=haste, 8=defence_buff, 9=attack_buff]
         - unit_type: [0=W, 1=M, 2=C, 3=A, 4=K, 5=R, 6=S, 7=B] (for create_unit)
@@ -921,10 +958,13 @@ class StrategyGameEnv(gym.Env):
         - to_x: [0, grid_width)
         - to_y: [0, grid_height)
 
-        ``'flat_discrete'``: Discrete(max_flat_actions), an index into the
-        table of legal actions at the current decision point (each entry one
-        6-vector as above). The mask is exact: every masked-in index is a
-        legal action. The curriculum and self-play configs use this mode.
+        ``'flat_discrete'`` (the constructor default): Discrete(max_flat_actions),
+        an index into the table of legal actions at the current decision
+        point (each entry one 6-vector as above). The mask is exact: every
+        masked-in index is a legal action. Most curriculum configs and the
+        self-play config use this mode; configs/ppo/skirmish_bc_selfplay.yaml
+        (a BC warm start on a restricted roster) states ``'multi_discrete'``,
+        and the feudal agent needs it.
     """
 
     metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 4}
@@ -945,7 +985,7 @@ class StrategyGameEnv(gym.Env):
         reward_config: dict[str, float] | None = None,
         enabled_units: list[str] | None = None,  # List of enabled unit types
         fog_of_war: bool = False,  # Enable fog of war
-        action_space_type: str = "multi_discrete",  # 'multi_discrete' or 'flat_discrete'
+        action_space_type: str = "flat_discrete",  # 'flat_discrete' or 'multi_discrete'
         max_flat_actions: int = 512,  # Max actions for flat_discrete mode
         max_actions_per_turn: int | None = None,  # Hard cap on agent actions per game-turn (None = unlimited)
         opponent_kwargs: dict[str, Any] | None = None,  # Extra kwargs forwarded to the opponent constructor
@@ -955,7 +995,7 @@ class StrategyGameEnv(gym.Env):
         turn_scale: float = TURN_SCALE,  # tanh divisor for turn_number in global_features
         unit_count_scale: float = UNIT_COUNT_SCALE,  # tanh divisor for own_units/opp_units
         engine_overrides: dict[str, Any] | None = None,  # sparse overlay over rules.py (balance sweeps)
-        flat_action_version: int = FLAT_ACTION_VERSION_LATEST,  # flat policy encoding
+        flat_action_version: int | None = FLAT_ACTION_VERSION_LATEST,  # flat policy encoding
         agent_seat: int | str = 1,  # 1, 2 or "random" (drawn per reset); see set_agent_seat
         map_seed: int | None = None,
         per_turn_potential: bool = False,
@@ -995,17 +1035,20 @@ class StrategyGameEnv(gym.Env):
                 :func:`validate_reward_config`).
             enabled_units: List of enabled unit types (default all)
             fog_of_war: Enable fog of war for partial observability (default False)
-            action_space_type: 'multi_discrete' (the default; per-dimension
-                masks that over-approximate, so masked samples can be invalid)
-                or 'flat_discrete' (exact per-action masks, no invalid actions)
+            action_space_type: 'flat_discrete' (the default; exact
+                per-action masks, no invalid actions) or 'multi_discrete'
+                (per-dimension masks that over-approximate, so masked samples
+                can be invalid). The default was 'multi_discrete' in earlier
+                versions; pass it explicitly for that space.
             max_flat_actions: Upper bound on legal actions per step for flat_discrete
                 (the Discrete action-space size, >= 1).
             flat_action_version: The flat_discrete policy encoding
                 (:data:`FLAT_ACTION_VERSIONS`); determines action ordering and
                 which actions are dropped above ``max_flat_actions``, and
                 how remaining move and attack actions appear in the observation.
-                Default :data:`FLAT_ACTION_VERSION_LATEST`; pass
-                :data:`FLAT_ACTION_VERSION_LEGACY` (or
+                Default :data:`FLAT_ACTION_VERSION_LATEST`, which ``None``
+                (an unresolved ``EnvConfig.flat_action_version``) also
+                selects; pass :data:`FLAT_ACTION_VERSION_LEGACY` (or
                 ``flat_action_version_of(model)``) to keep training or
                 evaluating a checkpoint on the table it was trained on.
                 Stamped on the Discrete action space, so SB3 saves it with
@@ -1057,7 +1100,9 @@ class StrategyGameEnv(gym.Env):
         # at construction rather than as a silently different MDP.
         validate_opponent_kwargs(opponent, opponent_kwargs)
         validate_reward_config(reward_config)
-        self.flat_action_version = _check_flat_action_version(flat_action_version)
+        self.flat_action_version = _check_flat_action_version(
+            FLAT_ACTION_VERSION_LATEST if flat_action_version is None else flat_action_version
+        )
         if action_space_type not in ("multi_discrete", "flat_discrete"):
             raise ValueError(f"action_space_type must be 'multi_discrete' or 'flat_discrete', got {action_space_type!r}")
         if isinstance(max_flat_actions, bool) or not isinstance(max_flat_actions, (int, np.integer)) or max_flat_actions < 1:

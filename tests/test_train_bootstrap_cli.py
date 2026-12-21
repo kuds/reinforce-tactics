@@ -757,6 +757,63 @@ class TestARunTheBaseCommitRecorded:
         assert train_bootstrap.main(argv[:2] + argv[3:]) == 0
         assert not [w for w in recwarn if issubclass(w.category, IgnoredConfigFieldWarning)]
 
+    def test_a_set_key_the_runner_does_not_read_is_reported_on_a_resume(self, train_bootstrap, base_run, capsys):
+        """--resume RUN --set <unread key> --strict was accepted: the check was skipped with the record's."""
+        from reinforcetactics.rl.config import IgnoredConfigFieldWarning
+
+        calls, run = base_run
+        before = _listing(run)
+        argv = ["--resume", str(run), "--set", "feudal.manager_horizon=3", "--set", "logging.log_dir=x", *_COMMON[2:]]
+        for extra in (["--check-only"], []):
+            err = _usage(train_bootstrap, [*argv, "--strict", *extra], capsys)
+            assert "--set feudal.manager_horizon (read only by train_feudal_rl.py), logging.log_dir (" in err
+            assert "does not read them, so they have no effect on this run; drop them, or run without --strict" in err
+            # Only what this command sets: not the record's own (old) feudal defaults.
+            assert "reward_scale" not in err
+        assert calls == [] and _listing(run) == before
+        # Without --strict: a warning, and the run goes on.
+        with pytest.warns(IgnoredConfigFieldWarning, match=r"--set feudal\.manager_horizon .*they have no effect on this run"):
+            assert train_bootstrap.main(argv) == 0
+        assert calls[-1]["resume"] is True
+
+    def test_a_set_key_at_its_default_is_judged_as_on_a_fresh_start(
+        self, train_bootstrap, base_run, tmp_path, capsys, recwarn
+    ):
+        """The per-seed command without --config passed --strict on its first launch and was refused when it resumed.
+
+        A fresh start reports a field only when it is set away from its default; the resume reported every
+        unread --set key, whatever its value.
+        """
+        from reinforcetactics.rl.config import IgnoredConfigFieldWarning
+
+        calls, run = base_run
+        # Each is TrainingConfig()'s default (and the base record's value, or absent from it).
+        sets = ["--set", "feudal.manager_horizon=10", "--set", "logging.log_dir=./logs", "--set", "env.opponent_kwargs=null"]
+        fresh = ["--config", str(BASE_FIXTURE / "source.yaml"), "--output-dir", str(tmp_path / "fresh"), "--seed", "5"]
+        assert train_bootstrap.main([*fresh, "--resume-if-exists", "--strict", *sets, *_COMMON, "--check-only"]) == 0
+        per_seed = ["--output-dir", str(run), "--resume-if-exists", "--seed", "5", "--strict", *sets, *_COMMON]
+        assert train_bootstrap.main([*per_seed, "--check-only"]) == 0 and calls == []
+        assert train_bootstrap.main(per_seed) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["cfg"].feudal.manager_horizon == 10
+        assert train_bootstrap.main(["--resume", str(run), "--strict", *sets, *_COMMON[2:]]) == 0
+        assert not [w for w in recwarn if issubclass(w.category, IgnoredConfigFieldWarning)]
+        # A key set away from its default is still reported, the default-valued one beside it is not.
+        argv = ["--resume", str(run), "--strict", "--set", "feudal.manager_horizon=10", "--set", "logging.log_dir=x"]
+        err = _usage(train_bootstrap, [*argv, *_COMMON[2:]], capsys)
+        assert "--set logging.log_dir (" in err and "manager_horizon" not in err
+
+    def test_a_set_key_the_runner_reads_still_works_on_a_resume(self, train_bootstrap, base_run, recwarn):
+        from reinforcetactics.rl.config import IgnoredConfigFieldWarning
+
+        calls, run = base_run
+        argv = ["--resume", str(run), "--strict", "--set", "ppo.device=cpu", "--set", "algorithm=maskable_ppo", *_COMMON[2:]]
+        assert train_bootstrap.main(argv) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["cfg"].ppo.device == "cpu"
+        assert not [w for w in recwarn if issubclass(w.category, IgnoredConfigFieldWarning)]
+        # A read key that changes what the run trains is the resume check's to refuse, as before.
+        with pytest.raises(SystemExit, match=r"differs from the run's resolved_config.yaml at:\n  env\.reward_config\.win\n"):
+            train_bootstrap.main(["--resume", str(run), "--strict", "--set", "env.reward_config.win=3.0", *_COMMON[2:]])
+
     def test_strict_still_judges_a_config_the_user_passes(self, train_bootstrap, base_run, tmp_path, capsys):
         """Only the run's own record is exempt: --config FILE --strict on a resume is checked as on a fresh start."""
         import yaml
@@ -833,6 +890,62 @@ class TestConfigErrorsAreUsageErrors:
         )
         assert message in err and len(err.splitlines()) == 1
         assert calls == [] and not (tmp_path / "run").exists()
+
+    def test_a_bc_scenario_on_a_map_that_does_not_exist(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """It ended with exit 1, as a config the run cannot start with; a missing file is a usage error."""
+        import yaml
+
+        calls, config = fake_curriculum
+        scenario = {"demonstrator": "medium", "opponent": "random", "n_episodes": 2, "max_turns": 4}
+        scenarios = tmp_path / "bc.yaml"
+        scenarios.write_text(
+            yaml.safe_dump(
+                {
+                    "scenarios": [
+                        {"name": "here", "map_file": "maps/1v1/beginner.csv", **scenario},
+                        {"name": "gone", "map_file": "maps/1v1/no_such_map.csv", **scenario},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = tmp_path / "run"
+        argv = ["--config", str(config), "--output-dir", str(out), "--build-bc", "--bc-scenarios", str(scenarios), *_COMMON]
+        for extra in (["--check-only"], []):
+            err = self._refused(train_bootstrap, [*argv, *extra], capsys)
+            assert len(err.splitlines()) == 1
+            # Worded as the loader words a scenario's other errors (scenarios[i] ('name')), naming the file.
+            assert f"error: {scenarios}: scenarios[1] ('gone'): map file not found: maps/1v1/no_such_map.csv" in err
+        assert calls == [] and not out.exists()
+
+    def test_a_bc_scenario_file_that_is_not_yaml_is_one_line(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """The parser's report spread over four lines here; build_bc_warmstart.py put it on one (config_error_message)."""
+        calls, config = fake_curriculum
+        scenarios = tmp_path / "bc.yaml"
+        scenarios.write_text("scenarios: [1\n  - x\n", encoding="utf-8")
+        out = tmp_path / "run"
+        argv = ["--config", str(config), "--output-dir", str(out), "--build-bc", "--bc-scenarios", str(scenarios), *_COMMON]
+        err = self._refused(train_bootstrap, [*argv, "--check-only"], capsys)
+        assert len(err.splitlines()) == 1 and "while parsing a flow sequence" in err and str(scenarios) in err
+        assert calls == [] and not out.exists()
+
+    @pytest.mark.parametrize("map_file", [123, ["a.csv", "b.csv"], True])
+    def test_a_bc_scenario_whose_map_file_is_not_a_path(self, train_bootstrap, fake_curriculum, tmp_path, capsys, map_file):
+        """A map file check outside the handler of a wrong-typed value ended in a TypeError traceback, exit 1."""
+        import yaml
+
+        calls, config = fake_curriculum
+        scenario = {"name": "odd", "map_file": map_file, "demonstrator": "medium", "opponent": "random", "n_episodes": 2}
+        scenarios = tmp_path / "bc.yaml"
+        scenarios.write_text(yaml.safe_dump({"scenarios": [scenario]}), encoding="utf-8")
+        out = tmp_path / "run"
+        argv = ["--config", str(config), "--output-dir", str(out), "--build-bc", "--bc-scenarios", str(scenarios), *_COMMON]
+        for extra in (["--check-only"], []):
+            err = self._refused(train_bootstrap, [*argv, *extra], capsys)
+            # The rest is pathlib's wording, which differs between Python versions.
+            assert len(err.splitlines()) == 1 and f"--bc-scenarios {scenarios}: " in err
+            assert type(map_file).__name__ in err
+        assert calls == [] and not out.exists()
 
     def test_a_config_file_that_does_not_exist_or_parse(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, _ = fake_curriculum

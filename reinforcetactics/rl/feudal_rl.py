@@ -893,15 +893,25 @@ def merge_finalized_buffers(buffers: list["FeudalRolloutBuffer"]) -> "FeudalRoll
 
 
 def _require_structured_masks(env) -> None:
-    """Refuse an env the worker cannot be masked on.
+    """Refuse an env the worker cannot be masked on, or whose ``step`` does not take its actions.
 
     Without ``structured_action_masks()`` every stage would be sampled
-    unmasked, so the worker would mostly produce illegal actions.
+    unmasked, so the worker would mostly produce illegal actions. A
+    flat_discrete env (StrategyGameEnv's default) has the
+    masks, but its ``step`` takes one table index, not the worker's 6-vector,
+    and failed on the first step with a shape error that named neither.
     """
     if not hasattr(env, "structured_action_masks"):
         raise TypeError(
             f"{type(env).__name__} has no structured_action_masks(): the feudal worker samples each stage under "
             "the env's mask for it and cannot run on an env that does not provide them (StrategyGameEnv does)."
+        )
+    space_type = getattr(env, "action_space_type", None)
+    if space_type is not None and space_type != "multi_discrete":
+        raise ValueError(
+            f"{type(env).__name__} has action_space_type={space_type!r}: the feudal worker emits 6-vector "
+            "multi_discrete actions; build the env with action_space_type='multi_discrete' (StrategyGameEnv "
+            "defaults to flat_discrete)"
         )
 
 
@@ -1767,7 +1777,7 @@ class FeudalRLAgent:
         Evaluate the agent over n_episodes, greedily (the manager's and the worker's argmax).
 
         The env must provide ``structured_action_masks()`` (``TypeError``
-        otherwise). Returns ``mean_reward``, ``std_reward`` and ``win_rate``
+        otherwise) and be multi_discrete (``ValueError`` otherwise). Returns ``mean_reward``, ``std_reward`` and ``win_rate``
         over the episodes played, their number (``episodes``), their
         ``mean_length`` in steps and ``invalid_action_rate``: the fraction of
         steps the env rejected. A policy stuck on one rejected action shows

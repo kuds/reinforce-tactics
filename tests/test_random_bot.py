@@ -122,7 +122,7 @@ class TestEnvSeeding:
         """Two envs reset with the same seed must reach identical post-step state."""
         sigs = []
         for _ in range(2):
-            env = StrategyGameEnv(map_file=None, opponent="random", max_steps=50)
+            env = StrategyGameEnv(map_file=None, opponent="random", max_steps=50, action_space_type="multi_discrete")
             # Replace map with deterministic shared map_data.
             env.initial_map_data = map_data
             env.reset(seed=42)
@@ -135,7 +135,7 @@ class TestEnvSeeding:
     def test_reset_without_seed_continues_stream(self, map_data):
         """Subsequent reset() without a seed must keep np_random advancing
         (so each episode picks a new RandomBot seed deterministically)."""
-        env = StrategyGameEnv(map_file=None, opponent="random", max_steps=50)
+        env = StrategyGameEnv(map_file=None, opponent="random", max_steps=50, action_space_type="multi_discrete")
         env.initial_map_data = map_data
         env.reset(seed=42)
 
@@ -174,8 +174,8 @@ class TestEnvSeeding:
 class TestMakeMaskableEnvSeeding:
     def test_seed_is_threaded_to_underlying_env(self):
         """make_maskable_env(seed=...) must seed the wrapped StrategyGameEnv."""
-        env_a = make_maskable_env(opponent="random", max_steps=50, seed=99)
-        env_b = make_maskable_env(opponent="random", max_steps=50, seed=99)
+        env_a = make_maskable_env(opponent="random", max_steps=50, seed=99, action_space_type="multi_discrete")
+        env_b = make_maskable_env(opponent="random", max_steps=50, seed=99, action_space_type="multi_discrete")
 
         # After construction (which performed a seeded reset internally), running
         # one end_turn step should produce the same opponent state.
@@ -203,8 +203,12 @@ class TestMakeMaskableEnvSeeding:
         # Use a real fixed map so the only randomness comes from np_random.
         map_file = "maps/1v1/beginner.csv"
 
-        env_a = make_maskable_env(map_file=map_file, opponent="random", max_steps=50, seed=7)
-        env_b = make_maskable_env(map_file=map_file, opponent="random", max_steps=50, seed=7)
+        env_a = make_maskable_env(
+            map_file=map_file, opponent="random", max_steps=50, seed=7, action_space_type="multi_discrete"
+        )
+        env_b = make_maskable_env(
+            map_file=map_file, opponent="random", max_steps=50, seed=7, action_space_type="multi_discrete"
+        )
 
         env_a.step(END_TURN)
         env_b.step(END_TURN)
@@ -234,8 +238,12 @@ class TestEvaluateModelSeeding:
     def test_evaluate_model_seed_reproducible(self):
         """evaluate_model(seed=X) must produce identical metrics across runs."""
         model = _ScriptedModel()
-        env_a = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="random", max_steps=20, seed=11)
-        env_b = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="random", max_steps=20, seed=11)
+        env_a = make_maskable_env(
+            map_file="maps/1v1/beginner.csv", opponent="random", max_steps=20, seed=11, action_space_type="multi_discrete"
+        )
+        env_b = make_maskable_env(
+            map_file="maps/1v1/beginner.csv", opponent="random", max_steps=20, seed=11, action_space_type="multi_discrete"
+        )
 
         m_a = evaluate_model(model, env_a, n_episodes=3, seed=11)
         m_b = evaluate_model(model, env_b, n_episodes=3, seed=11)
@@ -259,7 +267,9 @@ class TestEvaluateModelSeeding:
     def test_evaluate_model_no_seed_still_works(self):
         """evaluate_model() with seed=None must still complete without error."""
         model = _ScriptedModel()
-        env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="random", max_steps=20)
+        env = make_maskable_env(
+            map_file="maps/1v1/beginner.csv", opponent="random", max_steps=20, action_space_type="multi_discrete"
+        )
         metrics = evaluate_model(model, env, n_episodes=2)
         env.close()
 

@@ -201,7 +201,7 @@ def test_make_warm_started_model_refuses_a_roster_before_any_episode(monkeypatch
             make_warm_started_model(env, map_file=SKIRMISH)
     finally:
         env.close()
-    multi = make_maskable_env(map_file=BEGINNER, opponent="noop")
+    multi = make_maskable_env(map_file=BEGINNER, opponent="noop", action_space_type="multi_discrete")
     try:
         with pytest.raises(ValueError, match="yield 8x8 observations .* built for a 6x6 grid"):
             make_warm_started_model(multi, map_file=SKIRMISH)

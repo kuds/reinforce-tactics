@@ -30,7 +30,7 @@ from reinforcetactics.rl.bootstrap import (
 )
 from reinforcetactics.rl.config import CurriculumStage, TrainingConfig, read_config_tree
 from reinforcetactics.rl.evaluation import evaluate_model
-from reinforcetactics.rl.gym_env import flat_action_version_of
+from reinforcetactics.rl.gym_env import action_space_kind, flat_action_version_of
 from reinforcetactics.rl.saved_policy import load_saved_policy
 from reinforcetactics.utils.file_io import FileIO
 
@@ -304,6 +304,10 @@ def evaluate_checkpoint(
         digest = hashlib.file_digest(archive, "sha256").hexdigest()
         archive.seek(0)
         model = load_saved_policy(archive, device=device)
+    if "action_space_type" not in (raw.get("env") or {}):
+        # A supplied YAML that leaves the space out was written for the default
+        # of its day (multi_discrete in earlier versions): the checkpoint's is the one.
+        cfg.env.action_space_type = action_space_kind(model.action_space) or "multi_discrete"
     flat_version = None
     if cfg.env.action_space_type == "flat_discrete":
         flat_version = flat_action_version_of(model)

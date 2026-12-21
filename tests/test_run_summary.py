@@ -1255,6 +1255,151 @@ class TestCli:
             assert (again / name).read_text() == (out / name).read_text()
 
 
+def _rollback(stage: str, attempt: int, manifest_ts: int, checkpoint_ts: int, evals: int) -> dict:
+    """A ``resume_rollbacks`` entry as ``bootstrap._RunManifest.record_rollback`` writes it."""
+    return {
+        "at": "2026-12-20T10:00:00+00:00",
+        "stage": stage,
+        "attempt": attempt,
+        "manifest_timesteps": manifest_ts,
+        "checkpoint_timesteps": checkpoint_ts,
+        "evals_dropped": evals,
+    }
+
+
+class TestResumeRollbacks:
+    """A resume that found run_manifest.json ahead of latest.zip rolled back to the checkpoint (review infra-23).
+
+    The report showed such a run as an ordinary resumed one.
+    """
+
+    def _group(self, root: Path, rollbacks: list | None) -> list[Path]:
+        runs = []
+        for seed in (42, 1042):
+            stages, status = _group_stages(seed)
+            runs.append(
+                write_run(
+                    root,
+                    f"20260928_120000_val_s{seed}",
+                    stages,
+                    seed=seed,
+                    status=status,
+                    resume_count=2 if seed == 1042 else 0,
+                    resume_rollbacks=rollbacks if seed == 1042 else None,
+                )
+            )
+        return runs
+
+    def test_the_report_and_its_files_mark_the_seed_that_rolled_back(self, tmp_path, summarize_seeds):
+        rollbacks = [_rollback("C", 0, 1200, 1000, 2), _rollback("D", 1, 1500, 1400, 1)]
+        out = tmp_path / "out"
+        paths = self._group(tmp_path / "g", rollbacks)
+        assert summarize_seeds.main([*map(str, paths), "--out-dir", str(out), "--quiet"]) == 0
+        summary = json.loads((out / "summary.json").read_text())
+        plain, rolled = summary["runs"]
+        assert (rolled["rollback_count"], rolled["rollback_steps_dropped"], rolled["rollback_evals_dropped"]) == (2, 300, 3)
+        assert rolled["resume_rollbacks"][0] == {
+            "at": "2026-12-20T10:00:00+00:00",
+            "stage": "C",
+            "attempt": 0,
+            "manifest_timesteps": 1200,
+            "checkpoint_timesteps": 1000,
+            "steps_dropped": 200,
+            "evals_dropped": 2,
+        }
+        assert (plain["rollback_count"], plain["rollback_steps_dropped"], plain["rollback_evals_dropped"]) == (0, 0, 0)
+        assert plain["resume_rollbacks"] == [] and "resume_rollbacks" in summary["definitions"]
+        with (out / "runs.csv").open(newline="") as fh:
+            rows = {r["label"]: r for r in csv.DictReader(fh)}
+        assert {k: rows["s1042"][k] for k in ("rollback_count", "rollback_steps_dropped", "rollback_evals_dropped")} == {
+            "rollback_count": "2",
+            "rollback_steps_dropped": "300",
+            "rollback_evals_dropped": "3",
+        }
+        assert rows["s42"]["rollback_count"] == "0"
+        report = (out / "report.md").read_text()
+        (row_42,) = [line for line in report.splitlines() if line.startswith("| s42 |")][:1]
+        (row_1042,) = [line for line in report.splitlines() if line.startswith("| s1042 |")][:1]
+        assert "| 2 (2 rolled back) |" in row_1042 and "rolled back" not in row_42
+        assert (
+            "- **resume_rollback** s1042: 2 resume(s) found run_manifest.json ahead of latest.zip and rolled back to it, "
+            "dropping 300 env step(s) and 3 eval row(s) recorded after it (trained and measured again) "
+            "('C' attempt 0: step 1,200 -> 1,000, 2 eval(s); 'D' attempt 1: step 1,500 -> 1,400, 1 eval(s))"
+        ) in report
+        assert "- **resumed** s1042: 2 resume(s); not bit-reproducible" in report
+        # The notebook tables carry it too.
+        rows_nb, _, detail = rs.summarize_run_dirs(paths)
+        assert [r["rollback_count"] for r in rows_nb] == [0, 2] and rows_nb[1]["rollback_steps_dropped"] == 300
+        assert len(detail[1]["resume_rollbacks"]) == 2
+
+    def test_a_run_without_rollbacks_reports_as_before(self, tmp_path):
+        """A manifest written before the trainer recorded rollbacks has no key; nothing about the run changes."""
+        (path,) = self._group(tmp_path, None)[1:]
+        assert "resume_rollbacks" not in json.loads((path / "run_manifest.json").read_text())
+        summary = rs.build_summary([rs.read_run(path)])
+        (run,) = summary["runs"]
+        assert (run["rollback_count"], run["rollback_steps_dropped"], run["resume_rollbacks"]) == (0, 0, [])
+        assert {f["kind"] for f in summary["flags"]} >= {"resumed"} and "resume_rollback" not in {
+            f["kind"] for f in summary["flags"]
+        }
+        assert "| s1042 | interrupted | 3/4 |" in rs.render_report(summary)
+        assert "rolled back" not in rs.render_report(summary)
+
+    @pytest.mark.parametrize(
+        ("recorded", "count", "steps", "evals"),
+        [
+            ("not a list", 0, 0, 0),
+            ({"stage": "C"}, 0, 0, 0),
+            ([None], 1, None, None),
+            (["torn"], 1, None, None),
+            # A step count that is not a count, a step that went backwards, a bool for evals: unknown.
+            (
+                [{"stage": 5, "attempt": "x", "manifest_timesteps": "1200", "checkpoint_timesteps": 1, "evals_dropped": True}],
+                1,
+                None,
+                None,
+            ),
+            ([{"manifest_timesteps": 1000, "checkpoint_timesteps": 1200, "evals_dropped": 1.5}], 1, None, None),
+            # What is known is added up.
+            ([_rollback("C", 0, 1200, 1000, 2), {"stage": "C"}], 2, 200, 2),
+        ],
+    )
+    def test_an_odd_record_is_read_leniently(self, tmp_path, recorded, count, steps, evals):
+        (path,) = self._group(tmp_path, recorded)[1:]
+        summary = rs.build_summary([rs.read_run(path)])
+        (run,) = summary["runs"]
+        assert (run["rollback_count"], run["rollback_steps_dropped"], run["rollback_evals_dropped"]) == (count, steps, evals)
+        report = rs.render_report(summary)
+        assert ("- **resume_rollback** s1042:" in report) is bool(count)
+        assert ("(1 rolled back)" in report or "(2 rolled back)" in report) is bool(count)
+        json.dumps(summary, allow_nan=False)
+
+    def test_a_torn_manifest_is_named_and_counts_no_rollback(self, tmp_path):
+        (path,) = self._group(tmp_path, [_rollback("C", 0, 1200, 1000, 2)])[1:]
+        (path / "run_manifest.json").write_text('{"resume_rollbacks": [{"stage": "C", "manifest_ti')
+        summary = rs.build_summary([rs.read_run(path)])
+        (run,) = summary["runs"]
+        assert run["rollback_count"] == 0
+        assert "unreadable_artifact" in {f["kind"] for f in summary["flags"]}
+
+    def test_it_reads_what_the_trainer_writes(self, tmp_path):
+        """The manifest entry comes from bootstrap's own writer, not a copy of its layout."""
+        from reinforcetactics.rl import bootstrap
+        from reinforcetactics.rl.config import CurriculumStage, TrainingConfig
+
+        (path,) = self._group(tmp_path, None)[1:]
+        cfg = TrainingConfig()
+        cfg.curriculum.stages = [CurriculumStage(name=n, map_file=MAP) for n in "ABCD"]
+        previous = json.loads((path / "run_manifest.json").read_text())
+        manifest = bootstrap._RunManifest(path, cfg, bootstrap._MetadataFailures(), previous, resumed=True)
+        rollback = {"stage": "D", "attempt": 0, "manifest_timesteps": 1500, "checkpoint_timesteps": 1400, "evals_dropped": 1}
+        manifest.record_rollback(rollback, {"stage": "D", "attempt": 0, "latest_timesteps": 1400})
+        (run,) = rs.build_summary([rs.read_run(path)])["runs"]
+        assert (run["rollback_count"], run["rollback_steps_dropped"], run["rollback_evals_dropped"]) == (1, 100, 1)
+        entry = run["resume_rollbacks"][0]
+        assert {k: entry[k] for k in rollback} == rollback and isinstance(entry["at"], str)
+
+
 def test_experiments_package_does_not_import_torch():
     code = (
         "import sys; import reinforcetactics.experiments.run_summary, reinforcetactics.experiments.seed_runs; "

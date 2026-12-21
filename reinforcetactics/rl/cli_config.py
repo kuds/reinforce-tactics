@@ -21,17 +21,24 @@ resolve to the same settings.
 The config fields a run does not read are still judged on the file alone
 (what its author wrote), not on the merged config: a trainer's own base
 default is not something the file "sets".
+
+Every configuration or argument problem it finds ends the command as
+:func:`usage_error` does: ``<script>: error: <message>`` on stderr, exit code
+2 (:data:`EXIT_USAGE`), no traceback; argparse still reports a malformed
+command line with its usage text first.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 from reinforcetactics.rl.config import (
+    IgnoredConfigFieldError,
     TrainingConfig,
     apply_overrides,
     check_ignored_config_fields,
@@ -41,6 +48,9 @@ from reinforcetactics.rl.config import (
     effective_config,
     read_config_tree,
 )
+
+# The exit code of a usage error, argparse's own (train_bootstrap.py's EXIT_USAGE).
+EXIT_USAGE = 2
 
 _UNSET: Any = object()
 # Actions that read the value already in the namespace, so cannot start from the probe's marker.
@@ -80,6 +90,63 @@ class ResolvedCli:
         return path is not None and self.raw is not None and file_sets(self.raw, path)
 
 
+def usage_error(parser: argparse.ArgumentParser, message: str) -> NoReturn:
+    """End the command with a usage error: ``<prog>: error: <message>`` on stderr, exit code 2, no traceback.
+
+    ``parser.error`` without the usage text in front of it: for a trainer
+    that is dozens of lines about flags the error is not about. The
+    trainers end this way on a configuration error and on their own checks
+    of the command line, as ``train_bootstrap.py`` does.
+    """
+    parser.exit(EXIT_USAGE, f"{parser.prog}: error: {message}\n")
+
+
+def config_error_message(path: str | os.PathLike[str], exc: BaseException, *, label: str | None = None) -> str:
+    """The message of a usage error for the config at ``path``, which ``exc`` says does not load or validate.
+
+    It names the file (as ``label`` when given, ``--bc-scenarios <path>``
+    say, unless the message names it already), and a YAML parser's message,
+    which spreads the place it stopped over several lines, is put on one.
+    """
+    from yaml import YAMLError
+
+    # A KeyError is a key the config does not have; str() of one is its message in quotes.
+    message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+    if isinstance(exc, YAMLError):
+        message = " ".join(message.split())
+    return message if str(path) in message else f"{label or path}: {message}"
+
+
+def check_run_inputs(
+    parser: argparse.ArgumentParser,
+    *,
+    map_file: str | None = None,
+    device: str | None = None,
+    map_label: str = "env.map_file",
+) -> None:
+    """End with a usage error on a ``map_file`` that does not exist or a ``device`` torch cannot parse.
+
+    A run opens both only after it has created its directory, so each used
+    to end in a traceback (exit 1) and leave a run recorded as failed.
+    ``train_bootstrap.py`` refuses the same two before anything is written.
+    Call it once the run's settings are final. ``map_label`` names where
+    the map came from in the message.
+    """
+    if map_file:
+        from reinforcetactics.core.setup import resolve_map_path
+
+        try:
+            resolve_map_path(map_file)
+        except FileNotFoundError as exc:
+            usage_error(parser, f"{map_label}: {exc}")
+    from reinforcetactics.rl.runtime import check_device
+
+    try:
+        check_device(device)
+    except ValueError as exc:
+        usage_error(parser, str(exc))
+
+
 def add_config_arguments(parser: argparse.ArgumentParser) -> None:
     """Add ``--config`` and ``--strict``, which :func:`resolve_cli_config` reads."""
     parser.add_argument("--config", type=str, default=None, help="Path to YAML/JSON training config")
@@ -98,7 +165,9 @@ def parse_set_items(items: Iterable[str] | None) -> dict[str, Any]:
     unsets a field on; a plain None would be skipped there.
 
     Raises:
-        ValueError: An item without ``=``.
+        ValueError: An item without ``=``, or a value that is not YAML
+            (``--set: a value is not YAML (...)``, the parser's message on
+            one line), each a usage error in every script that takes ``--set``.
     """
     import yaml
 
@@ -107,7 +176,10 @@ def parse_set_items(items: Iterable[str] | None) -> dict[str, Any]:
         key, sep, raw = item.partition("=")
         if not sep or not key.strip():
             raise ValueError(f"--set expects KEY=VALUE, got: {item!r}")
-        value = yaml.safe_load(raw)
+        try:
+            value = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"--set: a value is not YAML ({' '.join(str(exc).split())})") from None
         overrides[key.strip()] = "null" if value is None else value
     return overrides
 
@@ -172,13 +244,15 @@ def load_trainer_config(
     :func:`resolve_cli_config`).
 
     ``validate_as`` is the ``algorithm`` of a trainer that trains one thing
-    whatever label the file carries (``"feudal"``, ``"alphazero"``). The
-    config is then validated as that trainer's and carries its label: a
-    rule that depends on the algorithm (the shaping/discount pairing, which
-    binds only the trainers that read those two settings) is judged for the
-    trainer that runs. Trusting the file instead rejected a config with no
-    label, which reads as ``maskable_ppo``, for a setting this trainer only
-    ignores. The file-alone config keeps the label its author wrote, so the
+    whatever label the file carries (``"feudal"``, ``"alphazero"``,
+    ``"self_play"``). The config is then validated as that trainer's and
+    carries its label: a rule that depends on the algorithm (the
+    shaping/discount pairing, which binds only the trainers that read those
+    two settings) is judged for the trainer that runs. Trusting the file
+    instead rejected a config with no label, which reads as
+    ``maskable_ppo``, for a setting the feudal trainer only ignores, and
+    let a feudal-labelled one past the self-play trainer, which reads it.
+    The file-alone config keeps the label its author wrote, so the
     ignored-field report still names a label that describes another trainer.
     """
     base = {path: value for path, value in (base_defaults or {}).items() if value is not None}
@@ -277,12 +351,11 @@ def resolve_cli_config(
     parsed arguments, for a script whose modes read different fields.
 
     Raises:
-        SystemExit: A usage error (``parser.error``, exit 2): bad flags, or
-            flags and config that do not validate together.
-        IgnoredConfigFieldError: ``--strict`` and the file sets a field this
-            run does not read.
-        FileNotFoundError, TypeError, ValueError: The ``--config`` file is
-            missing or invalid (as :func:`~reinforcetactics.rl.config.load_config` raises).
+        SystemExit: A usage error (exit 2, :func:`usage_error`; argparse's
+            own for a malformed command line): bad flags; a ``--config``
+            file that is missing, does not parse or does not validate; with
+            ``--strict``, a field it sets that this run does not read; flags
+            and config that do not validate together.
     """
     dests = {action.dest for action in parser._actions}
     if not {"config", "strict"} <= dests:
@@ -294,7 +367,14 @@ def resolve_cli_config(
     pre_parser.add_argument("--config", type=str, default=None)
     config_path = pre_parser.parse_known_args(None if argv is None else list(argv))[0].config
 
-    cfg, file_cfg, raw = load_trainer_config(config_path, base_defaults, validate_as=validate_as)
+    from yaml import YAMLError
+
+    try:
+        cfg, file_cfg, raw = load_trainer_config(config_path, base_defaults, validate_as=validate_as)
+    except (OSError, TypeError, ValueError, YAMLError) as exc:
+        if config_path is None:
+            raise  # the trainer's own base defaults: a programming error
+        usage_error(parser, config_error_message(config_path, exc))
     defaults = config_to_argparse_defaults(cfg, arg_to_config)
     for dest, path in arg_to_config.items():
         if base_defaults and path in base_defaults and base_defaults[path] is None and not (raw and file_sets(raw, path)):
@@ -305,27 +385,30 @@ def resolve_cli_config(
 
     args = parser.parse_args(None if argv is None else list(argv))
     if args.config != config_path:
-        parser.error("spell --config in full, and give it once")
+        usage_error(parser, "spell --config in full, and give it once")
     explicit = explicit_dests(parser, argv)
     if check_args is not None:
         check_args(parser, args)
 
     ignored: list[str] = []
     if file_cfg is not None:
-        ignored = check_ignored_config_fields(
-            file_cfg,
-            _per_run(consumed, args),
-            entry_point=_per_run(entry_point, args),
-            strict=args.strict,
-            algorithms=_per_run(algorithms, args),
-            hints=hints,
-        )
+        try:
+            ignored = check_ignored_config_fields(
+                file_cfg,
+                _per_run(consumed, args),
+                entry_point=_per_run(entry_point, args),
+                strict=args.strict,
+                algorithms=_per_run(algorithms, args),
+                hints=hints,
+            )
+        except IgnoredConfigFieldError as exc:
+            usage_error(parser, config_error_message(str(config_path), exc))
     # The flags override the config's values: validate what the run will use
     # (a bad value is a usage error) and run with the validated values.
     try:
         effective = effective_config(cfg, args, arg_to_config, convert=convert, write_back=True)
     except (TypeError, ValueError) as exc:
-        parser.error(str(exc))
+        usage_error(parser, str(exc))
     return ResolvedCli(
         args=args,
         config=effective,

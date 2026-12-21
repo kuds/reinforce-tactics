@@ -41,9 +41,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from reinforcetactics.experiments import curriculum_fields
 from reinforcetactics.experiments import run_summary as rs
 from reinforcetactics.experiments import seed_runs as sr
 from reinforcetactics.experiments.artifacts import diff_paths
+from reinforcetactics.experiments.retired_config import strip_retired
 from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import TrainingConfig, apply_overrides, config_field_values, load_config, select_config_fields
 
@@ -95,7 +97,9 @@ class TestTheFixture:
         old = yaml.safe_load((FIXTURE / "resolved_config.yaml").read_text(encoding="utf-8"))
         new = yaml.safe_load((_new_run(tmp_path, "new", SEED) / "resolved_config.yaml").read_text(encoding="utf-8"))
         differing = {path.split(".", 1)[0] for path in diff_paths(old, new)}
-        assert differing & set(rs.REPLICATE_UNREAD_SECTIONS)
+        assert differing & {"feudal", "self_play", "alphazero"}
+        # Apart from retired keys, none of it is read by the curriculum runner.
+        assert not any(curriculum_fields.is_consumed(path) for path in diff_paths(strip_retired(old), new))
 
     def test_the_manifest_is_unversioned_and_its_digest_cannot_be_recomputed(self):
         manifest = json.loads((FIXTURE / "seed_group.json").read_text(encoding="utf-8"))
@@ -125,36 +129,101 @@ class TestConsumedConfig:
         assert select_config_fields(data, ["feudal.*", "algorithm"]) == {"algorithm": "ppo", "feudal": {"reward_scale": 1.0}}
         assert select_config_fields(data, []) == {}
 
-    def test_the_replicate_checks_unread_sections_are_the_runners(self):
-        """run_summary cannot import rl, so it names the sections; this holds the names to what the runner reads."""
-        sections = {path.split(".", 1)[0] for path in config_field_values(TrainingConfig()) if "." in path}
-        unread = {s for s in sections if not any(p.startswith(f"{s}.") for p in bootstrap.CONSUMED_CONFIG_FIELDS)}
-        # logging is unread too; REPLICATE_IGNORED has always covered it.
-        assert unread == set(rs.REPLICATE_UNREAD_SECTIONS) | {"logging"}
-        assert "logging" in rs.REPLICATE_IGNORED
 
-    def test_the_replicate_check_ignores_what_the_runner_does_not_read_field_by_field(self):
-        """Review records-1: env.map_file / env.opponent / env.opponent_kwargs were compared, though nothing reads them.
+class TestTheOneDefinition:
+    """``experiments.curriculum_fields`` defines what a curriculum run reads, for rl and for the report alike."""
 
-        The resume guard and the group digest compare consumed_config, so a
-        continuation the launcher accepted then failed the report.
+    def test_bootstrap_uses_it(self):
+        assert bootstrap.CONSUMED_CONFIG_FIELDS is curriculum_fields.CONSUMED_CONFIG_FIELDS
+
+    def test_every_entry_names_a_field_of_the_schema(self):
+        """None is stale: an entry is a field, or ``<section>.*`` for a section."""
+        paths = config_field_values(TrainingConfig())
+        sections = {path.split(".", 1)[0] for path in paths if "." in path}
+        for entry in curriculum_fields.CONSUMED_CONFIG_FIELDS:
+            assert entry in paths or (entry.endswith(".*") and entry[:-2] in sections), entry
+
+    def test_every_field_is_read_or_said_to_be_unread(self):
+        """A field added to the schema must be declared one way or the other.
+
+        Unread fields get an ``IGNORED_FIELD_HINTS`` entry (``--strict``
+        explains them with it); no field is both.
         """
 
-        def consumed(path: str) -> bool:
-            return path in bootstrap.CONSUMED_CONFIG_FIELDS or f"{path.split('.', 1)[0]}.*" in bootstrap.CONSUMED_CONFIG_FIELDS
+        def hinted(path: str) -> bool:
+            return path in bootstrap.IGNORED_FIELD_HINTS or f"{path.split('.', 1)[0]}.*" in bootstrap.IGNORED_FIELD_HINTS
 
-        def ignored_by(path: str) -> set[str]:
-            entries = rs.REPLICATE_IGNORED + rs.REPLICATE_UNREAD_SECTIONS
-            return {p for p in entries if path == p or path.startswith(p + ".") or path.startswith(p + "[")}
+        for path in config_field_values(TrainingConfig()):
+            assert curriculum_fields.is_consumed(path) != hinted(path), path
 
-        paths = config_field_values(TrainingConfig())
-        assert [p for p in paths if not consumed(p) and not ignored_by(p)] == []
-        # What is read and still not compared: the seed replicates vary, and the
-        # device, which a resume may change as well.
-        assert {p for p in paths if consumed(p) and ignored_by(p)} == {"seed", *bootstrap.RESUME_NONMATERIAL_PATHS}
-        # Every entry names a field (none is stale).
-        for entry in rs.REPLICATE_IGNORED + rs.REPLICATE_UNREAD_SECTIONS:
-            assert any(entry in ignored_by(p) for p in paths), entry
+    @pytest.mark.parametrize(
+        ("path", "field", "read"),
+        [
+            ("seed", "seed", True),
+            ("warm_start_path", "warm_start_path", True),
+            ("total_timesteps", "total_timesteps", False),
+            ("env.max_steps", "env.max_steps", True),
+            ("env.map_file", "env.map_file", False),
+            ("env.reward_config.win", "env.reward_config", True),
+            ("ppo.policy_kwargs.net_arch[0]", "ppo.policy_kwargs", True),
+            ("curriculum.stages[2].opponent", "curriculum.stages", True),
+            ("curriculum.stages (3 -> 4 entries)", "curriculum.stages", True),
+            ("logging.log_dir", "logging.log_dir", False),
+            ("feudal.manager_horizon", "feudal.manager_horizon", False),
+            # A record without the whole section: read when any field of it is.
+            ("env", "env", True),
+            ("curriculum", "curriculum", True),
+            ("logging", "logging", False),
+            ("alphazero", "alphazero", False),
+        ],
+    )
+    def test_a_path_is_read_when_its_field_is(self, path, field, read):
+        assert curriculum_fields.config_field(path) == field
+        assert curriculum_fields.is_consumed(path) is read
+
+    def test_the_replicate_check_compares_exactly_what_the_runner_reads(self, tmp_path):
+        """Field by field: a difference is reported iff the runner reads the field (review records-1).
+
+        Except the seed, which replicates vary, and the fields a resume may
+        change as well (``RESUME_NONMATERIAL_PATHS``), so the report, the
+        resume guard and the group digest agree on what counts.
+        """
+        assert set(bootstrap.RESUME_NONMATERIAL_PATHS) <= set(rs.REPLICATE_IGNORED)
+        assert set(rs.REPLICATE_IGNORED) <= {"seed", *bootstrap.RESUME_NONMATERIAL_PATHS}
+        records = [rs.read_run(_new_run(tmp_path, "a", SEED)), rs.read_run(_new_run(tmp_path, "b", SEED))]
+        base = records[1].config
+        assert base is not None and rs.replicate_differences(records) == ([], [])
+        for path in config_field_values(TrainingConfig()):
+            changed = json.loads(json.dumps(base))
+            section, _, key = path.rpartition(".")
+            (changed[section] if section else changed)[key] = "<changed>"
+            records[1].config = changed
+            reported = rs.replicate_differences(records)[0]
+            expected = curriculum_fields.is_consumed(path) and path not in rs.REPLICATE_IGNORED
+            assert reported == ([f"s{SEED} vs s{SEED}: {path}"] if expected else []), path
+
+    def test_the_unread_half_is_the_one_bootstrap_reports_with(self):
+        assert bootstrap.IGNORED_FIELD_HINTS is curriculum_fields.UNREAD_FIELD_HINTS
+
+    @pytest.mark.parametrize("path", ["env.new_knob", "ppo.new_knob", "eval.new_knob", "foo", "newsection.x", "env.5"])
+    def test_a_key_this_code_does_not_know_gets_a_note_not_a_difference(self, tmp_path, path):
+        """A record from newer code (or edited by hand): once reported as a difference, then dropped without a word.
+
+        Not a difference, since newer code may have added a field its runner
+        does not read, and this code cannot tell; a note names it.
+        """
+        records = [rs.read_run(_new_run(tmp_path, "a", SEED)), rs.read_run(_new_run(tmp_path, "b", SEED))]
+        for value, record in enumerate(records):
+            assert record.config is not None
+            section, _, key = path.rpartition(".")
+            (record.config.setdefault(section, {}) if section else record.config)[key] = value
+        assert rs.replicate_differences(records) == (
+            [],
+            [
+                f"s{SEED} vs s{SEED}: {path}: not a field of this code's config (a record written by newer code, or "
+                "edited by hand); not compared"
+            ],
+        )
 
 
 class TestResumeGuard:

@@ -292,6 +292,30 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
         ns_ho["eval_env"].close()
 
 
+@pytest.mark.parametrize("label", ["feudal", "alphazero"])
+def test_ppo_training_notebook_judges_the_pairing_for_what_it_trains(tmp_path, monkeypatch, label):
+    """It trains MaskablePPO on env.reward_config whatever the label says, so unpaired shaping settings are refused.
+
+    As train_self_play.py refuses them; validating the config judges them for the label, whose
+    trainer reads neither setting.
+    """
+    from reinforcetactics.rl.config import load_config, save_config
+
+    monkeypatch.chdir(ROOT)
+    cfg = load_config("configs/self_play/self_play.yaml")
+    cfg.algorithm = label
+    cfg.env.per_turn_potential = True
+    config = tmp_path / "labelled.yaml"
+    save_config(cfg, config)
+
+    ns: dict = {"SAVE_DIR": tmp_path / "out", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
+    exec(_cell("ppo_training", "from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO"), ns)
+    configure_src = _cell("ppo_training", "BOOTSTRAP_CHECKPOINT = None")
+    with pytest.raises(ValueError, match="must be set together"):
+        exec(configure_src.replace('Path("configs/self_play/self_play.yaml")', f"Path({str(config)!r})"), ns)
+    assert not list((tmp_path / "out").rglob("resolved_config.yaml"))
+
+
 def test_bootstrap_run_analysis_notebook_uses_run_summary_with_phase_b_c1_fields(tmp_path):
     """Execute bootstrap_run_analysis.ipynb cells on a synthetic Phase B/C1 run dir."""
     import pandas as pd

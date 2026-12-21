@@ -22,7 +22,8 @@ the others again, by the same test).
 A parse stops before a script reads its config, so a command line that
 parses is then checked the way ``--check-only`` would see it, without
 building anything (:func:`check_config`): its ``--config`` file must
-exist, and its ``--set`` items must apply to that config.
+exist, and its ``--set`` items must apply to that config and be fields the
+script takes there.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import json
 import re
 import runpy
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -121,9 +123,15 @@ def check_config(script: str, parser: argparse.ArgumentParser, args: argparse.Na
     The ``--config`` file must exist, and the ``--set`` items must apply to
     it (or to the script's default config) through the override validator
     ``--check-only`` uses, ``apply_overrides``: an unknown key or a value
-    that does not validate is an error. Placeholders are not checked: a
-    ``--config <yours>`` and a ``--set`` item holding one in its key or
-    value (``ppo.learning_rate=<lr>``, ``KEY=VALUE``).
+    that does not validate is an error. A script whose ``--set`` takes only
+    the fields it reads (train_alphazero.py) says which through its
+    ``set_key_problem(key)``, and a key it refuses is an error too.
+    Placeholders are not checked: a
+    ``--config <yours>``, a ``--set`` item holding one in its key
+    (``KEY=VALUE``), and the value of one holding it in its value
+    (``ppo.learning_rate=<lr>``), whose key is still judged by
+    ``set_key_problem``: the script refuses a key it does not read whatever
+    the value.
     """
     config_dest, set_dest = _dest(parser, "--config"), _dest(parser, "--set")
     config = getattr(args, config_dest, None) if config_dest else None
@@ -131,19 +139,43 @@ def check_config(script: str, parser: argparse.ArgumentParser, args: argparse.Na
     if config is not None and not Path(config).is_file():
         return f"--config {config}: no such file"
     items = list(getattr(args, set_dest, None) or []) if set_dest else []
-    items = [item for item in items if not any(map(is_placeholder, item.split("=", 1)))]
-    if not items:
+    keyed = [item for item in items if not is_placeholder(item.partition("=")[0])]
+    items = [item for item in keyed if not is_placeholder(item.partition("=")[2])]
+    if not keyed:
         return None
-    from reinforcetactics.rl.cli_config import parse_set_items
-    from reinforcetactics.rl.config import apply_overrides
+    if items:
+        from reinforcetactics.rl.cli_config import parse_set_items
+        from reinforcetactics.rl.config import apply_overrides
 
-    try:
-        apply_overrides(_load_config(config or _DEFAULT_CONFIG.get(script)), parse_set_items(items))
-    except Exception as exc:  # noqa: BLE001 - reported, as the script would report it
-        # A KeyError is a key the config does not have; str() of one is its message in quotes.
-        message = str(exc.args[0] if isinstance(exc, KeyError) and exc.args else exc)
-        return message if message.startswith("--set") else f"--set: {message}"
+        try:
+            apply_overrides(_load_config(config or _DEFAULT_CONFIG.get(script)), parse_set_items(items))
+        except Exception as exc:  # noqa: BLE001 - reported, as the script would report it
+            # A KeyError is a key the config does not have; str() of one is its message in quotes.
+            message = str(exc.args[0] if isinstance(exc, KeyError) and exc.args else exc)
+            return message if message.startswith("--set") else f"--set: {message}"
+    set_key_problem = _set_key_check(script)
+    if set_key_problem is not None:
+        for item in keyed:
+            problem = set_key_problem(item.partition("=")[0].strip())
+            if problem is not None:
+                return problem
     return None
+
+
+@functools.cache
+def _set_key_check(script: str) -> Callable[[str], str | None] | None:
+    """The script's own ``set_key_problem``, or None for a script whose ``--set`` takes any config field.
+
+    Only a script that defines one is executed for it, as a module (its
+    ``if __name__ == "__main__"`` block does not run).
+    """
+    try:
+        source = Path(script).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "\ndef set_key_problem(" not in source:
+        return None
+    return runpy.run_path(script, run_name="parse_only_set_keys")["set_key_problem"]
 
 
 @functools.cache

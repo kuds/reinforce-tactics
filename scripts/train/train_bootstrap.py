@@ -39,14 +39,17 @@ retries); a config that differs from it materially (curriculum, env, ppo,
 eval, seed) is refused unless ``--force``. With ``--force`` the edited PPO
 hyperparameters (n_steps, batch_size, n_epochs, gamma, gae_lambda, clip_range,
 vf_coef, max_grad_norm, the learning rate and entropy settings) and the seed
-apply from the resume point on; a different ``ppo.policy`` or
-``ppo.policy_kwargs`` is refused even then, since the checkpoint's network is
-what continues. A run that was started with ``--build-bc`` and stopped before
-the warm start was built is refused too (``--force`` resumes it without one;
-``--resume-if-exists --build-bc`` builds it again instead).
+apply from the resume point on; a different ``ppo.policy``,
+``ppo.policy_kwargs`` or ``env.action_space_type`` is refused even then, since
+the checkpoint's network is what continues. A run that was started with
+``--build-bc`` and stopped before the warm start was built is refused too
+(``--force`` resumes it without one; ``--resume-if-exists --build-bc`` builds
+it again instead).
 A run directory whose ``resolved_config.yaml`` was lost resumes with
-``--config <its config> --force``. The warm-start checkpoint need not exist
-any more unless stage 1 starts over.
+``--config <its config> --force``; that config must train the action space
+of the checkpoint the resume continues (checked before anything is
+written). The warm-start checkpoint need not exist any more unless stage 1
+starts over.
 
 ``--resume-if-exists`` (with ``--output-dir``) makes one command serve the
 first start and every restart, which is what the seed launcher
@@ -86,18 +89,25 @@ Exit codes (so a scheduler can tell the outcomes apart):
     1    failure: an exception; a config that cannot start a run (a warm
          start that does not load into its network, or --build-bc scenarios
          that do not fit its first stage, say); a run directory that cannot
-         be resumed or that a fresh start would overwrite
+         be resumed (with this config: one of another action space than the
+         checkpoint the resume continues, say) or that a fresh start would
+         overwrite
     2    usage error, an error message on stderr (no traceback) and nothing
          written: bad arguments (argparse, a malformed --set, flags that
          cannot be combined), a --config / --set value that does not load
          or validate (the run-start checks of preflight_config included:
-         no stages, an unknown device, policy or extractor class), on a
-         resume a resolved_config.yaml that does not load, a
+         no stages, an unknown device, policy or extractor class; and the
+         shaping/discount pairing judged for MaskablePPO, whatever the
+         config's algorithm label says, except on a resume of a run whose
+         own record fails it too, which resumes with a note),
+         on a resume a resolved_config.yaml that does not load, a
          warm_start_path or --bc-scenarios file that does not exist (or a
-         scenario file that does not load, or names a bot that does not
-         exist or a count that is not a positive integer), or with --strict
-         a config field the curriculum runner does not read (never for the
-         run's own record on --resume without --config)
+         scenario file that does not load, or names a bot or a map file
+         that does not exist, a count that is not a positive integer or a
+         value of the wrong type), or with --strict a config field the
+         curriculum runner does not read, set away from its default (on
+         --resume without --config, only the --set keys are judged: the
+         run's own record is not checked)
     3    the curriculum stalled: a stage used its budget (and its retries,
          curriculum.max_retries) without promoting. Partial artifacts are
          still post-processed and uploaded.
@@ -156,14 +166,56 @@ def _usage_error(message: str) -> NoReturn:
 
 def _config_error(path: Path, exc: BaseException) -> NoReturn:
     """End with the usage error for a config (or run record) at ``path`` that does not load or validate."""
-    from yaml import YAMLError
+    from reinforcetactics.rl.cli_config import config_error_message
 
-    # A KeyError is a --set key the config does not have; str() of one is its message in quotes.
-    message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
-    if isinstance(exc, YAMLError):
-        # On one line: the parser's message spreads the place it stopped over several.
-        message = " ".join(message.split())
-    _usage_error(message if str(path) in message else f"{path}: {message}")
+    _usage_error(config_error_message(path, exc))
+
+
+def _check_set_keys_are_read(overrides: dict, cfg, *, strict: bool) -> None:
+    """Report the ``--set`` keys the curriculum runner does not read (an error with ``--strict``).
+
+    For ``--resume`` without ``--config``, whose config is the run's own
+    record: the record is not checked (see ``_main``), but what this command
+    sets on it is, as a config file passed with ``--config`` would be. So,
+    as on a fresh start (``check_ignored_config_fields``), the keys reported
+    are those whose field ``ignored_config_fields`` reports for ``cfg`` (the
+    record with the overrides applied): a key set to its default is not.
+    Otherwise the same command passed ``--strict`` on its first launch and
+    was refused when it resumed.
+    """
+    from reinforcetactics.experiments.curriculum_fields import config_field
+    from reinforcetactics.rl.bootstrap import CONSUMED_ALGORITHMS, CONSUMED_CONFIG_FIELDS, IGNORED_FIELD_HINTS
+    from reinforcetactics.rl.config import IgnoredConfigFieldWarning, ignored_config_fields
+
+    ignored = set(ignored_config_fields(cfg, CONSUMED_CONFIG_FIELDS, algorithms=CONSUMED_ALGORITHMS))
+    unread = []
+    for key in overrides:
+        field = config_field(key)
+        if field not in ignored:
+            continue
+        hint = IGNORED_FIELD_HINTS.get(field) or IGNORED_FIELD_HINTS.get(field.split(".", 1)[0] + ".*")
+        unread.append(f"{key} ({hint})" if hint else key)
+    if not unread:
+        return
+    it, they_have = ("it", "it has") if len(unread) == 1 else ("them", "they have")
+    message = f"--set {', '.join(unread)}: train_bootstrap.py does not read {it}, so {they_have} no effect on this run"
+    if strict:
+        _usage_error(f"{message}; drop {it}, or run without --strict to only warn")
+    warnings.warn(f"{message}. Pass --strict to make this an error.", IgnoredConfigFieldWarning, stacklevel=2)
+
+
+def _states_action_space(config_path: Path, set_overrides: dict, *, from_record: bool) -> bool:
+    """Whether the config a resume runs states ``env.action_space_type`` (a run's record states every field).
+
+    The refusals that ask for the run's action space mention the default's
+    change only for a config that leaves the field out.
+    """
+    from reinforcetactics.rl.cli_config import file_sets
+    from reinforcetactics.rl.config import read_config_tree
+
+    if from_record or "env.action_space_type" in set_overrides:
+        return True
+    return file_sets(read_config_tree(config_path), "env.action_space_type")
 
 
 def _built_bc_warm_start(run_dir: Path) -> str | None:
@@ -449,12 +501,13 @@ def _check_bc_scenarios(cfg, args) -> None:
     traceback, while --check-only said "Config OK" (review bc-1). A file
     that does not exist or load is a usage error (exit 2), and so is one with
     a value no episode can be played with (an unknown bot, a count that is
-    not a positive integer, a value of the wrong type); scenarios that do not
-    fit are a config the run cannot start with (exit 1), in the builder's
-    words.
+    not a positive integer, a value of the wrong type, a map file that does
+    not exist); scenarios that do not fit are a config the run cannot start
+    with (exit 1), in the builder's words.
     """
     from yaml import YAMLError
 
+    from reinforcetactics.rl.cli_config import config_error_message
     from reinforcetactics.rl.imitation import check_bc_scenarios_for_config, load_bc_scenarios_for_config
 
     path = Path(args.bc_scenarios)
@@ -463,8 +516,7 @@ def _check_bc_scenarios(cfg, args) -> None:
     try:
         scenarios = load_bc_scenarios_for_config(cfg, path)
     except (OSError, TypeError, ValueError, YAMLError) as exc:
-        message = str(exc)
-        _usage_error(message if str(path) in message else f"--bc-scenarios {path}: {message}")
+        _usage_error(config_error_message(path, exc, label=f"--bc-scenarios {path}"))
     try:
         check_bc_scenarios_for_config(cfg, scenarios, seed=args.bc_seed)
     except TypeError as exc:
@@ -498,10 +550,34 @@ def _check_warm_start_loads(cfg, stage, config_path: Path) -> None:
             detail = detail if len(detail) <= 600 else detail[:600] + " ..."
             raise SystemExit(
                 f"{config_path}: warm_start_path '{cfg.warm_start_path}' does not load into the network this config "
-                f"trains in stage '{stage.name}': {type(exc).__name__}: {detail}"
+                f"trains in stage '{stage.name}': {type(exc).__name__}: {detail}{_warm_start_space_hint(cfg)}"
             ) from None
     finally:
         env.close()
+
+
+def _warm_start_space_hint(cfg) -> str:
+    """A line naming ``env.action_space_type`` when the warm start was trained on the other action space, else ''.
+
+    A config that leaves the field out now trains flat_discrete;
+    warm started from a checkpoint of an older multi_discrete run, the load
+    fails on the action head's size, which says nothing about the cause.
+    """
+    from reinforcetactics.rl.config import ACTION_SPACE_DEFAULT_NOTE
+    from reinforcetactics.rl.gym_env import action_space_kind, checkpoint_action_space
+
+    try:
+        space = checkpoint_action_space(cfg.warm_start_path)
+    except Exception:  # noqa: BLE001 - only a hint: the load error above is reported either way
+        return ""
+    kind = action_space_kind(space)
+    if kind is None or kind == cfg.env.action_space_type:
+        return ""
+    return (
+        f"\nThe checkpoint is {kind} ({space}); this config trains {cfg.env.action_space_type} "
+        f"(env.action_space_type: {ACTION_SPACE_DEFAULT_NOTE}). "
+        f"State `env.action_space_type: {kind}` in the config to warm start from it."
+    )
 
 
 def _bc_build(cfg, output_dir: Path, args):
@@ -854,8 +930,6 @@ def _main(argv: list[str] | None = None) -> int:
         set_overrides = parse_set_items(args.set)
     except ValueError as exc:
         _usage_error(str(exc))
-    except YAMLError as exc:
-        _usage_error(f"--set: a value is not YAML ({' '.join(str(exc).split())})")
     # A config that does not load or validate, with the overrides given, is
     # a usage error: one line and exit 2 before anything is written, not a
     # traceback.
@@ -897,12 +971,14 @@ def _main(argv: list[str] | None = None) -> int:
         # runner does not read (an error with --strict).
         cfg.validate(check_files=not args.build_bc and resume_dir is None)
         bootstrap.preflight_config(cfg)
+        # The shaping/discount pairing as the curriculum trains it, whatever the
+        # config's algorithm label says; on a resume, a run whose own record
+        # fails it too resumes with a note, which run_curriculum logs once the
+        # run starts (--check-only does not get that far).
+        pairing_note = bootstrap.check_turn_shaping_as_trained(cfg, resume_dir)
+        if pairing_note and args.check_only:
+            print(f"  [warn] {pairing_note}")
         if not from_record:
-            # Not for the run's own record: it is a full dump, checked when the
-            # run was created, and what it holds in the sections this runner
-            # does not read are the defaults of the code that wrote it. Where
-            # one of those defaults has changed since, the report named it as
-            # a field "this config sets" and --strict refused the resume.
             check_ignored_config_fields(
                 cfg,
                 bootstrap.CONSUMED_CONFIG_FIELDS,
@@ -911,6 +987,14 @@ def _main(argv: list[str] | None = None) -> int:
                 algorithms=bootstrap.CONSUMED_ALGORITHMS,
                 hints=bootstrap.IGNORED_FIELD_HINTS,
             )
+        else:
+            # The run's own record: not checked as a whole. It is a full dump,
+            # checked when the run was created, and what it holds in the
+            # sections this runner does not read are the defaults of the code
+            # that wrote it; where one of those defaults has changed since, the
+            # report named it as a field "this config sets" and --strict
+            # refused the resume. Only what --set changes on it is checked.
+            _check_set_keys_are_read(set_overrides, cfg, strict=args.strict)
         # pad_to_size and flat_action_version exactly as run_curriculum will
         # resolve them, so the record written below (and every post-run stage
         # env: sanity eval, replays) matches training. Re-resolved after
@@ -930,10 +1014,12 @@ def _main(argv: list[str] | None = None) -> int:
             # With --config, the first read of the run's record (cut short by a
             # sync, say): what --resume without --config says about the same file.
             _config_error(resume_dir / "resolved_config.yaml", exc)
+        space_stated = _states_action_space(config_path, set_overrides, from_record=from_record)
         try:
-            fixed = bootstrap.fixed_resume_differences(differences)
+            fixed = bootstrap.resume_fixed_differences(cfg, resume_dir, differences)
             if fixed:
-                raise SystemExit(f"--resume {resume_dir}: {bootstrap.fixed_resume_message(fixed)}")
+                message = bootstrap.fixed_resume_message(fixed, resume_dir, space_stated=space_stated)
+                raise SystemExit(f"--resume {resume_dir}: {message}")
             if differences and not args.force:
                 listed = "\n".join(f"  {d}" for d in differences[:40])
                 raise SystemExit(
@@ -947,6 +1033,10 @@ def _main(argv: list[str] | None = None) -> int:
             # original resolved config is still in place.
             plan = bootstrap._plan_resume(cfg, resume_dir, force=args.force)
             bootstrap.check_resume_warm_start(cfg, plan, resume_dir)
+            # Before anything is written: without a record to compare (lost,
+            # resumed with --config --force), a config of the other action
+            # space wrote its record and then failed to load the checkpoint.
+            bootstrap.check_resume_checkpoint_space(cfg, plan, space_stated=space_stated)
         except bootstrap.ResumeError as exc:
             raise SystemExit(f"--resume {resume_dir}: {exc}") from None
         # A resume reads the warm start only when it has no checkpoint to continue from.

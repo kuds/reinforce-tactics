@@ -7,7 +7,8 @@ runner had, a different seeding recipe per script (one of them seeded
 nothing on the masked path), and five hand-built ``MaskablePPO(...)`` calls
 with different seed, verbosity and ``policy_kwargs`` handling.
 
-- :func:`resolve_device`: the one ``auto`` rule.
+- :func:`resolve_device`: the one ``auto`` rule; :func:`check_device`
+  refuses a device torch cannot parse.
 - :func:`limit_torch_threads`: cap torch's intra-op threads. With batch-1
   rollouts the default thread pool burns 2-3x the CPU for the same wall
   time, and oversubscribes a machine that runs several seeds or
@@ -47,6 +48,25 @@ def resolve_device(requested: str | None) -> str:
     except ImportError:
         return "cpu"
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def check_device(requested: str | None) -> None:
+    """Refuse a requested ``ppo.device`` torch cannot parse, before a run creates anything.
+
+    ``None`` and ``"auto"`` pass (:func:`resolve_device` picks one). Only
+    the spelling is checked: ``cuda`` passes on a machine without CUDA.
+
+    Raises:
+        ValueError: naming the device and the ones torch takes.
+    """
+    if requested is None or requested == "auto":
+        return
+    import torch
+
+    try:
+        torch.device(requested)
+    except (RuntimeError, TypeError, ValueError):
+        raise ValueError(f"ppo.device {requested!r} is not a torch device (expected auto, cpu, cuda, cuda:N or mps)") from None
 
 
 def limit_torch_threads(n: int | None) -> int:

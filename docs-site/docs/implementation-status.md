@@ -157,7 +157,7 @@ python main.py --mode play
 
 ## 📝 Action Space Reference
 
-By default, the Gymnasium environment uses a six-dimensional `MultiDiscrete` action space.
+By default, the Gymnasium environment uses `action_space_type="flat_discrete"`. With `action_space_type="multi_discrete"` it uses a six-dimensional `MultiDiscrete` action space:
 
 | Dimension | Description | Values |
 |-----------|-------------|--------|
@@ -168,7 +168,7 @@ By default, the Gymnasium environment uses a six-dimensional `MultiDiscrete` act
 | `to_x` | Target X coordinate | 0 to grid_width-1 |
 | `to_y` | Target Y coordinate | 0 to grid_height-1 |
 
-With `action_space_type="flat_discrete"`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. Its action mask is exact, so a masked policy never plays an invalid action; the per-dimension `MultiDiscrete` masks still admit combinations the engine refuses. The shipped curriculum and self-play configs train with `flat_discrete`. [Tournament checkpoint decoding](./tournament-system.md#action-translation).
+With `flat_discrete`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. Its action mask is exact, so a masked policy never plays an invalid action; the per-dimension `MultiDiscrete` masks still admit combinations the engine refuses. The shipped curriculum and self-play configs train with `flat_discrete`, except `configs/ppo/skirmish_bc_selfplay.yaml` (a BC warm start on a restricted roster), which states `multi_discrete`; the feudal trainer uses `multi_discrete`. Earlier versions defaulted to `multi_discrete`, so a config that leaves `env.action_space_type` out now trains `flat_discrete` ([breaking-change note](https://github.com/kuds/reinforce-tactics/blob/main/configs/README.md#action-space)). [Tournament checkpoint decoding](./tournament-system.md#action-translation).
 
 ## 🔮 Future Enhancements
 

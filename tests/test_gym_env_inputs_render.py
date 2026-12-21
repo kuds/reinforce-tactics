@@ -176,7 +176,9 @@ class TestRender:
 
     def test_rgb_array_draws_the_current_state(self):
         """render() returned the surface without drawing to it: one flat colour, the same after every step."""
-        env = StrategyGameEnv(map_file=MAP, opponent="noop", max_steps=10, render_mode="rgb_array")
+        env = StrategyGameEnv(
+            map_file=MAP, opponent="noop", max_steps=10, render_mode="rgb_array", action_space_type="multi_discrete"
+        )
         try:
             env.reset(seed=3)
             before = env.render()

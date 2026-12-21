@@ -71,7 +71,7 @@ class TestEnvFlatActionVersion:
             env.close()
 
     def test_multi_discrete_and_foreign_envs_have_none(self):
-        env = make_maskable_env(map_file=BEGINNER_MAP, opponent="noop")
+        env = make_maskable_env(map_file=BEGINNER_MAP, opponent="noop", action_space_type="multi_discrete")
         assert env_flat_action_version(env) is None
         env.close()
         assert env_flat_action_version(object()) is None
@@ -100,7 +100,10 @@ class TestCheckFlatActionVersion:
         env.close()
 
     def test_multi_discrete_and_model_less_pairs_are_not_checked(self, old_checkpoint):
-        check_flat_action_version(_load(old_checkpoint), make_maskable_env(map_file=BEGINNER_MAP, opponent="noop"))
+        check_flat_action_version(
+            _load(old_checkpoint),
+            make_maskable_env(map_file=BEGINNER_MAP, opponent="noop", action_space_type="multi_discrete"),
+        )
         check_flat_action_version(object(), _flat_env())  # a predict() shim with no action space
 
 

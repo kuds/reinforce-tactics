@@ -238,9 +238,10 @@ tensorboard --logdir benchmarks/bootstrap                             # then fil
 ```
 
 `status` shows, per seed: its state, the current stage (index of 24), the
-env steps so far, the last gate win rate, stages cleared, resumes, sessions and
-the last exit code, and steps per hour. The states: `pending`, `running` (a
-live trainer holds the run dir's lock), `interrupted` (resumable), `failed`,
+env steps so far, the last gate win rate, stages cleared, resumes (those that
+rolled back marked, as in the report), sessions and the last exit code, and
+steps per hour. The states: `pending`, `running` (a live trainer holds the
+run dir's lock), `interrupted` (resumable), `failed`,
 `stalled`, `completed`, and on Vertex `submitted` (the job's own state is the
 `--jobs` column; `fetch` brings the run dir, and a finished one then reads
 `completed`). A continuation (`--group`) that finds a seed's run finished or
@@ -315,7 +316,14 @@ In the first two hours check:
   A record that is there but cannot be read (cut short) refuses the launch
   like a difference (exit 2, `--force` to continue anyway).
 - A resumed seed is valid but not bit-reproducible (the RNG streams are not
-  restored); the report flags resumed seeds.
+  restored); the report flags resumed seeds. A resume that found
+  `run_manifest.json` ahead of the stage's `latest.zip` (a sync cut short)
+  rolled back to the checkpoint and ran the steps and evals recorded after
+  it again: the `resumes` column of the report and of `status` marks that
+  seed (`2 (1 rolled back)`), the `resume_rollback` flag says what was
+  dropped, and `runs.csv` and `summary.json` carry `rollback_count`,
+  `rollback_steps_dropped` and `rollback_evals_dropped` (`summary.json`
+  also each `resume_rollbacks` entry).
 
 ## 7. Budget
 
@@ -361,12 +369,16 @@ It writes `report.md`, `runs.csv`, `per_seed_stage.csv`, `per_stage.csv`,
 `<root>/_groups/<group>/report/`. It exits 1 when the runs' resolved configs
 differ beyond seed and device (`--allow-mixed` to report anyway).
 What the curriculum runner does not read is not compared, as the resume
-guard and the group's config digest do not compare it: the `feudal`,
+guard and the group's config digest do not compare it (all three use the
+runner's one list of the fields it reads,
+`reinforcetactics/experiments/curriculum_fields.py`): the `feudal`,
 `self_play` and `alphazero` sections, `logging`, `total_timesteps`,
 `algorithm`, and `env.map_file` / `env.opponent` / `env.opponent_kwargs`
 (each stage sets its own). Seeds recorded by different versions of the code
 are still one configuration; a difference in any other field of `env`,
-`ppo`, `curriculum` or `eval` is reported. A warm start each seed built in
+`ppo`, `curriculum` or `eval` is reported. A key that is no field of this
+code's config (a record written by newer code, or edited by hand) is not
+compared: the report names it in a note. A warm start each seed built in
 its own run directory (`--build-bc`) is compared by the BC settings the
 build recorded under `charts/bc` (epochs, batch size, learning rate,
 end-turn weight, validation fraction, and each scenario's demonstrator,
@@ -414,6 +426,8 @@ What to report, in this order:
    draw on an untrained corner_points policy, so it is left out, and
    `draw_return_raw_per_ep` keeps the full return), `flat_truncated`,
    `max_steps_truncate` above 5%, metadata write failures, resumed seeds,
+   `resume_rollback` (a resume that rolled back to `latest.zip`, with the
+   env steps and eval rows it dropped),
    `missing_run` (a seed of the group with no run records here),
    `nonfinite_value` (a NaN or inf in a run's records, shown as missing),
    `train_diverged` (rollouts with NaN/inf in `train_metrics.csv`; the

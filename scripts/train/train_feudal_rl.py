@@ -39,6 +39,14 @@ Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
   and exits with 143 or 130; a second signal exits at once. Both files
   resume with ``--resume``. A failed run saves neither: its periodic
   ``checkpoints/`` and ``best_model/`` remain.
+
+Exit codes: 0 completed; 1 a failure (an exception, with its traceback);
+2 a usage error, one ``train_feudal_rl.py: error: ...`` message on stderr
+(no traceback, no usage text) and nothing written (bad arguments, among
+them a map file that does not exist, a device torch cannot parse and a
+``--resume`` file that does not exist or is not a feudal checkpoint; a
+``--config`` file that does not load or validate; with ``--strict`` a field
+this run does not read); 130 / 143 stopped by Ctrl-C / SIGTERM.
 """
 
 import argparse
@@ -54,7 +62,14 @@ from reinforcetactics import logsetup
 from reinforcetactics.experiments.run_context import RunContext, checkpoint_run_record, new_run_dir, resume_settings
 from reinforcetactics.experiments.seed_runs import COMPLETED
 from reinforcetactics.game.bot_registry import accepted_names
-from reinforcetactics.rl.cli_config import ResolvedCli, add_config_arguments, explicit_dests, resolve_cli_config
+from reinforcetactics.rl.cli_config import (
+    ResolvedCli,
+    add_config_arguments,
+    check_run_inputs,
+    explicit_dests,
+    resolve_cli_config,
+    usage_error,
+)
 from reinforcetactics.rl.config import EnvConfig, apply_overrides
 from reinforcetactics.rl.gym_env import accepted_opponents
 from reinforcetactics.rl.masking import build_env
@@ -71,11 +86,14 @@ _FLAT_PPO_POINTER = (
 # purpose: a feudal run is long (the dataclass budget is 1M steps), an episode
 # gets 500 agent steps (at the dataclass's 200 most games are cut off before
 # they are decided), and the self-play pool keeps 5 snapshots (each is a whole
-# agent held in memory). They hold with or without --config (a file that names
-# the field wins), and configs/feudal/feudal_rl.yaml states the first two.
+# agent held in memory). The worker emits 6-vector actions, so the action
+# space is multi_discrete (the library default is flat_discrete). They hold
+# with or without --config (a file that names the field wins), and
+# configs/feudal/feudal_rl.yaml states all but the pool size.
 BASE_DEFAULTS: dict[str, Any] = {
     "total_timesteps": 10_000_000,
     "env.max_steps": 500,
+    "env.action_space_type": "multi_discrete",
     "self_play.pool_size": 5,
 }
 
@@ -220,6 +238,33 @@ def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], 
         if values:
             return values, str(path)
     return None
+
+
+# What every checkpoint this trainer saves holds (FeudalRLAgent.save_checkpoint).
+_FEUDAL_CHECKPOINT_KEYS = frozenset({"feature_extractor", "manager", "worker"})
+
+
+def check_resume_checkpoint(parser: argparse.ArgumentParser, path: str) -> None:
+    """End with a usage error when the ``--resume`` file is not a feudal checkpoint this trainer can load.
+
+    Read once with ``torch.load``, as the run's own load reads it. A file
+    that exists but does not load (a YAML file, a self-play ``.zip``, a
+    checkpoint of the removed 6-head worker) used to create the run
+    directory, record the run as failed and exit 1 with a traceback;
+    train_alphazero.py and train_self_play.py already refused it as a usage
+    error.
+    """
+    import torch
+
+    from reinforcetactics.rl.feudal_rl import _reject_legacy_worker_checkpoint
+
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(checkpoint, dict) or not _FEUDAL_CHECKPOINT_KEYS <= checkpoint.keys():
+            raise ValueError("not a feudal checkpoint (it has no feature_extractor, manager and worker state)")
+        _reject_legacy_worker_checkpoint(checkpoint)
+    except Exception as exc:  # noqa: BLE001 - torch.load's errors for a file that is not a checkpoint have no common base
+        usage_error(parser, f"--resume {path}: {exc}")
 
 
 def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
@@ -873,11 +918,9 @@ _ARG_TO_CONFIG_PATH = {
 # Config fields the run reads: the argparse-mapped ones and the env fields
 # ``build_env_kwargs`` forwards. Anything else a --config sets away from its
 # default is reported (an error with --strict). ``env.action_space_type`` is
-# not among them: the worker emits multi_discrete actions, and
-# :func:`parse_args` refuses any other value.
-_ENV_FIELDS_FROM_CFG = frozenset(
-    f"env.{name}" for name in EnvConfig().to_env_kwargs(exclude=(*_ENV_FIELDS_NOT_FORWARDED, "action_space_type"))
-)
+# among them: it is forwarded, and :func:`parse_args` refuses any value but
+# multi_discrete, so a config that states multi_discrete is not warned about.
+_ENV_FIELDS_FROM_CFG = frozenset(f"env.{name}" for name in EnvConfig().to_env_kwargs(exclude=_ENV_FIELDS_NOT_FORWARDED))
 # Read only in self-play (--opponent self): the snapshot cadence, the
 # snapshot pool and the fixed eval opponent. With a scripted training
 # opponent they used to count as read, so --strict passed a config whose
@@ -899,7 +942,6 @@ IGNORED_FIELD_HINTS: dict[str, str] = {
     "warm_start_path": "use --resume to continue a feudal checkpoint",
     "curriculum.*": "read only by train_bootstrap.py",
     "env.use_subprocess": "the feudal trainer steps its envs in this process",
-    "env.action_space_type": "the feudal worker emits multi_discrete actions; any other value is refused",
     "env.max_flat_actions": "a flat_discrete setting; the feudal worker emits multi_discrete actions",
     "env.flat_action_version": "a flat_discrete setting; the feudal worker emits multi_discrete actions",
     "env.per_turn_potential": "this trainer discounts per step, so shaping is paid per step too",
@@ -1050,14 +1092,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     the config dataclass defaults with :data:`BASE_DEFAULTS` over them, then
     ``--config``, then the flags. So ``parse_args([])`` and ``--config`` with
     an empty file give the same settings. The fields of a ``--config`` file
-    the run does not read are reported (an ``IgnoredConfigFieldError`` with
-    ``--strict``). The effective config rides along as ``args._cfg``.
+    the run does not read are reported (a usage error with ``--strict``).
+    The effective config rides along as ``args._cfg``.
 
-    Usage errors: a flag the run would never read (the self-play flags
-    without ``--opponent self``), a ``--resume`` path that does not exist,
-    and an ``env.action_space_type`` other than
+    Usage errors (exit 2, one line on stderr; a ``--config`` file that does
+    not load or validate is one too): a flag the run would never read (the self-play flags
+    without ``--opponent self``), a ``--resume`` path that does not exist
+    or is not a feudal checkpoint (:func:`check_resume_checkpoint`),
+    an ``env.action_space_type`` other than
     ``multi_discrete`` (the worker emits 6-vector actions only; it used to
-    fail on the first env step, after the run directory existed).
+    fail on the first env step, after the run directory existed), and a map
+    file that does not exist or a device torch cannot parse
+    (:func:`reinforcetactics.rl.cli_config.check_run_inputs`).
 
     With ``--resume`` the reward settings are the checkpoint's
     (:func:`follow_resume_reward_settings`) unless a flag names them, and
@@ -1077,14 +1123,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 for option in action.option_strings[:1]
             )
             if unread:
-                parser.error(
+                usage_error(
+                    parser,
                     f"{', '.join(unread)}: read only in self-play (--opponent self); this run trains against "
-                    f"--opponent {args.opponent}"
+                    f"--opponent {args.opponent}",
                 )
         if args.resume and not Path(args.resume).is_file():
-            parser.error(f"--resume: checkpoint not found: {args.resume}")
+            usage_error(parser, f"--resume: checkpoint not found: {args.resume}")
         if args.torch_threads is not None and args.torch_threads < 1:
-            parser.error("--torch-threads must be >= 1")
+            usage_error(parser, "--torch-threads must be >= 1")
 
     resolved = resolve_cli_config(
         parser,
@@ -1100,16 +1147,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = resolved.args
     if resolved.config.env.action_space_type != "multi_discrete":
-        parser.error(
+        usage_error(
+            parser,
             f"env.action_space_type is {resolved.config.env.action_space_type!r}: the feudal worker emits "
-            "multi_discrete (6-vector) actions and cannot train on another action space"
+            "multi_discrete (6-vector) actions and cannot train on another action space",
         )
     # Carry the effective config (the defaults and the file with every flag
     # written in): the envs are built from it, and config.json records it.
     # ``algorithm`` is a label; this script trains one thing.
     args._cfg = apply_overrides(resolved.config, {"algorithm": "feudal"})
     args._ignored_config_fields = resolved.ignored
+    check_run_inputs(parser, map_file=args._cfg.env.map_file, device=args._cfg.ppo.device)
     if args.resume:
+        check_resume_checkpoint(parser, args.resume)
         follow_resume_reward_settings(args, resolved)
         follow_resume_map_seed(args)
     return args

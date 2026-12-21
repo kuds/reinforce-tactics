@@ -447,7 +447,7 @@ class TestOutcomeAccounting:
     def test_draw_on_opponent_end_turn_is_scored_and_recorded(self):
         # The max_turns check runs when player 2 ends the round, i.e. on the
         # opponent's move when the agent is player 1.
-        env = _seat_one_env(max_turns=1)
+        env = _seat_one_env(max_turns=1, action_space_type="multi_discrete")
         _, reward, terminated, _, info = env.step(END_TURN)
 
         assert terminated and info["winner"] is None
@@ -456,7 +456,7 @@ class TestOutcomeAccounting:
         assert env.stats["draws"] == 1 and env.stats["total_games"] == 1
 
     def test_truncation_is_recorded(self):
-        env = _seat_one_env(max_steps=2)
+        env = _seat_one_env(max_steps=2, action_space_type="multi_discrete")
         env.step(END_TURN)
         _, _, terminated, truncated, info = env.step(END_TURN)
         assert truncated and not terminated

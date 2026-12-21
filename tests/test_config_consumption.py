@@ -406,16 +406,26 @@ class TestTrainBootstrapEntryPoint:
         assert seen[0].ppo.device == "cuda:1"
 
 
+def _strict_refusal(script, argv: list[str], capsys) -> str:
+    """What ``--strict`` ends ``argv`` with: a usage error (exit 2, no traceback; it was an IgnoredConfigFieldError)."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as excinfo:
+        script.parse_args(argv)
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "error: " in err and "Traceback" not in err
+    return err
+
+
 class TestOtherEntryPoints:
-    def test_self_play_reports_and_strict_rejects(self, tmp_path):
+    def test_self_play_reports_and_strict_rejects(self, tmp_path, capsys):
         script = _load_script("train_self_play")
         config = _write_yaml(tmp_path / "sp.yaml", {"ppo": {"lr_schedule": "linear"}, "self_play": {"snapshot_freq": 5}})
         with pytest.warns(IgnoredConfigFieldWarning, match="ppo.lr_schedule"):
             script.parse_args(["--config", str(config)])
-        with pytest.raises(IgnoredConfigFieldError, match="self_play.snapshot_freq"):
-            script.parse_args(["--config", str(config), "--strict"])
+        assert "self_play.snapshot_freq" in _strict_refusal(script, ["--config", str(config), "--strict"], capsys)
 
-    def test_feudal_reads_its_section_and_reports_another_trainers_config(self, tmp_path):
+    def test_feudal_reads_its_section_and_reports_another_trainers_config(self, tmp_path, capsys):
         script = _load_script("train_feudal_rl")
         config = _write_yaml(tmp_path / "f.yaml", {"algorithm": "feudal", "feudal": {"manager_horizon": 3}})
         assert script.parse_args(["--config", str(config), "--strict"]).manager_horizon == 3
@@ -426,8 +436,9 @@ class TestOtherEntryPoints:
             IgnoredConfigFieldWarning, match=r"(?s)train_feudal_rl.py does not read.*algorithm.*train_bootstrap.py"
         ):
             script.parse_args(["--config", str(other)])
-        with pytest.raises(IgnoredConfigFieldError, match="(?s)algorithm.*curriculum.stages"):
-            script.parse_args(["--config", str(other), "--strict"])
+        assert re.search(
+            "(?s)algorithm.*curriculum.stages", _strict_refusal(script, ["--config", str(other), "--strict"], capsys)
+        )
 
     def test_feudal_has_no_flat_mode(self, capsys):
         """The flat PPO baseline is gone: ``--mode`` and ``--use-action-masking`` are not options any more."""
@@ -444,8 +455,8 @@ class TestOtherEntryPoints:
         # Self-play needs no mode switch.
         assert script.parse_args(["--opponent", "self"]).opponent == "self"
 
-    def test_alphazero_reports_env_max_steps(self, tmp_path):
+    def test_alphazero_reports_env_max_steps(self, tmp_path, capsys):
         script = _load_script("train_alphazero")
         config = _write_yaml(tmp_path / "az.yaml", {"algorithm": "alphazero", "env": {"max_steps": 400}})
-        with pytest.raises(IgnoredConfigFieldError, match="env.max_steps.*alphazero.max_game_steps"):
-            script.parse_args(["--config", str(config), "--strict"])
+        report = _strict_refusal(script, ["--config", str(config), "--strict"], capsys)
+        assert re.search("env.max_steps.*alphazero.max_game_steps", report)

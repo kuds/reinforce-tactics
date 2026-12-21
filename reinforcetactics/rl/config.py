@@ -76,6 +76,10 @@ ENV_CONFIG_VEC_FIELDS: frozenset[str] = frozenset({"n_envs", "use_subprocess"})
 # pool's workers; pass ``to_env_kwargs(map_seed=cfg.seed)`` for any other env
 # of the run); ``render_mode`` is chosen per env.
 ENV_KWARGS_NOT_IN_CONFIG: frozenset[str] = frozenset({"gamma", "map_seed", "render_mode"})
+# The one wording of EnvConfig.action_space_type's default change, for the
+# messages that ask a config to state the field (a resume, a warm start, a
+# seed group of a run started under the old default).
+ACTION_SPACE_DEFAULT_NOTE = "flat_discrete is the default, multi_discrete in earlier versions"
 
 
 @dataclass
@@ -99,7 +103,13 @@ class EnvConfig:
     # Unit codes the agent (and the scripted opponents) may build, a
     # non-empty subset of ``rules.ALL_UNIT_TYPES``; ``None`` = all of them.
     enabled_units: list[str] | None = None
-    action_space_type: str = "multi_discrete"
+    # ``flat_discrete`` (an exact mask over the table of legal actions) or
+    # ``multi_discrete`` (six factored heads whose masks still admit invalid
+    # actions; the feudal trainer's only space). The default was
+    # ``multi_discrete`` in earlier versions: a config that leaves the field out
+    # now trains flat_discrete. Every run record states the field, so a
+    # resume keeps the space its run was started with.
+    action_space_type: str = "flat_discrete"
     max_flat_actions: int = 512
     # Flat policy encoding (gym_env.FLAT_ACTION_VERSIONS): action ordering and
     # truncation, and the own-unit action readiness observable since version 4.
@@ -166,7 +176,7 @@ class EnvConfig:
     # Pairs with ``ppo.turn_discounting: true`` to preserve Ng et al. (1999)
     # invariance while removing the per-micro-action (gamma - 1) * Phi drain;
     # validation rejects one without the other while a potential weight is
-    # non-zero (``TrainingConfig._check_turn_shaping_pairing``).
+    # non-zero (``TrainingConfig.check_turn_shaping_pairing``).
     per_turn_potential: bool = False
     # Include ``action_descriptors`` (shape ``(max_flat_actions, 6)`` int16)
     # in flat_discrete observations for action-conditioned policies such as
@@ -1225,7 +1235,8 @@ class TrainingConfig:
 
     KNOWN_ALGORITHMS = ("ppo", "maskable_ppo", "feudal", "self_play", "mixed", "alphazero")
     # Algorithms whose trainers read neither env.per_turn_potential nor
-    # ppo.turn_discounting (see _check_turn_shaping_pairing).
+    # ppo.turn_discounting, so check_turn_shaping_pairing does not hold
+    # them to it (their ignored-field reports name either one a config sets).
     TURN_SHAPING_IGNORED_BY = ("feudal", "alphazero")
     # The label of a config whose curriculum stages are what runs
     # (train_bootstrap.py's, bootstrap.CONSUMED_ALGORITHMS); the other
@@ -1451,10 +1462,20 @@ class TrainingConfig:
         _require(az.weight_decay >= 0, f"alphazero.weight_decay must be >= 0, got {az.weight_decay}")
 
         self.curriculum.validate()
-        self._check_turn_shaping_pairing()
+        self.check_turn_shaping_pairing()
 
-    def _check_turn_shaping_pairing(self) -> None:
+    def check_turn_shaping_pairing(self, algorithm: str | None = None) -> None:
         """Require ``env.per_turn_potential`` and ``ppo.turn_discounting`` to be set together.
+
+        Judged for ``algorithm``, the trainer that runs (default: the
+        config's own label, which is all :meth:`validate` knows). A script
+        that trains one thing whatever the label says passes its own:
+        train_bootstrap.py, :func:`~reinforcetactics.rl.bootstrap.run_curriculum`,
+        build_bc_warmstart.py and run_seeds.py (for a new group) through
+        :func:`~reinforcetactics.rl.bootstrap.check_turn_shaping_as_trained`;
+        train_self_play.py by validating as ``self_play``
+        (:func:`~reinforcetactics.rl.cli_config.resolve_cli_config`'s
+        ``validate_as``); the ppo_training notebook directly.
 
         The env pays the potential-based shaping delta once per step or once
         per game turn; the learner discounts once per step or once per game
@@ -1474,15 +1495,21 @@ class TrainingConfig:
         would have paid; the other trainers run ``env.reward_config`` and
         ignore the stages.
 
-        A ``ValueError`` for the algorithms whose trainers read both
-        settings; a warning for the others (:attr:`TURN_SHAPING_IGNORED_BY`),
-        whose runs neither setting changes.
+        Nothing to check either for :attr:`TURN_SHAPING_IGNORED_BY`, whose
+        trainers read neither setting: a config of theirs that sets either
+        one is reported by their ignored-field report (an error with
+        ``--strict``; train_alphazero.py refuses it as a ``--set`` key).
+
+        Raises:
+            ValueError: the two settings disagree while a potential weight
+                the run pays is non-zero.
         """
         env, ppo = self.env, self.ppo
-        if env.per_turn_potential == ppo.turn_discounting:
+        algorithm = self.algorithm if algorithm is None else algorithm
+        if env.per_turn_potential == ppo.turn_discounting or algorithm in self.TURN_SHAPING_IGNORED_BY:
             return
         overlays: dict[str, Mapping[str, Any]] = {}
-        if not self.curriculum.stages or self.algorithm not in self.CURRICULUM_ALGORITHMS:
+        if not self.curriculum.stages or algorithm not in self.CURRICULUM_ALGORITHMS:
             overlays["env.reward_config"] = env.reward_config or {}
         for stage in self.curriculum.stages:
             overlays[f"stage '{stage.name}'"] = stage.resolve_reward_config(env) or {}
@@ -1493,21 +1520,13 @@ class TrainingConfig:
         ]
         if not shaped:
             return
-        message = (
+        raise ValueError(
             f"env.per_turn_potential={env.per_turn_potential} and ppo.turn_discounting={ppo.turn_discounting} "
             "must be set together: potential-based shaping only leaves the optimal policy unchanged when the env "
             "pays the potential on the boundary the learner discounts on (every step, or every game turn). "
             f"Set both to the same value, or set the potential weights {list(POTENTIAL_REWARD_KEYS)} to 0 "
             f"(non-zero in: {', '.join(shaped)})."
         )
-        if self.algorithm in self.TURN_SHAPING_IGNORED_BY:
-            warnings.warn(
-                f"{message} The '{self.algorithm}' trainer reads neither setting, so this run is not affected.",
-                UserWarning,
-                stacklevel=3,
-            )
-            return
-        raise ValueError(message)
 
     def _normalize(self) -> None:
         _normalize_fields(self, "")

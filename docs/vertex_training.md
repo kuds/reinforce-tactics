@@ -162,7 +162,7 @@ up as a success; the entrypoint passes the code through unchanged.
 |---|---|---|
 | `0` | Every curriculum stage promoted | Complete, uploaded |
 | `1` | Failure: an exception during the run (see the traceback in the log), a config the run cannot start with (a `warm_start_path` that does not load into the network it builds, `--build-bc` scenarios whose roster, fog or grid the first stage's env cannot use), or a run directory that cannot be resumed (for one, with a config that differs from the run's record and no `--force`) | Whatever the run wrote, uploaded (nothing for a startup error) |
-| `2` | Usage error, reported as a `train_bootstrap.py: error: ...` message without a traceback: bad arguments (argparse, a malformed `--set`, flags that cannot be combined such as `--seed` with `--set seed=...`), a `--config` / `--set` value that does not load or validate (an unknown key, a value out of range, `env.per_turn_potential` without `ppo.turn_discounting`, an unknown device, policy or extractor class, no curriculum stages), on a resume a `resolved_config.yaml` that does not load, a `warm_start_path` or `--bc-scenarios` file that does not exist (or a scenario file that does not load, or names a bot that does not exist or a count that is not a positive integer), or with `--strict` a config field the curriculum runner does not read | None; the run never started |
+| `2` | Usage error, reported as a `train_bootstrap.py: error: ...` message without a traceback: bad arguments (argparse, a malformed `--set`, flags that cannot be combined such as `--seed` with `--set seed=...`), a `--config` / `--set` value that does not load or validate (an unknown key, a value out of range, `env.per_turn_potential` without `ppo.turn_discounting` whatever the config's `algorithm` label, an unknown device, policy or extractor class, no curriculum stages), on a resume a `resolved_config.yaml` that does not load, a `warm_start_path` or `--bc-scenarios` file that does not exist (or a scenario file that does not load, or names a bot or a map file that does not exist or a count that is not a positive integer), or with `--strict` a config field the curriculum runner does not read (on `--resume` without `--config`, a `--set` key it does not read, set away from its default) | None; the run never started |
 | `3` | **Stalled**: a stage used its `max_timesteps` budget, and its retries (`curriculum.max_retries`, default 1: one more full budget from the stage's `best_model.zip`), without meeting its promotion criterion | Partial run post-processed (charts, videos, sanity eval) and uploaded; `run_status.json` says `curriculum_stalled` |
 | `130` | Interrupted with Ctrl-C (`SIGINT`) | Uploaded |
 | `143` | Terminated by `SIGTERM` (Vertex cancel/preemption, `docker stop`) | Uploaded on the way out, within the grace period |
@@ -170,6 +170,14 @@ up as a success; the entrypoint passes the code through unchanged.
 A `SIGTERM` that arrives once the run has ended, while its upload is in
 progress, is ignored so the upload can finish; the exit code then still reports
 how the run ended.
+
+`train_feudal_rl.py`, `train_self_play.py` and `train_alphazero.py` use `0`,
+`1`, `130` and `143` the same way (they have no `3`), and `2` for a usage
+error, a `<script>: error: ...` message without a traceback, before the run
+directory exists: bad arguments (among them a map file that does not exist
+and, for the feudal and self-play trainers, a device torch cannot parse), a
+`--config` file (or an AlphaZero `--set` item) that does not load or
+validate, or with `--strict` a config field the run does not read.
 
 The entrypoint (`scripts/cloud/vertex_train.py`) adds three endings of its own,
 each with an `ERROR` line in the job log that names the cause:
@@ -213,15 +221,17 @@ keeps its greedy gate, greedy-only evals, no stall retries and a constant
 learning rate, since `ppo.lr_schedule` was not applied then). `--strict` does
 not judge that record: it was checked when the run was created, and what it
 holds in the sections the curriculum runner does not read are the defaults of
-the code that wrote it. A config that
+the code that wrote it. It does judge the `--set` keys given with it: one the
+runner does not read is a warning, and an error with `--strict`. A config that
 differs from the record in what is trained or measured is refused unless
 `--force`; only the fields the runner reads are compared, so the other
 trainers' sections (`feudal`, `self_play`, `alphazero`), `logging`,
 `total_timesteps`, `algorithm` and `ppo.device` may differ, and a run recorded
 before one of their defaults changed resumes with the config that started it.
 With `--force` the edited PPO hyperparameters and the seed apply from the
-resume point on; a different `ppo.policy` or `ppo.policy_kwargs` is refused
-even then, because the checkpoint's network is what continues.
+resume point on; a different `ppo.policy`, `ppo.policy_kwargs` or
+`env.action_space_type` is refused even then, because the checkpoint's network
+is what continues.
 `--force` is also needed to resume a run whose records stop short of stages
 that already have output (resuming would overwrite them), a `--build-bc`
 run stopped before its warm start was built (it then resumes without one;
@@ -229,7 +239,8 @@ run stopped before its warm start was built (it then resumes without one;
 the warm start again instead, and continues a run whose warm start is built
 with the checkpoint its record names), or
 a run directory whose `resolved_config.yaml` was lost (pass its config with
-`--config`). The warm-start checkpoint has to exist only when no checkpoint
+`--config`; it must train the action space of the checkpoint the resume
+continues, which is checked before anything is written). The warm-start checkpoint has to exist only when no checkpoint
 of the run was saved yet, so stage 1 starts over. A plain `--output-dir`
 that already holds a run is refused rather than started over in place. A
 stalled run (`run_status.json` says `curriculum_stalled`) is not resumed: start

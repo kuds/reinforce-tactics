@@ -300,7 +300,7 @@ class TestOverrides:
 
     def test_string_coerced_to_bool(self):
         cfg = TrainingConfig()
-        # The two turn-level flags are only valid together (TrainingConfig._check_turn_shaping_pairing).
+        # The two turn-level flags are only valid together (TrainingConfig.check_turn_shaping_pairing).
         overrides = {"ppo.turn_discounting": "true", "env.per_turn_potential": "true", "env.use_subprocess": "false"}
         new_cfg = apply_overrides(cfg, overrides)
         assert new_cfg.ppo.turn_discounting is True

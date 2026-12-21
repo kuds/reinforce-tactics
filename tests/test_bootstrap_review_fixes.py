@@ -133,7 +133,8 @@ class TestWarmStartOnResume:
         warm = tmp_path / "bc" / "bc_warmstart.zip"
         warm.parent.mkdir()
         warm.write_bytes(b"weights")
-        cfg = _cfg(_stage("a"))
+        # multi_discrete: flat_discrete would read the flat version from this stand-in archive.
+        cfg = _cfg(_stage("a"), env={"action_space_type": "multi_discrete"})
         cfg.warm_start_path = str(warm)
         with pytest.raises(KeyboardInterrupt):
             _run(cfg, tmp_path / "run", {"a": [[0.5, 0.5, 0.95, 0.95]]}, monkeypatch, interrupt_at=("a", 0, 2))

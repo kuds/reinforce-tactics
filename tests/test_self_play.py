@@ -27,7 +27,7 @@ from reinforcetactics.rl.self_play import (
 @pytest.fixture
 def base_env():
     """Create a base StrategyGameEnv for testing."""
-    env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None)
+    env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, action_space_type="multi_discrete")
     yield env
     env.close()
 
@@ -35,7 +35,7 @@ def base_env():
 @pytest.fixture
 def self_play_env():
     """Create a SelfPlayEnv for testing."""
-    env = make_self_play_env(max_steps=100, swap_players=False)
+    env = make_self_play_env(max_steps=100, swap_players=False, action_space_type="multi_discrete")
     yield env
     env.close()
 
@@ -518,7 +518,7 @@ class TestSelfPlayIntegration:
 
     def test_complete_episode_with_self_play(self):
         """Test a complete episode with self-play environment."""
-        env = make_self_play_env(max_steps=50, swap_players=False)
+        env = make_self_play_env(max_steps=50, swap_players=False, action_space_type="multi_discrete")
 
         obs, info = env.reset()
         assert obs is not None
@@ -574,7 +574,9 @@ class TestSelfPlayIntegration:
 
     def test_vectorized_self_play(self):
         """Test vectorized self-play environments."""
-        vec_env = make_self_play_vec_env(n_envs=2, max_steps=50, use_subprocess=False, swap_players=False)
+        vec_env = make_self_play_vec_env(
+            n_envs=2, max_steps=50, use_subprocess=False, swap_players=False, action_space_type="multi_discrete"
+        )
 
         # Reset all environments
         obs = vec_env.reset()
@@ -611,7 +613,7 @@ class TestEdgeCases:
 
     def test_self_play_without_opponent_model(self):
         """Test self-play works when opponent model is None."""
-        env = make_self_play_env(swap_players=False)
+        env = make_self_play_env(swap_players=False, action_space_type="multi_discrete")
         env.opponent_model = None
 
         obs, info = env.reset()

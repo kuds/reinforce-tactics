@@ -33,14 +33,14 @@ def simple_map_data():
 
 @pytest.fixture
 def env_default():
-    """Create environment with default parameters."""
-    return StrategyGameEnv(map_file=None, opponent="bot", render_mode=None)
+    """A multi_discrete env (the 6-vector actions of these tests), other parameters at their defaults."""
+    return StrategyGameEnv(map_file=None, opponent="bot", render_mode=None, action_space_type="multi_discrete")
 
 
 @pytest.fixture
 def env_no_opponent():
-    """Create environment without opponent."""
-    return StrategyGameEnv(map_file=None, opponent=None, render_mode=None)
+    """A multi_discrete env without an opponent."""
+    return StrategyGameEnv(map_file=None, opponent=None, render_mode=None, action_space_type="multi_discrete")
 
 
 @pytest.fixture
@@ -77,6 +77,8 @@ class TestEnvironmentCreation:
         assert env.max_steps == 200
         assert env.current_step == 0
         assert env.render_mode is None
+        assert env.action_space_type == "flat_discrete"
+        assert isinstance(env.action_space, spaces.Discrete)
         env.close()
 
     def test_initialization_with_map_file(self, simple_map_data, tmp_path):
@@ -594,7 +596,7 @@ class TestResetFunction:
 
     def test_opponent_reinitialized_on_reset(self):
         """Test that opponent is re-initialized on reset (functional behavior)."""
-        env = StrategyGameEnv(map_file=None, opponent="bot", render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent="bot", render_mode=None, action_space_type="multi_discrete")
 
         env.reset()
         # Opponent should be initialized after reset
@@ -622,7 +624,7 @@ class TestRewardCalculation:
 
     def test_win_reward(self):
         """Test win reward."""
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, action_space_type="multi_discrete")
         env.reset()
 
         # Set game to won state
@@ -640,7 +642,7 @@ class TestRewardCalculation:
 
     def test_loss_reward(self):
         """Test loss reward."""
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, action_space_type="multi_discrete")
         env.reset()
 
         # Set game to lost state
@@ -671,6 +673,7 @@ class TestRewardCalculation:
             opponent=None,
             render_mode=None,
             reward_config={"turn_penalty": -5.0},
+            action_space_type="multi_discrete",
         )
         env.reset()
         action = np.array([5, 0, 0, 0, 0, 0])
@@ -691,6 +694,7 @@ class TestRewardCalculation:
             render_mode=None,
             max_turns=20,
             reward_config={"win": 100.0, "win_speed_bonus": bonus},
+            action_space_type="multi_discrete",
         )
 
         # Turn-1 win.
@@ -725,6 +729,7 @@ class TestRewardCalculation:
             render_mode=None,
             max_turns=20,
             reward_config={"win_speed_bonus": 100.0, "loss": -50.0},
+            action_space_type="multi_discrete",
         )
         env.reset()
         env.game_state.turn_number = 1
@@ -744,6 +749,7 @@ class TestRewardCalculation:
             render_mode=None,
             max_turns=None,
             reward_config={"win": 100.0, "win_speed_bonus": 50.0},
+            action_space_type="multi_discrete",
         )
         env.reset()
         env.game_state.turn_number = 5
@@ -786,7 +792,13 @@ class TestRewardCalculation:
 
     def test_custom_reward_config(self, custom_reward_config):
         """Test reward calculation with custom reward_config."""
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, reward_config=custom_reward_config)
+        env = StrategyGameEnv(
+            map_file=None,
+            opponent=None,
+            render_mode=None,
+            reward_config=custom_reward_config,
+            action_space_type="multi_discrete",
+        )
         env.reset()
 
         # Set game to won state
@@ -831,7 +843,7 @@ class TestRenderAndClose:
     def test_headless_mode_works(self):
         """Test that headless mode works without any rendering dependencies."""
         # Create environment in headless mode
-        env = StrategyGameEnv(map_file=None, opponent="bot", render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent="bot", render_mode=None, action_space_type="multi_discrete")
 
         # Should be able to reset and step without rendering
         obs, info = env.reset()
@@ -868,7 +880,7 @@ class TestEpisodeStatistics:
 
     def test_winner_set_correctly_on_game_over(self):
         """Verify episode_stats['winner'] is set correctly on game over."""
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, action_space_type="multi_discrete")
         env.reset()
 
         # Set game to won state
@@ -884,7 +896,7 @@ class TestEpisodeStatistics:
 
     def test_episode_stats_in_info_on_termination(self):
         """Verify episode_stats is included in info on termination."""
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, action_space_type="multi_discrete")
         env.reset()
 
         # Set game to won state
@@ -1002,7 +1014,7 @@ class TestIntegration:
         opponent_types = ["bot", "random", "self", None]
 
         for opp_type in opponent_types:
-            env = StrategyGameEnv(map_file=None, opponent=opp_type, render_mode=None)
+            env = StrategyGameEnv(map_file=None, opponent=opp_type, render_mode=None, action_space_type="multi_discrete")
 
             obs, info = env.reset()
             action = np.array([5, 0, 0, 0, 0, 0])
@@ -1190,7 +1202,7 @@ class TestActionMaskingWrapper:
         """Test ActionMaskedEnv wrapper functionality."""
         from reinforcetactics.rl.masking import ActionMaskedEnv
 
-        base_env = StrategyGameEnv(opponent="bot", render_mode=None)
+        base_env = StrategyGameEnv(opponent="bot", render_mode=None, action_space_type="multi_discrete")
         wrapped_env = ActionMaskedEnv(base_env)
 
         wrapped_env.reset()
@@ -1254,7 +1266,7 @@ class TestMaxTurns:
         env.close()
 
     def test_max_turns_preserved_across_reset(self):
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, max_turns=7)
+        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, max_turns=7, action_space_type="multi_discrete")
         env.reset()
         env.step(np.array([5, 0, 0, 0, 0, 0]))
         env.reset()
@@ -1272,6 +1284,7 @@ class TestMaxTurns:
             render_mode=None,
             max_steps=10_000,  # well beyond what max_turns=3 will use
             max_turns=3,
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         terminated = truncated = False
@@ -1295,6 +1308,7 @@ class TestMaxTurns:
             max_steps=10_000,
             max_turns=2,
             reward_config=custom,
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         last_info: dict = {}
@@ -1382,6 +1396,7 @@ class TestPotentialBasedShaping:
             # would be obvious rather than lost in float noise.
             reward_config={"structure_control": 100.0, "unit_diff": 10.0, "income_diff": 0.0},
             gamma=0.9,
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         # Break the symmetric start so Phi(s_0) != 0 -- otherwise the identity
@@ -1437,6 +1452,7 @@ class TestPotentialBasedShaping:
                 "turn_penalty": 0.0,
                 "invalid_action": -10.0,
             },
+            action_space_type="multi_discrete",
         )
 
     def test_terminal_step_charges_closing_potential_in_full_step_loop(self):
@@ -1480,6 +1496,7 @@ class TestPotentialBasedShaping:
             render_mode=None,
             max_steps=2,
             reward_config={"structure_control": 100.0, "unit_diff": 0.0, "income_diff": 0.0},
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         env.step(np.array([5, 0, 0, 0, 0, 0]))
@@ -1762,6 +1779,7 @@ class TestStepInfoDiagnostics:
             opponent=None,
             render_mode=None,
             reward_config={"win": 1234.0},
+            action_space_type="multi_discrete",
         )
         env.reset()
         # Force terminal-win at the start of step()
@@ -1787,6 +1805,7 @@ class TestStepInfoDiagnostics:
             render_mode=None,
             max_steps=2,
             reward_config={"draw": -77.0},
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         env.step(np.array([5, 0, 0, 0, 0, 0]))
@@ -1807,6 +1826,7 @@ class TestStepInfoDiagnostics:
             render_mode=None,
             max_steps=2,
             reward_config={"draw": -77.0, "truncation": -12.5},
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         env.step(np.array([5, 0, 0, 0, 0, 0]))
@@ -1876,7 +1896,9 @@ class TestSelfPlayOpponentDispatch:
     """
 
     def test_factory_opponent_takes_turn_on_agent_end_turn(self):
-        env = StrategyGameEnv(map_file=None, opponent="self", render_mode=None, max_steps=20)
+        env = StrategyGameEnv(
+            map_file=None, opponent="self", render_mode=None, max_steps=20, action_space_type="multi_discrete"
+        )
         spies = []
 
         def factory(game_state, opponent_player):
@@ -1903,7 +1925,9 @@ class TestSelfPlayOpponentDispatch:
         # no-ops, and the safety net must end the empty opponent turn so
         # play (and the action masks) return to the agent instead of
         # sticking on the opponent.
-        env = StrategyGameEnv(map_file=None, opponent="self", render_mode=None, max_steps=20)
+        env = StrategyGameEnv(
+            map_file=None, opponent="self", render_mode=None, max_steps=20, action_space_type="multi_discrete"
+        )
         env.reset(seed=0)
 
         _obs, _reward, terminated, _truncated, _info = env.step(np.array([5, 0, 0, 0, 0, 0]))
@@ -1929,7 +1953,7 @@ class TestMaskPlayerConsistency:
     """
 
     def test_masks_query_agent_player_even_off_turn(self):
-        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, max_steps=20)
+        env = StrategyGameEnv(map_file=None, opponent=None, render_mode=None, max_steps=20, action_space_type="multi_discrete")
         env.reset(seed=0)
         # Manual mode (opponent=None): the agent's end_turn hands play to
         # player 2 with nobody driving it.
@@ -2029,7 +2053,7 @@ class TestAutoHealEpisodeStats:
             assert stats[key] == 0
 
     def test_opponent_auto_heal_flows_into_episode_stats(self):
-        env = StrategyGameEnv(map_file=None, opponent="random", render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent="random", render_mode=None, action_space_type="multi_discrete")
         env.reset(seed=0)
         gs = env.game_state
         opp = 3 - env.agent_player

@@ -64,6 +64,15 @@ Each run gets its own directory ``<log-dir>/{self_play,mixed_training}_<UTC>_s<s
   ``interrupted_model.zip`` and ``interrupted_stats.json`` and exits with
   143 or 130; a second signal exits at once. A failed run saves neither
   (its periodic ``checkpoints/`` remain).
+
+Exit codes: 0 completed; 1 a failure (an exception, with its traceback);
+2 a usage error, one ``train_self_play.py: error: ...`` message on stderr (no
+traceback, no usage text) and nothing written (bad arguments, among them a
+map file that does not exist and a device torch cannot parse; a ``--config``
+file that does not load or validate, or whose ``env.per_turn_potential`` and
+``ppo.turn_discounting`` disagree whatever its ``algorithm`` label; with
+``--strict`` a field this run does not read); 130 / 143 stopped by Ctrl-C /
+SIGTERM.
 """
 
 import argparse
@@ -74,7 +83,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from gymnasium import spaces
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.utils import ConstantSchedule
 from stable_baselines3.common.vec_env import VecMonitor
@@ -90,10 +98,18 @@ from reinforcetactics.rl.callbacks import (
     StopTrainingCallback,
     save_model_atomically,
 )
-from reinforcetactics.rl.cli_config import ResolvedCli, add_config_arguments, resolve_cli_config
+from reinforcetactics.rl.cli_config import (
+    ResolvedCli,
+    add_config_arguments,
+    check_run_inputs,
+    resolve_cli_config,
+    usage_error,
+)
 from reinforcetactics.rl.config import TrainingConfig, effective_config
 from reinforcetactics.rl.gym_env import (
     FLAT_ACTION_VERSIONS,
+    action_space_kind,
+    checkpoint_action_space,
     checkpoint_metadata,
     flat_action_version_of,
     parse_agent_seat,
@@ -224,14 +240,6 @@ def _checkpoint_has_action_descriptors(path: str | Path) -> bool:
     return checkpoint_has_action_descriptors(path)
 
 
-def checkpoint_action_space(path: str | Path) -> Any:
-    """The action space an SB3 archive records, read from its metadata (no weights are loaded)."""
-    from stable_baselines3.common.save_util import json_to_data
-
-    meta = checkpoint_metadata(path)
-    return json_to_data(json.dumps({"action_space": meta.get("action_space")})).get("action_space")
-
-
 def follow_resume_action_space(parser: argparse.ArgumentParser, args: argparse.Namespace, resolved: ResolvedCli) -> None:
     """Make the run's action space the ``--resume-from`` checkpoint's; a setting that contradicts it is a usage error.
 
@@ -247,38 +255,38 @@ def follow_resume_action_space(parser: argparse.ArgumentParser, args: argparse.N
     try:
         space = checkpoint_action_space(args.resume_from)
     except ValueError as exc:
-        parser.error(f"--resume-from: {exc}")
-    if isinstance(space, spaces.Discrete):
-        kind = "flat_discrete"
-    elif isinstance(space, spaces.MultiDiscrete):
-        kind = "multi_discrete"
-    else:
-        parser.error(
+        usage_error(parser, f"--resume-from: {exc}")
+    kind = action_space_kind(space)
+    if kind is None:
+        usage_error(
+            parser,
             f"--resume-from: checkpoint '{args.resume_from}' records the action space {space!r}; this script "
-            "continues Discrete (flat_discrete) and MultiDiscrete (multi_discrete) policies"
+            "continues Discrete (flat_discrete) and MultiDiscrete (multi_discrete) policies",
         )
     if not resolved.given("action_space_type"):
         args.action_space_type = kind
     elif args.action_space_type != kind:
-        parser.error(
+        usage_error(
+            parser,
             f"--resume-from: checkpoint '{args.resume_from}' was trained on {kind} ({space!r}), not on "
             f"{args.action_space_type}. Leave out --action-space (with --config: env.action_space_type) to "
-            "continue on the checkpoint's action space"
+            "continue on the checkpoint's action space",
         )
     if kind == "flat_discrete":
         if not resolved.given("max_flat_actions"):
             args.max_flat_actions = int(space.n)
         elif int(args.max_flat_actions) != int(space.n):
-            parser.error(
+            usage_error(
+                parser,
                 f"--resume-from: checkpoint '{args.resume_from}' has {int(space.n)} flat actions, not "
                 f"{args.max_flat_actions}. Leave out --max-flat-actions (with --config: env.max_flat_actions) "
-                "to continue with the checkpoint's"
+                "to continue with the checkpoint's",
             )
     try:
         # The other settings must hold for the action space the run now has.
         training_config(args)
     except (TypeError, ValueError) as exc:
-        parser.error(f"--resume-from: with the checkpoint's action space ({kind}): {exc}")
+        usage_error(parser, f"--resume-from: with the checkpoint's action space ({kind}): {exc}")
 
 
 def follow_resume_recorded_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
@@ -1150,7 +1158,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     an empty file give the same settings.
 
     With ``--config``, the fields this run's mode does not read are
-    reported: a warning, or an ``IgnoredConfigFieldError`` with ``--strict``.
+    reported: a warning, or a usage error with ``--strict``.
     Every mapped flag is then written back into the config and validated
     (:func:`reinforcetactics.rl.config.effective_config`), so a flag cannot
     carry a value the config file would have been rejected for; a bad one
@@ -1163,9 +1171,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     (:func:`reinforcetactics.rl.self_play.check_worker_split`): in mixed
     mode ``env.opponent: self`` passes config validation (and argparse does
     not check config-seeded defaults against ``--bot-opponent``'s choices),
-    but leaves the bot workers without a scripted opponent. So does a
-    ``--resume-from`` checkpoint that does not exist. Each would otherwise
-    fail only once the run had created its directory.
+    but leaves the bot workers without a scripted opponent. So do a
+    ``--resume-from`` checkpoint that does not exist, a map file that does
+    not exist and a device torch cannot parse
+    (:func:`reinforcetactics.rl.cli_config.check_run_inputs`). Each would
+    otherwise fail only once the run had created its directory.
 
     With ``--resume-from`` the action space is the checkpoint's
     (:func:`follow_resume_action_space`): it replaces the default, and a
@@ -1187,13 +1197,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # ``self_play.mixed_training: true`` selects mixed mode unless
         # --mode is given on the command line.
         extra_defaults=lambda cfg: {"mode": "mixed"} if cfg.self_play.mixed_training else {},
+        # Validated as self-play's whatever the file's label: the shaping/discount
+        # pairing binds this trainer, which reads both settings.
+        validate_as="self_play",
     )
     args = resolved.args
     args._cfg = resolved.config
     args._ignored_config_fields = resolved.ignored
     args._explicit_ppo_overrides = _explicit_ppo_overrides(resolved)
     if args.torch_threads is not None and args.torch_threads < 1:
-        parser.error("--torch-threads must be >= 1")
+        usage_error(parser, "--torch-threads must be >= 1")
+    check_run_inputs(parser, map_file=args.map_file, device=args.device)
     try:
         check_worker_split(
             args.n_envs,
@@ -1203,14 +1217,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             latest_opponent_prob=args.latest_opponent_prob,
         )
     except (TypeError, ValueError) as exc:
-        parser.error(
+        usage_error(
+            parser,
             f"--mode {args.mode}: {exc}. The workers are set by --n-envs, --bot-ratio, --bot-opponent and "
-            "--bot-opponent-kwargs (with --config: env.n_envs, self_play.bot_ratio, env.opponent, env.opponent_kwargs)"
+            "--bot-opponent-kwargs (with --config: env.n_envs, self_play.bot_ratio, env.opponent, env.opponent_kwargs)",
         )
     if args.resume_from and not any(Path(p).is_file() for p in (args.resume_from, f"{args.resume_from}.zip")):
         # MaskablePPO.load, like the flat-table version read, also tries the
         # path with ".zip" appended.
-        parser.error(f"--resume-from: checkpoint '{args.resume_from}' does not exist")
+        usage_error(parser, f"--resume-from: checkpoint '{args.resume_from}' does not exist")
     if args.resume_from:
         follow_resume_action_space(parser, args, resolved)
         follow_resume_recorded_settings(args, resolved)

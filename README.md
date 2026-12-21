@@ -124,6 +124,8 @@ action = env.action_space.sample()
 obs, reward, terminated, truncated, info = env.step(action)
 ```
 
+The default action space is `flat_discrete`: an action indexes the position's legal-action table, with an exact action mask. Pass `action_space_type="multi_discrete"` for the six-dimensional space, which earlier versions defaulted to; a config that leaves `env.action_space_type` out now trains `flat_discrete` ([details](configs/README.md#action-space)).
+
 ## Game Rules
 
 | Unit | Cost | Move | HP | Special |

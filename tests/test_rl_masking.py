@@ -175,7 +175,7 @@ class TestValidateActionMask:
         assert {"create_unit", "move", "end_turn"} <= seen
 
     def test_multi_discrete_reports_the_over_approximation(self):
-        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0, action_space_type="multi_discrete")
         result = validate_action_mask(env)
         assert result["valid"] is True
         assert len(result["warnings"]) == 1 and "over-approximate" in result["warnings"][0]
@@ -184,7 +184,7 @@ class TestValidateActionMask:
 
     def test_multi_discrete_detects_a_masked_out_purchase(self, monkeypatch):
         """The check the ``create`` key used to skip."""
-        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0, action_space_type="multi_discrete")
         base = env.unwrapped
         real = base.action_masks
 
@@ -201,7 +201,7 @@ class TestValidateActionMask:
 
     def test_multi_discrete_detects_a_masked_out_cell(self, monkeypatch):
         """Action types alone were all it looked at; a legal target column masked out went unseen."""
-        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0, action_space_type="multi_discrete")
         base = env.unwrapped
         target_x = base.game_state.get_legal_actions(player=1)["create_unit"][0]["x"]
         real = base.action_masks
@@ -217,7 +217,7 @@ class TestValidateActionMask:
         assert any("'to_x'" in error for error in result["errors"])
 
     def test_multi_discrete_detects_an_enabled_type_without_actions(self, monkeypatch):
-        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0)
+        env = make_maskable_env(map_file=MAP, opponent="simple", seed=0, action_space_type="multi_discrete")
         base = env.unwrapped
         real = base.action_masks
 
@@ -299,7 +299,7 @@ class TestMaskCacheAndCure:
 
     @pytest.fixture
     def env(self):
-        env = StrategyGameEnv(map_file=None, opponent="bot", render_mode=None)
+        env = StrategyGameEnv(map_file=None, opponent="bot", render_mode=None, action_space_type="multi_discrete")
         yield env
         env.close()
 

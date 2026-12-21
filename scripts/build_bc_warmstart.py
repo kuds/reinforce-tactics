@@ -29,11 +29,27 @@ Usage:
 
 ``train_bootstrap.py --config <config> --build-bc --bc-scenarios <scenarios>``
 does both steps in one run directory.
+
+Exit codes: 0, the checkpoint is written; 1, a failure (an exception, the RL
+dependencies missing, or scenarios whose map grid, roster or fog setting
+the template env cannot use, in the builder's words); 2, a usage error, one
+``build_bc_warmstart.py: error: ...`` message on stderr (no traceback, no
+usage text) and nothing written:
+bad arguments, an input file that does not exist, an ``--output`` that does
+not end in ``.zip``, a curriculum config that does not load or validate
+(the shaping/discount pairing judged for MaskablePPO, which the curriculum
+trains whatever its ``algorithm`` label says, included),
+has no stages or names a stage map that does not exist, or a scenario file
+that does not load or holds a value no episode can be played with (an
+unknown bot, a map file that does not exist, a count that is not a positive
+integer, a value of the wrong type). These are ``train_bootstrap.py
+--build-bc``'s codes for the same checks, made before any episode.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 import time
 from pathlib import Path
@@ -103,32 +119,66 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
 
-    for what, value in (("curriculum config", args.curriculum_config), ("scenarios file", args.scenarios)):
-        if not Path(value).is_file():
-            print(f"Error: {what} not found: {value}", file=sys.stderr)
-            return 1
-    output = (
-        Path(args.output) if args.output else Path("benchmarks") / "bc" / time.strftime("%Y%m%d_%H%M%S") / "bc_warmstart.zip"
-    )
-    if output.suffix != ".zip":
-        print(f"Error: --output must end in .zip, got {output}", file=sys.stderr)
-        return 1
-
     try:
+        from yaml import YAMLError
+
+        from reinforcetactics.rl.bootstrap import check_turn_shaping_as_trained, preflight_config, resolve_config
+        from reinforcetactics.rl.cli_config import config_error_message, usage_error
         from reinforcetactics.rl.config import load_config
-        from reinforcetactics.rl.imitation import bc_config_record, build_bc_warmstart_for_config, save_bc_diagnostics
+        from reinforcetactics.rl.imitation import (
+            bc_config_record,
+            build_bc_warmstart_for_config,
+            check_bc_scenarios_for_config,
+            load_bc_scenarios_for_config,
+            save_bc_diagnostics,
+        )
     except ImportError as exc:
         print(f"Error: the RL dependencies are required (pip install sb3-contrib): {exc}", file=sys.stderr)
         return 1
 
-    cfg = load_config(args.curriculum_config)
-    if not cfg.curriculum.stages:
-        print(
-            f"Error: {args.curriculum_config} has no curriculum stages; the template env is its first stage.", file=sys.stderr
-        )
+    for flag, value in (("--curriculum-config", args.curriculum_config), ("--scenarios", args.scenarios)):
+        if not Path(value).is_file():
+            usage_error(parser, f"{flag} {value} does not exist")
+    output = (
+        Path(args.output) if args.output else Path("benchmarks") / "bc" / time.strftime("%Y%m%d_%H%M%S") / "bc_warmstart.zip"
+    )
+    if output.suffix != ".zip":
+        usage_error(parser, f"--output must end in .zip, got {output}")
+    if args.epochs < 1 or args.batch_size < 1:
+        usage_error(parser, f"--epochs and --batch-size must be >= 1, got {args.epochs} and {args.batch_size}")
+    if not args.learning_rate > 0:
+        usage_error(parser, f"--learning-rate must be > 0, got {args.learning_rate}")
+    if not 0.0 <= args.val_fraction < 1.0:
+        usage_error(parser, f"--val-fraction must be in [0, 1), got {args.val_fraction}")
+
+    try:
+        cfg = load_config(args.curriculum_config)
+        if not cfg.curriculum.stages:
+            raise ValueError("has no curriculum stages; the template env is its first stage")
+        preflight_config(cfg)  # a config the model cannot be built from: an unknown policy class, say
+        check_turn_shaping_as_trained(cfg)  # as train_bootstrap.py judges it, whatever its algorithm label
+        # Resolved as the build resolves it, without the warm start it replaces
+        # (train_bootstrap.py --build-bc too): a stage map that is not there is
+        # this file's error, not the scenario file's.
+        resolve_config(dataclasses.replace(cfg, warm_start_path=None))
+    except (OSError, TypeError, ValueError, YAMLError) as exc:
+        usage_error(parser, config_error_message(args.curriculum_config, exc))
+    # The checks the build makes before its first episode (train_bootstrap.py --build-bc makes them too).
+    try:
+        scenarios = load_bc_scenarios_for_config(cfg, args.scenarios)
+    except (OSError, TypeError, ValueError, YAMLError) as exc:
+        usage_error(parser, config_error_message(args.scenarios, exc))
+    try:
+        check_bc_scenarios_for_config(cfg, scenarios, seed=args.seed)
+    except TypeError as exc:
+        # A value of a type the loader does not check (enabled_units: 5, say).
+        usage_error(parser, f"{args.scenarios}: {exc}")
+    except (OSError, ValueError) as exc:
+        print(f"Error: {args.scenarios}: {exc}", file=sys.stderr)
         return 1
     first = cfg.curriculum.stages[0]
     print(f"BC warm-start for {args.curriculum_config}: template env = stage '{first.name}' on {first.map_file}")
