@@ -27,6 +27,7 @@ def small_dataset() -> DemonstrationDataset:
         opponent="random",
         max_turns=30,
         seed=7,
+        action_space_type="multi_discrete",
     )
 
 
@@ -103,7 +104,7 @@ class TestBehaviorClone:
         sb3_contrib = pytest.importorskip("sb3_contrib")
         from reinforcetactics.rl import make_maskable_env
 
-        env = make_maskable_env(opponent="random")
+        env = make_maskable_env(opponent="random", action_space_type="multi_discrete")
         model = sb3_contrib.MaskablePPO(
             "MultiInputPolicy",
             env,
@@ -134,7 +135,7 @@ class TestBehaviorClone:
         sb3_contrib = pytest.importorskip("sb3_contrib")
         from reinforcetactics.rl import make_maskable_env
 
-        env = make_maskable_env(opponent="random")
+        env = make_maskable_env(opponent="random", action_space_type="multi_discrete")
         model = sb3_contrib.MaskablePPO(
             "MultiInputPolicy",
             env,
@@ -177,7 +178,7 @@ class TestMultiScenarioCollection:
             ),
         ]
 
-        ds = collect_demonstrations_multi(scenarios, seed=42, progress=False)
+        ds = collect_demonstrations_multi(scenarios, seed=42, progress=False, action_space_type="multi_discrete")
         # The concat must yield a properly stacked dataset.
         assert len(ds) > 0
         assert ds.actions.shape == (len(ds), 6)
@@ -204,7 +205,7 @@ class TestMultiScenarioCollection:
             n_episodes=2,
             max_turns=20,
         )
-        ds = collect_demonstrations_multi([scenario], seed=0, progress=False)
+        ds = collect_demonstrations_multi([scenario], seed=0, progress=False, action_space_type="multi_discrete")
 
         creates = ds.actions[ds.actions[:, 0] == 0]  # action_type == create_unit
         if creates.size:

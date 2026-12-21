@@ -69,15 +69,17 @@ from reinforcetactics.experiments.artifacts import (
     write_json_atomic,
     write_text_atomic,
 )
+from reinforcetactics.experiments.curriculum_fields import CONSUMED_CONFIG_FIELDS, UNREAD_FIELD_HINTS
 from reinforcetactics.experiments.run_context import close_resource
 from reinforcetactics.rl.config import (
+    ACTION_SPACE_DEFAULT_NOTE,
     CurriculumStage,
     EnvConfig,
     TrainingConfig,
     check_ignored_config_fields,
     select_config_fields,
 )
-from reinforcetactics.rl.runtime import build_ppo, ppo_class, resolve_policy_kwargs
+from reinforcetactics.rl.runtime import build_ppo, check_device, ppo_class, resolve_policy_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -431,90 +433,19 @@ def resolve_config(cfg: TrainingConfig) -> TrainingConfig:
 
 
 # ---------------------------------------------------------------------------
-# What the curriculum runner reads from a TrainingConfig (review rltrain-9).
+# What the curriculum runner reads from a TrainingConfig (review rltrain-9):
+# CONSUMED_CONFIG_FIELDS, defined in experiments.curriculum_fields so that the
+# seed report (which cannot import rl) uses the same definition.
 # ``check_ignored_config_fields(cfg, CONSUMED_CONFIG_FIELDS, ...)`` reports
 # every other field a config sets away from its default; train_bootstrap.py
 # warns by default and errors under --strict.
 # ---------------------------------------------------------------------------
 
-CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
-    {
-        "seed",
-        "warm_start_path",
-        # Every EnvConfig field _stage_env_kwargs forwards (map_file, opponent
-        # and opponent_kwargs come from each stage instead), plus the
-        # vec-env knobs of the default train-env factory.
-        "env.max_steps",
-        "env.max_turns",
-        "env.fog_of_war",
-        "env.enabled_units",
-        "env.action_space_type",
-        "env.max_flat_actions",
-        "env.flat_action_version",
-        "env.max_actions_per_turn",
-        "env.reward_config",
-        "env.engine_overrides",
-        "env.pad_to_size",
-        "env.gold_scale",
-        "env.turn_scale",
-        "env.unit_count_scale",
-        "env.agent_seat",
-        "env.per_turn_potential",
-        "env.include_action_descriptors",
-        "env.n_envs",
-        "env.use_subprocess",
-        # MaskablePPO's constructor kwargs (PPOConfig.as_sb3_kwargs).
-        "ppo.learning_rate",
-        "ppo.n_steps",
-        "ppo.batch_size",
-        "ppo.n_epochs",
-        "ppo.gamma",
-        "ppo.gae_lambda",
-        "ppo.clip_range",
-        "ppo.ent_coef",
-        "ppo.vf_coef",
-        "ppo.max_grad_norm",
-        "ppo.device",
-        "ppo.policy",
-        "ppo.policy_kwargs",
-        "ppo.turn_discounting",
-        # Annealed per stage by LRScheduleCallback (review rltrain-8).
-        "ppo.lr_schedule",
-        "curriculum.*",
-        "eval.eval_freq",
-        "eval.confirmation_episodes",
-        "eval.n_eval_episodes",
-        "eval.screen_episodes",
-        "eval.screen_confidence",
-        # The rolling <stage>/latest.zip that --resume continues from.
-        "eval.checkpoint_freq",
-        "eval.seed_offset",
-        "eval.resample_eval_seeds",
-        "eval.best_eligible_after",
-        "eval.eval_deterministic",
-        "eval.eval_both_modes",
-        "eval.eval_seats",
-        "eval.pair_seat_seeds",
-        "eval.seat_aggregate",
-        "eval.n_eval_envs",
-        "eval.eval_use_subprocess",
-    }
-)
-
 # Algorithm labels consistent with what the runner trains.
 CONSUMED_ALGORITHMS: tuple[str, ...] = ("maskable_ppo",)
 
-IGNORED_FIELD_HINTS: dict[str, str] = {
-    "total_timesteps": "run length is the sum of curriculum.stages[].max_timesteps",
-    "algorithm": "the curriculum always trains MaskablePPO",
-    "env.map_file": "each curriculum stage sets its own map_file",
-    "env.opponent": "each curriculum stage sets its own opponent",
-    "env.opponent_kwargs": "set opponent_kwargs on the curriculum stage",
-    "logging.*": "outputs go under --output-dir, TensorBoard logs to <output-dir>/tensorboard",
-    "feudal.*": "read only by train_feudal_rl.py",
-    "self_play.*": "read only by train_self_play.py / train_feudal_rl.py",
-    "alphazero.*": "read only by train_alphazero.py",
-}
+# The fields it does not read, and why (defined beside CONSUMED_CONFIG_FIELDS).
+IGNORED_FIELD_HINTS: dict[str, str] = UNREAD_FIELD_HINTS
 
 
 def consumed_config(cfg: TrainingConfig | Mapping[str, Any]) -> dict[str, Any]:
@@ -524,7 +455,8 @@ def consumed_config(cfg: TrainingConfig | Mapping[str, Any]) -> dict[str, Any]:
     comparing two configs of such a run: the resume guard
     (:func:`resume_config_differences`) and the seed launcher's group digest
     (scripts/train/run_seeds.py) both compare this view, which follows
-    :data:`CONSUMED_CONFIG_FIELDS`. A full dump also holds the ``feudal``,
+    :data:`CONSUMED_CONFIG_FIELDS` (as does the seed report's replicate
+    check, through ``experiments.curriculum_fields``). A full dump also holds the ``feudal``,
     ``self_play`` and ``alphazero`` sections, whose defaults and fields
     change with those trainers; comparing them refused to continue a
     curriculum run across such a change, although nothing it runs had changed.
@@ -571,15 +503,7 @@ def preflight_config(cfg: TrainingConfig) -> None:
         raise ValueError("cfg.curriculum.stages is empty; nothing to run")
     if cfg.seed > 2**32 - 1:
         raise ValueError(f"seed must be at most 2**32 - 1 (numpy's limit), got {cfg.seed}")
-    if cfg.ppo.device != "auto":
-        import torch
-
-        try:
-            torch.device(cfg.ppo.device)
-        except (RuntimeError, TypeError, ValueError):
-            raise ValueError(
-                f"ppo.device {cfg.ppo.device!r} is not a torch device (expected auto, cpu, cuda, cuda:N or mps)"
-            ) from None
+    check_device(cfg.ppo.device)
     from reinforcetactics.rl.pointer_policy import resolve_policy_spec
 
     try:
@@ -596,6 +520,44 @@ def preflight_config(cfg: TrainingConfig) -> None:
         resolve_policy_kwargs(cfg.ppo.policy_kwargs)
     except (ImportError, AttributeError, ValueError) as exc:
         raise ValueError(f"ppo.policy_kwargs.features_extractor_class cannot be imported: {exc}") from None
+
+
+def check_turn_shaping_as_trained(cfg: TrainingConfig, run_dir: ConfigPath | None = None) -> str | None:
+    """Judge the shaping/discount pairing for what the curriculum trains (MaskablePPO), whatever ``cfg.algorithm`` says.
+
+    :meth:`TrainingConfig.validate` judges it for the config's label, which
+    exempts ``feudal`` and ``alphazero`` (their trainers read neither
+    setting); the curriculum reads both ``env.per_turn_potential`` and
+    ``ppo.turn_discounting``, so a curriculum config with such a label is
+    held to the rule here (train_bootstrap.py, :func:`run_curriculum`,
+    build_bc_warmstart.py, run_seeds.py for a new group).
+
+    ``run_dir``, on a resume: the run ``cfg`` continues. A run whose own
+    record fails the check too was started under such a label by an earlier
+    version, which allowed it: it resumes, and the note returned says so. A
+    config that fails the check over a record that passes is refused.
+
+    Returns:
+        None, or that note.
+
+    Raises:
+        ValueError: the two settings disagree while a stage pays a potential
+            (and the run's record, if any, does not fail too).
+    """
+    try:
+        cfg.check_turn_shaping_pairing(algorithm=CONSUMED_ALGORITHMS[0])
+    except ValueError as exc:
+        if run_dir is None or (record := _readable_record(run_dir)) is None:
+            raise
+        try:
+            record.check_turn_shaping_pairing(algorithm=CONSUMED_ALGORITHMS[0])
+        except ValueError:
+            return (
+                f"{Path(run_dir) / RUN_RECORD_NAME}: {exc} The run was started with algorithm {record.algorithm!r}, "
+                "a label earlier versions exempted from this rule, so it resumes; a new run with this config is refused."
+            )
+        raise
+    return None
 
 
 def curriculum_feasibility(cfg: TrainingConfig) -> list[dict[str, Any]]:
@@ -703,9 +665,12 @@ RESUME_APPLIED_PPO_FIELDS: tuple[str, ...] = (
 #   and ``cfg.seed`` is given to ``load`` so the model and its envs are seeded
 #   like the env factories and the eval seeds, which read ``cfg.seed``.
 # - Cannot change: the checkpoint's network is the one that continues, so a
-#   resume whose config names another policy class or other ``policy_kwargs``
-#   is refused even with ``force`` (:func:`fixed_resume_differences`).
-RESUME_FIXED_PATHS: tuple[str, ...] = ("ppo.policy", "ppo.policy_kwargs")
+#   resume whose config names another policy class, other ``policy_kwargs``
+#   or another action space (the policy's action head) is refused even with
+#   ``force`` (:func:`fixed_resume_differences`). A forced resume across
+#   action spaces used to rewrite the run's record and then fail to load the
+#   checkpoint, after which a plain resume failed too.
+RESUME_FIXED_PATHS: tuple[str, ...] = ("ppo.policy", "ppo.policy_kwargs", "env.action_space_type")
 
 
 def fixed_resume_differences(differences: Sequence[str]) -> list[str]:
@@ -713,13 +678,120 @@ def fixed_resume_differences(differences: Sequence[str]) -> list[str]:
     return [d for d in differences if any(d == p or d.startswith((p + ".", p + " ")) for p in RESUME_FIXED_PATHS)]
 
 
-def fixed_resume_message(fixed: Sequence[str]) -> str:
-    """Why a resume that differs at ``fixed`` is refused, and what to do instead."""
-    return (
+def fixed_resume_message(fixed: Sequence[str], run_dir: ConfigPath | None = None, *, space_stated: bool = False) -> str:
+    """Why a resume that differs at ``fixed`` is refused, and what to do instead.
+
+    ``run_dir``, the run being resumed, lets the message name the action
+    space its ``resolved_config.yaml`` records. ``space_stated``: the
+    config is known to state ``env.action_space_type`` (train_bootstrap.py
+    knows; a config passed to :func:`run_curriculum` does not say), so the
+    message leaves out the default's change (:func:`_space_default_note`).
+    """
+    message = (
         f"the config differs from the run's at {', '.join(fixed)}, which a resume cannot change even with --force "
-        "(force=True): it continues the checkpoint's own network. Resume with the run's policy settings, or start "
-        "a new run with warm_start_path set to a checkpoint of this one."
+        "(force=True): it continues the checkpoint's own network."
     )
+    if any(d.startswith("ppo.") for d in fixed):
+        message += (
+            " Resume with the run's policy settings, or start a new run with warm_start_path set to a checkpoint of this one."
+        )
+    if "env.action_space_type" in fixed:
+        recorded = _recorded_action_space(run_dir)
+        stated = f"`env.action_space_type: {recorded}`" if recorded else "the run's env.action_space_type"
+        message += f" State {stated} in the config (its resolved_config.yaml records it){_space_default_note(space_stated)}"
+    return message
+
+
+def _space_default_note(space_stated: bool) -> str:
+    """How a refusal that asks the config to state ``env.action_space_type`` ends: the default's change, unless it states it.
+
+    Said to a config that states the field (``--set
+    env.action_space_type=flat_discrete``), "a config that leaves the field
+    out" was not about it.
+    """
+    return "." if space_stated else f": a config that leaves the field out trains flat_discrete ({ACTION_SPACE_DEFAULT_NOTE})."
+
+
+def _is_action_space_entry(difference: str) -> bool:
+    path = "env.action_space_type"
+    return difference == path or difference.startswith((path + ".", path + " "))
+
+
+def resume_fixed_differences(cfg: TrainingConfig, run_dir: ConfigPath, differences: Sequence[str]) -> list[str]:
+    """:func:`fixed_resume_differences`, less an ``env.action_space_type`` the run's record states wrongly.
+
+    A forced resume across action spaces (earlier versions accepted it) rewrote
+    the run's record and then failed to load the checkpoint, so that record
+    names a space the run's checkpoints do not have. A config that states
+    the space of the checkpoint the resume continues is the one that can
+    continue the run: it still differs from the record (so only a forced
+    resume takes it, and that rewrites the record), but it is not refused as
+    a change no resume can make. Otherwise the refusal told the user to
+    state the record's space, which the checkpoint then refused.
+    """
+    fixed = fixed_resume_differences(differences)
+    if any(_is_action_space_entry(d) for d in fixed) and _continued_checkpoint_space(cfg, run_dir) == (
+        cfg.env.action_space_type
+    ):
+        fixed = [d for d in fixed if not _is_action_space_entry(d)]
+    return fixed
+
+
+def _continued_checkpoint_space(cfg: TrainingConfig, run_dir: ConfigPath) -> str | None:
+    """The action space of the checkpoint a resume of ``run_dir`` continues; None without one or when unreadable."""
+    from reinforcetactics.rl.gym_env import checkpoint_action_space_kind
+
+    try:
+        plan = _plan_resume(cfg, Path(run_dir), force=True)
+    except (KeyError, OSError, TypeError, ValueError):  # ResumeError among them: the resume itself reports it
+        return None
+    return None if plan.model_path is None else checkpoint_action_space_kind(plan.model_path)
+
+
+def check_resume_checkpoint_space(cfg: TrainingConfig, plan: _ResumePlan, *, space_stated: bool = False) -> None:
+    """Refuse a resume whose config trains another action space than the checkpoint it continues.
+
+    With a record, a config that differs from it at ``env.action_space_type``
+    is refused already (:data:`RESUME_FIXED_PATHS`). Without one -- a forced
+    resume of a run whose ``resolved_config.yaml`` was lost -- a config that
+    leaves the field out (now flat_discrete) of a run started under
+    the old default wrote a flat_discrete record and then failed to load the
+    multi_discrete checkpoint, after which a plain resume failed too. Read
+    from the checkpoint's metadata, before anything is written; a checkpoint
+    that cannot be read is left to the load to report. ``space_stated`` as
+    for :func:`fixed_resume_message`.
+
+    Raises:
+        ResumeError: ``plan.model_path`` was trained on the other action space.
+    """
+    from reinforcetactics.rl.gym_env import checkpoint_action_space_kind
+
+    if plan.model_path is None:
+        return
+    kind = checkpoint_action_space_kind(plan.model_path)
+    if kind is None or kind == cfg.env.action_space_type:
+        return
+    raise ResumeError(
+        f"{plan.model_path} is a {kind} checkpoint and this config trains {cfg.env.action_space_type}, which a "
+        "resume cannot change even with --force (force=True): it continues the checkpoint's own network. State "
+        f"`env.action_space_type: {kind}` in the config{_space_default_note(space_stated)}"
+    )
+
+
+def _recorded_action_space(run_dir: ConfigPath | None) -> str | None:
+    """The ``env.action_space_type`` the run's record states; None when there is no record to read."""
+    record = None if run_dir is None else _readable_record(run_dir)
+    return None if record is None else str(record.env.action_space_type)
+
+
+def _readable_record(run_dir: ConfigPath) -> TrainingConfig | None:
+    """The run's ``resolved_config.yaml``; None when it has none or it cannot be read (the resume checks report that)."""
+    from yaml import YAMLError
+
+    try:
+        return load_recorded_config(Path(run_dir) / RUN_RECORD_NAME)
+    except (KeyError, OSError, TypeError, ValueError, YAMLError):
+        return None
 
 
 def _default_model_loader(path: Path, vec_env: Any, cfg: TrainingConfig, output_dir: Path) -> Any:
@@ -1292,7 +1364,7 @@ def _forced_fixed_differences(cfg: TrainingConfig, run_dir: Path) -> list[str]:
     from yaml import YAMLError
 
     try:
-        return fixed_resume_differences(resume_config_differences(cfg, run_dir))
+        return resume_fixed_differences(cfg, run_dir, resume_config_differences(cfg, run_dir))
     except (OSError, TypeError, ValueError, YAMLError):
         logger.warning("could not compare the config with %s/%s", run_dir, RUN_RECORD_NAME, exc_info=True)
         return []
@@ -2053,6 +2125,8 @@ def run_curriculum(
         force: With ``resume``, continue despite such a difference (the PPO
             hyperparameters in :data:`RESUME_APPLIED_PPO_FIELDS` then come
             from ``cfg``; a different ``ppo.policy`` / ``ppo.policy_kwargs``
+            / ``env.action_space_type``, or an action space other than the
+            continued checkpoint's (:func:`check_resume_checkpoint_space`),
             is still refused), without the record, or although later stages
             already have output (see :func:`_plan_resume`). The CLI's
             ``--force``.
@@ -2064,7 +2138,10 @@ def run_curriculum(
     Raises:
         CurriculumStalled: if a stage's last attempt hits its
             ``max_timesteps`` without the promotion criterion.
-        ValueError: the config cannot start a run (:func:`preflight_config`).
+        ValueError: the config cannot start a run (:func:`preflight_config`,
+            :func:`check_turn_shaping_as_trained`, fresh or resumed; a
+            resumed run whose own record fails that too continues, with a
+            logged note).
         ResumeError: ``resume`` and the run cannot be continued (or, without
             ``force``, not with this ``cfg``).
     """
@@ -2121,6 +2198,9 @@ def _run_curriculum_body(
     # (checked below, once the plan is known; review boot-v2).
     cfg.validate(check_files=not resume)
     preflight_config(cfg)
+    note = check_turn_shaping_as_trained(cfg, output_dir if resume else None)
+    if note:
+        logger.warning("%s", note)
     # Say which config fields this runner does not read (a warning; the
     # train_bootstrap.py CLI reports them itself, before any output, and
     # makes them an error under --strict). Notebooks call run_curriculum
@@ -2149,6 +2229,9 @@ def _run_curriculum_body(
         # Mixing two curricula (or two gates) in one stage's timeline and
         # promotion streak is never what a resume means.
         mismatches = resume_mismatches(cfg, output_dir)
+        fixed = resume_fixed_differences(cfg, output_dir, mismatches)
+        if fixed:
+            raise ResumeError(f"cannot resume {output_dir}: {fixed_resume_message(fixed, output_dir)}")
         if mismatches:
             listed = "\n".join(f"  {m}" for m in mismatches[:40])
             raise ResumeError(
@@ -2161,7 +2244,7 @@ def _run_curriculum_body(
         # replaces the record with the forced config.)
         fixed = _forced_fixed_differences(cfg, output_dir)
         if fixed:
-            raise ResumeError(f"cannot resume {output_dir}: {fixed_resume_message(fixed)}")
+            raise ResumeError(f"cannot resume {output_dir}: {fixed_resume_message(fixed, output_dir)}")
 
     # Resolve cross-stage pad_to_size (required for the policy to be
     # reusable across stages when the curriculum mixes map sizes: set_env in
@@ -2211,6 +2294,7 @@ def _run_curriculum_body(
         write_run_record(resolved, output_dir)
     else:
         check_resume_warm_start(cfg, plan, output_dir)
+        check_resume_checkpoint_space(cfg, plan)
         if not has_record and not plan.completed:
             # A forced resume of a run whose record was lost: from here on
             # this config is the record. After the plan, which reads what is

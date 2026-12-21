@@ -24,7 +24,7 @@ def _seed():
 
 @pytest.fixture
 def env():
-    e = StrategyGameEnv(map_file=None, opponent="random", render_mode=None, max_steps=20)
+    e = StrategyGameEnv(map_file=None, opponent="random", render_mode=None, max_steps=20, action_space_type="multi_discrete")
     e.reset(seed=0)
     yield e
     e.close()
@@ -247,7 +247,13 @@ class TestDeterministicEvaluate:
         """The removed 6-head worker deadlocked here: its per-dimension argmax
         was an illegal joint action, the state never changed, and the same
         rejected action repeated until max_steps (every step invalid, turn 0)."""
-        env = StrategyGameEnv(map_file="maps/1v1/beginner.csv", opponent="random", render_mode=None, max_steps=60)
+        env = StrategyGameEnv(
+            map_file="maps/1v1/beginner.csv",
+            opponent="random",
+            render_mode=None,
+            max_steps=60,
+            action_space_type="multi_discrete",
+        )
         env.reset(seed=0)
         agent = FeudalRLAgent(env.observation_space, grid_width=env.grid_width, grid_height=env.grid_height, device="cpu")
         valid: list[bool] = []

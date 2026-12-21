@@ -78,6 +78,14 @@ def test_a_missing_map_names_the_file_and_where_it_was_looked_for(tmp_path, monk
         new_game(GameSetup(map_file=str(tmp_path / "no_such_map.csv")))
 
 
+def test_a_missing_map_names_each_directory_once(monkeypatch):
+    """Run from the repository root (as the docs' commands are), it named that directory twice: "looked in /x and /x"."""
+    monkeypatch.chdir(REPO_ROOT)
+    with pytest.raises(FileNotFoundError) as missing:
+        resolve_map_path("maps/1v1/no_such_map.csv")
+    assert str(missing.value) == f"map file not found: maps/1v1/no_such_map.csv (looked in {REPO_ROOT})"
+
+
 @pytest.mark.parametrize("path", MAPS, ids=MAP_IDS)
 def test_the_raising_loader_reads_every_shipped_map_like_load_map(path):
     assert load_map_file(path).equals(FileIO.load_map(str(path)))

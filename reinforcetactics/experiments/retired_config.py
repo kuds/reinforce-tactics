@@ -12,10 +12,15 @@ table is the one place a removed key is listed, so that
   the removal and one recorded after it as different configurations.
 
 That covers removed keys only. What else differs between two code versions'
-dumps of one config is handled where records are compared: the sections a
-curriculum run never reads (their defaults and fields change with the other
-trainers) are left out by ``run_summary.REPLICATE_UNREAD_SECTIONS`` and by
-``rl.bootstrap.consumed_config`` (the resume guard, the seed-group digest).
+dumps of one config is handled where records are compared: the fields a
+curriculum run never reads (the other trainers' sections, whose defaults and
+fields change with those trainers, ``logging``, the ``total_timesteps`` and
+``algorithm`` labels, ``env.map_file`` / ``opponent`` / ``opponent_kwargs``)
+are left out by ``run_summary.replicate_differences`` (which compares
+``curriculum_fields.CONSUMED_CONFIG_FIELDS`` less
+``run_summary.REPLICATE_IGNORED``) and by ``rl.bootstrap.consumed_config``
+(the resume guard, the seed-group digest): both follow
+``curriculum_fields.CONSUMED_CONFIG_FIELDS``.
 A field added to a section the runner does read is absent from older
 records; a loader fills in its default, while the replicate check, which
 knows no defaults, reports it.

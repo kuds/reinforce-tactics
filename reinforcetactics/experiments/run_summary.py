@@ -38,7 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from reinforcetactics.experiments import run_state
+from reinforcetactics.experiments import curriculum_fields, run_state
 from reinforcetactics.experiments.artifacts import (
     CAPTURE_TYPES,
     END_REASONS,
@@ -63,35 +63,18 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 NON_TERMINAL = tuple(c for c in REWARD_COMPONENTS if c != "terminal")
-# Replicates may differ only here: the seed (what replicates vary), the device
-# (bootstrap.RESUME_NONMATERIAL_PATHS: a resume may change it too), and the
-# fields outside REPLICATE_UNREAD_SECTIONS that the curriculum runner does not
-# read (bootstrap.CONSUMED_CONFIG_FIELDS leaves them out, and so do the resume
-# guard and the seed group's digest): logging, the total_timesteps /
-# algorithm labels, and the env.map_file / env.opponent / env.opponent_kwargs
-# that each curriculum stage sets for itself. A path matches an entry equal to
-# it or under it.
-REPLICATE_IGNORED = (
-    "seed",
-    "ppo.device",
-    "logging",
-    "total_timesteps",
-    "algorithm",
-    "env.map_file",
-    "env.opponent",
-    "env.opponent_kwargs",
-)
-# Sections of the one config schema that the curriculum runner never reads:
-# bootstrap.CONSUMED_CONFIG_FIELDS names no field of them. Only
-# train_bootstrap.py writes a resolved_config.yaml, and that full dump still
-# records every section, so a default that changes or a field that is added
-# there (with the feudal, self-play or AlphaZero trainer) made run directories
-# written before and after the change look like different configurations,
-# although the runs are the same. This module cannot import
-# reinforcetactics.rl to ask what is read; tests/test_cross_version_records.py
-# holds this tuple and REPLICATE_IGNORED to CONSUMED_CONFIG_FIELDS, field by
-# field. A difference in any field the runner does read is still reported.
-REPLICATE_UNREAD_SECTIONS = ("feudal", "self_play", "alphazero")
+# Replicates are compared on what the curriculum runner reads
+# (curriculum_fields.CONSUMED_CONFIG_FIELDS, the definition the resume guard
+# and the seed group's digest use), so logging, the total_timesteps /
+# algorithm labels, env.map_file / env.opponent / env.opponent_kwargs (each
+# stage sets its own) and the feudal, self_play and alphazero sections (whose
+# defaults and fields change with those trainers) never make two runs differ.
+# Of the fields it does read, they may differ only here: the seed (what
+# replicates vary) and the device (bootstrap.RESUME_NONMATERIAL_PATHS: a
+# resume may change it too; this module cannot import rl, so
+# tests/test_cross_version_records.py holds that tuple to this one).
+REPLICATE_IGNORED = ("seed", "ppo.device")
+_REPLICATE_COMPARED = curriculum_fields.CONSUMED_CONFIG_FIELDS - frozenset(REPLICATE_IGNORED)
 # What replicates' own --build-bc warm starts must share (the bc_config that
 # imitation.bc_config_record writes under charts/bc). Not its seed (run_seeds
 # gives each seed --bc-seed <seed>), nor its curriculum_config (the --config
@@ -207,6 +190,11 @@ DEFINITIONS: dict[str, str] = {
     "the pooled counts.",
     "nonfinite_values": "Keys of a run or stage whose value was NaN or infinite in the records (a diverged value "
     "head, say); they are reported as missing (null) and flagged nonfinite_value.",
+    "resume_rollbacks": "The resumes that found run_manifest.json ahead of the stage's latest.zip (a sync cut short) "
+    "and rolled back to the checkpoint: the trainer dropped the steps and eval rows recorded after it and ran them "
+    "again (run_manifest.json resume_rollbacks). rollback_count counts them (an entry that cannot be read still "
+    "counts); rollback_steps_dropped (manifest step - checkpoint step) and rollback_evals_dropped add up the entries "
+    "that record them. Flagged resume_rollback; the report's resumes column reads e.g. '2 (1 rolled back)'.",
 }
 
 # Per-stage numbers pooled across seeds (per_stage.csv / the across-seed table).
@@ -1457,6 +1445,44 @@ def _active_hours(walls: Sequence[float], cap_factor: float = 3.0) -> float | No
     return sum(min(g, cap) for g in gaps) / 3600.0
 
 
+def resume_rollbacks(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """What the run manifest's ``resume_rollbacks`` says the run's resumes rolled back (see ``DEFINITIONS``).
+
+    Read leniently: a manifest written before the key existed has none, and
+    an entry that is not a mapping, or a value that is not a count, is kept
+    as unknown (None) instead of failing the report.
+    """
+    raw = manifest.get("resume_rollbacks")
+    entries: list[dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        item = item if isinstance(item, Mapping) else {}
+        manifest_ts = _as_count(item.get("manifest_timesteps"))
+        checkpoint_ts = _as_count(item.get("checkpoint_timesteps"))
+        steps = manifest_ts - checkpoint_ts if manifest_ts is not None and checkpoint_ts is not None else None
+        entries.append(
+            {
+                "at": item.get("at") if isinstance(item.get("at"), str) else None,
+                "stage": item.get("stage") if isinstance(item.get("stage"), str) else None,
+                "attempt": _as_count(item.get("attempt")),
+                "manifest_timesteps": manifest_ts,
+                "checkpoint_timesteps": checkpoint_ts,
+                "steps_dropped": steps if steps is None or steps >= 0 else None,
+                "evals_dropped": _as_count(item.get("evals_dropped")),
+            }
+        )
+
+    def total(key: str) -> int | None:
+        known = [e[key] for e in entries if e[key] is not None]
+        return sum(known) if known or not entries else None
+
+    return {
+        "rollback_count": len(entries),
+        "rollback_steps_dropped": total("steps_dropped"),
+        "rollback_evals_dropped": total("evals_dropped"),
+        "resume_rollbacks": entries,
+    }
+
+
 def run_metrics(
     run: RunRecord, *, confidence: float = 0.95, sessions: Sequence[Mapping[str, Any]] | None = None
 ) -> dict[str, Any]:
@@ -1543,6 +1569,7 @@ def run_metrics(
         "wall_clock_source": wall_source,
         "active_source": active_source,
         "resume_count": int(status.get("resume_count", manifest.get("resume_count", 0)) or 0),
+        **resume_rollbacks(manifest),
         "retries_used": sum(int(s.get("retries") or 0) for s in stages),
         "metadata_write_failures": status.get("metadata_write_failures", manifest.get("metadata_write_failures")),
         "git": run.git.get("short") or (run.git.get("commit") or "")[:7] or None,
@@ -1720,10 +1747,12 @@ def _bc_build_differences(resolved: Sequence[RunRecord], own: Sequence[bool]) ->
 def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[str]]:
     """``(differences, notes)``: where the runs' configs differ beyond seed, device and what the runner does not read.
 
-    Retired keys (``retired_config.strip_retired``), :data:`REPLICATE_IGNORED`
-    and the sections the curriculum runner does not read
-    (:data:`REPLICATE_UNREAD_SECTIONS`) are not compared, so the same config
-    recorded by two versions of the code is one configuration. A
+    Only the fields the curriculum runner reads are compared
+    (:func:`curriculum_fields.is_consumed`), less :data:`REPLICATE_IGNORED`;
+    a differing path that names no field of this code's config (in neither
+    ``CONSUMED_CONFIG_FIELDS`` nor ``UNREAD_FIELD_HINTS``) gets a note;
+    retired keys (``retired_config.strip_retired``) are left out too, so the
+    same config recorded by two versions of the code is one configuration. A
     ``warm_start_path`` inside the run's own directory (``--build-bc``) is
     compared by its path there and by the settings the BC build recorded
     (``bc_build.*``, :func:`_bc_build`; a run that recorded none gets a note);
@@ -1747,13 +1776,21 @@ def replicate_differences(runs: Sequence[RunRecord]) -> tuple[list[str], list[st
         )
     ref_config = compared[0][0]
     for other, (other_config, _) in zip(resolved[1:], compared[1:], strict=True):
+        unknown: list[str] = []
         for path in diff_paths(ref_config, other_config):
-            if any(
-                path == p or path.startswith(p + ".") or path.startswith(p + "[")
-                for p in REPLICATE_IGNORED + REPLICATE_UNREAD_SECTIONS
+            if curriculum_fields.is_consumed(path, _REPLICATE_COMPARED):
+                diffs.append(f"{ref.label} vs {other.label}: {path}")
+            elif not curriculum_fields.is_consumed(path) and not curriculum_fields.is_consumed(
+                path, curriculum_fields.UNREAD_FIELD_HINTS
             ):
-                continue
-            diffs.append(f"{ref.label} vs {other.label}: {path}")
+                unknown.append(path)
+        if unknown:
+            # Not a difference: newer code may have added a field its runner
+            # does not read, and this code cannot tell which.
+            notes.append(
+                f"{ref.label} vs {other.label}: {', '.join(unknown)}: not a field of this code's config (a record "
+                "written by newer code, or edited by hand); not compared"
+            )
     bc_diffs, bc_notes = _bc_build_differences(resolved, [is_own for _, is_own in compared])
     return diffs + bc_diffs, notes + bc_notes
 
@@ -2154,6 +2191,32 @@ def _nonfinite_detail(keys: Sequence[str]) -> str:
     return f"NaN or inf in the records, reported as missing: {shown}"
 
 
+def _rollback_detail(run: Mapping[str, Any]) -> str:
+    """What a run's rolled-back resumes dropped, in total and per resume."""
+    steps, evals = run.get("rollback_steps_dropped"), run.get("rollback_evals_dropped")
+    dropped = " and ".join(
+        part
+        for part in (
+            None if steps is None else f"{steps:,} env step(s)",
+            None if evals is None else f"{evals} eval row(s)",
+        )
+        if part
+    )
+    head = f"{run['rollback_count']} resume(s) found run_manifest.json ahead of latest.zip and rolled back to it"
+    head += f", dropping {dropped} recorded after it (trained and measured again)" if dropped else ""
+    parts = []
+    for entry in run.get("resume_rollbacks") or []:
+        where = f"'{entry['stage']}'" if entry.get("stage") else "stage unknown"
+        if entry.get("attempt") is not None:
+            where += f" attempt {entry['attempt']}"
+        if entry.get("manifest_timesteps") is not None and entry.get("checkpoint_timesteps") is not None:
+            where += f": step {entry['manifest_timesteps']:,} -> {entry['checkpoint_timesteps']:,}"
+        if entry.get("evals_dropped") is not None:
+            where += f", {entry['evals_dropped']} eval(s)"
+        parts.append(where)
+    return f"{head} ({'; '.join(parts)})" if parts else head
+
+
 def _diverged_detail(count: int, first: Any) -> str:
     return f"{count} rollout(s) with NaN/inf in train/*" + (f" from step {int(first):,}" if first is not None else "")
 
@@ -2221,6 +2284,15 @@ def collect_flags(
                     "run": run["label"],
                     "stage": None,
                     "detail": f"{run['resume_count']} resume(s); not bit-reproducible",
+                }
+            )
+        if run.get("rollback_count"):
+            flags.append(
+                {
+                    "kind": "resume_rollback",
+                    "run": run["label"],
+                    "stage": None,
+                    "detail": _rollback_detail(run),
                 }
             )
         for s in run["stages"]:
@@ -2425,6 +2497,17 @@ def _cell(text: Any) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
+def resumes_cell(run: Mapping[str, Any]) -> Any:
+    """A run's resumes, with the rolled-back ones marked: ``2 (1 rolled back)``.
+
+    ``run`` is a :func:`run_metrics` or :func:`run_progress` result: the
+    per-seed table of the report and the ``run_seeds.py status`` table.
+    """
+    count = run.get("resume_count", 0)
+    rolled = run.get("rollback_count") or 0
+    return f"{count} ({rolled} rolled back)" if rolled else count
+
+
 def _table(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> list[str]:
     lines = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
     lines += ["| " + " | ".join(_cell(c) for c in row) + " |" for row in rows]
@@ -2520,7 +2603,7 @@ def render_report(summary: Mapping[str, Any]) -> str:
                 _steps(r.get("total_steps")),
                 _num_fmt(r.get("wall_clock_h"), 1),
                 _num_fmt(r.get("active_h"), 1),
-                r.get("resume_count", 0),
+                resumes_cell(r),
                 r.get("retries_used", 0),
                 "—" if r.get("metadata_write_failures") is None else r["metadata_write_failures"],
                 r.get("gate_mode") or "—",
@@ -3056,6 +3139,9 @@ _RUN_COLUMNS = (
     "active_h",
     "active_source",
     "resume_count",
+    "rollback_count",
+    "rollback_steps_dropped",
+    "rollback_evals_dropped",
     "retries_used",
     "metadata_write_failures",
     "git",
@@ -3327,7 +3413,7 @@ def baseline_side(label: str, spec: str, *, confidence: float = 0.95) -> Side:
 
 
 def run_progress(run_dir: str | Path) -> dict[str, Any]:
-    """Where a run is: its state, current stage, steps, last gate win rate, stages cleared, resumes, steps/h.
+    """Where a run is: its state, current stage, steps, last gate win rate, stages cleared, resumes (and rollbacks), steps/h.
 
     Read through :func:`read_run_dir` and :func:`run_metrics`, so the status
     table and the report count the same stages as cleared. ``state`` is the
@@ -3359,6 +3445,7 @@ def run_progress(run_dir: str | Path) -> dict[str, Any]:
         "last_gate_wr": gate_win_rate(stage_rows[-1]) if stage_rows else None,
         "stages_cleared": metrics["stages_cleared"],
         "resume_count": metrics["resume_count"],
+        "rollback_count": metrics["rollback_count"],
         "steps_per_hour": steps_per_hour(all_rows),
         "problems": list(state.problems),
     }
@@ -3703,6 +3790,9 @@ def summarize_run_dirs(
             "wall_clock_h": metrics.get("wall_clock_h"),
             "active_h": metrics.get("active_h"),
             "resume_count": metrics.get("resume_count", 0),
+            "rollback_count": metrics.get("rollback_count", 0),
+            "rollback_steps_dropped": metrics.get("rollback_steps_dropped"),
+            "rollback_evals_dropped": metrics.get("rollback_evals_dropped"),
             "retries_used": metrics.get("retries_used", 0),
             "gate_mode": gate_mode,
             "gate_criterion": curr_cfg.get("promotion_criterion") or fp.get("meta_gate_criterion"),
@@ -3759,6 +3849,7 @@ def summarize_run_dirs(
                 "enabled_units": units_info["enabled_units"],
                 "held_out_evals": metrics.get("held_out_evals") or [],
                 "train_metrics_summary": metrics.get("train_metrics_summary"),
+                "resume_rollbacks": metrics.get("resume_rollbacks") or [],
                 "stages": run_stage_rows,
             }
         )

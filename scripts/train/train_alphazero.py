@@ -17,6 +17,15 @@ continues a run in its own directory with the checkpoint's settings and
 replay buffer; only the settings given again (flags, ``--set``, or a
 ``--config`` file) change.
 
+Exit codes: 0 completed; 1 a failure (an exception, with its traceback);
+2 a usage error, one ``train_alphazero.py: error: ...`` message on stderr (no
+traceback, no usage text) and nothing written (bad arguments, among them a
+map file that does not exist; a ``--config`` file or ``--set`` item that
+does not load or validate; a
+``--set`` field this script does not read; with ``--strict`` a config field
+it does not read; a ``--resume`` the checkpoint cannot honour); 130 / 143
+stopped by Ctrl-C / SIGTERM.
+
 Usage:
     # Basic training with defaults
     python scripts/train/train_alphazero.py
@@ -64,9 +73,11 @@ from reinforcetactics.rl.alphazero_trainer import (  # noqa: E402
 from reinforcetactics.rl.cli_config import (  # noqa: E402
     ResolvedCli,
     add_config_arguments,
+    check_run_inputs,
     file_sets,
     parse_set_items,
     resolve_cli_config,
+    usage_error,
 )
 from reinforcetactics.rl.config import (  # noqa: E402
     TrainingConfig,
@@ -251,28 +262,38 @@ def _reads(path: str) -> bool:
     return path in CONSUMED_CONFIG_FIELDS or f"{path.split('.', 1)[0]}.*" in CONSUMED_CONFIG_FIELDS
 
 
+def set_key_problem(path: str) -> str | None:
+    """Why ``--set <path>=...`` is refused (None: it is accepted): not a config field, or one this script does not read.
+
+    Also what tests/helpers/parse_only.py checks a documented ``--set`` item against.
+    """
+    if path not in config_field_values(TrainingConfig()):
+        return f"--set {path}: not a config field"
+    if not _reads(path):
+        return f"--set {path}: train_alphazero.py does not read this field"
+    return None
+
+
 def _apply_set_overrides(parser: argparse.ArgumentParser, resolved: ResolvedCli) -> tuple[TrainingConfig, dict[str, Any]]:
     """The resolved config with the ``--set`` items written in (validated), and the items by dotted path."""
     args = resolved.args
     try:
         sets = parse_set_items(args.set_overrides)
     except ValueError as exc:
-        parser.error(str(exc))
+        usage_error(parser, str(exc))
     if not sets:
         return resolved.config, {}
-    fields = config_field_values(TrainingConfig())
     dest_of = {path: dest for dest, path in _ARG_TO_CONFIG_PATH.items()}
     for path in sets:
-        if path not in fields:
-            parser.error(f"--set {path}: not a config field")
-        if not _reads(path):
-            parser.error(f"--set {path}: train_alphazero.py does not read this field")
+        problem = set_key_problem(path)
+        if problem is not None:
+            usage_error(parser, problem)
         if dest_of.get(path) in resolved.explicit:
-            parser.error(f"--set {path} and --{dest_of[path].replace('_', '-')} set the same field; give one")
+            usage_error(parser, f"--set {path} and --{dest_of[path].replace('_', '-')} set the same field; give one")
     try:
         cfg = apply_overrides(resolved.config, sets)
     except (KeyError, TypeError, ValueError) as exc:
-        parser.error(f"--set: {exc}")
+        usage_error(parser, f"--set: {exc}")
     mapped = {dest: path for dest, path in _ARG_TO_CONFIG_PATH.items() if path in sets}
     for dest, value in config_to_argparse_defaults(cfg, mapped).items():
         setattr(args, dest, value)
@@ -304,11 +325,11 @@ def _resume_overrides(
     """
     path = Path(args.resume)
     if not path.is_file():
-        parser.error(f"--resume: checkpoint '{path}' does not exist")
+        usage_error(parser, f"--resume: checkpoint '{path}' does not exist")
     try:
         recorded, iteration = _read_checkpoint(path)
     except Exception as exc:  # an unreadable file, or a removed layout (infer_alphazero_arch says which)
-        parser.error(f"--resume {path}: {exc}")
+        usage_error(parser, f"--resume {path}: {exc}")
 
     alphazero_fields = {p.split(".", 1)[1] for p in chosen if p.startswith("alphazero.")}
     overrides = trainer_kwargs(cfg.alphazero, only=alphazero_fields)
@@ -320,31 +341,39 @@ def _resume_overrides(
         overrides["fog_of_war"] = cfg.env.fog_of_war
     if "seed" in chosen:
         overrides["seed"] = args.seed
+    # The map the resumed run plays: the one given again, else the checkpoint's.
+    if "map_file" in overrides:
+        check_run_inputs(parser, map_file=overrides["map_file"])
+    else:
+        check_run_inputs(parser, map_file=recorded.get("map_file"), map_label=f"--resume {path}: the checkpoint's map")
 
     for name, config_path in _NETWORK_ARGS.items():
         if name in overrides and name in recorded and overrides[name] != recorded[name]:
-            parser.error(
+            usage_error(
+                parser,
                 f"--resume: {config_path} is {overrides[name]!r} here and {recorded[name]!r} in the checkpoint. A resumed "
-                "run keeps the checkpoint's network: drop the setting, or start a new run"
+                "run keeps the checkpoint's network: drop the setting, or start a new run",
             )
     if overrides.get("map_file") and "grid_height" in recorded and "grid_width" in recorded:
         try:
             grid = new_game(GameSetup(map_file=overrides["map_file"], num_players=2)).grid
         except Exception as exc:
-            parser.error(f"--map-file {overrides['map_file']}: {exc}")
+            usage_error(parser, f"--map-file {overrides['map_file']}: {exc}")
         if (grid.height, grid.width) != (recorded["grid_height"], recorded["grid_width"]):
-            parser.error(
+            usage_error(
+                parser,
                 f"--resume: map {overrides['map_file']} is {grid.width}x{grid.height}, and the checkpoint's network was "
-                f"trained on a {recorded['grid_width']}x{recorded['grid_height']} grid"
+                f"trained on a {recorded['grid_width']}x{recorded['grid_height']} grid",
             )
 
     # A checkpoint from before the total was recorded resumes with the trainer's default.
     trainer_default = inspect.signature(AlphaZeroTrainer.__init__).parameters["num_iterations"].default
     total = overrides.get("num_iterations", recorded.get("num_iterations", trainer_default))
     if total <= iteration:
-        parser.error(
+        usage_error(
+            parser,
             f"--resume: the checkpoint is at iteration {iteration} and the run's total is {total} iterations, so there "
-            f"is nothing left to train. --iterations is the total, not an addition: pass one above {iteration}"
+            f"is nothing left to train. --iterations is the total, not an addition: pass one above {iteration}",
         )
     if "seed" not in overrides:
         args.seed = recorded.get("seed")  # the run's seed, for its log context and record
@@ -359,9 +388,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ``--config``, then the flags and ``--set``. The validated config rides
     along as ``args._cfg``, and the mapped arguments carry its values.
 
-    With ``--resume`` the checkpoint is read here, so that what the resume
+    A map file that does not exist is a usage error
+    (:func:`reinforcetactics.rl.cli_config.check_run_inputs`). With
+    ``--resume`` the checkpoint is read here, so that what the resume
     cannot honour is a usage error before anything is written: a network
-    setting that differs from the checkpoint's, a map of another size,
+    setting that differs from the checkpoint's, a map of another size or
+    one that does not exist (the checkpoint's own included),
     ``--checkpoint-dir``, or an iteration total the checkpoint has already
     reached. ``args._resume_overrides`` then holds the trainer arguments
     that replace the checkpoint's: the ones given on the command line, with
@@ -384,15 +416,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args._cfg = cfg
     args._ignored_config_fields = resolved.ignored
     if args.torch_threads is not None and args.torch_threads < 1:
-        parser.error("--torch-threads must be >= 1")
+        usage_error(parser, "--torch-threads must be >= 1")
+    if not args.resume:
+        check_run_inputs(parser, map_file=cfg.env.map_file)
 
     output_dir = Path(args.output_dir) if args.output_dir else None
     args._resume_overrides = {}
     if args.resume:
         if "checkpoint_dir" in resolved.explicit or "logging.log_dir" in sets:
-            parser.error(
+            usage_error(
+                parser,
                 "--checkpoint-dir is where new runs are created; a resumed run continues in its checkpoint's directory. "
-                "Use --output-dir to write the resumed run somewhere else"
+                "Use --output-dir to write the resumed run somewhere else",
             )
         chosen = {path for dest, path in _ARG_TO_CONFIG_PATH.items() if dest in resolved.explicit} | set(sets)
         if resolved.raw is not None:
@@ -401,11 +436,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args._resume_overrides = _resume_overrides(parser, args, cfg, frozenset(chosen - {"logging.log_dir"}))
         own_dir = Path(args.resume).parent
         if output_dir is not None and output_dir.resolve() != own_dir.resolve() and _holds_checkpoints(output_dir):
-            parser.error(f"--output-dir {output_dir} already holds another run's checkpoints; name another directory")
+            usage_error(parser, f"--output-dir {output_dir} already holds another run's checkpoints; name another directory")
     elif output_dir is not None and _holds_checkpoints(output_dir):
-        parser.error(
+        usage_error(
+            parser,
             f"--output-dir {output_dir} already holds a run's checkpoints: continue it with --resume, or name "
-            "another directory"
+            "another directory",
         )
     return args
 

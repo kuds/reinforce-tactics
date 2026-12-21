@@ -219,7 +219,7 @@ class TestBuildEnv:
         assert [env.agent_player for env in self_play.envs] == expected
 
     def test_monitor_reports_episodes(self):
-        vec = make_maskable_vec_env(n_envs=1, map_file=MAP, opponent="noop", max_steps=3)
+        vec = make_maskable_vec_env(n_envs=1, map_file=MAP, opponent="noop", max_steps=3, action_space_type="multi_discrete")
         vec.reset()
         infos = [vec.step(np.array([[5, 0, 0, 0, 0, 0]]))[3][0] for _ in range(3)]
         assert "episode" in infos[-1] and infos[-1]["episode"]["l"] == 3

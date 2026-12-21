@@ -33,6 +33,7 @@ _ISOLATE = {"income_diff": 0.0, "unit_diff": 0.0, "structure_control": 0.0, "dam
 def _env(**kwargs) -> StrategyGameEnv:
     kwargs.setdefault("map_file", BEGINNER_MAP)
     kwargs.setdefault("opponent", "noop")
+    kwargs.setdefault("action_space_type", "multi_discrete")  # the 6-vector actions of these tests
     env = StrategyGameEnv(**kwargs)
     env.reset(seed=0)
     return env

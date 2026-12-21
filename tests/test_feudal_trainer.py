@@ -57,7 +57,15 @@ def script():
 
 
 def _env(**overrides) -> StrategyGameEnv:
-    kwargs = {"map_file": MAP, "opponent": "bot", "render_mode": None, "max_steps": 100, "max_turns": 20, **overrides}
+    kwargs = {
+        "map_file": MAP,
+        "opponent": "bot",
+        "render_mode": None,
+        "max_steps": 100,
+        "max_turns": 20,
+        "action_space_type": "multi_discrete",  # the feudal worker's space
+        **overrides,
+    }
     env = StrategyGameEnv(**kwargs)
     env.reset(seed=0)
     return env
@@ -98,6 +106,10 @@ TINY = [
 
 def _args(script, tmp_path, *extra):
     return script.parse_args([*TINY, "--log-dir", str(tmp_path / "logs"), *extra])
+
+
+# A stand-in checkpoint's network entries, which parse_args requires (check_resume_checkpoint) and never reads.
+_NO_WEIGHTS: dict[str, dict] = {"feature_extractor": {}, "manager": {}, "worker": {}}
 
 
 def _status(run_dir: Path) -> dict:
@@ -179,11 +191,27 @@ class TestActionSpace:
         assert "multi_discrete" in capsys.readouterr().err
         assert not logs.exists()
 
+    def test_the_agent_refuses_a_default_env_naming_the_space(self):
+        """A bare StrategyGameEnv is flat_discrete; the agent failed on its first step with a shape error."""
+        flat = _env(action_space_type="flat_discrete")
+        agent = _agent(_env())
+        for call in (
+            lambda: agent.collect_rollout(flat, n_steps=4, **ROLLOUT),
+            lambda: agent.collect_rollout_vec([flat], n_steps=4, **ROLLOUT),
+            lambda: agent.evaluate(flat, n_episodes=1),
+        ):
+            with pytest.raises(ValueError, match=r"action_space_type='flat_discrete'.*action_space_type='multi_discrete'"):
+                call()
+        assert StrategyGameEnv(map_file=MAP, opponent="bot").action_space_type == "flat_discrete"
+
     def test_the_flat_settings_are_neither_read_nor_forwarded(self, script):
         consumed = script.consumed_config_fields("self")
-        for name in ("action_space_type", "max_flat_actions", "flat_action_version", "include_action_descriptors"):
+        for name in ("max_flat_actions", "flat_action_version", "include_action_descriptors"):
             assert f"env.{name}" not in consumed
             assert f"env.{name}" in script.IGNORED_FIELD_HINTS
+        # The space is read: refused unless multi_discrete, so a config that states it (the library
+        # default is flat_discrete) is not told that it sets a field the run ignores.
+        assert "env.action_space_type" in consumed
         kwargs = script.build_env_kwargs(script.parse_args([]))
         assert kwargs["action_space_type"] == "multi_discrete"
         assert not {"max_flat_actions", "flat_action_version", "include_action_descriptors", "per_turn_potential"} & set(
@@ -552,9 +580,10 @@ class TestGeneratedMap:
         saved: dict[str, Any] = {}
 
         def save_checkpoint(agent, path, training_state=None):
-            # A 20x20 map's networks make a checkpoint of some 170 MB: keep only what a resume reads.
+            # A 20x20 map's networks make a checkpoint of some 170 MB: keep only what a resume reads
+            # (parse_args checks that the three networks' entries are there; their weights are not read).
             saved[Path(path).name] = training_state
-            torch.save({"training_state": training_state}, path)
+            torch.save({**_NO_WEIGHTS, "training_state": training_state}, path)
 
         monkeypatch.setattr(FeudalRLAgent, "save_checkpoint", save_checkpoint)
         no_map = [a for a in TINY if a not in ("--map-file", MAP)]
@@ -586,7 +615,7 @@ class TestGeneratedMap:
         no_map = [a for a in TINY if a not in ("--map-file", MAP)]
         state = script._make_training_state(32, 0.0, 0.0, 32, 0)  # as the trainer of the base commit saved it
         loose = tmp_path / "final_model.pt"
-        torch.save({"training_state": state}, loose)
+        torch.save({**_NO_WEIGHTS, "training_state": state}, loose)
         args = script.parse_args([*no_map, "--seed", "3", "--resume", str(loose), "--log-dir", str(tmp_path / "logs")])
         assert script.build_env_kwargs(args)["map_seed"] == 3
         ((level, message),) = self._map_notes(args)
@@ -596,7 +625,7 @@ class TestGeneratedMap:
         (run_dir / "checkpoints").mkdir(parents=True)
         (run_dir / "config.json").write_text(json.dumps({"seed": 5, "env_kwargs": {"map_seed": 5}}), encoding="utf-8")
         checkpoint = run_dir / "checkpoints" / "feudal_32.pt"
-        torch.save({"training_state": state}, checkpoint)
+        torch.save({**_NO_WEIGHTS, "training_state": state}, checkpoint)
         assert script.recorded_map_seed(checkpoint) == (5, str(run_dir / "config.json"))
         args = script.parse_args([*no_map, "--resume", str(checkpoint), "--log-dir", str(tmp_path / "logs")])
         assert script.build_env_kwargs(args)["map_seed"] == 5
@@ -718,11 +747,29 @@ class TestResumeKeepsTheRewardSettings:
         assert level == logging.WARNING and "does not record the reward settings it was trained with" in message
         assert "reward_scale=0.001" in message and "intrinsic_reward_scale=0.1" in message
 
-    def test_a_file_that_does_not_load_keeps_the_settings_with_a_warning(self, script, tmp_path):
-        """parse_args only checks that the checkpoint exists; the run's own load reports a broken one."""
+    def test_a_file_that_is_not_a_feudal_checkpoint_is_a_usage_error(self, script, tmp_path, capsys):
+        """It used to create the run directory, record a failed run and exit 1 with an UnpicklingError traceback."""
         junk = tmp_path / "junk.pt"
         junk.write_bytes(b"not a checkpoint")
-        args = _args(script, tmp_path, "--resume", str(junk), "--reward-scale", "0.01")
+        other = tmp_path / "other.pt"
+        torch.save({"model_state_dict": {}}, other)  # loads, but is not this trainer's
+        logs = tmp_path / "logs"
+        for path, why in ((junk, "Unpickl|load"), (other, "not a feudal checkpoint")):
+            with pytest.raises(SystemExit) as stop:
+                script.main([*TINY, "--log-dir", str(logs), "--resume", str(path)])
+            assert stop.value.code == 2
+            err = capsys.readouterr().err
+            assert re.match(rf"\S+: error: --resume {re.escape(str(path))}: ", err) and len(err.splitlines()) == 1
+            assert re.search(why, err) and "Traceback" not in err
+        assert not logs.exists()
+
+    def test_a_file_that_does_not_load_keeps_the_settings_with_a_warning(self, script, tmp_path):
+        """Called on its own (parse_args refuses such a file first), the reward-settings reader only warns."""
+        args = _args(script, tmp_path, "--reward-scale", "0.01")
+        junk = tmp_path / "junk.pt"
+        junk.write_bytes(b"not a checkpoint")
+        args.resume = str(junk)
+        script.follow_resume_reward_settings(args, None)
         assert (args.reward_scale, args.intrinsic_reward_scale) == (0.01, 0.1)
         assert args._resume_reward_settings is None
         ((level, message),) = args._resume_notes

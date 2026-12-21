@@ -74,6 +74,7 @@ def both_seats() -> DemonstrationDataset:
         max_turns=10,
         seed=3,
         demonstrator_player="both",
+        action_space_type="multi_discrete",
     )
 
 
@@ -106,6 +107,7 @@ def test_a_non_purchase_is_recorded_when_the_first_enabled_unit_is_not_affordabl
         seed=3,
         stochastic_tiebreak=True,
         engine_overrides={"unit_data": {"W": {"cost": 300}}},  # a Cleric (200) is affordable when a Warrior is not
+        action_space_type="multi_discrete",
     )
     stats = dataset.scenario_stats[0]
     # Every action the engine carried out is a row.
@@ -362,7 +364,11 @@ def _model(dataset_kind: str):
     from reinforcetactics.rl import make_maskable_env
 
     torch.set_num_threads(1)
-    space: dict[str, Any] = {"action_space_type": "flat_discrete", "max_flat_actions": 128} if dataset_kind == "flat" else {}
+    space: dict[str, Any] = (
+        {"action_space_type": "flat_discrete", "max_flat_actions": 128}
+        if dataset_kind == "flat"
+        else {"action_space_type": "multi_discrete"}
+    )
     env = make_maskable_env(map_file=BEGINNER, opponent="noop", **space)
     return env, MaskablePPO("MultiInputPolicy", env, n_steps=16, batch_size=16, seed=0, verbose=0, device="cpu")
 

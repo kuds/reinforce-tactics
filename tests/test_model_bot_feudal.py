@@ -36,6 +36,7 @@ def _train_and_save(tmpdir: Path, *, manager_horizon: int = 5) -> Path:
         max_steps=50,
         max_turns=10,
         enabled_units=["W", "M", "A"],
+        action_space_type="multi_discrete",
     )
     env.reset(seed=0)
     agent = FeudalRLAgent(
@@ -160,6 +161,7 @@ class TestSelfPlayOpponentFactory:
             max_steps=50,
             max_turns=10,
             enabled_units=["W", "M", "A"],
+            action_space_type="multi_discrete",
         )
         calls = []
 
@@ -193,6 +195,7 @@ class TestSelfPlayOpponentFactory:
             max_steps=50,
             max_turns=10,
             enabled_units=["W", "M", "A"],
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         assert env.opponent is None

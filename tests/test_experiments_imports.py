@@ -30,7 +30,8 @@ print(json.dumps([n for n in names if n in sys.modules or any(m.startswith(n + "
 
 
 def test_the_new_modules_are_covered():
-    assert {"artifacts", "run_state", "run_summary", "seed_runs", "stats", "retired_config"} <= set(MODULES)
+    covered = {"artifacts", "curriculum_fields", "run_state", "run_summary", "seed_runs", "stats", "retired_config"}
+    assert covered <= set(MODULES)
 
 
 @pytest.mark.parametrize("module", MODULES)

@@ -22,8 +22,9 @@ Pipeline
 3. ``make_warm_started_model`` is the convenience entry point that does both
    and returns a model ready to call ``model.learn(...)``.
 
-Supports both ``"multi_discrete"`` and ``"flat_discrete"`` action spaces,
-including :class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`
+Supports both ``"flat_discrete"`` (the recording functions' default, as
+``StrategyGameEnv``'s) and ``"multi_discrete"`` action spaces, including
+:class:`~reinforcetactics.rl.pointer_policy.SpatialPointerPolicy`
 and :class:`~reinforcetactics.rl.ppo_extensions.TurnDiscountedMaskablePPO`.
 
 A demonstration is only a valid label for the env the policy is then trained
@@ -49,7 +50,7 @@ from typing import Any
 import numpy as np
 
 from reinforcetactics.core.game_state import GameState, derive_seed
-from reinforcetactics.core.setup import GameSetup, new_game
+from reinforcetactics.core.setup import GameSetup, new_game, resolve_map_path
 from reinforcetactics.experiments.run_state import BC_PENDING_MARKER
 from reinforcetactics.game.bot_registry import (
     STOCHASTIC_BOTS,
@@ -316,7 +317,9 @@ class DemonstrationDataset:
     scenario_stats: list[ScenarioStats] = field(default_factory=list)
     # Action-space contract ("multi_discrete" or "flat_discrete") and per-row
     # action_type (shape (N,) int64) so class balancing and histograms work
-    # identically for both spaces.
+    # identically for both spaces. ``from_list`` sets it from the
+    # demonstrations; the default describes a dataset built from (N, 6)
+    # actions, not the env's default space.
     action_space_type: str = "multi_discrete"
     action_types: np.ndarray | None = None
     # Where each row came from, shape (N,): the episode (unique across the
@@ -445,7 +448,7 @@ class _ActionRecorder:
         enabled_units: list[str],
         fog_of_war: bool,
         *,
-        action_space_type: str = "multi_discrete",
+        action_space_type: str = "flat_discrete",
         max_flat_actions: int = 512,
         flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
         pad_to_size: tuple[int, int] | None = None,
@@ -838,7 +841,7 @@ def _play_episode(
     demonstrator_player: int,
     stochastic_tiebreak: bool = False,
     *,
-    action_space_type: str = "multi_discrete",
+    action_space_type: str = "flat_discrete",
     max_flat_actions: int = 512,
     flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
     pad_to_size: tuple[int, int] | None = None,
@@ -989,7 +992,7 @@ def record_episode(
     demonstrator_player: int = 1,
     stochastic_tiebreak: bool = False,
     *,
-    action_space_type: str = "multi_discrete",
+    action_space_type: str = "flat_discrete",
     max_flat_actions: int = 512,
     flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
     pad_to_size: tuple[int, int] | None = None,
@@ -1064,7 +1067,7 @@ def collect_demonstrations(
     scenario_name: str | None = None,
     stochastic_tiebreak: bool = False,
     *,
-    action_space_type: str = "multi_discrete",
+    action_space_type: str = "flat_discrete",
     max_flat_actions: int = 512,
     flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
     pad_to_size: tuple[int, int] | None = None,
@@ -1483,7 +1486,7 @@ def collect_demonstrations_multi(
     progress: bool = False,
     shuffle: bool = True,
     *,
-    action_space_type: str = "multi_discrete",
+    action_space_type: str = "flat_discrete",
     max_flat_actions: int = 512,
     flat_action_version: int = FLAT_ACTION_VERSION_LATEST,
     pad_to_size: tuple[int, int] | None = None,
@@ -1513,7 +1516,7 @@ def collect_demonstrations_multi(
         shuffle: Shuffle the concatenated dataset so mini-batches mix
             scenarios (matters for BC — without shuffling, the optimizer
             sees all of scenario 1, then all of scenario 2, etc.).
-        action_space_type: ``"multi_discrete"`` (default) or ``"flat_discrete"``.
+        action_space_type: ``"flat_discrete"`` (default, as ``StrategyGameEnv``'s) or ``"multi_discrete"``.
         max_flat_actions: Action table cap for ``flat_discrete``.
         flat_action_version: Flat table encoding version for ``flat_discrete``.
         pad_to_size: Optional ``(pad_h, pad_w)`` spatial padding target.
@@ -2301,7 +2304,7 @@ def _settings_env(env: Any) -> Any:
 
     SB3's ``VecEnv.unwrapped`` is the VecEnv itself, which has none of the
     settings: a DummyVecEnv used to be read as an env without any (the
-    default multi_discrete demonstrations for a flat env, no roster check),
+    then-default multi_discrete demonstrations for a flat env, no roster check),
     found out only once the episodes were played (review bc-5). A VecEnv
     whose envs live in other processes (``SubprocVecEnv``) is refused.
     """
@@ -2362,7 +2365,7 @@ def _demo_settings(
     from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 
     base = _settings_env(env)
-    resolved_action_space = str(action_space_type or getattr(base, "action_space_type", "multi_discrete"))
+    resolved_action_space = str(action_space_type or getattr(base, "action_space_type", "flat_discrete"))
     resolved_pad: tuple[int, int] | None = None
     if pad_to_size is not None:
         resolved_pad = (int(pad_to_size[0]), int(pad_to_size[1]))
@@ -2798,9 +2801,21 @@ def load_bc_scenarios_for_config(cfg: Any, scenarios_path: str | Any) -> list[De
     A scenario that sets no ``enabled_units`` takes ``cfg.env.enabled_units``,
     one that sets no ``demonstrator_player`` the seats ``cfg.env.agent_seat``
     trains. Raises what :func:`load_scenarios_from_yaml` raises (a missing
-    or unreadable file, an unknown key).
+    or unreadable file, an unknown key), and a ``FileNotFoundError`` naming
+    the scenario whose map file does not exist: ``train_bootstrap.py
+    --build-bc`` and ``build_bc_warmstart.py`` both load through here, so
+    both refuse it before any episode.
     """
-    return _load_bc_scenarios(_bc_resolved(cfg).env, scenarios_path)
+    scenarios = _load_bc_scenarios(_bc_resolved(cfg).env, scenarios_path)
+    for i, scenario in enumerate(scenarios):
+        if scenario.map_file:
+            try:
+                resolve_map_path(scenario.map_file)
+            except FileNotFoundError as exc:
+                # Worded as the loader words a scenario's other errors (scenarios[i] ('name')).
+                where = f"{scenarios_path}: scenarios[{i}]" + (f" ({scenario.name!r})" if scenario.name else "")
+                raise FileNotFoundError(f"{where}: {exc}") from None
+    return scenarios
 
 
 def check_bc_scenarios_for_config(cfg: Any, scenarios: list[DemonstrationScenario], *, seed: int = 42) -> None:

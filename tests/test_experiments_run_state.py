@@ -549,9 +549,23 @@ class TestRunProgress:
             "last_gate_wr": pytest.approx(0.4),
             "stages_cleared": 1,
             "resume_count": 2,
+            "rollback_count": 0,
             "steps_per_hour": pytest.approx(100 / 60 * 3600),
             "problems": [],
         }
+
+    def test_a_resume_that_rolled_back_is_counted(self, tmp_path):
+        """The status table showed a seed whose resume rolled back as an ordinary resumed one; the report marks it."""
+        a = stage("A", _rows(0, [(9, 1, 0), (9, 1, 0)]), promoted=True, start=0, end=200)
+        b = stage("B", _rows(200, [(2, 8, 0)]), promoted=None)
+        rollback = {"stage": "B", "attempt": 0, "manifest_timesteps": 400, "checkpoint_timesteps": 300, "evals_dropped": 1}
+        run = write_run(
+            tmp_path, "20260928_000001_p_s42", [a, b], status="interrupted", resume_count=2, resume_rollbacks=[rollback]
+        )
+        progress = rs.run_progress(run)
+        assert (progress["resume_count"], progress["rollback_count"]) == (2, 1)
+        assert rs.resumes_cell(progress) == "2 (1 rolled back)"
+        assert rs.resumes_cell(rs.run_progress(_stalled(tmp_path))) == 0
 
     def test_a_stalled_and_a_completed_run(self, tmp_path):
         """The status table read only the journals, which the fixture's finished stages lack: every cell was a dash."""
@@ -572,6 +586,7 @@ class TestRunProgress:
             "last_gate_wr": None,
             "stages_cleared": 0,
             "resume_count": 0,
+            "rollback_count": 0,
             "steps_per_hour": None,
             "problems": [],
         }

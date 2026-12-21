@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from pathlib import Path
 
 import pytest
@@ -17,13 +18,15 @@ from reinforcetactics.rl.cli_config import (
     ResolvedCli,
     add_config_arguments,
     check_cli_mapping,
+    config_error_message,
     explicit_dests,
     file_sets,
     load_trainer_config,
     parse_set_items,
     resolve_cli_config,
+    usage_error,
 )
-from reinforcetactics.rl.config import IgnoredConfigFieldError, IgnoredConfigFieldWarning, TrainingConfig, apply_overrides
+from reinforcetactics.rl.config import IgnoredConfigFieldWarning, TrainingConfig, apply_overrides
 
 MAPPING = {
     "n_envs": "env.n_envs",
@@ -65,6 +68,18 @@ def _resolve(argv, **kwargs) -> ResolvedCli:
 def _file(path: Path, data: dict) -> str:
     path.write_text(json.dumps(data), encoding="utf-8")
     return str(path)
+
+
+def _usage_error(capsys, argv, **kwargs) -> str:
+    """The message of the usage error ``argv`` ends in: exit 2, one ``train_test.py: error:`` report, no usage text."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as stop:
+        _resolve(argv, **kwargs)
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("train_test.py: error: ") and err.endswith("\n"), err
+    assert "usage:" not in err and "Traceback" not in err
+    return err.removeprefix("train_test.py: error: ")
 
 
 def _mapped(args: argparse.Namespace) -> dict:
@@ -149,10 +164,28 @@ class TestDefaults:
 
 class TestValidation:
     def test_a_flag_the_config_would_reject_is_a_usage_error(self, capsys):
-        with pytest.raises(SystemExit) as exit_info:
-            _resolve(["--gamma", "1.5"])
-        assert exit_info.value.code == 2
-        assert "gamma" in capsys.readouterr().err
+        """One line: the parser's usage text in front of it was dozens of lines about other flags."""
+        assert _usage_error(capsys, ["--gamma", "1.5"]) == "ppo.gamma must be in [0, 1]\n"
+
+    def test_usage_error_is_one_line_and_exit_2(self, capsys):
+        with pytest.raises(SystemExit) as stop:
+            usage_error(_parser(), "--thing is wrong")
+        assert stop.value.code == 2
+        assert capsys.readouterr() == ("", "train_test.py: error: --thing is wrong\n")
+
+    def test_a_config_error_message_names_the_file_once(self, tmp_path):
+        import yaml
+
+        assert config_error_message("c.yaml", ValueError("bad value")) == "c.yaml: bad value"
+        assert (
+            config_error_message("c.yaml", FileNotFoundError("Config file not found: c.yaml"))
+            == "Config file not found: c.yaml"
+        )
+        assert config_error_message("c.yaml", KeyError("Unknown config key: 'x'")) == "c.yaml: Unknown config key: 'x'"
+        with pytest.raises(yaml.YAMLError) as parse_error:
+            yaml.safe_load("a: [1\n")
+        message = config_error_message("c.yaml", parse_error.value)
+        assert message.startswith("c.yaml: ") and "\n" not in message and "  " not in message
 
     def test_mapped_arguments_take_the_validated_value(self):
         def as_list(value):
@@ -161,11 +194,29 @@ class TestValidation:
         resolved = _resolve(["--enabled-units", "W,M"], convert={"enabled_units": as_list})
         assert resolved.args.enabled_units == ["W", "M"] == resolved.config.env.enabled_units
 
-    def test_an_invalid_config_file_raises_as_load_config_does(self, tmp_path):
-        with pytest.raises(ValueError, match="Unknown keys in section 'env'"):
-            _resolve(["--config", _file(tmp_path / "bad.json", {"env": {"no_such_field": 1}})])
-        with pytest.raises(FileNotFoundError):
-            _resolve(["--config", str(tmp_path / "missing.json")])
+    def test_a_config_file_that_does_not_load_or_validate_is_a_usage_error(self, tmp_path, capsys):
+        """It was the loader's exception, a traceback and exit 1, in train_self_play.py, feudal and AlphaZero."""
+        bad = _file(tmp_path / "bad.json", {"env": {"no_such_field": 1}})
+        message = _usage_error(capsys, ["--config", bad])
+        assert message.startswith(f"{bad}: Unknown keys in section 'env'") and message.count("\n") == 1
+        missing = str(tmp_path / "missing.json")
+        assert _usage_error(capsys, ["--config", missing]) == f"Config file not found: {missing}\n"
+        retired = _file(tmp_path / "retired.json", {"ppo": {"purchase_explore_eps": 0.1}})
+        assert "ppo.purchase_explore_eps = 0.1: this option was removed" in _usage_error(capsys, ["--config", retired])
+        listed = _file(tmp_path / "list.json", [1, 2])  # type: ignore[arg-type]
+        assert "must contain a mapping at the top level" in _usage_error(capsys, ["--config", listed])
+        broken = tmp_path / "broken.yaml"
+        broken.write_text("env:\n  n_envs: [1\n", encoding="utf-8")
+        message = _usage_error(capsys, ["--config", str(broken)])
+        assert message.startswith(f"{broken}: ") and message.count("\n") == 1  # the YAML parser's report, on one line
+        unknown_extension = tmp_path / "c.txt"
+        unknown_extension.write_text("seed: 1\n", encoding="utf-8")
+        assert "Unsupported config extension '.txt'" in _usage_error(capsys, ["--config", str(unknown_extension)])
+
+    def test_a_bad_base_default_is_still_a_programming_error(self):
+        """Without --config nothing the user wrote is wrong: the trainer's own defaults raise as they did."""
+        with pytest.raises(ValueError, match="env.n_envs"):
+            _resolve([], base_defaults={"env.n_envs": 0})
 
     def test_check_args_runs_before_the_config_checks(self, tmp_path, capsys):
         def check(parser, args):
@@ -186,15 +237,20 @@ class TestValidation:
 
 
 class TestIgnoredFields:
-    def test_a_field_the_run_does_not_read_is_reported(self, tmp_path):
+    def test_a_field_the_run_does_not_read_is_reported(self, tmp_path, capsys):
         config = _file(tmp_path / "c.json", {"self_play": {"pool_size": 3}, "ppo": {"lr_schedule": "linear"}})
         with pytest.warns(IgnoredConfigFieldWarning, match="train_test.py does not read 2 field"):
             resolved = _resolve(["--config", config], hints={"ppo.lr_schedule": "the rate is constant here"})
         assert resolved.ignored == ("ppo.lr_schedule", "self_play.pool_size")
-        with pytest.raises(IgnoredConfigFieldError, match=r"ppo.lr_schedule = 'linear'  \(the rate is constant here\)"):
-            _resolve(["--config", config, "--strict"], hints={"ppo.lr_schedule": "the rate is constant here"})
+        # --strict: a usage error, not an IgnoredConfigFieldError traceback; the report names the file.
+        message = _usage_error(
+            capsys, ["--config", config, "--strict"], hints={"ppo.lr_schedule": "the rate is constant here"}
+        )
+        assert message.startswith(f"{config}: train_test.py does not read 2 field(s)")
+        assert "\n  ppo.lr_schedule = 'linear'  (the rate is constant here)\n" in message
+        assert message.endswith("Remove them from the config, or run without --strict to only warn.\n")
 
-    def test_what_is_read_can_depend_on_the_parsed_arguments(self, tmp_path):
+    def test_what_is_read_can_depend_on_the_parsed_arguments(self, tmp_path, capsys):
         config = _file(tmp_path / "c.json", {"algorithm": "self_play", "self_play": {"pool_size": 3}})
         kwargs = {
             "consumed": lambda a: CONSUMED | ({"self_play.pool_size"} if a.mode == "pooled" else set()),
@@ -202,8 +258,9 @@ class TestIgnoredFields:
             "algorithms": lambda a: ("self_play",),
         }
         assert _resolve(["--config", config, "--strict", "--mode", "pooled"], **kwargs).ignored == ()
-        with pytest.raises(IgnoredConfigFieldError, match="train_test.py --mode plain does not read 1 field"):
-            _resolve(["--config", config, "--strict"], **kwargs)
+        assert "train_test.py --mode plain does not read 1 field" in _usage_error(
+            capsys, ["--config", config, "--strict"], **kwargs
+        )
 
     def test_a_base_default_is_not_something_the_file_sets(self, tmp_path):
         """The check runs on the file alone: on the merged config, --strict would reject the trainer's own defaults."""
@@ -309,15 +366,20 @@ class TestValidateAs:
     ]
 
     @pytest.mark.parametrize(("data", "path"), UNPAIRED)
-    def test_an_unlabelled_file_is_reported_not_rejected(self, tmp_path, data, path):
+    def test_an_unlabelled_file_is_reported_not_rejected(self, tmp_path, capsys, data, path):
         config = _file(tmp_path / "c.json", data)
-        with pytest.raises(ValueError, match="must be set together"):
-            _resolve(["--config", config])  # judged by its label, which is the default: maskable_ppo
+        # Judged by its label, which is the default: maskable_ppo.
+        assert "must be set together" in _usage_error(capsys, ["--config", config])
         with pytest.warns(IgnoredConfigFieldWarning, match=path):
             resolved = _resolve(["--config", config], validate_as="feudal")
         assert resolved.ignored == (path,) and resolved.config.algorithm == "feudal"
-        with pytest.raises(IgnoredConfigFieldError, match=path):
-            _resolve(["--config", config, "--strict"], validate_as="feudal")
+        # The report alone: a pairing warning came ahead of it (written to stderr wherever pytest does not
+        # capture warnings).
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            message = _usage_error(capsys, ["--config", config, "--strict"], validate_as="feudal")
+        assert f"\n  {path} = True" in message
+        assert not [w for w in caught if "must be set together" in str(w.message)]
 
     def test_the_file_alone_keeps_the_label_its_author_wrote(self, tmp_path):
         config = _file(tmp_path / "c.json", {"algorithm": "self_play", "env": {"per_turn_potential": True}})
@@ -327,10 +389,9 @@ class TestValidateAs:
         assert resolved.ignored == ("algorithm", "env.per_turn_potential")
         assert resolved.config.algorithm == "alphazero"
 
-    def test_an_unknown_label_in_the_file_is_still_an_error(self, tmp_path):
+    def test_an_unknown_label_in_the_file_is_still_an_error(self, tmp_path, capsys):
         config = _file(tmp_path / "c.json", {"algorithm": "bogus"})
-        with pytest.raises(ValueError, match="Unknown algorithm 'bogus'"):
-            _resolve(["--config", config], validate_as="feudal")
+        assert "Unknown algorithm 'bogus'" in _usage_error(capsys, ["--config", config], validate_as="feudal")
 
     def test_the_label_applies_without_a_file_and_under_base_defaults(self, tmp_path):
         assert _resolve([], validate_as="feudal").config.algorithm == "feudal"
@@ -341,10 +402,24 @@ class TestValidateAs:
         assert (config.algorithm, config.env.n_envs, config.seed) == ("alphazero", 8, 3)
         assert file_config is not None and file_config.algorithm == TrainingConfig().algorithm
 
-    def test_a_trainer_that_reads_the_pair_is_still_held_to_it(self, tmp_path):
+    def test_a_trainer_that_reads_the_pair_is_still_held_to_it(self, tmp_path, capsys):
         config = _file(tmp_path / "c.json", {"algorithm": "feudal", "env": {"per_turn_potential": True}})
-        with pytest.raises(ValueError, match="must be set together"):
-            _resolve(["--config", config], validate_as="self_play")
+        assert "must be set together" in _usage_error(capsys, ["--config", config], validate_as="self_play")
+
+    @pytest.mark.parametrize(("data", "path"), UNPAIRED)
+    def test_the_report_is_all_that_is_said_about_the_pairing(self, tmp_path, data, path):
+        """The file is validated, then copies of it with the base defaults and with the flags.
+
+        None of them speaks of the pairing (d13347a warned for each): the trainer reads neither
+        setting, and the ignored-field report names the one the file sets.
+        """
+        config = _file(tmp_path / "c.json", data)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            resolved = _resolve(["--config", config, "--n-envs", "2"], validate_as="alphazero", base_defaults=BASE)
+        assert not [w for w in caught if "must be set together" in str(w.message)]
+        (report,) = [str(w.message) for w in caught if issubclass(w.category, IgnoredConfigFieldWarning)]
+        assert f"\n  {path} = True" in report and resolved.ignored == (path,)
 
 
 # ----------------------------------------------------------------------------- --set
@@ -375,3 +450,10 @@ class TestParseSetItems:
     def test_an_item_without_a_key_or_a_value_is_refused(self, item):
         with pytest.raises(ValueError, match="--set expects KEY=VALUE"):
             parse_set_items([item])
+
+    def test_a_value_that_is_not_yaml_is_a_value_error_with_one_message(self):
+        """It was the YAMLError, which train_bootstrap.py, train_alphazero.py and run_seeds.py each worded."""
+        with pytest.raises(ValueError) as refused:
+            parse_set_items(["env.enabled_units=[W,"])
+        message = str(refused.value)
+        assert message.startswith("--set: a value is not YAML (") and message.endswith(")") and "\n" not in message

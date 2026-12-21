@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -83,6 +84,29 @@ def _argv(config: Path, scenarios: Path, output: Path) -> list[str]:
     return ["--curriculum-config", str(config), "--scenarios", str(scenarios), "--epochs", "1", "--output", str(output)]
 
 
+def _usage_error(script, argv: list[str], capsys) -> str:
+    """The message of the usage error ``argv`` ends in: exit 2, one ``build_bc_warmstart.py: error:`` line, no traceback.
+
+    These were a ValueError / TypeError traceback (exit 1) or an ``Error:`` line with exit 1;
+    train_bootstrap.py --build-bc reports the same checks as usage errors.
+    """
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as stop:
+        script.main(argv)
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    prefix = f"{script.build_parser().prog}: error: "
+    assert err.startswith(prefix) and len(err.splitlines()) == 1 and "Traceback" not in err, err
+    return err.removeprefix(prefix)
+
+
+def _no_episode(monkeypatch) -> None:
+    def no_episode(*args, **kwargs):
+        raise AssertionError("an episode was played")
+
+    monkeypatch.setattr(imitation, "collect_demonstrations", no_episode)
+
+
 def _stage_spaces(config: Path):
     """The spaces of the env the curriculum trains its first stage on."""
     resolved = bootstrap.resolve_config(load_config(config))
@@ -123,17 +147,16 @@ def test_the_checkpoint_has_the_spaces_of_the_configs_first_stage(script, tmp_pa
     assert recorded["bc_config"]["n_epochs"] == 1 and len(recorded["epochs"]) == 1
 
 
-def test_scenarios_on_another_grid_are_refused_before_any_episode(script, tmp_path, monkeypatch):
+def test_scenarios_on_another_grid_are_refused_before_any_episode(script, tmp_path, monkeypatch, capsys):
+    """Exit 1 in one line, train_bootstrap.py --build-bc's code for scenarios the first stage's env cannot use."""
     config = _config(tmp_path, _stage("skirmish", SKIRMISH), action_space_type="multi_discrete")
     output = tmp_path / "out" / "bc.zip"
-
-    def no_episode(*args, **kwargs):
-        raise AssertionError("an episode was played")
-
-    monkeypatch.setattr(imitation, "collect_demonstrations", no_episode)
-    with pytest.raises(ValueError, match="yield 6x6 observations .* built for a 8x8 grid"):
-        script.main(_argv(config, _scenarios(tmp_path, BEGINNER), output))
-    assert not output.exists()
+    scenarios = _scenarios(tmp_path, BEGINNER)
+    _no_episode(monkeypatch)
+    assert script.main(_argv(config, scenarios, output)) == 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"Error: {scenarios}: The scenarios yield 6x6 observations") and "built for a 8x8 grid" in err
+    assert len(err.splitlines()) == 1 and not output.exists()
 
 
 @pytest.mark.parametrize(
@@ -141,10 +164,12 @@ def test_scenarios_on_another_grid_are_refused_before_any_episode(script, tmp_pa
     [
         ({"demonstrator": "mediumm"}, r"scenarios\[0\] \('tiny'\): demonstrator 'mediumm' is not a scripted bot"),
         ({"n_episodes": 0}, r"scenarios\[0\] \('tiny'\): n_episodes must be a positive integer, got 0"),
+        ({"enabled_units": 5}, r": .*'int' object is not iterable"),  # a type the loader does not check
+        ({"no_such_key": 1}, r"no_such_key"),
     ],
 )
 def test_a_scenario_value_no_episode_can_be_played_with_is_refused_before_any_episode(
-    script, tmp_path, monkeypatch, keys, message
+    script, tmp_path, monkeypatch, capsys, keys, message
 ):
     """The builder reads the file through the loader train_bootstrap.py --build-bc checks (removal-verify-m1)."""
     config = _config(tmp_path, _stage("beginner", BEGINNER), action_space_type="multi_discrete")
@@ -153,20 +178,73 @@ def test_a_scenario_value_no_episode_can_be_played_with_is_refused_before_any_ep
     data["scenarios"][0].update(keys)
     scenarios.write_text(yaml.safe_dump(data), encoding="utf-8")
     output = tmp_path / "out" / "bc.zip"
-
-    def no_episode(*args, **kwargs):
-        raise AssertionError("an episode was played")
-
-    monkeypatch.setattr(imitation, "collect_demonstrations", no_episode)
-    with pytest.raises(ValueError, match=message):
-        script.main(_argv(config, scenarios, output))
+    _no_episode(monkeypatch)
+    error = _usage_error(script, _argv(config, scenarios, output), capsys)
+    assert error.startswith(str(scenarios)) and re.search(message, error), error
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("- just\n- a list\n", "expected a mapping with a top-level 'scenarios' list"),
+        ("scenarios: [unclosed\n", "while parsing"),
+    ],
+    ids=["not-a-mapping", "not-yaml"],
+)
+def test_a_scenario_file_that_does_not_load_is_a_usage_error(script, tmp_path, monkeypatch, capsys, text, message):
+    config = _config(tmp_path, _stage("beginner", BEGINNER), action_space_type="multi_discrete")
+    scenarios = tmp_path / "scenarios.yaml"
+    scenarios.write_text(text, encoding="utf-8")
+    _no_episode(monkeypatch)
+    error = _usage_error(script, _argv(config, scenarios, tmp_path / "bc.zip"), capsys)
+    assert str(scenarios) in error and message in error
+
+
+def test_a_scenario_map_that_does_not_exist_is_a_usage_error(script, tmp_path, monkeypatch, capsys):
+    """Exit 2 before any episode, as train_bootstrap.py --build-bc gives; it was an ``Error:`` line with exit 1."""
+    config = _config(tmp_path, _stage("beginner", BEGINNER), action_space_type="multi_discrete")
+    scenarios = _scenarios(tmp_path, "maps/1v1/no_such_map.csv")
+    output = tmp_path / "out" / "bc.zip"
+    _no_episode(monkeypatch)
+    error = _usage_error(script, _argv(config, scenarios, output), capsys)
+    assert error.startswith(f"{scenarios}: scenarios[0] ('tiny'): map file not found: maps/1v1/no_such_map.csv (looked in "), (
+        error
+    )
+    assert not output.exists()
+
+
+def test_a_stage_map_that_does_not_exist_is_the_curriculum_configs_error(script, tmp_path, monkeypatch, capsys):
+    """The message named the scenario file: the config was first resolved while the scenarios were loaded."""
+    config = _config(tmp_path, _stage("gone", str(tmp_path / "no_such_stage.csv")), action_space_type="multi_discrete")
+    _no_episode(monkeypatch)
+    error = _usage_error(script, _argv(config, _scenarios(tmp_path, BEGINNER), tmp_path / "bc.zip"), capsys)
+    assert error.startswith(f"{config}: ") and "no_such_stage.csv" in error, error
 
 
 def test_a_config_without_stages_is_refused(script, tmp_path, capsys):
     config = _config(tmp_path)
-    assert script.main(_argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.zip")) == 1
-    assert "has no curriculum stages" in capsys.readouterr().err
+    error = _usage_error(script, _argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.zip"), capsys)
+    assert error == f"{config}: has no curriculum stages; the template env is its first stage\n"
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ({"ppo": {"gamma": 1.5}}, "ppo.gamma must be in [0, 1]"),
+        ({"ppo": {"no_such_key": 1}}, "Unknown keys in section 'ppo'"),
+        ({"ppo": {"policy": "MlpPolicy"}}, "cannot read the game's dict observation space"),  # train_bootstrap.py's preflight
+    ],
+    ids=["bad-value", "unknown-key", "unusable-policy"],
+)
+def test_a_curriculum_config_that_does_not_load_or_validate_is_a_usage_error(script, tmp_path, capsys, data, message):
+    config = _config(tmp_path, _stage("skirmish", SKIRMISH))
+    raw = yaml.safe_load(config.read_text(encoding="utf-8"))
+    for section, values in data.items():
+        raw[section].update(values)
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    error = _usage_error(script, _argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.zip"), capsys)
+    assert error.startswith(f"{config}: ") and message in error
 
 
 @pytest.mark.parametrize("missing", ["--curriculum-config", "--scenarios"])
@@ -174,14 +252,34 @@ def test_a_missing_input_file_is_refused(script, tmp_path, capsys, missing):
     config = _config(tmp_path, _stage("skirmish", SKIRMISH))
     argv = _argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.zip")
     argv[argv.index(missing) + 1] = str(tmp_path / "absent.yaml")
-    assert script.main(argv) == 1
-    assert "not found" in capsys.readouterr().err
+    assert _usage_error(script, argv, capsys) == f"{missing} {tmp_path / 'absent.yaml'} does not exist\n"
 
 
-def test_an_output_that_is_not_a_zip_is_refused(script, tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--output", "bc.pt"], "--output must end in .zip, got bc.pt"),
+        (["--epochs", "0"], "--epochs and --batch-size must be >= 1, got 0 and 128"),
+        (["--learning-rate", "0"], "--learning-rate must be > 0, got 0.0"),
+        (["--val-fraction", "1"], "--val-fraction must be in [0, 1), got 1.0"),
+    ],
+)
+def test_an_argument_the_build_cannot_use_is_a_usage_error(script, tmp_path, capsys, extra, message):
     config = _config(tmp_path, _stage("skirmish", SKIRMISH))
-    assert script.main(_argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.pt")) == 1
-    assert "--output must end in .zip" in capsys.readouterr().err
+    argv = [*_argv(config, _scenarios(tmp_path, SKIRMISH), tmp_path / "bc.zip"), *extra]
+    assert _usage_error(script, argv, capsys) == message + "\n"
+
+
+def test_a_failure_during_the_build_is_not_a_usage_error(script, tmp_path, monkeypatch):
+    """Exit 1 with its traceback: only the checks made before the build are usage errors."""
+    config = _config(tmp_path, _stage("beginner", BEGINNER), action_space_type="multi_discrete")
+
+    def failing_build(*args, **kwargs):
+        raise ValueError("the build failed")
+
+    monkeypatch.setattr(imitation, "build_bc_warmstart_for_config", failing_build)
+    with pytest.raises(ValueError, match="the build failed"):
+        script.main(_argv(config, _scenarios(tmp_path, BEGINNER), tmp_path / "bc.zip"))
 
 
 def test_the_config_and_the_scenarios_are_required(script):

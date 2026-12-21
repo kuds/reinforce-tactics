@@ -85,7 +85,9 @@ def resolve_map_path(map_file: str | Path) -> Path:
         if candidate.is_file():
             return candidate
         searched.append(_REPO_ROOT)
-    raise FileNotFoundError(f"map file not found: {map_file} (looked in {' and '.join(str(p) for p in searched)})")
+    # Once each: run from the repository root, the two are one directory.
+    where = " and ".join(dict.fromkeys(str(p) for p in searched))
+    raise FileNotFoundError(f"map file not found: {map_file} (looked in {where})")
 
 
 def load_map_file(map_file: str | Path) -> Any:

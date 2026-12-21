@@ -305,6 +305,28 @@ class TestResume:
             script, [*argv, "--map-file", "maps/1v1/nowhere.csv"], capsys
         )
 
+    def test_a_map_that_does_not_exist_is_a_usage_error_without_a_recorded_grid(self, script, finished_run, tmp_path, capsys):
+        """The size check above needs the checkpoint's grid. Without one, a missing map (the one given again, or
+        the checkpoint's own) failed only once the resumed run had started, in the run's directory."""
+        _, run_dir = finished_run
+        checkpoint = torch.load(run_dir / FINAL_CHECKPOINT, map_location="cpu", weights_only=True)
+        assert checkpoint["config"]["map_file"] == BEGINNER_MAP
+
+        no_grid = tmp_path / "no_grid.pt"
+        config = {k: v for k, v in checkpoint["config"].items() if k not in ("grid_height", "grid_width")}
+        torch.save({**checkpoint, "config": config}, no_grid)
+        argv = ["--resume", str(no_grid), "--iterations", "3"]
+        error = _usage_error(script, [*argv, "--map-file", "maps/1v1/nowhere.csv"], capsys).partition(": error: ")[2]
+        assert error.startswith("env.map_file: map file not found: maps/1v1/nowhere.csv"), error
+
+        gone = tmp_path / "gone.pt"
+        torch.save({**checkpoint, "config": {**config, "map_file": "maps/1v1/gone.csv"}}, gone)
+        error = _usage_error(script, ["--resume", str(gone), "--iterations", "3"], capsys).partition(": error: ")[2]
+        assert error.startswith(f"--resume {gone}: the checkpoint's map: map file not found: maps/1v1/gone.csv"), error
+        # Given again, a map that exists replaces the checkpoint's.
+        args = script.parse_args(["--resume", str(gone), "--iterations", "3", "--map-file", BEGINNER_MAP])
+        assert args._resume_overrides["map_file"] == BEGINNER_MAP
+
     @pytest.mark.parametrize(
         ("extra", "message"),
         [

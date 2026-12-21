@@ -38,8 +38,8 @@ still written from the records around it.
 
 Exit codes: 0 ok; 1 the replicate check failed (the runs' resolved configs
 differ in a field the curriculum runner reads, other than the seed and the
-device: ``run_summary.REPLICATE_IGNORED`` and
-``run_summary.REPLICATE_UNREAD_SECTIONS`` are not compared; or two warm
+device: only ``curriculum_fields.CONSUMED_CONFIG_FIELDS`` is compared, less
+``run_summary.REPLICATE_IGNORED``; or two warm
 starts that ``--build-bc`` built in the runs' own directories were built
 with different settings, as their ``charts/bc`` records say;
 ``--allow-mixed`` accepts it), an input was unreadable or not a run, or

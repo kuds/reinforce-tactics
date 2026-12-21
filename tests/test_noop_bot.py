@@ -101,6 +101,7 @@ class TestNoopOpponentEnvWiring:
             render_mode=None,
             max_steps=200,
             max_turns=10,
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         agent_player = env.agent_player
@@ -126,6 +127,7 @@ class TestNoopOpponentEnvWiring:
             render_mode=None,
             max_steps=2_000,
             max_turns=5,
+            action_space_type="multi_discrete",
         )
         env.reset(seed=0)
         winner = "running"

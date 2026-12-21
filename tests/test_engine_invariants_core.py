@@ -338,7 +338,7 @@ def test_strategy_game_env_restores_a_structure_whose_seizer_walked_off_and_died
     """The same rule through the RL env's own action path (review game-verify-1)."""
     from reinforcetactics.rl.gym_env import StrategyGameEnv
 
-    env = StrategyGameEnv(map_file=str(MAPS_DIR / "1v1" / "beginner.csv"), opponent="noop")
+    env = StrategyGameEnv(map_file=str(MAPS_DIR / "1v1" / "beginner.csv"), opponent="noop", action_space_type="multi_discrete")
     env.reset(seed=0)
     gs = env.game_state
     warrior = gs.place_unit("W", 2, 2, env.agent_player)  # on a neutral tower

@@ -23,6 +23,7 @@ from reinforcetactics.rl.masking import make_maskable_vec_env
 from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
 from reinforcetactics.rl.runtime import (
     build_ppo,
+    check_device,
     limit_torch_threads,
     ppo_class,
     resolve_device,
@@ -90,6 +91,20 @@ class TestResolveDevice:
         monkeypatch.setattr(builtins, "__import__", no_torch)
         assert resolve_device("auto") == "cpu"
         assert resolve_device("cuda") == "cuda"
+
+
+class TestCheckDevice:
+    """One check for train_bootstrap.py's preflight and the other trainers' (cli_config.check_run_inputs)."""
+
+    @pytest.mark.parametrize("requested", [None, "auto", "cpu", "cuda", "cuda:1", "mps"])
+    def test_a_device_torch_parses_passes(self, monkeypatch, requested):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)  # only the spelling is checked
+        check_device(requested)
+
+    @pytest.mark.parametrize("requested", ["gpu", "tpu", "cuda:x", ""])
+    def test_one_it_cannot_parse_is_refused(self, requested):
+        with pytest.raises(ValueError, match=rf"^ppo\.device {requested!r} is not a torch device \(expected auto, cpu,"):
+            check_device(requested)
 
 
 # ---------------------------------------------------------------------------

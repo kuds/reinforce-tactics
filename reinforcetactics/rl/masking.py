@@ -21,9 +21,8 @@ from a config.
 Usage:
     from reinforcetactics.rl.masking import make_maskable_env, make_maskable_vec_env
 
-    # flat_discrete: every masked-in action is legal (what the curriculum
-    # and self-play configs train with). The env's own default is
-    # multi_discrete, whose per-dimension masks still admit invalid actions.
+    # flat_discrete (the env's default): every masked-in action is legal.
+    # multi_discrete's per-dimension masks still admit invalid actions.
     env_kwargs = dict(map_file="maps/1v1/beginner.csv", opponent="bot", action_space_type="flat_discrete")
 
     # Single environment
@@ -300,13 +299,13 @@ def make_maskable_env(*, seed: int | None = None, **env_kwargs: Any) -> ActionMa
         ``ActionMaskedEnv(StrategyGameEnv)``, without a Monitor.
 
     Example:
-        # flat_discrete: exact per-action masks, no invalid actions.
-        env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="bot",
-                                action_space_type="flat_discrete")
-
-        # multi_discrete (the env's default): per-dimension masks, which
-        # still admit combinations the engine refuses.
+        # flat_discrete (the env's default): exact per-action masks, no invalid actions.
         env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="bot")
+
+        # multi_discrete: per-dimension masks, which still admit
+        # combinations the engine refuses.
+        env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="bot",
+                                action_space_type="multi_discrete")
 
         # Reproducible eval against a random opponent:
         env = make_maskable_env(map_file="maps/1v1/beginner.csv", opponent="random", seed=42)

@@ -14,7 +14,7 @@ from reinforcetactics.rl.gym_env import StrategyGameEnv, StructuredActionMasks
 
 @pytest.fixture
 def env():
-    e = StrategyGameEnv(map_file=None, opponent="random", render_mode=None)
+    e = StrategyGameEnv(map_file=None, opponent="random", render_mode=None, action_space_type="multi_discrete")
     e.reset(seed=0)
     yield e
     e.close()

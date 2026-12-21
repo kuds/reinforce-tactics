@@ -76,10 +76,10 @@ from reinforcetactics.rl.masking import make_maskable_env
 # Per-dimension masking (original, higher invalid rate)
 env_multi = make_maskable_env(
     opponent="bot",
-    action_space_type="multi_discrete",  # default
+    action_space_type="multi_discrete",  # the default in earlier versions
 )
 
-# Exact masking (recommended for training)
+# Exact masking (recommended for training; the default)
 env_flat = make_maskable_env(opponent="bot", action_space_type="flat_discrete", max_flat_actions=512)
 ```
 

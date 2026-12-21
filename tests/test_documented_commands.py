@@ -15,7 +15,8 @@ docker/ and benchmarks/, the docs-site pages (docs-site/docs/**/*.md and
 runs each script's real parser and stops there: no training, no files. One
 subprocess for all of them. A command that parses is also checked the way
 ``--check-only`` would see it: its ``--config`` file exists and its
-``--set`` items apply to that config.
+``--set`` items apply to that config (and are fields the script takes:
+train_alphazero.py refuses the ones it does not read).
 """
 
 from __future__ import annotations
@@ -267,6 +268,14 @@ def test_the_checker_rejects_what_check_only_rejects():
         Command("good items", bootstrap, ("--config", _BOOTSTRAP, "--set", "ppo.gamma=0.99", "--set", "env.n_envs=2")),
         Command("stage items", bootstrap, ("--set", "curriculum.stages[*].patience=1")),
         Command("another trainer's good item", alphazero, ("--set", "alphazero.eval_interval=1")),
+        # A config field, but not one train_alphazero.py reads: the script refuses it, so the checker does.
+        Command(
+            "a field the trainer does not read", alphazero, ("--set", "alphazero.eval_interval=1", "--set", "ppo.gamma=0.9")
+        ),
+        # ... whatever its value: the script refuses the key before it reads the value.
+        Command("a field the trainer does not read, placeholder value", alphazero, ("--set", "ppo.gamma=<gamma>")),
+        Command("a field the trainer does not read, elided value", alphazero, ("--set", "ppo.gamma=...")),
+        Command("placeholder value of a field the trainer reads", alphazero, ("--set", "alphazero.eval_interval=<n>")),
         Command("placeholder config", bootstrap, ("--config", "<your config>", "--set", "ppo.gamma=0.99")),
         Command("placeholder items", bootstrap, ("--set", "ppo.learning_rate=<lr>", "--set", "KEY=VALUE", "--set", "x=$Y")),
         Command("placeholder in a path", bootstrap, ("--set", "warm_start_path=runs/<run>/bc.zip", "--set", "seed=...")),
@@ -281,8 +290,12 @@ def test_the_checker_rejects_what_check_only_rejects():
     assert verdicts["bad value"] == "--set: ppo.gamma must be in [0, 1]"
     assert "--set expects KEY=VALUE" in (verdicts["no ="] or "")
     assert "Unknown config key: 'alphazero.no_such'" in (verdicts["another trainer's --set"] or "")
+    assert verdicts["a field the trainer does not read"] == "--set ppo.gamma: train_alphazero.py does not read this field"
+    for name in ("a field the trainer does not read, placeholder value", "a field the trainer does not read, elided value"):
+        assert verdicts[name] == "--set ppo.gamma: train_alphazero.py does not read this field"
     assert "invalid choice: 'train'" in (verdicts["main.py, a removed mode"] or "")
     accepted = ("good items", "stage items", "another trainer's good item", "placeholder config", "placeholder items")
+    accepted += ("placeholder value of a field the trainer reads",)
     accepted += ("placeholder in a path", "main.py's parser")
     assert {name: verdicts[name] for name in accepted} == dict.fromkeys(accepted)
 

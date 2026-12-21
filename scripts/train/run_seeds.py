@@ -37,7 +37,10 @@ Launch rules:
 * Re-running a launch command without ``--group`` would start a new group
   from step 0, so it is refused while an unfinished group with the same tag
   and config exists under ``--root`` (the message names it); ``--new-group``
-  starts another one anyway.
+  starts another one anyway. A group started from a config that leaves
+  ``env.action_space_type`` out, when that meant multi_discrete (earlier
+  versions), counts as one of this config: the message, and ``--group``'s,
+  names the line to add.
 * The args after ``--`` go to every seed's train_bootstrap.py; ``--config``,
   ``--output-dir``, ``--resume``, ``--resume-if-exists``, ``--seed`` and
   ``--set seed=`` are the launcher's. ``--build-bc`` gets ``--bc-seed <seed>``.
@@ -246,7 +249,8 @@ def _passthrough_sets(passthrough: Sequence[str]) -> dict[str, Any]:
 
     Raises:
         ValueError: An item without ``=`` (or a ``--set`` with nothing after
-            it), which every seed's trainer would refuse.
+            it), or a value that is not YAML, which every seed's trainer
+            would refuse.
     """
     from reinforcetactics.rl.cli_config import parse_set_items
 
@@ -260,25 +264,35 @@ def _passthrough_sets(passthrough: Sequence[str]) -> dict[str, Any]:
     return parse_set_items(items)
 
 
-def _load_config(config: str, passthrough: Sequence[str]) -> tuple[Any, Any]:
-    """``(the config, the config each seed actually runs: with the passthrough --set applied)``."""
+def _load_config(config: str, passthrough: Sequence[str], *, new_group: bool) -> tuple[Any, Any]:
+    """``(the config, the config each seed actually runs: with the passthrough --set applied)``.
+
+    For a new group, the shaping/discount pairing is judged as each seed's
+    train_bootstrap.py judges it, for MaskablePPO whatever the config's
+    ``algorithm`` label says. A continued group's seeds are left to their
+    trainer, which resumes a run an earlier version started that way.
+    """
     import yaml
 
+    from reinforcetactics.rl.bootstrap import check_turn_shaping_as_trained
     from reinforcetactics.rl.config import apply_overrides, load_config
 
     try:
         sets = _passthrough_sets(passthrough)
     except ValueError as exc:
         raise UsageError(f"{exc} (in the train_bootstrap.py arguments)") from None
-    except yaml.YAMLError as exc:
-        detail = " ".join(str(exc).split())
-        raise UsageError(f"--set: a value is not YAML ({detail}) (in the train_bootstrap.py arguments)") from None
     try:
         cfg = load_config(config)
-        return cfg, (apply_overrides(cfg, sets) if sets else cfg)
+        effective = apply_overrides(cfg, sets) if sets else cfg
+        if new_group:
+            check_turn_shaping_as_trained(effective)
+        return cfg, effective
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
-        detail = " ".join(str(exc).split())
-        raise UsageError(f"cannot load {config} with the given --set values: {detail}") from None
+        from reinforcetactics.rl.cli_config import config_error_message
+
+        raise UsageError(
+            config_error_message(config, exc, label=f"cannot load {config} with the given --set values")
+        ) from None
 
 
 def _consumed(cfg: Any) -> dict[str, Any]:
@@ -286,6 +300,61 @@ def _consumed(cfg: Any) -> dict[str, Any]:
     from reinforcetactics.rl.bootstrap import consumed_config
 
     return consumed_config(cfg)
+
+
+def _old_default_space_digest(config: str, train_args: Sequence[str], effective: Any) -> str | None:
+    """The digest this launch's config had when ``env.action_space_type`` defaulted to multi_discrete (earlier versions).
+
+    None when the config file (its ``extends`` chain included) or a
+    passthrough ``--set`` states the field: its meaning has not changed. A
+    config that leaves it out trains flat_discrete now, so its digest is no
+    longer the one recorded by a group started from it under the old
+    default; this one is.
+    """
+    import copy
+
+    from reinforcetactics.rl.config import read_config_tree
+
+    if "env.action_space_type" in _passthrough_sets(train_args):
+        return None
+    try:
+        env = read_config_tree(config).get("env")
+    except (OSError, TypeError, ValueError):
+        return None
+    if isinstance(env, dict) and "action_space_type" in env:
+        return None
+    legacy = copy.deepcopy(effective)
+    legacy.env.action_space_type = "multi_discrete"
+    return sr.config_digest(_consumed(legacy))
+
+
+def _old_default_space_advice(config: str) -> str:
+    """Why a group :func:`_old_default_space_digest` matched is not this config's, and the line that makes it so."""
+    from reinforcetactics.rl.config import ACTION_SPACE_DEFAULT_NOTE
+
+    return (
+        "was started when env.action_space_type defaulted to multi_discrete, and this config leaves the field "
+        f"out, so it now trains flat_discrete ({ACTION_SPACE_DEFAULT_NOTE}); add `env.action_space_type: "
+        f"multi_discrete` to {config} to continue the group"
+    )
+
+
+def _started_under_the_old_default(group: dict[str, Any], old_space_digest: str | None) -> bool:
+    """Whether ``group`` is one :func:`_old_default_space_digest` describes: started from this config under the old default.
+
+    Its digest is ``old_space_digest`` and its own train_args do not set
+    ``env.action_space_type`` (a group launched with ``--set
+    env.action_space_type=multi_discrete`` has that digest too, but trains
+    multi_discrete because of its --set, and ``--group`` continues it as it is).
+    """
+    if old_space_digest is None or sr.digest_scheme(group) != sr.CONFIG_DIGEST_SCHEME:
+        return False
+    if group.get("config_digest") != old_space_digest:
+        return False
+    try:
+        return "env.action_space_type" not in _passthrough_sets(group.get("train_args") or [])
+    except ValueError:
+        return True
 
 
 def _differences_from_a_seeds_record(
@@ -417,13 +486,18 @@ def _resolve_launch(args: argparse.Namespace, stored: dict[str, Any]) -> tuple[d
     return launch, reused
 
 
-def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[tuple[str, dict[int, str], bool]]:
-    """Groups under ``root`` with this tag and config that have a seed not finished: ``[(group, {seed: state}, compared)]``.
+def _unfinished_groups(
+    root: Path, tag: str, digest: str, exclude: str, old_space_digest: str | None = None
+) -> list[tuple[str, dict[int, str], bool, bool]]:
+    """Groups under ``root`` with this tag and config that have a seed not finished: ``[(group, {seed: state}, compared, old_space)]``.
 
     ``compared`` is False for a group whose digest is of an older scheme
     (``sr.digest_scheme``): its config cannot be compared with this
     launch's, and it is listed all the same. Passing it over would start its
     seeds again from step 0 in a new group, which is what this check is for.
+    ``old_space`` is True for a group whose digest is ``old_space_digest``
+    (:func:`_old_default_space_digest`): started from this config when it
+    trained multi_discrete, so it is listed too.
     """
     found = []
     for path in sorted((root / sr.GROUPS_DIR).glob(f"*_{tag}/{sr.GROUP_MANIFEST}")):
@@ -434,7 +508,8 @@ def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[
         if other.get("group") == exclude or other.get("tag") != tag:
             continue
         compared = sr.digest_scheme(other) == sr.CONFIG_DIGEST_SCHEME
-        if compared and other.get("config_digest") != digest:
+        old_space = _started_under_the_old_default(other, old_space_digest)
+        if compared and other.get("config_digest") != digest and not old_space:
             continue
         runs = other.get("runs") or {}
         states = {}
@@ -443,7 +518,7 @@ def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[
             states[int(seed)] = sr.seed_state(root / str(record.get("run_dir")), record)
         unfinished = {s: st for s, st in states.items() if st not in sr.DONE_STATES}
         if unfinished:
-            found.append((str(other.get("group")), unfinished, compared))
+            found.append((str(other.get("group")), unfinished, compared, old_space))
     return found
 
 
@@ -483,7 +558,7 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
         raise UsageError("--config is required for a new group")
     continuing = manifest is not None
     train_args = list(passthrough) if (passthrough or not continuing) else list(manifest["train_args"])  # type: ignore[index]
-    cfg, effective = _load_config(config, train_args)
+    cfg, effective = _load_config(config, train_args, new_group=not continuing)
     try:
         if args.seeds:
             seeds = sr.parse_seeds(args.seeds)
@@ -507,19 +582,28 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     if continuing and manifest.get("backend") != backend:  # type: ignore[union-attr]
         raise UsageError(f"the group runs on {manifest.get('backend')}; it cannot continue on {backend}")  # type: ignore[union-attr]
     digest = sr.config_digest(_consumed(effective))
+    old_space_digest = _old_default_space_digest(str(config), train_args, effective)
     git = sr.git_info()
     if not continuing and not args.new_group:
         # Re-running a launch command without --group would start every seed
         # over in a new group; refuse while one with this tag and config is
         # unfinished, and name it.
-        others = _unfinished_groups(root, sr.parse_group_id(group)[1], digest, group)
+        others = _unfinished_groups(root, sr.parse_group_id(group)[1], digest, group, old_space_digest)
         if others:
-            for other, states, compared in others:
+            for other, states, compared, old_space in others:
                 shown = ", ".join(f"s{s} {st}" for s, st in states.items())
                 note = "" if compared else " (started before config digests were versioned: its config was not compared)"
+                if old_space:
+                    note = " (started from this config when env.action_space_type defaulted to multi_discrete)"
                 print(f"  unfinished group {other}: {shown}{note}", file=sys.stderr)
-            newest = others[-1][0]
-            same = "and config" if all(compared for _, _, compared in others) else "(its config may be this one)"
+            newest, _, _, newest_old_space = others[-1]
+            if newest_old_space:
+                raise UsageError(
+                    f"an unfinished group with this tag exists under {root}: {newest}, which "
+                    f"{_old_default_space_advice(str(config))} with `{Path(sys.argv[0]).name} --group {newest} "
+                    f"--root {root}`, or pass --new-group to start a flat_discrete group from scratch"
+                )
+            same = "and config" if all(compared for _, _, compared, _ in others) else "(its config may be this one)"
             raise UsageError(
                 f"an unfinished group with this tag {same} exists under {root}; continue it with "
                 f"`{Path(sys.argv[0]).name} --group {newest} --root {root}` (its config, seeds, args and "
@@ -530,6 +614,9 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     if continuing:
         assert manifest is not None
         problems = sr.manifest_mismatches(manifest, digest=digest, seeds=seeds, train_args=train_args)
+        old_space = _started_under_the_old_default(manifest, old_space_digest)
+        if old_space:
+            problems.append(f"the group {_old_default_space_advice(str(config))}")
         # A group started before digests were versioned: its digest covers the
         # whole config dump of the code that wrote it, which this code cannot
         # recompute, so the launch is not refused on it. What a started seed
@@ -542,6 +629,17 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
         if problems:
             for line in problems:
                 print(f"  differs from the group: {line}", file=sys.stderr)
+            if old_space:
+                # Refused with --force too: every seed's trainer refuses to resume
+                # its multi_discrete run on flat_discrete, and a pending seed would
+                # start a flat_discrete run in a multi_discrete group. --force used
+                # to record the flat digest as the group's first, after which the
+                # advised line no longer matched it.
+                raise UsageError(
+                    f"{path}: this config now trains flat_discrete and the group multi_discrete; --force cannot "
+                    "continue it, since no resume can change a run's action space: add "
+                    f"`env.action_space_type: multi_discrete` to {config}"
+                )
             if not args.force:
                 raise UsageError(f"{path}: this launch differs from the group it continues; pass --force to continue anyway")
             manifest["history"].append(
@@ -1070,7 +1168,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             _fmt(progress.get("timesteps"), "steps"),
             _fmt(progress.get("last_gate_wr"), "pct"),
             f"{progress.get('stages_cleared', 0)}/{progress.get('n_stages', 0)}",
-            progress.get("resume_count", 0),
+            rs.resumes_cell(progress),
             len(sessions),
             _fmt(last_exit),
             _fmt(progress.get("steps_per_hour"), "steps"),
