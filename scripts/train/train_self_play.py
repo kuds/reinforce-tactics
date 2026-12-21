@@ -643,8 +643,15 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
         # Create or load model
         if args.resume_from:
             logger.info("Resuming from checkpoint: %s", args.resume_from)
+            # With this run's seed: SB3 reseeds the global RNGs and the envs as
+            # it loads, with the seed the archive stored (a curriculum's 42,
+            # say) unless given another, which undid --seed.
             model = algo_cls.load(
-                args.resume_from, env=vec_env, device=args.device, tensorboard_log=str(log_dir / "tensorboard")
+                args.resume_from,
+                env=vec_env,
+                device=args.device,
+                tensorboard_log=str(log_dir / "tensorboard"),
+                seed=args.seed,
             )
             explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
             if explicit_ppo:

@@ -74,15 +74,21 @@ def load_saved_policy(
     env: Any = None,
     tensorboard_log: str | None = None,
     turn_discounting: bool | None = None,
+    seed: int | None = None,
 ):
     """Select the SB3 class from archive metadata and load the checkpoint.
 
     For inference/evaluation, leave ``env=None`` and ``turn_discounting=None``.
     For training continuation or warm-starting (e.g. ``ppo_training.ipynb`` or
-    self-play handoff), pass ``env=vec_env`` and optionally ``tensorboard_log``
-    and ``turn_discounting``. When ``turn_discounting`` is ``None`` and the
-    saved archive recorded ``TurnDiscountedRolloutBuffer``, loads as
-    :class:`~reinforcetactics.rl.ppo_extensions.TurnDiscountedMaskablePPO`.
+    self-play handoff), pass ``env=vec_env``, the run's ``seed`` and optionally
+    ``tensorboard_log`` and ``turn_discounting``. When ``turn_discounting`` is
+    ``None`` and the saved archive recorded ``TurnDiscountedRolloutBuffer``,
+    loads as :class:`~reinforcetactics.rl.ppo_extensions.TurnDiscountedMaskablePPO`.
+
+    SB3 seeds Python, NumPy, torch and the env as it loads, with the seed the
+    archive stored unless ``seed`` gives another. A run that continues a
+    checkpoint must therefore pass its own seed, or every run started from
+    that checkpoint draws the same random numbers.
     """
     from stable_baselines3 import A2C, DQN, PPO
     from stable_baselines3.common.base_class import BaseAlgorithm
@@ -130,6 +136,8 @@ def load_saved_policy(
             load_kwargs["env"] = env
         if tensorboard_log is not None:
             load_kwargs["tensorboard_log"] = tensorboard_log
+        if seed is not None:
+            load_kwargs["seed"] = seed
         return cls.load(archive, **load_kwargs)
 
 

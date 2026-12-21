@@ -8,6 +8,8 @@
 - The trainer's defaults were the settings configs/self_play/self_play.yaml
   documents as broken (a 0.55 pool gate that keeps the pool empty,
   multi_discrete, no map, no turn limit).
+- ``--seed`` had no effect on a run started from a curriculum checkpoint:
+  loading it reseeded everything with the seed the checkpoint stored.
 """
 
 import importlib.util
@@ -21,6 +23,7 @@ import torch
 
 from reinforcetactics.rl.config import TrainingConfig
 from reinforcetactics.rl.gym_env import StrategyGameEnv
+from reinforcetactics.rl.saved_policy import load_saved_policy
 from reinforcetactics.rl.self_play import (
     OpponentPool,
     SelfPlayCallback,
@@ -483,6 +486,59 @@ class TestResumeKeepsThePoolGate:
         loose.write_bytes(old_gate_checkpoint.read_bytes())
         args = self._args(train_script, loose, tmp_path)
         assert (args.min_win_rate_for_pool, args._resume_notes, args._resume_recorded_settings) == (0.0, [], None)
+
+
+@pytest.fixture(scope="module")
+def seeded_checkpoint(tmp_path_factory):
+    """A checkpoint whose archive stores its own seed, as every curriculum checkpoint does (a cold self-play one stores none)."""
+    path = tmp_path_factory.mktemp("seeded") / "final_model.zip"
+    env = _flat_env(swap_players=False)
+    model = _tiny_model(env)
+    assert model.seed == 0
+    model.save(path)
+    env.close()
+    return path
+
+
+class TestSeedOfAContinuedCheckpoint:
+    """SB3's load() reseeds the RNGs and the envs with the archive's seed: every --seed trained the same run."""
+
+    def _weights(self, train_script, checkpoint, log_dir, seed):
+        args = train_script.parse_args(
+            [
+                *TINY_RUN,
+                "--resume-from",
+                str(checkpoint),
+                "--total-timesteps",
+                "32",
+                "--seed",
+                str(seed),
+                "--log-dir",
+                str(log_dir),
+            ]
+        )
+        run = train_script.run_self_play(args)
+        model = MaskablePPO.load(run.run_dir / "final_model.zip", device="cpu")
+        assert model.seed == seed == _json(run.run_dir / "config.json")["seed"]
+        return torch.cat([p.detach().flatten() for p in model.policy.parameters()])
+
+    def test_two_seeds_from_one_checkpoint_train_different_weights(self, train_script, seeded_checkpoint, tmp_path):
+        first, again, other = (
+            self._weights(train_script, seeded_checkpoint, tmp_path / name, seed)
+            for name, seed in (("a", 1), ("b", 1), ("c", 2))
+        )
+        assert torch.equal(first, again)
+        assert not torch.equal(first, other)
+
+    def test_load_saved_policy_takes_the_runs_seed(self, seeded_checkpoint):
+        """The loader the ppo_training notebook uses."""
+        from stable_baselines3.common.vec_env import DummyVecEnv
+
+        vec_env = DummyVecEnv([lambda: _flat_env(swap_players=False), lambda: _flat_env(swap_players=False)])
+        model = load_saved_policy(seeded_checkpoint, env=vec_env, seed=7)
+        assert (model.seed, vec_env._seeds) == (7, [7, 8])
+        assert load_saved_policy(seeded_checkpoint).seed == 0  # the archive's own, when none is given
+        vec_env.close()
 
 
 def _map(env) -> list:
