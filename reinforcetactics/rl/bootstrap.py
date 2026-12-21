@@ -611,7 +611,12 @@ def curriculum_feasibility(cfg: TrainingConfig) -> list[dict[str, Any]]:
 
 
 def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
-    """One sentence per stage whose budget may not, or cannot, reach the evals its gate needs."""
+    """One sentence per way a stage's budget cannot do its work.
+
+    A budget that may not, or cannot, reach the evals the gate needs; and a
+    critic-only phase (``warm_start_critic_steps``) as long as the first
+    stage's budget.
+    """
     out = []
     for row in curriculum_feasibility(cfg):
         if row["gate_evals_min"] >= row["needed"]:
@@ -632,6 +637,12 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
                 f"inside its budget after min_timesteps_before_promotion (up to {row['gate_evals_aligned']} when it "
                 f"starts on an eval boundary), and {need}; check {knobs}."
             )
+    if cfg.curriculum.stages and cfg.warm_start_critic_steps >= cfg.curriculum.stages[0].max_timesteps:
+        first = cfg.curriculum.stages[0]
+        out.append(
+            f"stage '{first.name}' does not train the policy after a warm start: warm_start_critic_steps "
+            f"({cfg.warm_start_critic_steps:,}) covers its whole budget ({first.max_timesteps:,})."
+        )
     return out
 
 
@@ -2195,6 +2206,7 @@ def _run_curriculum_body(
         set_learning_rate,
     )
     from reinforcetactics.rl.gym_env import sync_policy_env_settings
+    from reinforcetactics.rl.ppo_extensions import CriticWarmupCallback
 
     # check_files: a missing warm_start_path fails here, before any env or
     # model is built, rather than after the first stage's envs are up. Not on
@@ -2403,6 +2415,11 @@ def _run_curriculum_body(
                         "sha256": warm_sha,
                     }
             manifest.data["warm_start"] = warm_start_info
+            if cfg.warm_start_critic_steps and not warm_start_info["used"]:
+                logger.warning(
+                    "warm_start_critic_steps is %d, but this run loaded no warm start: every step trains the whole policy",
+                    cfg.warm_start_critic_steps,
+                )
             _print_policy_summary(model, output_dir, failures)
         else:
             # Reusing the model across stages requires matching spaces. SB3's
@@ -2624,6 +2641,12 @@ def _run_curriculum_body(
                     else None,
                 )
                 callbacks.append(guard_cb)
+            # Counted from the run's first step, so a resumed run finishes the
+            # phase, and only in the stage the warm start was loaded for.
+            critic_cb = None
+            if stage_index == 0 and warm_start_info["used"] and int(model.num_timesteps) < cfg.warm_start_critic_steps:
+                critic_cb = CriticWarmupCallback(cfg.warm_start_critic_steps)
+                callbacks.append(critic_cb)
 
             def _on_checkpoint(
                 timesteps: int,
@@ -2756,6 +2779,9 @@ def _run_curriculum_body(
                     # makes) reaches the resumed run only through the manifest.
                     manifest.flush_failures()
                 raise
+            finally:
+                if critic_cb is not None:
+                    critic_cb.restore()
             resume_pending = False
             if guard_cb is not None:
                 guard_restores.extend(guard_cb.restores)

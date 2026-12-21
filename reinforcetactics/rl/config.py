@@ -1237,6 +1237,14 @@ class TrainingConfig:
     # spaces (same pad_to_size, same enabled_units, same
     # action_space_type). None = cold start from random init.
     warm_start_path: str | None = None
+    # For the first N env steps of a curriculum run that loaded a warm start
+    # (warm_start_path, or --build-bc's), train only the value head and leave
+    # the encoder and the actor as loaded. Behaviour cloning does not train
+    # the critic, and the gradient of its first value losses otherwise
+    # overwrites the cloned encoder. The steps count toward the first stage's
+    # budget, the phase ends with that stage at the latest, and it covers
+    # every rollout that begins before step N. 0 turns it off.
+    warm_start_critic_steps: int = 0
     env: EnvConfig = field(default_factory=EnvConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     feudal: FeudalConfig = field(default_factory=FeudalConfig)
@@ -1282,6 +1290,10 @@ class TrainingConfig:
         )
         _require(self.total_timesteps > 0, "total_timesteps must be positive")
         _require(self.seed >= 0, f"seed must be >= 0, got {self.seed}")
+        _require(
+            self.warm_start_critic_steps >= 0,
+            f"warm_start_critic_steps must be >= 0 (0 turns the phase off), got {self.warm_start_critic_steps}",
+        )
         if check_files and self.warm_start_path and not Path(self.warm_start_path).is_file():
             raise FileNotFoundError(
                 f"warm_start_path '{self.warm_start_path}' does not exist. "
@@ -1584,6 +1596,7 @@ _OMITTED_AT_DEFAULT: tuple[tuple[str, str, Any], ...] = (
     ("ppo", "target_kl", None),
     ("ppo", "clip_range_vf", None),
     ("ppo", "normalize_advantage", True),
+    ("", "warm_start_critic_steps", 0),
 )
 
 _SECTION_TYPES = {
@@ -1700,7 +1713,7 @@ def config_from_dict(data: Mapping[str, Any]) -> TrainingConfig:
         data = {**data, "curriculum": curriculum}
 
     data = drop_retired(TOP_LEVEL_SCOPE, data, where="config")
-    top_level_scalars = {"algorithm", "total_timesteps", "seed", "warm_start_path"}
+    top_level_scalars = {"algorithm", "total_timesteps", "seed", "warm_start_path", "warm_start_critic_steps"}
     valid_keys = top_level_scalars | set(_SECTION_TYPES)
     unknown = set(data.keys()) - valid_keys
     if unknown:
@@ -2211,7 +2224,7 @@ def effective_config(
 # and as an error under the entry points' ``--strict`` flag.
 # ---------------------------------------------------------------------------
 
-_TOP_LEVEL_FIELDS = ("algorithm", "total_timesteps", "seed", "warm_start_path")
+_TOP_LEVEL_FIELDS = ("algorithm", "total_timesteps", "seed", "warm_start_path", "warm_start_critic_steps")
 
 
 class IgnoredConfigFieldWarning(UserWarning):

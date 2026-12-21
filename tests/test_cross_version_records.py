@@ -145,6 +145,7 @@ ADDED_LATER = {
     "ppo.target_kl": 0.03,
     "ppo.clip_range_vf": 5.0,
     "ppo.normalize_advantage": False,
+    "warm_start_critic_steps": 4096,
 }
 
 
@@ -156,6 +157,7 @@ class TestFieldsAddedLater:
         stated = apply_overrides(load_config(SOURCE), {path: values[path] for path in ADDED_LATER})
         ppo = stated.to_dict()["ppo"]
         assert not {"target_kl", "clip_range_vf", "normalize_advantage"} & set(ppo) and "clip_range" in ppo
+        assert "warm_start_critic_steps" not in stated.to_dict()
         assert sr.config_digest(bootstrap.consumed_config(stated)) == sr.config_digest(
             bootstrap.consumed_config(load_config(SOURCE))
         )

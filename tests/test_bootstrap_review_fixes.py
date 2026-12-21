@@ -295,6 +295,14 @@ class TestCurriculumFeasibility:
         assert "stage 'a' may not be able to promote: as few as 1 eval(s)" in message and "up to 2" in message
         assert bootstrap.feasibility_warnings(_cfg(_stage("a", max_timesteps=2048), eval={"eval_freq": 1024})) == []
 
+    def test_a_critic_phase_as_long_as_the_first_stage_is_named(self):
+        cfg = _cfg(_stage("a", max_timesteps=4096), eval={"eval_freq": 1024})
+        cfg.warm_start_critic_steps = 4095
+        assert bootstrap.feasibility_warnings(cfg) == []
+        cfg.warm_start_critic_steps = 4096
+        (message,) = bootstrap.feasibility_warnings(cfg)
+        assert "stage 'a' does not train the policy after a warm start" in message
+
     def test_shipped_configs(self):
         """Only the pilot, unpromotable on purpose, is flagged; the finding's --set is caught."""
         for name in ("bootstrap", "bootstrap_validation", "bootstrap_phase_b", "advanced_bridge_handoff"):

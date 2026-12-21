@@ -175,6 +175,11 @@ def test_negative_seed_rejected():
         config_from_dict({"seed": -1})
 
 
+def test_negative_warm_start_critic_steps_rejected():
+    with pytest.raises(ValueError, match="warm_start_critic_steps"):
+        config_from_dict({"warm_start_critic_steps": -1})
+
+
 class TestPurchaseExplorationRemoved:
     """``purchase_explore_eps`` left the schema; every run recorded before that carries it switched off."""
 
