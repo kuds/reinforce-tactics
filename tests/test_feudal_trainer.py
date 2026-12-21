@@ -902,6 +902,60 @@ class TestResumeKeepsTheRewardSettings:
 
         assert _args(script, tmp_path, "--resume", str(final)).intrinsic_reward_form == "potential"
 
+    @staticmethod
+    def _spy_updates(monkeypatch) -> list[tuple[list[float], int]]:
+        """Every update's (LR per param group, manager horizon)."""
+        seen = []
+        update = FeudalRLAgent.update
+
+        def spy(agent, *args, **kwargs):
+            groups = [*agent.worker_optimizer.param_groups, *agent.manager_optimizer.param_groups]
+            seen.append(([group["lr"] for group in groups], agent.manager_horizon))
+            return update(agent, *args, **kwargs)
+
+        monkeypatch.setattr(FeudalRLAgent, "update", spy)
+        return seen
+
+    def test_the_learning_rates_and_the_horizon_are_the_flags_or_the_checkpoints(self, script, tmp_path, monkeypatch):
+        """Loading the checkpoint put its own values back over the flags, and config.json recorded the flags."""
+        seen = self._spy_updates(monkeypatch)
+        first = ["--learning-rate", "1e-4", "--worker-lr-scale", "0.3", "--manager-lr-scale", "2", "--manager-horizon", "4"]
+        final = script.run_feudal_rl(_args(script, tmp_path, *first), argv=["t"]).run_dir / "final_model.pt"
+        trained = ([1e-4, 1e-4 * 0.3, 2e-4], 4)
+        assert seen == [trained] * 2
+        seen.clear()
+
+        def resume(*flags):
+            args = _args(script, tmp_path, "--resume", str(final), "--total-timesteps", "48", *flags)
+            return json.loads((script.run_feudal_rl(args, argv=["t"]).run_dir / "config.json").read_text()), args
+
+        # No flag: the checkpoint's, and config.json says so.
+        record, args = resume()
+        assert seen.pop() == trained
+        kept = {"learning_rate": 1e-4, "worker_lr_scale": 0.3, "manager_lr_scale": 2.0, "manager_horizon": 4}
+        assert {key: record[key] for key in kept} == record["resume"]["recorded_training_settings"] == kept
+        assert (record["config"]["ppo"]["learning_rate"], record["config"]["feudal"]["manager_horizon"]) == (1e-4, 4)
+        assert all(level == logging.INFO for level, _ in args._resume_notes)
+
+        # A flag: that one, the rest the checkpoint's.
+        record, args = resume("--learning-rate", "5e-5", "--manager-horizon", "6")
+        assert seen.pop() == ([5e-5, 5e-5 * 0.3, 1e-4], 6)
+        assert (record["learning_rate"], record["worker_lr_scale"], record["manager_horizon"]) == (5e-5, 0.3, 6)
+        assert [level for level, _ in args._resume_notes].count(logging.WARNING) == 2
+        assert resume("--worker-lr-scale", "1", "--manager-lr-scale", "0.5")[0]["worker_lr_scale"] == 1.0
+        assert seen.pop() == ([1e-4, 1e-4, 5e-5], 4)
+
+    def test_a_scheduled_learning_rate_resumes_from_its_base(self, script, tmp_path, monkeypatch):
+        """The checkpoint of an annealed run holds the LR of its last update beside the base it was scaled from."""
+        flags = ["--learning-rate", "1e-3", "--lr-schedule", "linear"]
+        final = script.run_feudal_rl(_args(script, tmp_path, *flags), argv=["t"]).run_dir / "final_model.pt"
+        assert script.recorded_training_settings(final)["learning_rate"] == 1e-3
+        saved = torch.load(final, map_location="cpu", weights_only=True)
+        assert saved["worker_optimizer"]["param_groups"][0]["lr"] == pytest.approx(5e-4)
+        # A checkpoint without optimizer state or hyperparams names none of them.
+        torch.save({**_NO_WEIGHTS}, tmp_path / "bare.pt")
+        assert script.recorded_training_settings(tmp_path / "bare.pt") == {}
+
     def test_the_agents_own_load_restores_the_form(self, old_scale_run):
         final, old = old_scale_run
         for path, form in ((final, "potential"), (old, "level")):
@@ -1071,6 +1125,12 @@ class TestRunDirectory:
                 "reward_scale": 0.001,
                 "intrinsic_reward_scale": 0.1,
                 "intrinsic_reward_form": "potential",
+            },
+            "recorded_training_settings": {
+                "learning_rate": 3e-4,
+                "worker_lr_scale": 1.0,
+                "manager_lr_scale": 1.0,
+                "manager_horizon": 10,
             },
         }
         final = torch.load(resumed.run_dir / "final_model.pt", map_location="cpu", weights_only=True)

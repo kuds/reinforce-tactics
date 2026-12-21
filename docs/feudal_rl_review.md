@@ -119,6 +119,10 @@ and phi is 0 when the game ends. The same two behaviours then return 0.1 and
 old form (`level`), and `--resume` continues it there unless
 `--intrinsic-reward-form` says otherwise.
 
+`--resume` also keeps the checkpoint's learning rate, LR scales and manager
+horizon, and records them in the new run's `config.json`. A flag that names
+one takes effect; loading the checkpoint used to undo it without a word.
+
 ---
 
 ## Still open

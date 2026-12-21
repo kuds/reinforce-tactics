@@ -22,8 +22,9 @@ checkpoint brings its own count, so resuming trains the steps that are left
 reward settings it was trained with (:data:`REWARD_SETTINGS`, from its
 ``training_state`` or its run's ``config.json``): they replace the defaults
 and the ``--config`` file's values, and only a flag on the command line
-changes them. Without a map file it also brings the generated map it
-trained on (:func:`follow_resume_map_seed`), whatever ``--seed`` is.
+changes them. So do its learning rate, LR scales and manager horizon
+(:func:`recorded_training_settings`). Without a map file it also brings the
+generated map it trained on (:func:`follow_resume_map_seed`), whatever ``--seed`` is.
 
 Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
 (:mod:`reinforcetactics.experiments.run_context`), holding:
@@ -114,6 +115,9 @@ _ENV_FIELDS_NOT_FORWARDED = ("per_turn_potential", "include_action_descriptors",
 # 1000x smaller than the ones its heads had learned, unannounced.
 REWARD_SCALES = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
 REWARD_SETTINGS = (*REWARD_SCALES, "intrinsic_reward_form")
+# What else a --resume keeps unless a flag names it: loading the checkpoint
+# used to put its values back over any flag, while config.json recorded the flag.
+TRAINING_SETTINGS = ("learning_rate", "worker_lr_scale", "manager_lr_scale", "manager_horizon")
 
 # A collapsed policy: its entropy at a small fraction of the first update's,
 # or the env rejecting most of a rollout's actions.
@@ -344,6 +348,48 @@ def _keep_recorded(args: argparse.Namespace, resolved: ResolvedCli, recorded: di
         setattr(args, key, value)
     if kept:
         args._cfg = apply_overrides(args._cfg, {_ARG_TO_CONFIG_PATH[key]: value for key, value in kept.items()})
+
+
+def recorded_training_settings(checkpoint: str | Path) -> dict[str, float | int]:
+    """The :data:`TRAINING_SETTINGS` a feudal checkpoint was trained with; the ones it does not hold are left out.
+
+    The learning rates are the base rates of its optimizer state (what the
+    LR schedule multiplies). The run's ``config.json`` is not asked: that of
+    an earlier resume records the flags the resume did not apply.
+    """
+    import torch
+
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    settings: dict[str, float | int] = {}
+    groups = [g for name in ("worker_optimizer", "manager_optimizer") for g in (saved.get(name) or {}).get("param_groups", ())]
+    if len(groups) == 3:  # FeudalRLAgent.setup_training: the feature extractor, the worker, the manager
+        base, worker, manager = (float(group.get("initial_lr", group["lr"])) for group in groups)
+        settings["learning_rate"] = base
+        if base > 0:
+            # Rounded: 3e-4 * 0.3 / 3e-4 is not 0.3.
+            settings["worker_lr_scale"] = float(f"{worker / base:.12g}")
+            settings["manager_lr_scale"] = float(f"{manager / base:.12g}")
+    horizon = (saved.get("hyperparams") or {}).get("manager_horizon")
+    if horizon is not None:
+        settings["manager_horizon"] = int(horizon)
+    return settings
+
+
+def follow_resume_training_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume`` with the :data:`TRAINING_SETTINGS` of its checkpoint, unless a flag names one.
+
+    As :func:`follow_resume_reward_settings`, which is called first. Sets
+    ``args._resume_training_settings``, which ``config.json`` records under
+    ``resume``. A file that does not load changes nothing: the reward
+    settings' note has said so.
+    """
+    args._resume_training_settings = None
+    try:
+        recorded = recorded_training_settings(args.resume)
+    except Exception:  # torch.load's errors for a file that is not a checkpoint have no common base
+        return
+    _keep_recorded(args, resolved, recorded, f"recorded in {args.resume}")
+    args._resume_training_settings = recorded
 
 
 def recorded_map_seed(checkpoint: str | Path) -> tuple[int, str] | None:
@@ -597,6 +643,11 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
         worker_lr_scale=args.worker_lr_scale,
     )
 
+    def _param_groups() -> list[dict]:
+        return [group for opt in (agent.worker_optimizer, agent.manager_optimizer) for group in opt.param_groups]
+
+    base_lrs = [group["lr"] for group in _param_groups()]
+
     # collect_rollout auto-initializes _last_obs on first call, so no need
     # to prime it here.
     agent.reset_goal()
@@ -617,13 +668,16 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             "start_timesteps": int(resume_state.get("total_timesteps", 0)),
             # What the checkpoint was trained with (parse_args kept these unless a flag differs).
             "recorded_reward_settings": getattr(args, "_resume_reward_settings", None),
+            "recorded_training_settings": getattr(args, "_resume_training_settings", None),
         }
         run.write_config(_run_record(args, env_kwargs, resume))
     # Every checkpoint (the self-play snapshots first of all) records the
     # settings of the env this run trains in, not a resumed checkpoint's.
     agent.env_settings = env_settings_of(env)
-    # parse_args took a resumed checkpoint's form over unless a flag named another.
+    # parse_args took a resumed checkpoint's values over unless a flag named
+    # another, and loading the checkpoint has just put all of them back.
     agent.intrinsic_reward_form = args.intrinsic_reward_form
+    agent.manager_horizon = args.manager_horizon
 
     total_timesteps = int(resume_state.get("total_timesteps", 0))
     start_timesteps = total_timesteps
@@ -668,16 +722,15 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             mult = max(progress_remaining, 0.0)
         else:  # constant
             mult = 1.0
-        for opt in (agent.worker_optimizer, agent.manager_optimizer):
-            for group in opt.param_groups:
-                group["lr"] = group["initial_lr"] * mult
+        for group in _param_groups():
+            group["lr"] = group["initial_lr"] * mult
         return mult
 
     # Stash the initial LR on every param group so the schedule has a stable
-    # base to multiply against. (Order matters: must run before update 0.)
-    for opt in (agent.worker_optimizer, agent.manager_optimizer):
-        for group in opt.param_groups:
-            group.setdefault("initial_lr", group["lr"])
+    # base to multiply against. (Order matters: must run before update 0, and
+    # after a --resume loaded the checkpoint's optimizer state over the LRs.)
+    for group, base_lr in zip(_param_groups(), base_lrs):
+        group["initial_lr"] = group["lr"] = base_lr
 
     best_eval_reward = float(resume_state.get("best_eval_reward", float("-inf")))
     best_eval_win_rate = float(resume_state.get("best_eval_win_rate", -1.0))
@@ -1091,7 +1144,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Path to a checkpoint to resume from (restores weights, optimizers, and total_timesteps / "
-        "best-metric counters, and keeps the reward settings it was trained with unless a flag names them). "
+        "best-metric counters, and keeps the reward settings, learning rate, LR scales and manager horizon it was "
+        "trained with unless a flag names them). "
         "The run continues in a new run directory",
     )
     parser.add_argument(
@@ -1145,7 +1199,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     (:func:`reinforcetactics.rl.cli_config.check_run_inputs`).
 
     With ``--resume`` the reward settings are the checkpoint's
-    (:func:`follow_resume_reward_settings`) unless a flag names them, and
+    (:func:`follow_resume_reward_settings`) unless a flag names them, as are
+    the learning rate, the LR scales and the manager horizon
+    (:func:`follow_resume_training_settings`), and
     without a map file so is the generated map (:func:`follow_resume_map_seed`).
     """
     parser = build_parser()
@@ -1200,6 +1256,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.resume:
         check_resume_checkpoint(parser, args.resume)
         follow_resume_reward_settings(args, resolved)
+        follow_resume_training_settings(args, resolved)
         follow_resume_map_seed(args)
     return args
 
