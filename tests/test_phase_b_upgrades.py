@@ -533,6 +533,50 @@ class TestTurnDiscountingAndRewardGeometry:
         finally:
             env.close()
 
+    @pytest.mark.parametrize("agent_seat", [1, 2])
+    @pytest.mark.parametrize(
+        ("owner", "seizer", "expected"),
+        [
+            ("neutral", "agent", 1.0),
+            ("opponent", "agent", 1.0),
+            ("neutral", "opponent", -1.0),
+            ("agent", "opponent", -1.0),
+            ("neutral", None, 0.0),
+            ("agent", "agent", 0.0),
+            ("opponent", "opponent", 0.0),
+        ],
+    )
+    def test_seize_progress_potential_follows_the_seizing_side(self, agent_seat, owner, seizer, expected):
+        env = StrategyGameEnv(
+            map_file=MAP_BEGINNER,
+            opponent="noop",
+            action_space_type="flat_discrete",
+            reward_config={
+                "income_diff": 0.0,
+                "unit_diff": 0.0,
+                "structure_control": 0.0,
+                "seize_progress": 0.0,
+                "seize_progress_potential": 2.0,
+            },
+        )
+        try:
+            env.reset(seed=0)
+            env.set_agent_seat(agent_seat)
+            players = {"agent": agent_seat, "opponent": 3 - agent_seat}
+            gs = env.game_state
+            tile = next(t for t in gs.grid.get_capturable_tiles() if t.player in (None, 0))
+            if owner != "neutral":
+                tile.player = players[owner]
+            if seizer is not None:
+                gs.units.append(Unit("W", tile.x, tile.y, player=players[seizer]))
+            gs._invalidate_cache()
+            assert env._compute_potential() == pytest.approx(0.0)
+
+            tile.health = tile.max_health / 2
+            assert env._compute_potential() == pytest.approx(expected)
+        finally:
+            env.close()
+
 
 # ==============================================================================
 # 3. Action-Conditioned SpatialPointerPolicy

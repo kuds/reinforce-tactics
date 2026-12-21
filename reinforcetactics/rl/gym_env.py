@@ -2026,10 +2026,19 @@ class StrategyGameEnv(gym.Env):
             potential += (structures_agent - structures_opp) * self.reward_config["structure_control"]
 
         if self.reward_config["seize_progress_potential"] != 0:
+            # Progress belongs to the side whose unit stands on the tile, so an
+            # opponent's half-finished seize counts against the agent. A damaged
+            # tile nobody is seizing (empty, or held by its owner) counts for
+            # neither side.
             seize_frac = 0.0
             for tile in self.game_state.grid.get_capturable_tiles():
-                if tile.player != ap and tile.max_health and tile.health is not None and tile.health < tile.max_health:
-                    seize_frac += min(1.0, max(0.0, (tile.max_health - tile.health) / tile.max_health))
+                if not tile.max_health or tile.health is None or tile.health >= tile.max_health:
+                    continue
+                seizer = self.game_state.get_unit_at_position(tile.x, tile.y)
+                if seizer is None or seizer.player == tile.player:
+                    continue
+                frac = min(1.0, max(0.0, (tile.max_health - tile.health) / tile.max_health))
+                seize_frac += frac if seizer.player == ap else -frac
             potential += seize_frac * self.reward_config["seize_progress_potential"]
 
         return potential
