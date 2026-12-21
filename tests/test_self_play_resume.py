@@ -26,7 +26,7 @@ import torch
 
 from reinforcetactics.rl.config import TrainingConfig
 from reinforcetactics.rl.gym_env import StrategyGameEnv, checkpoint_metadata
-from reinforcetactics.rl.saved_policy import checkpoint_turn_discounting, load_saved_policy
+from reinforcetactics.rl.saved_policy import checkpoint_turn_discounting, load_saved_policy, model_ppo_settings
 from reinforcetactics.rl.self_play import (
     OpponentPool,
     SelfPlayCallback,
@@ -677,6 +677,23 @@ class TestResumeFollowsTheCheckpointsDiscounting:
         assert (both.turn_discounting, both.per_turn_potential) == (True, True)
         ((level, message),) = both._resume_notes
         assert level == logging.WARNING and "trained discounting on every step" in message
+
+
+@pytest.mark.parametrize("with_policy_kwargs", [True, False])
+def test_a_loaded_models_settings_compare_with_its_config(tmp_path, with_policy_kwargs):
+    """The notebook said that policy_kwargs differ on every resume: a class is not its dotted path, nor {} None."""
+    from reinforcetactics.rl.config import load_config
+    from reinforcetactics.rl.runtime import build_ppo
+
+    ppo = load_config(REPO_ROOT / "configs/self_play/self_play.yaml").ppo
+    ppo.n_steps = ppo.batch_size = 32
+    if not with_policy_kwargs:
+        ppo.policy_kwargs = None
+    env = _flat_env(swap_players=False)
+    build_ppo(ppo, env, seed=0, device="cpu").save(tmp_path / "model.zip")
+    env.close()
+    settings = model_ppo_settings(load_saved_policy(tmp_path / "model.zip"))
+    assert settings == {key: getattr(ppo, key) for key in settings}
 
 
 def _map(env) -> list:

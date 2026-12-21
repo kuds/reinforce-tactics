@@ -187,8 +187,10 @@ MODEL_PPO_SETTINGS = (
 def model_ppo_settings(model: Any) -> dict[str, Any]:
     """The policy and :data:`MODEL_PPO_SETTINGS` ``model`` trains with, for the record of a run that continues it.
 
-    ``policy`` is the class as ``ppo.policy`` spells it (an SB3 name, an
-    alias or a dotted path). A schedule is recorded as its current value.
+    ``policy`` and ``policy_kwargs`` are spelled as the config spells them
+    (an SB3 name, an alias or a dotted path for a class, None for no
+    ``policy_kwargs``), so the values compare with the config's. A schedule
+    is recorded as its current value.
     """
     from reinforcetactics.rl.pointer_policy import KNOWN_POLICY_ALIASES
 
@@ -198,6 +200,11 @@ def model_ppo_settings(model: Any) -> dict[str, Any]:
     for key in MODEL_PPO_SETTINGS:
         value = getattr(model, key)
         settings[key] = value(model._current_progress_remaining) if callable(value) else value
+    policy_kwargs = dict(settings["policy_kwargs"] or {})
+    extractor = policy_kwargs.get("features_extractor_class")
+    if isinstance(extractor, type):
+        policy_kwargs["features_extractor_class"] = f"{extractor.__module__}.{extractor.__qualname__}"
+    settings["policy_kwargs"] = policy_kwargs or None
     return settings
 
 
