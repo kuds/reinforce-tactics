@@ -515,6 +515,9 @@ class TestRealResume:
             "clip_range": 0.1,
             "vf_coef": 0.25,
             "max_grad_norm": 2.0,
+            "target_kl": 0.5,
+            "clip_range_vf": 7.0,
+            "normalize_advantage": False,
             "learning_rate": 1e-4,
             "ent_coef": 0.01,
         }
@@ -522,7 +525,8 @@ class TestRealResume:
         cfg.seed = 11
         model = run_curriculum(cfg, run, resume=True, force=True)["model"]
         for name in bootstrap.RESUME_APPLIED_PPO_FIELDS:
-            value = model.clip_range(1.0) if name == "clip_range" else getattr(model, name)
+            value = getattr(model, name)
+            value = value(1.0) if name.startswith("clip_range") else value
             assert value == pytest.approx(edited[name]), name
         buffer = model.rollout_buffer
         assert (buffer.gamma, buffer.gae_lambda, buffer.buffer_size) == (0.9, 0.8, 16)

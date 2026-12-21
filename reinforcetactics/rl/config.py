@@ -234,6 +234,19 @@ class PPOConfig:
     ent_coef: float = 0.05
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
+    # Stop the epochs of an update once a minibatch's approximate KL from the
+    # policy that collected the rollout exceeds 1.5 times this value (SB3's
+    # rule). It limits how far one update moves the policy, which matters most
+    # after a warm start. The value head trains in the same epochs, so an
+    # early stop ends its training too. ``None`` runs every epoch.
+    target_kl: float | None = None
+    # Clip each value prediction to within this distance of the prediction
+    # made when the rollout was collected. The distance is in reward units: a
+    # value that suits returns near 1 all but stops the critic when returns
+    # are near 50, as with the shipped reward configs. ``None`` does not clip.
+    clip_range_vf: float | None = None
+    # Standardize the advantages of each minibatch.
+    normalize_advantage: bool = True
     device: str = "auto"
     # Policy class or SB3 name: ``"MultiInputPolicy"`` (default),
     # ``"SpatialPointerPolicy"`` (action-conditioned spatial pointer head), or
@@ -1354,6 +1367,9 @@ class TrainingConfig:
         _require(ppo.ent_coef >= 0, f"ppo.ent_coef must be >= 0, got {ppo.ent_coef}")
         _require(ppo.vf_coef >= 0, f"ppo.vf_coef must be >= 0, got {ppo.vf_coef}")
         _require(ppo.max_grad_norm > 0, f"ppo.max_grad_norm must be > 0, got {ppo.max_grad_norm}")
+        for name in ("target_kl", "clip_range_vf"):
+            value = getattr(ppo, name)
+            _require(value is None or value > 0, f"ppo.{name} must be > 0 (or null to turn it off), got {value}")
         _require(
             bool(ppo.policy)
             and (ppo.policy in ("MultiInputPolicy", "MlpPolicy", "CnnPolicy", "SpatialPointerPolicy") or "." in ppo.policy),
@@ -1542,7 +1558,8 @@ class TrainingConfig:
         """Serialize to a plain dict (suitable for JSON/YAML dumping).
 
         Tuples (``env.pad_to_size``) become lists, so the dict dumps as
-        plain YAML and loads back to the same config.
+        plain YAML and loads back to the same config. The fields of
+        ``_OMITTED_AT_DEFAULT`` are written only when set away from it.
         """
         data = _plain(asdict(self))
         # Preserve the serialized identity used by archived curriculum and seed-group resumes.
@@ -1550,8 +1567,24 @@ class TrainingConfig:
             for key in ("eval_opponent", "eval_opponent_kwargs", "eval_seat_aggregate"):
                 if stage.get(key) is None:
                     stage.pop(key, None)
+        for section, key, default in _OMITTED_AT_DEFAULT:
+            holder = data[section] if section else data
+            if holder[key] == default:
+                del holder[key]
         return data
 
+
+# ``(section, field, default)`` of the fields the curriculum runner reads that
+# were added after seed groups began recording a digest of the config
+# (``seed_runs.config_digest``). :meth:`TrainingConfig.to_dict` leaves one out
+# while it holds this value, so a config that does not use it has the digest
+# and the record it had before the field existed. A record without the key
+# means this value, which must therefore stay the field's default.
+_OMITTED_AT_DEFAULT: tuple[tuple[str, str, Any], ...] = (
+    ("ppo", "target_kl", None),
+    ("ppo", "clip_range_vf", None),
+    ("ppo", "normalize_advantage", True),
+)
 
 _SECTION_TYPES = {
     "env": EnvConfig,

@@ -55,6 +55,12 @@ class TestDefaultConfig:
         cfg2 = config_from_dict(data)
         assert cfg2.to_dict() == data
 
+    def test_the_stability_settings_load(self):
+        """target_kl, clip_range_vf and normalize_advantage used to be unknown keys."""
+        cfg = config_from_dict({"ppo": {"target_kl": "3e-2", "clip_range_vf": 5, "normalize_advantage": False}})
+        assert (cfg.ppo.target_kl, cfg.ppo.clip_range_vf, cfg.ppo.normalize_advantage) == (0.03, 5.0, False)
+        assert config_from_dict({"ppo": {"target_kl": None}}).ppo.target_kl is None
+
 
 # ---------------------------------------------------------------------------
 # Validation

@@ -658,6 +658,9 @@ RESUME_APPLIED_PPO_FIELDS: tuple[str, ...] = (
     "clip_range",
     "vf_coef",
     "max_grad_norm",
+    "target_kl",
+    "clip_range_vf",
+    "normalize_advantage",
 )
 # - Applied by other means: ``learning_rate`` / ``lr_schedule`` / ``ent_coef``
 #   are set at the start of every attempt, ``device`` is ``load``'s own

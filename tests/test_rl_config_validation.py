@@ -154,6 +154,8 @@ class TestTypeCoercion:
         ("ppo", "n_epochs", 0, "ppo.n_epochs"),
         ("ppo", "ent_coef", -0.1, "ppo.ent_coef"),
         ("ppo", "max_grad_norm", 0.0, "ppo.max_grad_norm"),
+        ("ppo", "target_kl", 0.0, "ppo.target_kl"),
+        ("ppo", "clip_range_vf", -1.0, "ppo.clip_range_vf"),
         ("ppo", "lr_schedule", "cosine", "ppo.lr_schedule"),
         ("self_play", "bot_ratio", 1.0, "self_play.bot_ratio"),
         ("self_play", "pool_size", 0, "self_play.pool_size"),
