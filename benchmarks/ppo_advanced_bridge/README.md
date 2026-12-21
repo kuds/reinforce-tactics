@@ -19,6 +19,25 @@ The records below are wins–draws–losses. Each arm sums its three frozen chec
 | Starter · historical Medium | Stochastic | 7–6–27 | 66–26–28 | 57–21–42 |
 | Starter · historical Medium | Greedy | 40–0–0 | 120–0–0 | 120–0–0 |
 
+**The greedy rows are not evidence of learning.** They are the results of one fixed rule that needs no network: always play the first entry of the legal-action table. The numbers above are unchanged; what they measure is this rule. Two checks show it.
+
+- The recorded games alone show that training did not change greedy play. In [games.csv.gz](games.csv.gz), the six trained checkpoints played 240 greedy games each, and all six have the same outcome, number of turns and number of actions in 240 of the 240. In stochastic mode that holds for none of the 240.
+- The rule was then played on the same four panels, seeds and seats (`reinforcetactics.rl.evaluation.FirstActionPolicy`, action table version 1). It reproduced the outcome, turns and actions of the trained checkpoints in all 240 games. It also won all 120 games of the entry check below and gave the same record as the greedy policy in every cell of the recruitment diagnostic.
+
+The incoming checkpoint was already close to the rule. Its greedy games have the same outcome in all 240 cases, and also the same turns and actions in 120, of which 119 are against public Advanced. Only the stochastic rows compare what the two arms learned.
+
+```python
+import collections, csv, gzip
+
+games = collections.defaultdict(set)
+with gzip.open("benchmarks/ppo_advanced_bridge/games.csv.gz", "rt") as stream:
+    for row in csv.DictReader(stream):
+        if row["mode"] == "greedy" and row["arm"] != "incoming":
+            game = (row["map"], row["opponent"], row["seat"], row["evaluation_seed"])
+            games[game].add((row["outcome"], row["turns"], row["agent_actions"]))
+print(len(games), sum(len(results) == 1 for results in games.values()))  # 240 240
+```
+
 Both arms improved stochastic play against Medium on Beginner and Starter. On Starter the public bridge won nine fewer games than the control in aggregate. Across individual training seeds the public bridge’s difference ranged from 30 percentage points lower to 12.5 points higher. Every one of the 3,360 held-out games completed with zero invalid actions. [Per-seat results and checkpoint hashes](results.csv) · [Individual game outcomes, turns and action counts](games.csv.gz)
 
 **The learner had less practice against public Advanced than the episode mix suggests.** Across 196,608 training steps per arm, historical Advanced supplied 26,152 decisions (13.3%) and public Advanced supplied 18,438 (9.4%). Both appeared in about 26.5% of completed training episodes. The public-Advanced games ended sooner. [Training exposure by seed, seat and opponent](exposure.csv)
@@ -27,7 +46,7 @@ Both arms improved stochastic play against Medium on Beginner and Starter. On St
 
 ## Starting strength on the current rules
 
-In a separate entry check, the frozen incoming policy played the stage immediately before the bridge, `beginner_mixed_50`, which draws Simple or Medium with equal probability. The stochastic policy went **12–30–78** (wins–draws–losses), with 1 win as Player 1 and 11 as Player 2. Its pooled one-sided 95% Wilson lower bound was **0.063**, below the current stage’s **0.53** threshold. The greedy policy won all 120 games. PPO screens the stochastic policy, so this archive would have stalled before the bridge on this block. The 240 entry-check games are separate from the matched comparison.
+In a separate entry check, the frozen incoming policy played the stage immediately before the bridge, `beginner_mixed_50`, which draws Simple or Medium with equal probability. The stochastic policy went **12–30–78** (wins–draws–losses), with 1 win as Player 1 and 11 as Player 2. Its pooled one-sided 95% Wilson lower bound was **0.063**, below the current stage’s **0.53** threshold. The greedy policy won all 120 games, as the first-legal-action rule does. PPO screens the stochastic policy, so this archive would have stalled before the bridge on this block. The 240 entry-check games are separate from the matched comparison.
 
 ## Protocol
 
@@ -44,7 +63,7 @@ All six runs started from the same MaskablePPO checkpoint and optimizer state. T
 
 The study scored the frozen endpoint after the fourth update. Both arms spent the full budget. The benchmark bypasses screening and early stopping during training. The full curriculum selects checkpoints on stochastic play against pure public Advanced and separately confirms the selected checkpoint on fresh games.
 
-Each checkpoint plays the same 480 held-out games. Stochastic evaluation samples from the policy that PPO trains. Greedy evaluation takes its highest-probability legal action. Each seat receives a disjoint block of episode seeds, reused across checkpoints and modes. Master is held out of this comparison.
+Each checkpoint plays the same 480 held-out games. Stochastic evaluation samples from the policy that PPO trains. Greedy evaluation takes its highest-probability legal action, which for these checkpoints is the first legal one (see [Results](#results)). Each seat receives a disjoint block of episode seeds, reused across checkpoints and modes. Master is held out of this comparison.
 
 | Evaluation opponent | Map and turn cap | Games per seat per mode | First seed for P1 | First seed for P2 |
 | --- | --- | ---: | ---: | ---: |
@@ -96,7 +115,7 @@ A separate 320-game evaluation isolated the two changes from historical to publi
 | Post-movement recruitment only | 0–0–20 | 0–0–20 | 0–0–20 | 0–0–20 |
 | Full public Advanced | 0–0–20 | 0–0–20 | 0–0–20 | 0–0–20 |
 
-Under greedy play, enabling a second recruitment pass after movement changed all 40 matched wins into losses, with either set of purchase priorities. Giving Warriors higher priority while fewer than two were fielded left every greedy outcome unchanged. Neither single-change opponent provided an intermediate win rate for this frozen stochastic policy.
+Under greedy play, enabling a second recruitment pass after movement changed all 40 matched wins into losses, with either set of purchase priorities. Giving Warriors higher priority while fewer than two were fielded left every greedy outcome unchanged. The first-legal-action rule has the same four greedy records, so these two columns show how that rule fares against each opponent, not how a learned policy does. Neither single-change opponent provided an intermediate win rate for this frozen stochastic policy.
 
 ```bash
 PYTHONHASHSEED=0 python "$study" ablate --checkpoint "$CHECKPOINT" --out "$OUT/recruitment"
