@@ -28,6 +28,7 @@ from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import TrainingConfig, config_field_values, ignored_config_fields, load_config
 from reinforcetactics.rl.evaluation import wilson_lower_bound, z_for_confidence
 from reinforcetactics.rl.imitation import load_scenarios_from_yaml
+from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = REPO_ROOT / "configs"
@@ -139,6 +140,21 @@ def test_starter_config_is_the_curriculums_first_stage_on_its_own():
     starter_values, full_values = config_field_values(starter), config_field_values(full)
     different = {path for path, value in starter_values.items() if value != full_values[path]}
     assert different == {"seed", "env.n_envs", "eval.n_eval_envs", "curriculum.stages"}
+
+
+def test_pointer_config_changes_only_the_policy():
+    """``ppo/bootstrap_pointer.yaml`` compares the two policies alone, so nothing else may drift from bootstrap.yaml."""
+    pointer = load_config(CONFIGS / "ppo" / "bootstrap_pointer.yaml")
+    full = load_config(CONFIGS / "ppo" / "bootstrap.yaml")
+    changed = {"ppo.policy", "ppo.policy_kwargs", "env.include_action_descriptors"}
+    for mine, theirs in ((pointer, full), (bootstrap.resolve_config(pointer), bootstrap.resolve_config(full))):
+        values, full_values = config_field_values(mine), config_field_values(theirs)
+        assert {path for path, value in values.items() if value != full_values[path]} == changed
+    # The canonical file keeps the flat head, and the pointer policy is the one Phase B trains.
+    assert full.ppo.policy == "MultiInputPolicy" and not full.env.include_action_descriptors
+    phase_b = load_config(CONFIGS / "ppo" / "bootstrap_phase_b.yaml")
+    assert (pointer.ppo.policy, pointer.ppo.policy_kwargs) == (phase_b.ppo.policy, phase_b.ppo.policy_kwargs)
+    assert pointer.env.include_action_descriptors and policy_requires_action_descriptors(pointer.ppo.policy)
 
 
 # ---------------------------------------------------------------------------

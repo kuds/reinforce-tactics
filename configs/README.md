@@ -11,6 +11,7 @@ Configs are grouped by algorithm:
 |------|-----------|-------|
 | `ppo/maskable_ppo.yaml` | MaskablePPO | Starter: the curriculum's first stage on its own (SimpleBot on the 6x6 starter map), for `train_bootstrap.py` |
 | `ppo/bootstrap.yaml` | MaskablePPO | Full multi-stage curriculum (entry point for production training) |
+| [`ppo/bootstrap_pointer.yaml`](ppo/bootstrap_pointer.yaml) | MaskablePPO | The full curriculum with `SpatialPointerPolicy`, which scores each legal action from its descriptor, in place of the flat head; nothing else differs |
 | [`ppo/bootstrap_advanced_bridge.yaml`](ppo/bootstrap_advanced_bridge.yaml) | MaskablePPO | Full curriculum with a 25% public Advanced bridge on Beginner and a pure-Advanced promotion gate |
 | [`ppo/advanced_bridge_handoff.yaml`](ppo/advanced_bridge_handoff.yaml) | MaskablePPO | Start at the bridge from a confirmed Beginner checkpoint and train the remaining 15 stages with their full budgets |
 | [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |

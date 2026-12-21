@@ -227,6 +227,16 @@ eval:
   # one PPO trains). The greedy number is not recorded per eval: that would
   # nearly double eval time. For the v52a comparison, evaluate each stage's
   # best_model.zip in both modes after the run.
+  #
+  # Do not switch the gate to the greedy policy while ppo.policy is the flat
+  # head. Its greedy choice can settle on index 0, the first legal action,
+  # whatever the state: three checkpoints trained on starter_simple chose it in
+  # 1,085 of 1,085 greedy decisions. That rule needs no learning to pass:
+  # played without a network it won 315 of 320 games on the first 16 stages
+  # below (10 per seat and stage), so a greedy gate could promote a policy that
+  # has learned nothing else as far as skirmish. Every eval records how often
+  # the greedy choice is index 0 (policy_health.greedy_first_action_rate).
+  # bootstrap_pointer.yaml has a policy that reads the actions instead.
   eval_deterministic: false
   eval_both_modes: false
   # 8 eval envs in worker processes, one batched predict per step. Assumed
