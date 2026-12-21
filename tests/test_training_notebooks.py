@@ -267,6 +267,8 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
             n_steps=8,
             batch_size=8,
             n_epochs=1,
+            gamma=0.97,
+            ent_coef=0.01,
             device="cpu",
             policy_kwargs={"channels": 8, "num_res_blocks": 1, "global_hidden_dim": 16, "action_hidden_dim": 8},
         )
@@ -275,21 +277,43 @@ def test_ppo_training_notebook_self_play_bootstrap_handoff_and_resume(tmp_path, 
     finally:
         ptr_env.close()
 
+    # As the shipped self_play.yaml, the config does not say how to discount (a saved config names every field).
+    raw = cfg.to_dict()
+    del raw["ppo"]["turn_discounting"], raw["env"]["per_turn_potential"]
+    handoff_cfg_path = tmp_path / "tiny_handoff.json"
+    handoff_cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+
     ns_ho: dict = {"SAVE_DIR": tmp_path / "out_ho", "USE_GOOGLE_DRIVE": False, "DEVICE": "cpu"}
     exec(imports_src, ns_ho)
-    cfg_ho_src = configure_src.replace('Path("configs/self_play/self_play.yaml")', f"Path({str(tiny_cfg_path)!r})").replace(
+    cfg_ho_src = configure_src.replace('Path("configs/self_play/self_play.yaml")', f"Path({str(handoff_cfg_path)!r})").replace(
         "BOOTSTRAP_CHECKPOINT = None", f"BOOTSTRAP_CHECKPOINT = {str(handoff_ckpt)!r}"
     )
     exec(cfg_ho_src, ns_ho)
     assert ns_ho["INCLUDE_ACTION_DESCRIPTORS"] is True
     exec(envs_src, ns_ho)
     exec(model_src, ns_ho)
-    try:
-        assert isinstance(ns_ho["model"], TurnDiscountedMaskablePPO)
-        assert isinstance(ns_ho["model"].policy, SpatialPointerPolicy)
-    finally:
-        ns_ho["vec_env"].close()
-        ns_ho["eval_env"].close()
+    exec(train_src, ns_ho)
+    exec(save_src, ns_ho)
+    assert isinstance(ns_ho["model"], TurnDiscountedMaskablePPO)
+    assert isinstance(ns_ho["model"].policy, SpatialPointerPolicy)
+    # The envs pay the shaping reward as the checkpoint's critic discounts it (they paid it on every step).
+    for env in (ns_ho["vec_env"].unwrapped.envs[0], ns_ho["eval_env"]):
+        assert (env.unwrapped.per_turn_potential, env.unwrapped.gamma) == (True, 0.97)
+    handed_off = load_config(ns_ho["RUN_DIR"] / "resolved_config.yaml")
+    assert (handed_off.ppo.turn_discounting, handed_off.env.per_turn_potential) == (True, True)
+    # The record holds the settings that trained, which are the checkpoint's (it held the config's).
+    record = json.loads((ns_ho["RUN_DIR"] / "config.json").read_text(encoding="utf-8"))
+    assert (record["extra"]["policy"], record["extra"]["turn_discounting"]) == ("SpatialPointerPolicy", True)
+    trained = record["hyperparams"]
+    assert (
+        (trained["n_steps"], trained["gamma"], trained["ent_coef"])
+        == (8, 0.97, 0.01)
+        != (
+            cfg.ppo.n_steps,
+            cfg.ppo.gamma,
+            cfg.ppo.ent_coef,
+        )
+    )
 
 
 @pytest.mark.parametrize("label", ["feudal", "alphazero"])
