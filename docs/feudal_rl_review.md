@@ -107,6 +107,18 @@ below a tenth of its first update's, and stops with an error on non-finite
 weights. On SIGTERM or Ctrl-C it saves `interrupted_model.pt` and exits 143
 or 130; `final_model.pt` is written only by a run that reached its total.
 
+The goal reward used to be paid in full on every step a unit stood on the
+goal cell. At the default scales, with the goal fixed on the enemy HQ of
+`maps/1v1/starter.csv`, a scripted unit collected a discounted worker return
+of 85.7 for standing on it for the rest of a 500-step episode and 7.3 for
+capturing it. The default is now `feudal.intrinsic_reward_form: potential`
+(`--intrinsic-reward-form`): each step pays `gamma * phi(s') - phi(s)` under
+the goal the step was taken for, a capture or a kill at the goal pays once,
+and phi is 0 when the game ends. The same two behaviours then return 0.1 and
+1.2. A checkpoint records its form. One that names none was trained on the
+old form (`level`), and `--resume` continues it there unless
+`--intrinsic-reward-form` says otherwise.
+
 ---
 
 ## Still open

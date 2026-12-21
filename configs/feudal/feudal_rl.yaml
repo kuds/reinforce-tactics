@@ -83,10 +83,16 @@ feudal:
   # losses reach 1e4 and both policies collapse to one action within two
   # updates. 0.001 puts a win or loss at +/-1.
   reward_scale: 0.001
-  # Multiplier on the worker's goal (intrinsic) reward, which is paid every
-  # step and runs from -10 to about +15 unscaled. 0.1 keeps it the same order
-  # as the scaled env reward. Not tuned beyond that.
+  # Multiplier on the worker's goal (intrinsic) reward: unscaled, reaching the
+  # goal cell pays about +5 once. 0.1 keeps it the same order as the scaled
+  # env reward. Not tuned beyond that.
   intrinsic_reward_scale: 0.1
+  # potential: the goal reward is the change gamma * phi(s') - phi(s) of a
+  # potential that is highest on the goal, plus one payment for a capture or a
+  # kill there. level: the state itself is paid on every step, so standing on
+  # the goal earns more than achieving it. Checkpoints from before this field
+  # were trained on level, and --resume keeps them on it.
+  intrinsic_reward_form: potential
 
 eval:
   eval_freq: 10000

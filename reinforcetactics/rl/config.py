@@ -281,9 +281,19 @@ class FeudalConfig:
     # 0.001 puts a win or loss at +/-1.
     reward_scale: float = 0.001
     # Multiplier on the worker's goal (intrinsic) reward inside
-    # collect_rollout, which is paid every step and runs from -10 to about
-    # +15 unscaled. 0.1 keeps it the same order as the scaled env reward.
+    # collect_rollout. Unscaled, reaching the goal cell pays about +5 once.
+    # 0.1 keeps it the same order as the scaled env reward.
     intrinsic_reward_scale: float = 0.1
+    # How the goal reward is paid. "potential" pays the change
+    # gamma * phi(s', goal) - phi(s, goal), and a capture or a kill once.
+    # "level" pays the state itself on every step, so standing on the goal
+    # earned more than achieving it: it is the only formula there was before
+    # this field, kept so that a checkpoint trained on it can continue on it
+    # (train_feudal_rl.py --resume does so unless a flag names the other).
+    intrinsic_reward_form: str = "potential"
+
+
+FEUDAL_INTRINSIC_REWARD_FORMS: tuple[str, ...] = ("potential", "level")
 
 
 @dataclass
@@ -1420,6 +1430,10 @@ class TrainingConfig:
         _require(
             fd.intrinsic_reward_scale >= 0.0,
             f"feudal.intrinsic_reward_scale must be >= 0, got {fd.intrinsic_reward_scale}",
+        )
+        _require(
+            fd.intrinsic_reward_form in FEUDAL_INTRINSIC_REWARD_FORMS,
+            f"feudal.intrinsic_reward_form must be one of {FEUDAL_INTRINSIC_REWARD_FORMS}, got {fd.intrinsic_reward_form!r}",
         )
 
         # -- alphazero ------------------------------------------------------

@@ -70,7 +70,7 @@ from reinforcetactics.rl.cli_config import (
     resolve_cli_config,
     usage_error,
 )
-from reinforcetactics.rl.config import EnvConfig, apply_overrides
+from reinforcetactics.rl.config import FEUDAL_INTRINSIC_REWARD_FORMS, EnvConfig, apply_overrides
 from reinforcetactics.rl.gym_env import accepted_opponents
 from reinforcetactics.rl.masking import build_env
 from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device, seed_everything
@@ -107,11 +107,13 @@ INTERRUPTED_MODEL = "interrupted_model.pt"
 _ENV_FIELDS_NOT_FORWARDED = ("per_turn_potential", "include_action_descriptors", "max_flat_actions", "flat_action_version")
 
 # The settings that define the rewards the agent's value heads learn. A
-# --resume keeps the checkpoint's unless a flag names one: two of their
+# --resume keeps the checkpoint's unless a flag names one: three of their
 # defaults changed (reward_scale 1.0 -> 0.001, intrinsic_reward_scale 1.0 ->
-# 0.1), and a run resumed with the command that started it went on against
-# value targets 1000x smaller than the ones its heads had learned, unannounced.
-REWARD_SETTINGS = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
+# 0.1, and the goal reward's form from "level" to "potential"), and a run
+# resumed with the command that started it went on against value targets
+# 1000x smaller than the ones its heads had learned, unannounced.
+REWARD_SCALES = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
+REWARD_SETTINGS = (*REWARD_SCALES, "intrinsic_reward_form")
 
 # A collapsed policy: its entropy at a small fraction of the first update's,
 # or the env rejecting most of a rollout's actions.
@@ -195,7 +197,7 @@ def _make_training_state(
     Including ``last_snapshot_step`` lets self-play resume cleanly: the
     snapshot cadence picks up where it left off rather than firing
     immediately on the first post-resume update. ``reward_settings`` (the
-    run's :data:`REWARD_SETTINGS`) and ``map_seed`` (its generated map's,
+    run's :data:`REWARD_SCALES`; the agent itself saves the form) and ``map_seed`` (its generated map's,
     None on a map file) are what a ``--resume`` keeps.
     """
     state: dict[str, Any] = {
@@ -214,7 +216,7 @@ def _make_training_state(
 
 
 def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], str] | None:
-    """The :data:`REWARD_SETTINGS` a feudal checkpoint was trained with, and the file they were read from; None if unrecorded.
+    """The :data:`REWARD_SCALES` a feudal checkpoint was trained with, and the file they were read from; None if unrecorded.
 
     A checkpoint this trainer saves carries them in its ``training_state``.
     An older one (or a self-play snapshot) is read through the
@@ -226,18 +228,26 @@ def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], 
     state = torch.load(checkpoint, map_location="cpu", weights_only=True).get("training_state") or {}
     settings = state.get("reward_settings")
     if isinstance(settings, dict):
-        return {key: float(settings[key]) for key in REWARD_SETTINGS if key in settings}, str(checkpoint)
+        return {key: float(settings[key]) for key in REWARD_SCALES if key in settings}, str(checkpoint)
     found = checkpoint_run_record(checkpoint)
     if found is not None:
         record, path = found
         values = {
             key: float(record[key])
-            for key in REWARD_SETTINGS
+            for key in REWARD_SCALES
             if isinstance(record.get(key), (int, float)) and not isinstance(record.get(key), bool)
         }
         if values:
             return values, str(path)
     return None
+
+
+def recorded_reward_form(checkpoint: str | Path) -> str | None:
+    """The goal-reward formula a feudal checkpoint names in its ``hyperparams``; None for one saved before they named it."""
+    import torch
+
+    hyperparams = torch.load(checkpoint, map_location="cpu", weights_only=True).get("hyperparams") or {}
+    return hyperparams.get("intrinsic_reward_form")
 
 
 # What every checkpoint this trainer saves holds (FeudalRLAgent.save_checkpoint).
@@ -275,7 +285,9 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
     (:func:`reinforcetactics.experiments.run_context.resume_settings`).
     Sets ``args`` and ``args._cfg``, ``args._resume_reward_settings`` (what
     ``config.json`` records under ``resume``) and ``args._resume_notes`` (what
-    the run logs once its log is open). A file that does not load leaves
+    the run logs once its log is open). A checkpoint that names no
+    ``intrinsic_reward_form`` was trained on ``"level"``, the only one before
+    the form was recorded. A file that does not load leaves
     the settings as they are, with a warning: the run's own load of the
     checkpoint reports what is wrong with it.
     """
@@ -284,6 +296,7 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
     args._resume_reward_settings = None
     try:
         found = recorded_reward_settings(args.resume)
+        form = recorded_reward_form(args.resume)
     except Exception as exc:  # torch.load's errors for a file that is not a checkpoint have no common base
         args._resume_notes = [
             (
@@ -293,30 +306,44 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
             )
         ]
         return
+    args._resume_notes = []
+    _keep_recorded(
+        args,
+        resolved,
+        {"intrinsic_reward_form": form or "level"},
+        f"recorded in {args.resume}" if form else f"{args.resume} names none, so it is from before there was another",
+    )
     if found is None:
-        args._resume_notes = [
+        scales = ", ".join(f"{key}={current[key]}" for key in REWARD_SCALES)
+        args._resume_notes.append(
             (
                 logging.WARNING,
-                f"--resume: {args.resume} does not record the reward settings it was trained with (no "
-                f"training_state entry, no config.json in its run directory): continuing with {settings}. If the "
+                f"--resume: {args.resume} does not record the reward scales it was trained with (no "
+                f"training_state entry, no config.json in its run directory): continuing with {scales}. If the "
                 "run used other values, pass them",
             )
-        ]
+        )
         return
     recorded, source = found
-    kept, args._resume_notes = resume_settings(
+    _keep_recorded(args, resolved, recorded, f"recorded in {source}")
+    args._resume_reward_settings = {"source": source, **recorded, "intrinsic_reward_form": form or "level"}
+
+
+def _keep_recorded(args: argparse.Namespace, resolved: ResolvedCli, recorded: dict[str, Any], source: str) -> None:
+    """Set ``args`` and ``args._cfg`` to the ``recorded`` values no flag overrides; adds to ``args._resume_notes``."""
+    kept, notes = resume_settings(
         recorded,
-        current,
+        {key: getattr(args, key) for key in recorded},
         on_command_line=resolved.explicit,
-        options={key: "--" + key.replace("_", "-") for key in REWARD_SETTINGS},
-        source=f"recorded in {source}",
-        in_config_file=[key for key in REWARD_SETTINGS if resolved.given(key) and key not in resolved.explicit],
+        options={key: "--" + key.replace("_", "-") for key in recorded},
+        source=source,
+        in_config_file=[key for key in recorded if resolved.given(key) and key not in resolved.explicit],
     )
+    args._resume_notes += notes
     for key, value in kept.items():
         setattr(args, key, value)
     if kept:
         args._cfg = apply_overrides(args._cfg, {_ARG_TO_CONFIG_PATH[key]: value for key, value in kept.items()})
-    args._resume_reward_settings = {"source": source, **recorded}
 
 
 def recorded_map_seed(checkpoint: str | Path) -> tuple[int, str] | None:
@@ -595,6 +622,8 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
     # Every checkpoint (the self-play snapshots first of all) records the
     # settings of the env this run trains in, not a resumed checkpoint's.
     agent.env_settings = env_settings_of(env)
+    # parse_args took a resumed checkpoint's form over unless a flag named another.
+    agent.intrinsic_reward_form = args.intrinsic_reward_form
 
     total_timesteps = int(resume_state.get("total_timesteps", 0))
     start_timesteps = total_timesteps
@@ -668,6 +697,7 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
     print(f"Worker reward alpha:    {args.worker_reward_alpha}")
     print(f"Reward scale:           {args.reward_scale}")
     print(f"Intrinsic reward scale: {args.intrinsic_reward_scale}")
+    print(f"Intrinsic reward form:  {args.intrinsic_reward_form}")
     print(f"LR schedule:            {args.lr_schedule}")
     print(f"Updates to run:         {num_updates}  (starting at {total_timesteps} transitions)")
     print(f"Steps per full update:  {steps_per_update}\n")
@@ -680,7 +710,7 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             last_eval_step,
             last_ckpt_step,
             last_snapshot_step,
-            reward_settings={key: getattr(args, key) for key in REWARD_SETTINGS},
+            reward_settings={key: getattr(args, key) for key in REWARD_SCALES},
             map_seed=env_kwargs.get("map_seed"),
         )
 
@@ -904,6 +934,7 @@ _ARG_TO_CONFIG_PATH = {
     "worker_lr_scale": "feudal.worker_lr_scale",
     "reward_scale": "feudal.reward_scale",
     "intrinsic_reward_scale": "feudal.intrinsic_reward_scale",
+    "intrinsic_reward_form": "feudal.intrinsic_reward_form",
     "lr_schedule": "ppo.lr_schedule",
     "max_steps": "env.max_steps",
     "opponent_snapshot_freq": "self_play.snapshot_freq",
@@ -1037,8 +1068,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--intrinsic-reward-scale",
         type=float,
-        help="Multiplier applied to the worker's goal (intrinsic) reward inside collect_rollout, which is paid "
-        "every step and runs from -10 to about +15 unscaled (with --resume: the checkpoint's, unless given here)",
+        help="Multiplier applied to the worker's goal (intrinsic) reward inside collect_rollout, where reaching the "
+        "goal cell pays about +5 unscaled (with --resume: the checkpoint's, unless given here)",
+    )
+    parser.add_argument(
+        "--intrinsic-reward-form",
+        type=str,
+        choices=FEUDAL_INTRINSIC_REWARD_FORMS,
+        help="How the goal reward is paid: 'potential' pays progress towards the goal and its achievement once; "
+        "'level' pays the state itself on every step, which rewards standing on the goal above achieving it "
+        "(with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument(
         "--lr-schedule",
