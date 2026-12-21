@@ -392,6 +392,87 @@ class TestFeudalRLAgentTraining:
         assert metrics["manager_grad_norm"] >= 0.0
 
 
+class TestUpdateFollowsTheAdvantage:
+    """A few updates on a fixed batch of two choices from one state make the one that paid off more likely.
+
+    Nothing else checks the direction: with the sign of a policy loss
+    flipped, every loss stays finite and the weights still change.
+    """
+
+    UPDATE = {"n_epochs": 5, "batch_size": 2, "clip_range": 0.2, "ent_coef": 0.0, "vf_coef": 0.0, "max_grad_norm": 0.5}
+
+    @staticmethod
+    def _agent():
+        torch.manual_seed(0)
+        np.random.seed(0)
+        agent = FeudalRLAgent(_make_obs_space(), grid_width=GRID_W, grid_height=GRID_H, device="cpu")
+        agent.setup_training(learning_rate=1e-3)
+        return agent
+
+    # Actions are (type, unit type, from x, from y, to x, to y), goals (x, y, type). The two differ in one head's choice.
+    @pytest.mark.parametrize(
+        ("good", "bad"),
+        [
+            pytest.param([1, 0, 2, 2, 3, 3], [4, 0, 2, 2, 3, 3], id="action_type"),
+            pytest.param([1, 0, 2, 2, 3, 3], [1, 0, 4, 1, 3, 3], id="source"),
+            pytest.param([0, 1, 2, 2, 2, 2], [0, 5, 2, 2, 2, 2], id="unit_type"),
+            pytest.param([1, 0, 2, 2, 3, 3], [1, 0, 2, 2, 0, 5], id="target"),
+        ],
+    )
+    def test_worker(self, good, bad):
+        agent, obs, goal = self._agent(), _make_obs(), np.array([4.0, 4.0, 2.0])
+        masks = {key: torch.as_tensor(np.stack([mask] * 2)) for key, mask in STEP_MASKS.items()}
+
+        def log_probs():
+            with torch.no_grad():
+                features = agent.feature_extractor(agent._batch_obs_to_tensor(*(np.stack([v] * 2) for v in obs.values())))
+                goals = torch.as_tensor(np.stack([goal] * 2)).float()
+                return agent.worker.evaluate_action(features, goals, torch.tensor([good, bad]), masks=masks)[0]
+
+        before = log_probs()
+        buf = FeudalRolloutBuffer()
+        for action, log_prob, reward in zip((good, bad), before.tolist(), (1.0, -1.0)):
+            buf.add_worker_step(obs, np.array(action), log_prob, 0.0, goal, 0.0, reward, True, 0.5, masks=STEP_MASKS)
+        buf.finalize()
+        buf.compute_advantages(last_w_value=0.0, last_m_value=0.0, gamma=0.99, gae_lambda=0.95)
+        agent.update(buf, **self.UPDATE)
+        after = log_probs()
+        assert after[0] > before[0]
+        assert after[0] - after[1] > before[0] - before[1]
+
+    @pytest.mark.parametrize(
+        ("good", "bad"),
+        [
+            pytest.param([4, 4, 2], [1, 4, 2], id="goal_x"),
+            pytest.param([4, 4, 2], [4, 0, 2], id="goal_y"),
+            pytest.param([4, 4, 2], [4, 4, 1], id="goal_type"),
+        ],
+    )
+    def test_manager(self, good, bad):
+        agent, obs = self._agent(), _make_obs()
+
+        def log_probs():
+            with torch.no_grad():
+                features = agent.feature_extractor(agent._batch_obs_to_tensor(*(np.stack([v] * 2) for v in obs.values())))
+                return agent.manager.evaluate_goal(features, torch.tensor([good, bad]).float())[0]
+
+        before = log_probs()
+        buf = FeudalRolloutBuffer()
+        for goal, log_prob, reward in zip((good, bad), before.tolist(), (1.0, -1.0)):
+            buf.add_manager_step(obs, np.array(goal, dtype=np.float32), log_prob, 0.0)
+            # The worker's steps pay nothing, so its update leaves the shared encoder alone.
+            buf.add_worker_step(
+                obs, np.array([5, 0, 0, 0, 0, 0]), 0.0, 0.0, np.array(goal), 0.0, 0.0, True, 0.5, masks=STEP_MASKS
+            )
+            buf.end_manager_segment(reward, done=True, segment_length=1)
+        buf.finalize()
+        buf.compute_advantages(last_w_value=0.0, last_m_value=0.0, gamma=0.99, gae_lambda=0.95)
+        agent.update(buf, **self.UPDATE)
+        after = log_probs()
+        assert after[0] > before[0]
+        assert after[0] - after[1] > before[0] - before[1]
+
+
 # ---------------------------------------------------------------------------
 # FeudalRLAgent: checkpoint save/load
 # ---------------------------------------------------------------------------
