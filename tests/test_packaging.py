@@ -14,10 +14,13 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REQUIREMENTS = REPO_ROOT / "requirements.txt"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+PRE_COMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
 
 
 def _normalize(name: str) -> str:
@@ -85,3 +88,32 @@ def test_all_extra_references_every_other_extra(pyproject):
     referenced = {name.split("[", 1)[1].rstrip("]") for name in extras["all"] if "[" in name}
     expected = set(extras) - {"all"}
     assert referenced == expected, f"[all] should reference exactly {sorted(expected)}, got {sorted(referenced)}"
+
+
+@pytest.mark.parametrize("tool", ["ruff", "mypy"])
+def test_the_dev_extra_holds_the_only_pin_of_each_linter(pyproject, tool):
+    """CI and the pre-commit hooks run the ruff and mypy the [dev] extra pins, and no other.
+
+    ruff was pinned three times: here, in the workflow's own ``pip install`` and
+    as ruff-pre-commit's ``rev:``. Each moved separately (Dependabot's pip
+    updates reach only this file), so a bump left the linter CI ran and the
+    one the hook ran apart. mypy was unpinned, and a new release broke CI.
+    """
+    project = pyproject["project"]
+    pins = [dep for dep in project["optional-dependencies"]["dev"] if _requirement_names([dep]) == {tool}]
+    assert len(pins) == 1 and re.fullmatch(rf"{tool}==\d+(\.\d+)+", pins[0]), f"[dev] should pin {tool} exactly: {pins}"
+    elsewhere = [project["dependencies"], REQUIREMENTS.read_text(encoding="utf-8").splitlines()]
+    elsewhere += [deps for extra, deps in project["optional-dependencies"].items() if extra != "dev"]
+    assert not any(tool in _requirement_names(deps) for deps in elsewhere), f"{tool} is listed outside [dev]"
+    for workflow in sorted(WORKFLOWS.glob("*.y*ml")):
+        own_install = rf"pip3? install[^\n]*\b{tool}\b|\b{tool}\s*[=<>~!]="
+        assert not re.search(own_install, workflow.read_text(encoding="utf-8")), f"{workflow.name} installs {tool} itself"
+    ci = yaml.safe_load((WORKFLOWS / "python-package.yml").read_text(encoding="utf-8"))
+    runs = [step.get("run", "") for job in ci["jobs"].values() for step in job["steps"]]
+    assert any(re.search(r"""pip install -e ["']?\.\[dev\]""", run) for run in runs), "CI must install the [dev] extra"
+    config = yaml.safe_load(PRE_COMMIT_CONFIG.read_text(encoding="utf-8"))
+    remote = [repo["repo"] for repo in config["repos"] if repo["repo"] != "local" and tool in repo["repo"]]
+    assert not remote, f"{remote} pins {tool} with its rev; run it from the environment (repo: local)"
+    hooks = [hook for repo in config["repos"] if repo["repo"] == "local" for hook in repo["hooks"]]
+    mine = [hook for hook in hooks if hook["entry"].split()[0] == tool]
+    assert mine and all(hook["language"] == "system" for hook in mine), mine

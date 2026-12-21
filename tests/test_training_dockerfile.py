@@ -108,3 +108,53 @@ def test_the_default_command_runs_where_the_entrypoint_syncs(monkeypatch):
     for path in needed:
         assert (REPO_ROOT / path).is_file(), path
         assert not docker_excludes(path, rules), f"{path} is not in the image, so its default command cannot run"
+
+
+def _nvidia_packages(major: str, minor: str) -> set[str]:
+    """What nvidia/cuda:<major>.<minor>.x-base installs from NVIDIA's apt repository.
+
+    Read from the 13.2.1-base-ubuntu24.04 image's /var/lib/dpkg/status: the
+    keyring, the CUDA runtime, the cuda-compat driver libraries and the three
+    config packages the runtime depends on.
+    """
+    return {
+        "cuda-keyring",
+        f"cuda-cudart-{major}-{minor}",
+        f"cuda-compat-{major}-{minor}",
+        f"cuda-toolkit-{major}-{minor}-config-common",
+        f"cuda-toolkit-{major}-config-common",
+        "cuda-toolkit-config-common",
+    }
+
+
+def test_the_os_upgrade_runs_with_the_cuda_packages_held():
+    """The base's OS packages date from its build, so the image upgrades them, but not NVIDIA's.
+
+    NVIDIA publishes no newer 13.2.x image, so nothing but ``apt-get upgrade``
+    brings in Ubuntu's security fixes. NVIDIA's apt repository carries newer
+    cuda-compat drivers and later CUDA minors' config packages, which an
+    unheld upgrade would install over the CUDA 13.2 runtime the FROM line picks.
+    """
+    instructions = _instructions((REPO_ROOT / "Dockerfile").read_text(encoding="utf-8"))
+    base = next(args for keyword, args in instructions if keyword == "FROM")
+    version = re.fullmatch(r"nvidia/cuda:(\d+)\.(\d+)\.\d+-base-ubuntu\S+", base)
+    assert version, f"{base}: the held package names below are the nvidia/cuda base image's"
+    (apt,) = [args for keyword, args in instructions if keyword == "RUN" and "apt-get" in args]
+    steps = [step.strip() for step in apt.split("&&")]
+
+    def step(pattern: str) -> int:
+        found = [i for i, s in enumerate(steps) if re.fullmatch(pattern, s)]
+        assert found, f"no `{pattern}` in the apt RUN: {apt}"
+        return found[0]
+
+    noninteractive = (
+        steps[0] == "export DEBIAN_FRONTEND=noninteractive" or ("ARG", "DEBIAN_FRONTEND=noninteractive") in instructions
+    )
+    assert noninteractive, "an upgrade that asks a debconf question has no terminal to answer it"
+    update, hold, upgrade, install = (
+        step(p) for p in (r"apt-get update", r"apt-mark hold .+", r"apt-get upgrade -y", r"apt-get install .+")
+    )
+    assert update < hold < upgrade < install, "hold the CUDA packages after the update and before the upgrade"
+    missing = _nvidia_packages(*version.groups()) - set(steps[hold].split()[2:])
+    assert not missing, f"the upgrade would move these NVIDIA packages: {sorted(missing)}"
+    assert steps[-1] == "rm -rf /var/lib/apt/lists/*", "the package lists stay out of the layer"

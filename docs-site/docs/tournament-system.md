@@ -306,7 +306,7 @@ For more advanced tournament features, see the Docker-based tournament runner in
 
 ```bash
 cd docker/tournament
-docker-compose up --build
+docker compose up --build
 ```
 
 The Docker tournament runner includes:

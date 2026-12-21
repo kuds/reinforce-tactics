@@ -98,7 +98,7 @@ POOL_VALUES = ("SubprocVecEnv", "ProcessPoolExecutor", "Pool")
 # Rule 3: where Pool(...) and ProcessPoolExecutor(...) take initializer positionally (initargs follows).
 INITIALIZER_POSITIONS = {"Pool": 1, "ProcessPoolExecutor": 2}
 LOGGING_RULES = ("T20", "G004", "TID251")
-# Every code of the logging linters in ruff 0.17.7: `ruff check .` reports each one everywhere,
+# Every code of the logging linters in ruff 0.17.8: `ruff check .` reports each one everywhere,
 # except T20 and TID251 where ALLOWED_IGNORES says so and the grandfathered debt below.
 RULE_CODES = (
     *("G001", "G002", "G003", "G004", "G010", "G101", "G201", "G202"),

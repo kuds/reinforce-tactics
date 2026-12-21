@@ -220,7 +220,7 @@ Run bot tournaments in a containerized environment:
 
 ```bash
 cd docker/tournament
-docker-compose up --build
+docker compose up --build
 ```
 
 Configure bots, maps, and settings in `docker/tournament/config.json`. See `docker/tournament/README.md` for details.
@@ -280,7 +280,9 @@ mypy .                # types — the whole tree, not just reinforcetactics/
 pytest                # tests, with the coverage gate from pyproject.toml
 ```
 
-`pre-commit install` wires up all four except `pytest`.
+`pre-commit install` wires up all four except `pytest`. The ruff and mypy hooks
+run the versions the `[dev]` extra pins (the same ones CI installs) from the
+active environment, so commit from the environment you installed it into.
 
 ## License
 
