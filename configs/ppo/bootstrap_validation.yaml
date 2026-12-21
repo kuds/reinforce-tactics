@@ -153,6 +153,8 @@ curriculum:
       min_timesteps_before_promotion: 25_000
       ent_coef: {start: 0.10, end: 0.05, schedule: linear}
 
+    # Stages 2-3 anneal ent_coef as in bootstrap.yaml, each over its own
+    # anneal_horizon (validation_run_config.md §6.1, §10.13).
     - name: starter_mixed_random_simple
       map_file: maps/1v1/starter.csv
       opponent: mixed
@@ -162,7 +164,7 @@ curriculum:
       max_timesteps: 300_000        # bootstrap.yaml 500_000
       anneal_horizon: 200_000       # bootstrap.yaml 300_000
       min_timesteps_before_promotion: 25_000
-      ent_coef: 0.05
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
 
     - name: starter_random
       map_file: maps/1v1/starter.csv
@@ -172,7 +174,7 @@ curriculum:
       max_timesteps: 400_000        # bootstrap.yaml 750_000
       anneal_horizon: 250_000       # bootstrap.yaml 400_000
       min_timesteps_before_promotion: 25_000
-      ent_coef: 0.05
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
 
     - name: starter_mixed_random_medium
       map_file: maps/1v1/starter.csv

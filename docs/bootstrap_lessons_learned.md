@@ -2275,3 +2275,31 @@ highest-leverage non-tuning change on the board.
 
 `gamma`/horizon → multi-seed harness → (economy + structure-HP + regen) bundle
 → entropy re-spike → action-representation refactor.
+
+## The stochastic gate needs a committed policy (2026-12-21 slice)
+
+The first validation slice (`20261221_154444_slice_s42`, seed 42, on a
+4-vCPU CPU box) stalled at `starter_mixed_random_simple`. A two-arm rerun of
+that stage and fresh-seed evals followed; the full record is
+[`validation_run_config.md` §6.1](validation_run_config.md).
+
+### Lessons (this chapter)
+
+1. **Under a sampled gate, entropy is part of the score.** At a constant
+   `ent_coef` 0.05 the greedy policy won 200/200 fresh games and the sampled
+   one 0.64–0.715 (0.725 for the stage-1 checkpoint they started from),
+   against a bar of 91 of 120. The entropy lessons above (v20,
+   v45) come from runs gated greedy in seat 1, where entropy never entered the
+   gate metric.
+2. **A stall with greedy play at 100% is a calibration finding, not a skill
+   gap.** Annealing stage 2 to 0.02 gave 113/120 at the gate and 180/200 on
+   fresh games. The untouched stage-1 checkpoint sampled at temperature 0.8
+   gave 175/200 (paired p 0.50): the gain is sharpening.
+3. **A constant coefficient re-flattens a sharpened policy.** Stage 3 at 0.05,
+   started from the annealed stage-2 policy, took normalized entropy from 0.69
+   to 0.79 and wins from 71 to 55 of 80 in three PPO updates. So stages 2–3
+   both anneal 0.05→0.01; stages 4–5 stay at 0.05.
+4. **On starter the measured failure was too much entropy, not too little.**
+   That is the opposite of the "Starting entropy re-spike" lever above and of
+   v20's lesson. Both still apply at map changes, which is one reason the
+   change stops at stage 3.

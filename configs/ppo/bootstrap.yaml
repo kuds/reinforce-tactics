@@ -289,6 +289,9 @@ curriculum:
       min_timesteps_before_promotion: 25_000
       ent_coef: {start: 0.10, end: 0.05, schedule: linear}
 
+    # Anneals so the sampled policy commits: at a constant 0.05 this stage stalled
+    # in 2 of 2 runs (the slice and an A/B control) while greedy play won every
+    # game (validation_run_config.md §6.1, §10.13).
     - name: starter_mixed_random_simple
       map_file: maps/1v1/starter.csv
       opponent: mixed
@@ -298,8 +301,10 @@ curriculum:
       max_timesteps: 500_000
       anneal_horizon: 300_000
       min_timesteps_before_promotion: 25_000
-      ent_coef: 0.05
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
 
+    # Same schedule: a constant 0.05 re-flattens the policy stage 2 sharpened
+    # (validation_run_config.md §6.1, §10.13).
     - name: starter_random
       map_file: maps/1v1/starter.csv
       opponent: random
@@ -308,7 +313,7 @@ curriculum:
       max_timesteps: 750_000
       anneal_horizon: 400_000
       min_timesteps_before_promotion: 25_000
-      ent_coef: 0.05
+      ent_coef: {start: 0.05, end: 0.01, schedule: linear}
 
     - name: starter_mixed_random_medium
       map_file: maps/1v1/starter.csv

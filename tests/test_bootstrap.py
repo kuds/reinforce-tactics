@@ -753,14 +753,25 @@ class TestCurriculumLoading:
         assert isinstance(cfg.ppo.ent_coef, (int, float))
         assert isinstance(cfg.ppo.clip_range, (int, float))
         by_name = {s.name: s for s in cfg.curriculum.stages}
-        # Starter stages inherit env max_turns (no per-stage override). They
-        # do bump ent_coef above the global ppo.ent_coef floor so the early
-        # random/simple curriculum sees enough exploration; assert the
-        # direction of the bump rather than that no override exists.
+        # Starter stages inherit env max_turns (no per-stage override).
         assert by_name["starter_random"].max_turns is None
-        starter_random = by_name["starter_random"]
-        if starter_random.ent_coef is not None:
-            assert starter_random.resolve_ent_coef(cfg.ppo) >= cfg.ppo.ent_coef
+        # Starter stages 2-3 anneal ent_coef 0.05 -> 0.01 over their own
+        # anneal_horizon: at a constant 0.05 stage 2 stalled in 2 of 2 runs (the
+        # slice and an A/B control) while greedy play won every game
+        # (docs/validation_run_config.md §6.1).
+        # Pinned in the canonical file and the slice; the slice-mirror test in
+        # tests/test_shipped_configs.py compares every other stage field.
+        anneal = {"start": 0.05, "end": 0.01, "schedule": "linear"}
+        slice_cfg = load_config(repo_root / "configs" / "ppo" / "bootstrap_validation.yaml")
+        slice_by_name = {s.name: s for s in slice_cfg.curriculum.stages}
+        for stages, horizons in (
+            (by_name, {"starter_mixed_random_simple": 300_000, "starter_random": 400_000}),
+            (slice_by_name, {"starter_mixed_random_simple": 200_000, "starter_random": 250_000}),
+        ):
+            for name, horizon in horizons.items():
+                stage = stages[name]
+                assert stage.resolve_ent_coef_schedule() == anneal, name
+                assert (stage.anneal_horizon, stage.resolve_horizon(anneal)) == (horizon, horizon), name
         # Beginner stages bump max_turns / max_steps for the bigger map.
         first_beginner = by_name["beginner_balanced_random"]
         assert first_beginner.max_turns is not None

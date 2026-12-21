@@ -13,6 +13,10 @@
 #      Wilson upper-bound early stop) plus annealed entropy floor 0.01 on
 #      target / map-top stages.
 #
+# Stages not listed below keep bootstrap.yaml's settings, including the
+# 0.05 -> 0.01 ent_coef anneal on starter stages 2-3
+# (docs/validation_run_config.md §6.1).
+#
 # Run with:
 #   python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_phase_b.yaml --strict
 extends: bootstrap.yaml
