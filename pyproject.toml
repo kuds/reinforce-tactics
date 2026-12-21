@@ -31,8 +31,10 @@ dependencies = [
     "stable-baselines3",
     "sb3-contrib",
     "numpy",
-    # >=2.11.0 includes fixes for GHSA-63cw-57p8-fm3p and CVE-2026-4538.
-    "torch>=2.11.0",
+    # >=2.15.0 includes fixes for GHSA-63cw-57p8-fm3p, CVE-2026-4538 and
+    # GHSA-rrmf-rvhw-rf47 (CVE-2025-3000, fixed in 2.13.0), and is the first
+    # release whose Linux wheels bundle CUDA 13.2, the training image's base.
+    "torch>=2.15.0",
     "tensorboard",
     "pandas",
     "PyYAML",
@@ -68,9 +70,11 @@ dev = [
     "pytest",
     "pytest-cov",
     "pre-commit",
-    # Pinned to match .pre-commit-config.yaml and CI so lint/format rules stay aligned.
-    "ruff==0.17.7",
-    "mypy",
+    # The one ruff and mypy pins: CI installs this extra, and the pre-commit
+    # hooks run whatever it installed (language: system), so lint, format and
+    # type-check results match. An unpinned mypy broke CI when 2.5.0 came out.
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "pip-audit",
 ]
 all = [
@@ -194,6 +198,11 @@ ignore_errors = true
 addopts = "--cov=reinforcetactics --cov-fail-under=65 -m 'not slow'"
 markers = [
     "slow: long whole-game matrices (the scripted-bot legality harness); deselected by default, run with -m slow",
+]
+# pytest 10 removes what these warn about (a class-scoped fixture written as an
+# instance method was one): fail on a new use now rather than on the upgrade.
+filterwarnings = [
+    "error::pytest.PytestRemovedIn10Warning",
 ]
 
 [tool.coverage.run]

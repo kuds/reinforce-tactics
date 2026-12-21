@@ -6,7 +6,7 @@ numpy
 opencv-python
 imageio
 imageio-ffmpeg
-torch>=2.11.0
+torch>=2.15.0
 tensorboard
 matplotlib
 pandas

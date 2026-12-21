@@ -12,12 +12,26 @@ repos:
       - id: check-added-large-files
         args: ['--maxkb=500']
 
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+  # ruff runs from the active environment, like mypy below, so the ruff==
+  # pin in pyproject.toml's [dev] extra, which CI installs, is the only one.
+  # A ruff-pre-commit `rev:` was a second pin that moved separately. The file
+  # types are ruff-pre-commit's own: ruff format also formats Markdown, which
+  # CI's `ruff format --check .` checks.
+  - repo: local
     hooks:
-      - id: ruff
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --force-exclude
+        language: system
+        types_or: [python, pyi, jupyter]
+        require_serial: true
         args: ['--fix']
       - id: ruff-format
+        name: ruff format
+        entry: ruff format --force-exclude
+        language: system
+        types_or: [python, pyi, jupyter, markdown]
+        require_serial: true
 
   # CI type-checks the whole tree, but only ruff ran locally, so type errors
   # were routinely discovered by a red build instead of by the hook. Runs

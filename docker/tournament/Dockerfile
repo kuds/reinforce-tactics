@@ -16,7 +16,7 @@ WORKDIR /app
 # image lightweight (tournaments need no GPU). Upgrade setuptools and filelock
 # from PyPI afterwards since PyTorch's index mirrors older versions.
 RUN pip3 install --no-cache-dir --upgrade pip "setuptools>=84.1.0" \
-    && pip3 install --no-cache-dir "torch>=2.11.0" --index-url https://download.pytorch.org/whl/cpu \
+    && pip3 install --no-cache-dir "torch>=2.15.0" --index-url https://download.pytorch.org/whl/cpu \
     && pip3 install --no-cache-dir --upgrade "filelock>=4.3.0"
 
 # Remaining base dependencies of the package (without GUI packages)

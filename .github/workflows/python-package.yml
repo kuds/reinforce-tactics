@@ -53,22 +53,31 @@ jobs:
         python -m pip install --upgrade pip "setuptools>=84.1.0"
         # CPU-only torch. GitHub runners have no GPU, and the default CUDA
         # build drags in ~2GB of nvidia-*/triton wheels that are downloaded
-        # and then never used. Installing it first means the `torch>=2.11.0`
+        # and then never used. Installing it first means the `torch>=2.15.0`
         # requirement in requirements.txt is already satisfied.
-        pip install "torch>=2.11.0" --index-url https://download.pytorch.org/whl/cpu
+        pip install "torch>=2.15.0" --index-url https://download.pytorch.org/whl/cpu
         # PyTorch's wheel index mirrors an older filelock (<4.3.0); upgrade from PyPI.
         pip install --upgrade "filelock>=4.3.0"
-        python -m pip install ruff==0.17.7 mypy pytest pytest-cov pip-audit
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
     - name: Install the package
       # Exercises the pyproject metadata itself (package discovery, extras,
       # entry point). Tests otherwise import reinforcetactics straight from
       # the checkout, so a broken [project] table would ship unnoticed.
+      # The dev extra brings the lint, type-check, test and audit tools; its
+      # ruff and mypy pins are the only ones (the pre-commit hooks run them too).
       run: |
-        pip install -e .
+        pip install -e ".[dev]"
     - name: Audit Python dependencies with pip-audit
+      # OSV rather than the default PyPI service: torch is the CPU build,
+      # installed under a local version (such as 2.16.0+cpu) that PyPI's JSON
+      # API does not know, so the PyPI service skipped it ("Dependency not
+      # found on PyPI and could not be audited") and still passed. OSV checks
+      # the version against each advisory's affected ranges, so torch, the one
+      # dependency with a security floor, is audited too. (A range given only
+      # by its last affected version misses that exact version's +cpu build,
+      # which sorts after it; ranges with a fixed version catch it.)
       run: |
-        pip-audit --skip-editable --progress-spinner off --desc on
+        pip-audit -s osv --skip-editable --progress-spinner off --desc on
     - name: Lint with ruff
       run: |
         ruff check .

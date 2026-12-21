@@ -1,7 +1,25 @@
 FROM nvidia/cuda:13.2.1-base-ubuntu24.04
 
-# Install Python (Ubuntu 24.04 ships Python 3.12) and headless libs for opencv-python
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install Python (Ubuntu 24.04 ships Python 3.12) and headless libs for opencv-python.
+# NVIDIA publishes no newer 13.2.x image, so the base's own OS packages are as
+# old as its build (April 2026) and no Dependabot bump will refresh them:
+# `apt-get upgrade` brings in Ubuntu's security fixes (openssl, glibc, ...) on
+# every build instead. The NVIDIA packages the base installs are held first,
+# because NVIDIA's apt repository carries newer ones (a later cuda-compat driver
+# set, CUDA 13.5's config packages) that would otherwise ride along; the CUDA
+# 13.2 runtime and cuda-compat-13-2 move only with the FROM line, so update
+# these names when bumping it.
+RUN export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-mark hold \
+        cuda-compat-13-2 \
+        cuda-cudart-13-2 \
+        cuda-keyring \
+        cuda-toolkit-13-2-config-common \
+        cuda-toolkit-13-config-common \
+        cuda-toolkit-config-common \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
     python3 \
     python3-venv \
     git \
@@ -29,7 +47,7 @@ WORKDIR /app
 # drivers) without duplicating system cuDNN/math libraries or pulling the stale
 # setuptools/filelock versions mirrored on download.pytorch.org/whl.
 RUN pip3 install --no-cache-dir --upgrade pip "setuptools>=84.1.0" "filelock>=4.3.0" \
-    && pip3 install --no-cache-dir "torch>=2.11.0"
+    && pip3 install --no-cache-dir "torch>=2.15.0"
 
 # Copy requirements
 COPY requirements.txt .

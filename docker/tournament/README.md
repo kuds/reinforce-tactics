@@ -20,13 +20,13 @@ keeps every `.env` file (and `output/`) out of the build context.
 
 ```bash
 # Build and run
-docker-compose up --build
+docker compose up --build
 
 # Or run in detached mode
-docker-compose up -d --build
+docker compose up -d --build
 
 # View logs
-docker-compose logs -f
+docker compose logs -f
 ```
 
 ### 3. View Results
@@ -219,7 +219,9 @@ To speed up tournaments, you can run multiple games in parallel:
 
 ### Google Cloud Storage Upload
 
-For cloud deployments (e.g., Google Cloud Run, GCE), you can configure automatic upload of tournament output to Google Cloud Storage.
+The runner can upload its results and replays to a Cloud Storage bucket when
+the tournament ends, so they outlive the container: a Cloud Run job's
+filesystem, for one, is gone when the job exits.
 
 #### Configuration
 
@@ -241,46 +243,120 @@ Add a `gcs` section to your `config.json`:
 | `enabled` | Enable GCS upload | `false` |
 | `bucket` | GCS bucket name (required if enabled) | - |
 | `prefix` | Optional folder prefix in bucket | `""` |
-| `credentials_file` | Path to service account JSON (optional) | `null` |
+| `credentials_file` | Path to a service-account key file (optional, see below) | `null` |
+
+A file that fails to upload is logged as a warning (`Failed to upload ...`)
+and does not fail the run, so check the log for `Uploaded N files from ...`.
 
 #### Authentication
 
-GCS upload supports multiple authentication methods:
+With `credentials_file` left at `null`, the runner uses Application Default
+Credentials (ADC):
 
-1. **Service Account JSON** (recommended for production):
-   ```json
-   {
-     "gcs": {
-       "enabled": true,
-       "bucket": "my-bucket",
-       "credentials_file": "/app/config/service-account.json"
-     }
-   }
-   ```
+1. **On Google Cloud** (a Cloud Run job, Compute Engine, GKE): ADC is the
+   service account attached to the job or VM. Nothing goes in the image or the
+   config; give that service account access to the bucket
+   (`roles/storage.objectUser`, as in the next section).
 
-2. **Environment Variable** (default credentials):
+2. **On your machine**: run `gcloud auth application-default login`. Then
+   mount the file it writes (`~/.config/gcloud/application_default_credentials.json`
+   on Linux and macOS) next to a config whose `gcs` section is enabled, and
+   name your project: user credentials do not always carry one, and the client
+   does not start without it. The file is readable only by you, so the
+   container runs as you:
    ```bash
-   export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
+   docker run --rm --user "$(id -u):$(id -g)" \
+     -v $(pwd)/docker/tournament/config.json:/app/config/config.json:ro \
+     -v $HOME/.config/gcloud/application_default_credentials.json:/app/config/adc.json:ro \
+     -e GOOGLE_APPLICATION_CREDENTIALS=/app/config/adc.json \
+     -e GOOGLE_CLOUD_PROJECT=my-project \
+     -v $(pwd)/docker/tournament/output:/app/output \
+     reinforce-tactics-tournament
    ```
 
-3. **GCE Metadata Server** (automatic on Google Cloud):
-   When running on GCE, GKE, or Cloud Run, credentials are obtained automatically from the metadata server. Just ensure the service account has Storage Object Admin permissions.
+3. **A service-account key file**, only where neither of those works: mount it
+   at run time and set `credentials_file` (or `GOOGLE_APPLICATION_CREDENTIALS`)
+   to its path in the container. A key is a long-lived secret, and
+   organizations created on or after 2024-05-03 block creating keys by default
+   (the `iam.disableServiceAccountKeyCreation` policy). `.dockerignore` keeps
+   `*service-account*.json` and `*credentials*.json` files out of the image.
 
 #### Running on Google Cloud
 
-Example for Google Cloud Run:
+The container plays the tournament, uploads its output and exits; it serves no
+HTTP, so on Cloud Run it is a *job* (a Cloud Run service must listen on
+`$PORT` and would fail its startup check). The commands below push the image
+to the Artifact Registry repository the training image uses
+(`scripts/cloud/build_image.sh` creates `reinforce-tactics`), give the job a
+service account of its own, and keep the job's config in the bucket its output
+goes to.
 
 ```bash
-# Build and push image
-docker build -f docker/tournament/Dockerfile -t gcr.io/my-project/tournament .
-docker push gcr.io/my-project/tournament
+PROJECT_ID=my-project
+REGION=us-central1
+BUCKET=my-tournament-bucket
+IMAGE=${REGION}-docker.pkg.dev/${PROJECT_ID}/reinforce-tactics/tournament:latest
+SA=tournament-runner@${PROJECT_ID}.iam.gserviceaccount.com
 
-# Deploy to Cloud Run
-gcloud run deploy tournament \
-  --image gcr.io/my-project/tournament \
-  --memory 4Gi \
-  --timeout 3600
+# One-time setup. Skip the repository if build_image.sh already created it.
+gcloud services enable run.googleapis.com artifactregistry.googleapis.com iam.googleapis.com \
+  --project=${PROJECT_ID}
+gcloud artifacts repositories create reinforce-tactics \
+  --repository-format=docker --location=${REGION} --project=${PROJECT_ID}
+gcloud storage buckets create gs://${BUCKET} --location=${REGION} --project=${PROJECT_ID}
+gcloud iam service-accounts create tournament-runner --project=${PROJECT_ID}
+gcloud storage buckets add-iam-policy-binding gs://${BUCKET} \
+  --member=serviceAccount:${SA} --role=roles/storage.objectUser
+
+# Build and push, from the repository root. Cloud Run runs only linux/amd64
+# images and docker builds for the host's platform by default, so --platform
+# makes an ARM host (Apple silicon, for one) build an image Cloud Run can start.
+gcloud auth configure-docker ${REGION}-docker.pkg.dev
+docker build --platform=linux/amd64 -f docker/tournament/Dockerfile -t ${IMAGE} .
+docker push ${IMAGE}
 ```
+
+The job's config is a copy of `config.json` whose `gcs` section turns the
+upload on (`"enabled": true`, `"bucket": "my-tournament-bucket"`, a `prefix`
+such as `"tournaments/run-001/"`, `"credentials_file": null`). Copy it, edit
+that section, and put it in the bucket's `config/` folder:
+
+```bash
+cp docker/tournament/config.json tournament-config.json   # then edit its "gcs" section
+gcloud storage cp tournament-config.json gs://${BUCKET}/config/config.json
+```
+
+Then create the job and run it. The bucket's `config/` folder is mounted
+read-only at `/app/config`, so the runner reads the config from its default
+`--config` path, `/app/config/config.json`; `uid` and `gid` hand the mount to
+the image's user (`appuser`, UID 1000). `--max-retries=0`, because a retry
+plays the whole tournament again from the start.
+
+```bash
+gcloud run jobs deploy tournament \
+  --image=${IMAGE} \
+  --region=${REGION} \
+  --project=${PROJECT_ID} \
+  --service-account=${SA} \
+  --memory=4Gi \
+  --task-timeout=60m \
+  --max-retries=0 \
+  --add-volume=mount-path=/app/config,type=cloud-storage,bucket=${BUCKET},readonly=true,mount-options="only-dir=config;uid=1000;gid=1000"
+
+gcloud run jobs execute tournament --region=${REGION} --project=${PROJECT_ID} --wait
+
+# What the run uploaded
+gcloud storage ls --recursive gs://${BUCKET}/tournaments/run-001/
+```
+
+To change the tournament, upload a new `config/config.json` with a new
+`prefix` and execute the job again. Every uploaded file has a timestamp in its
+name, so a reused prefix does not replace the last run's files: it puts both
+runs' results and replays in the same folders, and a later `--resume` from
+those replays counts the earlier run's games as already played. After pushing
+a new image, run the `gcloud run jobs deploy` command again. Raise
+`--task-timeout` for long tournaments, and `--cpu` along with
+`concurrent_games`.
 
 #### GCS Output Structure
 
@@ -291,11 +367,18 @@ gs://bucket-name/prefix/
 ├── results/
 │   ├── tournament_results_YYYYMMDD_HHMMSS.json
 │   ├── tournament_standings_YYYYMMDD_HHMMSS.csv
-│   └── ...
+│   ├── tournament_matchups_YYYYMMDD_HHMMSS.csv
+│   ├── tournament_matrix_YYYYMMDD_HHMMSS.csv
+│   └── logs/
+│       └── tournament.YYYYMMDDTHHMMSSZ.p{pid}.log
 └── replays/
-    └── {map_name}/{bot1}_vs_{bot2}/
-        └── game_*.json
+    └── {map_stem}/
+        └── game_YYYYMMDD_HHMMSS_idNNNN_{bot1}_vs_{bot2}_{map_stem}.json
 ```
+
+`{map_stem}` is the map's file name without `.csv` (`beginner` for
+`maps/1v1/beginner.csv`), `NNNN` the game's number in the tournament's
+schedule (from `0000`), and the log's timestamp is UTC.
 
 ### Combined Resume + GCS
 
@@ -317,8 +400,9 @@ You can use both features together for robust cloud execution:
 To resume a cloud tournament, download the previous output and mount it:
 
 ```bash
-# Download previous output from GCS
-gsutil -m cp -r gs://my-tournament-bucket/tournament-2024-01/replays ./output/replays
+# From docker/tournament/: download the previous replays into output/replays/
+mkdir -p output
+gcloud storage cp --recursive gs://my-tournament-bucket/tournament-2024-01/replays output/
 
 # Resume the tournament
 docker run --rm \

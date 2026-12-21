@@ -33,8 +33,11 @@ updates:
       prefix: "deps(docker)"
     ignore:
       # Keep nvidia/cuda aligned with PyTorch's default CUDA 13.2 wheels and
-      # retain cuda-compat-13-2 forward compatibility for Vertex AI drivers;
-      # allow 13.2.x patch updates, bump minor/major intentionally with PyTorch.
+      # retain cuda-compat-13-2 forward compatibility for Vertex AI drivers.
+      # NVIDIA publishes no 13.2.x patch image after 13.2.1, so no patch PR
+      # arrives either: the Dockerfile's build-time `apt-get upgrade` brings in
+      # the OS security fixes instead. Bump the CUDA minor by hand when
+      # PyTorch's default CUDA moves (and the held cuda-* names with it).
       - dependency-name: "nvidia/cuda"
         update-types:
           - "version-update:semver-minor"

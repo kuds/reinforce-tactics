@@ -860,7 +860,8 @@ class TestBootstrapStagesAreConstructible:
     """
 
     @pytest.fixture(scope="class")
-    def shipped_cfg(self):
+    @classmethod
+    def shipped_cfg(cls):
         repo_root = Path(__file__).resolve().parents[1]
         cfg = load_config(repo_root / "configs" / "ppo" / "bootstrap.yaml")
         # Resolve pad_to_size the same way ``run_curriculum`` does. The
