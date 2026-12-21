@@ -789,9 +789,9 @@ trend.
   - a constant 0.05 stalled stage 2 in 2 of 2 runs (the slice and the
     control), with entropy at 0.83–0.89;
   - the anneal promoted stage 2 in 2 of 2 training seeds (seed 42 at 150k,
-    seed 1042 at 100k, of 300k), and stage 3 from the seed-42 stage-2
-    checkpoint at 250k of 400k, with `ent_coef` at 0.01 (confirmation runs,
-    below);
+    seed 1042 at 100k, of 300k), and stage 3 in 2 of 2 runs, from each of
+    those stage-2 checkpoints, both at 250k of 400k with `ent_coef` at 0.01
+    (confirmation runs, below);
   - the sampled gain on fresh games against the stage 2–5 opponents, with
     greedy play unchanged;
   - the same gain from sampling the entry checkpoint at τ 0.8;
@@ -864,7 +864,18 @@ seeds above (880000 for stage 2, 990000 for stage 3).
   (p 3e-5).
 - **Stage 3 from the seed-1042 stage-2 checkpoint**
   (`20261221_204521_confirm_s3_from1042`, seed 1042): the handoff of a stage 2
-  that promoted before it sharpened. Running.
+  that promoted before it sharpened. Gate wins 82 (entry; seat 1 30/2/28),
+  then 92/79/89 at 50k–150k with entropy 0.83–0.77, then 100 and 102 at 200k
+  and 250k as entropy fell to 0.716 and 0.663: promoted at 250k, `ent_coef`
+  about 0.01. Confirmation 105/1/14 (Wilson lower bound 0.817); 2584 s.
+  Fresh games: 179/3/18 sampled (seat 1 80/3/17, seat 2 99/0/1), 199/0/1
+  greedy, against 135 for entry (p 5e-9) and not different from the seed-42
+  stage-3 run's 187 (p 0.15).
+
+Both stage-3 runs re-flattened first, while `ent_coef` was still near 0.05,
+and promoted only once it fell to about 0.02–0.01. Stage 3's entry rate was
+82–105 of 120 on each run's eval panel, so most of its gain is the schedule
+sharpening the policy again, as on stage 2.
 
 ---
 
@@ -1126,8 +1137,8 @@ these config changes):
 13. **`ent_coef` on stages 2–3.** `starter_mixed_random_simple` and
     `starter_random` anneal 0.05→0.01 over their `anneal_horizon`; every
     other stage keeps its old schedule (§6.1). It is measured on stage 2 for
-    two training seeds and on stage 3 from a sharpened stage-2 checkpoint
-    (§6.1, confirmation runs). It removes a sampling tax
+    two training seeds and on stage 3 from both resulting checkpoints (§6.1,
+    confirmation runs), on the slice's budgets only. It removes a sampling tax
     rather than adding skill: the gate still samples at temperature 1 and
     the thresholds are unchanged, but the sampled rate it scores moves
     toward the greedy one.
@@ -1155,7 +1166,8 @@ these config changes):
         `train/ent_coef` in `train_metrics.csv` (the schedule did not take
         effect);
       - `greedy_disagreement_rate` on stages 2–3 falls below about 0.3, or
-        stage 6 or 7 regresses: over-commitment at 0.01, the value the
-        experiment never reached;
+        stage 6 or 7 regresses: over-commitment at 0.01, which stage 3
+        reached only at its promotion and stage 2 never did;
       - stage 3 stalls after a stage 2 that promoted early with entropy still
-        above about 0.80 (seed 1042's stage 2 is that case).
+        above about 0.80 (seed 1042's stage 2 is that case; its stage 3
+        promoted at 250k in the slice, but the canonical horizon is slower).
