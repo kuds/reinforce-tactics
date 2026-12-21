@@ -62,6 +62,8 @@ from reinforcetactics.game.bot_registry import (
 from reinforcetactics.rl.gym_env import (
     FLAT_ACTION_VERSION_LATEST,
     build_per_dim_masks,
+    encode_action_vector,
+    execute_game_action,
     flat_action_table,
     pack_action_descriptors,
 )
@@ -94,6 +96,7 @@ DROP_ENGINE_REFUSED = "engine_refused"  # the engine refused it: nothing happene
 DROP_MASK_ILLEGAL = "mask_illegal"  # multi_discrete: a per-dimension mask rules the recorded value out
 DROP_FLAT_ABSENT = "flat_absent"  # flat_discrete: the action is not in the (complete) action table
 DROP_FLAT_TRUNCATED = "flat_absent_truncated"  # flat_discrete: the table was cut at max_flat_actions
+DROP_NOT_IN_ENV = "not_in_env"  # the bot's turn went where the training env's rules cannot follow (see _ActionRecorder)
 
 
 # Bot factory registry. Each entry returns a constructed bot bound to the
@@ -413,13 +416,27 @@ class _ActionRecorder:
     """Captures (obs, action_vec, mask) triples from intercepted GameState calls.
 
     Wraps the action-mutating methods of a single ``GameState`` instance.
-    Each wrapped method snapshots obs/mask BEFORE delegating to the real
-    method, so the recorded observation reflects the pre-action state — which
-    is what the policy needs to learn from.
 
     Only actions whose ``current_player`` matches ``demonstrator_player`` are
     recorded; the opposing bot's actions on the same game state are passed
     through untouched.
+
+    The rows are not read off the bots' game. A scripted bot tells the engine
+    when it is done with a unit (``GameState.end_unit_turn``), which marks the
+    unit as spent although it may only have moved, or done nothing. The
+    training env never makes that call: a unit the agent leaves alone stays
+    ready until the turn ends. So each turn of the demonstrator is stepped a
+    second time, in a copy of the game taken when the turn began
+    (:meth:`begin_turn`), with the recorded actions alone and through the
+    env's own :func:`execute_game_action`. The observation and the masks come
+    from that copy, before the action runs there, and are what the env shows
+    a policy that plays the same actions.
+
+    A turn can go where the env cannot follow: a hasted unit that ends its
+    action without acting gets a second move from ``end_unit_turn`` only.
+    From the first action that does not do the same in both games, the rest
+    of that turn is dropped (``DROP_NOT_IN_ENV``). The next turn starts from
+    a new copy.
     """
 
     # Methods we intercept. Each entry maps to (action_type, extractor) where
@@ -478,16 +495,30 @@ class _ActionRecorder:
         # are not in ``demos``, by reason (the DROP_* constants).
         self.accepted = 0
         self.dropped: Counter[str] = Counter()
+        # The demonstrator's current turn as the training env plays it, and
+        # whether it still agrees with the bots' game (class docstring).
+        self._env_game: GameState | None = None
+        self._env_follows = True
         self._originals: dict[str, Callable[..., Any]] = {}
         self._installed = False
 
     # -- snapshot helpers --------------------------------------------------
 
+    def begin_turn(self) -> None:
+        """Copy the game as a turn of the demonstrator begins, before its bot does anything."""
+        self._env_game = self.game_state.clone_for_search()
+        for name in self._originals:
+            # The clone carries the live game's wrappers: uncover its own methods.
+            vars(self._env_game).pop(name, None)
+        self._env_follows = True
+
     def _snapshot(self, action: np.ndarray) -> str | None:
-        """Record ``action`` at the current state. Returns why it could not be recorded (a DROP_* reason), else None."""
+        """Record ``action`` at the env copy's state. Returns why it could not be recorded (a DROP_* reason), else None."""
+        game = self._env_game
+        assert game is not None, "begin_turn() has not run"
         if self.action_space_type == "flat_discrete":
             table = flat_action_table(
-                self.game_state,
+                game,
                 self.demonstrator_player,
                 self.max_flat_actions,
                 version=self.flat_action_version,
@@ -526,7 +557,7 @@ class _ActionRecorder:
                 return DROP_FLAT_TRUNCATED if table.truncated else DROP_FLAT_ABSENT
 
             obs = build_observation(
-                self.game_state,
+                game,
                 perspective_player=self.demonstrator_player,
                 flat_policy_version=self.flat_action_version,
                 action_mask=None,
@@ -556,13 +587,13 @@ class _ActionRecorder:
         # Shared mask builder (same layout as StrategyGameEnv._build_masks),
         # callable without instantiating an env. Masks the current player,
         # which during recording is always the demonstrator.
-        flat, at, ut, fx, fy, tx, ty = build_per_dim_masks(self.game_state, self.width, self.height, self.enabled_units)
+        flat, at, ut, fx, fy, tx, ty = build_per_dim_masks(game, self.width, self.height, self.enabled_units)
 
         # Action mask is recorded on the Demonstration separately (per-dim
         # masks for MaskablePPO); we deliberately do NOT include it in the
         # obs dict — the policy's observation space no longer carries it.
         obs = build_observation(
-            self.game_state,
+            game,
             perspective_player=self.demonstrator_player,
             action_mask=None,
             fog_of_war=self.fog_of_war,
@@ -657,32 +688,48 @@ class _ActionRecorder:
         return None
 
     def _record_if_accepted(self, action: np.ndarray, call: Callable[[], Any]) -> Any:
-        """Snapshot ``action`` before ``call`` and keep it only if the engine carried it out.
+        """Run ``call`` and record ``action`` if the engine carried it out.
 
-        The observation must be taken before the action runs, but the engine
-        refuses illegal actions (unreachable moves, spent units, ...) without
-        changing anything. Scripted bots do attempt such moves, and 18-53% of
-        recorded demonstrations were refused ones: the same observation then
-        got labelled again with the bot's next attempt, i.e. contradictory
-        supervision (review critic-integration-1). Every action the engine
-        carries out appends to ``action_history``; a refusal appends nothing.
+        The engine refuses illegal actions (unreachable moves, spent units,
+        ...) without changing anything. Scripted bots do attempt such moves,
+        and 18-53% of recorded demonstrations were refused ones: the same
+        observation then got labelled again with the bot's next attempt, i.e.
+        contradictory supervision (review critic-integration-1). Every action
+        the engine carries out appends to ``action_history``; a refusal
+        appends nothing.
 
         Every action that does not become a demonstration is counted in
         ``dropped``: a refusal as ``engine_refused``, an action the engine
         carried out but the recorder could not label under its own reason.
         """
-        demos_before = len(self.demos)
+        if self._env_game is None:
+            self.begin_turn()
         history_before = len(self.game_state.action_history)
-        not_recorded = self._snapshot(action)
         result = call()
         if len(self.game_state.action_history) == history_before:
-            del self.demos[demos_before:]
             self.dropped[DROP_ENGINE_REFUSED] += 1
-        else:
-            self.accepted += 1
-            if not_recorded is not None:
-                self.dropped[not_recorded] += 1
+            return result
+        self.accepted += 1
+        demos_before = len(self.demos)
+        not_recorded = self._snapshot(action) if self._env_follows else None
+        if not self._step_env_game(action, history_before):
+            del self.demos[demos_before:]
+            not_recorded = DROP_NOT_IN_ENV
+        if not_recorded is not None:
+            self.dropped[not_recorded] += 1
         return result
+
+    def _step_env_game(self, action: np.ndarray, live_history_before: int) -> bool:
+        """Play ``action`` in the env copy too. Whether it did there what it did in the bots' game."""
+        if int(action[0]) == END_TURN_ACTION_IDX:
+            self._env_game = None  # the turn is over; nothing of the copy is needed
+            return self._env_follows
+        if self._env_follows:
+            assert self._env_game is not None
+            before = len(self._env_game.action_history)
+            execute_game_action(self._env_game, encode_action_vector(action), self.demonstrator_player)
+            self._env_follows = _records_since(self._env_game, before) == _records_since(self.game_state, live_history_before)
+        return self._env_follows
 
     def _is_demonstrator_turn(self) -> bool:
         return self.game_state.current_player == self.demonstrator_player
@@ -822,11 +869,16 @@ class _ActionRecorder:
 # ---------------------------------------------------------------------------
 
 
+def _records_since(game_state: GameState, start: int) -> list[list[tuple[str, Any]]]:
+    """The actions the game recorded from index ``start`` on, without their wall-clock timestamps."""
+    return [sorted((k, v) for k, v in record.items() if k != "timestamp") for record in game_state.action_history[start:]]
+
+
 def _game_digest(game_state: GameState, demonstrator_player: int) -> str:
     """A digest of every action the game recorded, and of the seat it was recorded from."""
     digest = hashlib.sha1(f"seat={demonstrator_player}".encode(), usedforsecurity=False)
-    for record in game_state.action_history:
-        digest.update(repr(sorted((k, v) for k, v in record.items() if k != "timestamp")).encode())
+    for record in _records_since(game_state, 0):
+        digest.update(repr(record).encode())
     return digest.hexdigest()
 
 
@@ -951,6 +1003,8 @@ def _play_episode(
         step_budget = max_turns * 4 + 50
         steps = 0
         while not game_state.game_over and steps < step_budget:
+            if game_state.current_player == demonstrator_player:
+                recorder.begin_turn()
             current_bot = bots[game_state.current_player]
             current_bot.take_turn()
             steps += 1
