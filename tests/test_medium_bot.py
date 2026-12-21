@@ -285,13 +285,11 @@ class TestBotFactoryMediumBot:
     def test_bot_factory_creates_mediumbot(self):
         """Test that bot factory can create MediumBot."""
         from reinforcetactics.app.bot_factory import create_bot
-        from reinforcetactics.utils.settings import get_settings
 
         map_data = FileIO.generate_random_map(10, 10, num_players=2)
         game_state = GameState(map_data, num_players=2)
-        settings = get_settings()
 
-        bot = create_bot(game_state, 2, "MediumBot", settings)
+        bot = create_bot(game_state, 2, "MediumBot")
 
         assert isinstance(bot, MediumBot)
         assert bot.bot_player == 2
@@ -601,7 +599,7 @@ class TestMediumBotCounterRule:
             simple_game.place_unit("A", 3, y, 1)
 
         # Force the affordable list to include both K and W.
-        from reinforcetactics.constants import UNIT_DATA
+        from reinforcetactics.rules import UNIT_DATA
 
         priorities = []
         for unit_type in ("W", "K"):

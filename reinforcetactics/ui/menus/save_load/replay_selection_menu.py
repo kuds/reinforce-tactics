@@ -26,6 +26,7 @@ from reinforcetactics.ui.menus.save_load.utils import (
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
+from reinforcetactics.utils.replay_actions import replay_summary
 
 logger = logging.getLogger(__name__)
 
@@ -76,27 +77,31 @@ class ReplaySelectionMenu(ListDetailMenu):
 
         # Sort by modification time (newest first)
         all_replays.sort(key=mtime_or_zero, reverse=True)
-        self.replay_files = all_replays
 
-        # Load metadata for each replay
-        for filepath in self.replay_files:
-            self._load_replay_metadata(filepath)
+        # Load metadata for each replay; a file that is some other JSON is not listed
+        self.replay_files = [filepath for filepath in all_replays if self._load_replay_metadata(filepath)]
 
-    def _load_replay_metadata(self, filepath: str) -> None:
-        """Load metadata from a replay file.
+    def _load_replay_metadata(self, filepath: str) -> bool:
+        """Load metadata from a replay file; False if the file is not a replay at all.
 
         Never raises for a bad file. This runs for every file when the menu
         opens, so one replay the menu can't parse used to crash Watch Replay
         (and the app) on every visit; such a file now gets minimal
-        "Unknown" metadata instead.
+        "Unknown" metadata instead. A JSON object with neither ``game_info``
+        nor ``actions`` is something else the name filter let through (a
+        conversation log the removed LLM bots wrote, as in the archived
+        ``tournament_results/0.1.1/llm_logs/game_*.json``) and is left out.
         """
         try:
             with open(filepath, encoding="utf-8") as f:
                 data = json.load(f)
+            if isinstance(data, dict) and "game_info" not in data and "actions" not in data:
+                return False
             self.replay_metadata[filepath] = self._parse_replay_metadata(filepath, data)
         except Exception as e:
             logger.warning("Could not read replay metadata from %s: %s", filepath, e)
             self.replay_metadata[filepath] = self._minimal_metadata(filepath)
+        return True
 
     def _parse_replay_metadata(self, filepath: str, data: Any) -> dict[str, Any]:
         """Extract the fields the menu draws, coerced to the types it expects."""
@@ -123,21 +128,26 @@ class ReplaySelectionMenu(ListDetailMenu):
         player3_name = safe_player_display_name(player_configs, 2) if num_players > 2 else None
         player4_name = safe_player_display_name(player_configs, 3) if num_players > 3 else None
 
-        # Get winner info
-        winner = as_optional_int(game_info.get("winner"))
-        game_over = bool(game_info.get("game_over", False))
+        # Result, turn count and map, whichever writer recorded the replay.
+        summary = replay_summary(game_info)
 
-        if winner == 0 or not game_over:
-            result = "Draw" if game_over else "Incomplete"
+        # A finished game nobody won is a draw: the tournament runner records
+        # that as winner 0, GameState as null (once shown as "PNone Wins").
+        winner = as_optional_int(summary["winner"]) or None
+        game_over = summary["game_over"]
+
+        if not game_over:
+            result = "Incomplete"
+        elif winner is None:
+            result = "Draw"
         else:
             result = f"P{winner} Wins"
 
-        # Get turn count
-        total_turns = as_int(game_info.get("total_turns"), 0)
+        total_turns = as_int(summary["total_turns"], 0)
 
-        # Get map info. Random-map games record "map_file": null, which
-        # os.path.basename() used to choke on; they are labelled "Random Map".
-        map_file = game_info.get("map_file")
+        # Random-map games record "map_file": null, which os.path.basename()
+        # used to choke on; they are labelled "Random Map".
+        map_file = summary["map_file"]
         map_name = map_display_name(map_file)
 
         # Store initial map for preview

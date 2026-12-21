@@ -265,48 +265,6 @@ class GameMechanics:
         return GameMechanics._is_ally_in_ability_range("attack_buff", sorcerer, unit, teams) and not unit.has_attack_buff()
 
     @staticmethod
-    def get_hasteable_allies(sorcerer, units):
-        """
-        Get list of friendly units that can receive Haste from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units (excluding sorcerer) within the haste range that haven't been hasted
-        """
-        return [unit for unit in units if GameMechanics.is_hasteable_ally(sorcerer, unit)]
-
-    @staticmethod
-    def get_defence_buffable_allies(sorcerer, units, teams=None):
-        """
-        Get list of friendly units that can receive Defence Buff from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units within the buff range that don't have defence buff
-        """
-        return [unit for unit in units if GameMechanics.is_defence_buffable_ally(sorcerer, unit, teams)]
-
-    @staticmethod
-    def get_attack_buffable_allies(sorcerer, units, teams=None):
-        """
-        Get list of friendly units that can receive Attack Buff from the Sorcerer.
-
-        Args:
-            sorcerer: The Sorcerer unit
-            units: List of all units
-
-        Returns:
-            List of allied units within the buff range that don't have attack buff
-        """
-        return [unit for unit in units if GameMechanics.is_attack_buffable_ally(sorcerer, unit, teams)]
-
-    @staticmethod
     def apply_defence_reduction(base_damage, target_defence):
         """
         Apply defence reduction to damage using percentage reduction.
@@ -474,6 +432,63 @@ class GameMechanics:
             "charge_bonus": charge_applied,
             "flank_bonus": flank_applied,
             "evade": evade_applied,
+            "attack_buff": attack_buff_applied,
+            "defence_buff": defence_buff_applied,
+        }
+
+    @staticmethod
+    def preview_attack(attacker, target, grid=None, units=None, damage_model="flat", teams=None):
+        """Predict combat outcomes for ``attacker`` striking ``target`` without mutating state.
+
+        Mirrors :meth:`attack_unit` exactly (charge, flank, attack/defence buffs,
+        HP scaling, counter-attack eligibility, and Rogue evade probability).
+        """
+        attacker_on_mountain = GameMechanics._on_mountain(attacker, grid)
+        range_damage = attacker.get_attack_damage(target.x, target.y, attacker_on_mountain)
+        if range_damage <= 0:
+            return {
+                "damage": 0,
+                "target_hp_after": target.health,
+                "target_lethal": False,
+                "counter_damage": 0,
+                "attacker_hp_after": attacker.health,
+                "attacker_lethal": False,
+                "charge_bonus": False,
+                "flank_bonus": False,
+                "evade_chance": 0.0,
+                "attack_buff": False,
+                "defence_buff": False,
+            }
+
+        charge_applied = attacker.type == "K" and attacker.distance_moved >= CHARGE_MIN_DISTANCE
+        flank_applied = attacker.type == "R" and bool(units) and GameMechanics.is_enemy_flanked(attacker, target, units, teams)
+        attack_buff_applied = attacker.has_attack_buff()
+        defence_buff_applied = target.has_defence_buff()
+        attack_damage = GameMechanics.hit_damage(attacker, target, range_damage, damage_model, charge_applied, flank_applied)
+        target_hp_after = max(0, target.health - attack_damage)
+        target_lethal = target_hp_after == 0
+
+        counter_damage = 0
+        evade_chance = 0.0
+        if not target_lethal:
+            counter_base = target.get_attack_damage(attacker.x, attacker.y, GameMechanics._on_mountain(target, grid))
+            counter_damage = GameMechanics.counter_hit_damage(target, attacker, counter_base, target_hp_after, damage_model)
+            if counter_damage and attacker.type == "R":
+                evade_chance = ROGUE_EVADE_CHANCE
+                if grid and grid.get_tile(attacker.x, attacker.y).type == "f":
+                    evade_chance += ROGUE_FOREST_EVADE_BONUS
+
+        attacker_hp_after = max(0, attacker.health - counter_damage)
+        return {
+            "damage": attack_damage,
+            "target_hp_after": target_hp_after,
+            "target_lethal": target_lethal,
+            "counter_damage": counter_damage,
+            "attacker_hp_after": attacker_hp_after,
+            "attacker_lethal": counter_damage > 0 and attacker_hp_after == 0,
+            "charge_bonus": charge_applied,
+            "flank_bonus": flank_applied,
+            "evade_chance": evade_chance,
             "attack_buff": attack_buff_applied,
             "defence_buff": defence_buff_applied,
         }
@@ -791,22 +806,34 @@ class GameMechanics:
         }
 
     @staticmethod
-    def reset_structure_if_vacated(tile, units):
-        """Reset structure HP if no unit is on it."""
-        if not tile.is_capturable():
-            return False
+    def reset_vacated_structures(grid, units):
+        """Restore full HP to every half-seized structure nobody stands on.
 
-        # Check if any unit is on this tile
-        for unit in units:
-            if unit.x == tile.x and unit.y == tile.y:
-                return False
+        The rule: a structure a unit seized without capturing returns to
+        full HP at the end of the turn in which it is left empty. It is
+        read off the board (capturable, damaged, unoccupied, not
+        regenerating) and not off per-unit move bookkeeping, which
+        ``Unit.end_unit_turn`` and haste clear before the turn ends, so
+        every driver of the engine plays the same rule. A tile whose seizer
+        was killed is ``regenerating`` and is left to
+        ``regenerate_structures``.
 
-        if tile.health < tile.max_health:
-            tile.health = tile.max_health
-            tile.regenerating = False
-            return True
-
-        return False
+        Returns:
+            The tiles that were restored.
+        """
+        occupied = {(unit.x, unit.y) for unit in units}
+        restored = []
+        for row in grid.tiles:
+            for tile in row:
+                if (
+                    tile.is_capturable()
+                    and tile.health < tile.max_health
+                    and not tile.regenerating
+                    and (tile.x, tile.y) not in occupied
+                ):
+                    tile.health = tile.max_health
+                    restored.append(tile)
+        return restored
 
     @staticmethod
     def regenerate_structures(grid, units):

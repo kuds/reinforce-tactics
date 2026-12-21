@@ -1,5 +1,6 @@
 """Game over screen."""
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,8 @@ from reinforcetactics.ui.menus.base import Menu
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
+
+logger = logging.getLogger(__name__)
 
 
 class GameOverMenu(Menu):
@@ -75,13 +78,15 @@ class GameOverMenu(Menu):
 
     def _save_replay(self) -> str:
         """Save game replay and stay on the game-over screen with inline status feedback."""
-        path = self.game_state.save_replay_to_file()
-        if path:
-            self.status_message = f"Replay saved: {Path(path).name}"
-            self._status_color = theme.STATUS_VALID
-        else:
+        try:
+            path = self.game_state.save_replay_to_file()
+        except OSError as e:
+            logger.error("Could not save the replay: %s", e)
             self.status_message = "Could not save replay"
             self._status_color = theme.STATUS_INVALID
+        else:
+            self.status_message = f"Replay saved: {Path(path).name}"
+            self._status_color = theme.STATUS_VALID
         return "saved_replay"
 
     def _on_quit_event(self) -> tuple[bool, str]:

@@ -98,7 +98,7 @@ def test_save_and_quit_only_exits_after_saving(screen, tmp_path, monkeypatch, ke
     saved = list((tmp_path / "saves").glob("*.json"))
     if expected == "quit":
         (path,) = saved
-        assert FileIO.load_game(path)["action_history"] == game.action_history
+        assert json.loads(path.read_text(encoding="utf-8"))["action_history"] == game.action_history
     else:
         assert saved == []
 
@@ -150,10 +150,34 @@ class TestReplaySelectionMenu:
 
         menu = ReplaySelectionMenu(screen, replays_dir=str(replays_dir))
 
-        assert sorted(menu.replay_files) == sorted([good, *bad])
+        # A JSON object with neither game_info nor actions (here a save) is not a replay: not listed.
+        not_a_replay = str(replays_dir / "replay_wrong_save_types.json")
+        assert not_a_replay in bad
+        assert sorted(menu.replay_files) == sorted(path for path in [good, *bad] if path != not_a_replay)
         # Unreadable or non-object files get the minimal "Unknown" metadata.
         for name in ("list.json", "string.json", "truncated.json", "not_utf8.json"):
             assert menu.replay_metadata[str(replays_dir / f"replay_{name}")]["result"] == "Unknown"
+        _draw_every_row_and_detail(menu, menu.replay_files)
+
+    def test_an_llm_conversation_log_is_not_listed_as_a_replay(self, screen, tmp_path):
+        """The removed LLM bots' logs are named game_*.json and sit under ./tournament_results, which the picker scans.
+
+        One was listed with "Unknown" metadata and failed when selected; the
+        archive in tournament_results/0.1.1 still holds such logs.
+        """
+        replay_path = _random_map_replay(tmp_path / "replays")
+        logs = tmp_path / "tournament_results" / "0.1.1" / "llm_logs"
+        logs.mkdir(parents=True)
+        (logs / "game_20251223_184606_05y18o_player2_modelx.json").write_text(
+            json.dumps(
+                {"game_session_id": "05y18o", "model": "x", "player": 2, "map_file": "maps/1v1/beginner.csv", "turns": []}
+            )
+        )
+
+        menu = ReplaySelectionMenu(screen, replays_dir=str(tmp_path / "replays"))
+
+        assert menu.replay_files == [replay_path]
+        assert list(menu.replay_metadata) == [replay_path]
         _draw_every_row_and_detail(menu, menu.replay_files)
 
     def test_wrong_field_types_fall_back_to_defaults(self, screen, tmp_path):

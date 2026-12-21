@@ -2,9 +2,10 @@
 
 ``tqdm`` and ``rich`` were used but declared nowhere: SB3's
 ``model.learn(progress_bar=True)`` imports both, so the Docker image's
-default ``CMD`` (``main.py --mode train``), the Vertex submit script's default
-job and the training scripts built the env and the model and then died with
-``ImportError`` at the start of training. ``scripts/eval_agent.py`` imported
+default ``CMD`` (then the since-removed ``main.py --mode train``), the Vertex
+submit script's default job and the training scripts built the env and the
+model and then died with ``ImportError`` at the start of training.
+``scripts/eval_agent.py`` imported
 ``tqdm`` directly and failed on ``--help``. Nothing exercised those entry
 points, and ``test_packaging.py`` only diffs requirements.txt against
 pyproject, so CI stayed green.
@@ -47,7 +48,6 @@ IMPORT_TO_DISTRIBUTION = {
     "yaml": "PyYAML",
     "pygame": "pygame-ce",
     "google.cloud.storage": "google-cloud-storage",
-    "google.genai": "google-genai",
     "sb3_contrib": "sb3-contrib",
     "stable_baselines3": "stable-baselines3",
     "imageio_ffmpeg": "imageio-ffmpeg",
@@ -154,7 +154,7 @@ def _collect(node: ast.AST, path: Path, optional: bool, sites: list[ImportSite])
     if isinstance(node, ast.ImportFrom):
         if node.level or not node.module:  # relative imports are first-party by definition
             return
-        # ``from google import genai`` names the module ``google.genai``; keep
+        # ``from google.cloud import storage`` names the module ``google.cloud.storage``; keep
         # the imported name so namespace packages resolve to the right distribution.
         modules = [f"{node.module}.{alias.name}" for alias in node.names if alias.name != "*"] or [node.module]
         sites.extend(ImportSite(module, path, node.lineno, optional) for module in modules)
@@ -209,14 +209,30 @@ def _scanned_files() -> list[Path]:
 
 
 def _progress_bar_calls(source: str, path: Path) -> list[str]:
-    """``file:line`` of every call passing a literal ``progress_bar=True``."""
+    """``file:line`` of every call passing a literal ``progress_bar=True``, and of every ``--progress-bar`` option that defaults to True.
+
+    The option counts because the script forwards it to ``model.learn()``
+    (``train_self_play.py``: ``progress_bar=args.progress_bar``), so the bar is
+    on unless the user turns it off.
+    """
+
+    def is_true(node: ast.expr) -> bool:
+        return isinstance(node, ast.Constant) and node.value is True
+
+    def requests_a_bar(node: ast.Call) -> bool:
+        if any(kw.arg == "progress_bar" and is_true(kw.value) for kw in node.keywords):
+            return True
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and any(isinstance(arg, ast.Constant) and arg.value == "--progress-bar" for arg in node.args)
+            and any(kw.arg == "default" and is_true(kw.value) for kw in node.keywords)
+        )
+
     return [
         f"{path.relative_to(REPO_ROOT)}:{node.lineno}"
         for node in ast.walk(ast.parse(source, filename=str(path)))
-        if isinstance(node, ast.Call)
-        and any(
-            kw.arg == "progress_bar" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords
-        )
+        if isinstance(node, ast.Call) and requests_a_bar(node)
     ]
 
 
@@ -279,9 +295,9 @@ def test_every_third_party_import_is_declared(sources, declared_distributions):
 def test_progress_bar_dependencies_are_core(sources, core_dependencies):
     """SB3 needs tqdm and rich for progress_bar=True; they must ship with the base install.
 
-    Core rather than an extra: ``reinforcetactics/cli/commands.py`` (the Docker
-    image's default command) passes ``progress_bar=True``, and the image
-    installs only requirements.txt plus ``[cloud]``.
+    Core rather than an extra: ``scripts/train/train_self_play.py`` shows the
+    bar by default (``--progress-bar``), and the training image installs only
+    requirements.txt plus ``[cloud]``.
     """
     calls = [call for path, source in sources.items() for call in _progress_bar_calls(source, path)]
     if not calls:
@@ -345,7 +361,6 @@ def test_scanner_finds_function_level_imports():
     ("module", "distribution"),
     [
         ("google.cloud.storage", "google-cloud-storage"),
-        ("google.genai.types", "google-genai"),
         ("google.cloud.bigquery", "google"),
         ("cv2", "opencv-python"),
         ("PIL.Image", "pillow"),
@@ -370,3 +385,10 @@ def test_progress_bar_detector():
     path = REPO_ROOT / "reinforcetactics" / "synthetic.py"
     source = "model.learn(10, progress_bar=True)\nmodel.learn(10, progress_bar=False)\nmodel.learn(10, progress_bar=flag)\n"
     assert _progress_bar_calls(source, path) == ["reinforcetactics/synthetic.py:1"]
+    options = (
+        'parser.add_argument("--progress-bar", action="store_true")\n'
+        'parser.add_argument("--progress-bar", default=False)\n'
+        'parser.add_argument("--progress-bar", action=argparse.BooleanOptionalAction, default=True)\n'
+        'parser.add_argument("--other", default=True)\n'
+    )
+    assert _progress_bar_calls(options, path) == ["reinforcetactics/synthetic.py:3"]

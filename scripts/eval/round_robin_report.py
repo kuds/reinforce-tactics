@@ -13,6 +13,8 @@ from pathlib import Path
 from bot_ladder import WDL, LadderResult, OpponentSpec, load_json
 from difficulty_report import TIERS, paired_interval
 
+from reinforcetactics import logsetup
+
 HISTORICAL = ("simple", "medium", "advanced", "master")
 # These public classes inherit the entire policy from the corresponding historical class.
 EQUIVALENT = {"difficulty_beginner": "simple", "difficulty_medium": "medium"}
@@ -194,7 +196,9 @@ def render_report(raw: dict) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ladder_json", type=Path, help="Raw output of a complete bot_ladder.py round robin")
+    logsetup.add_log_level_argument(parser)
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="WARNING", log_file=False)
     try:
         report = render_report(json.loads(args.ladder_json.read_text()))
     except (KeyError, IndexError, OSError, TypeError, ValueError) as exc:

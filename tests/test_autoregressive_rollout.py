@@ -107,21 +107,14 @@ class TestSampleWithProvider:
 
 
 class TestRolloutBufferMaskStorage:
-    def test_store_masks_off_by_default(self):
+    def test_worker_step_requires_masks(self):
         buf = FeudalRolloutBuffer()
-        assert buf.store_masks is False
-        # Adding without masks does not raise.
         obs = {"grid": np.zeros((4, 4, 3)), "units": np.zeros((4, 4, 3)), "global_features": np.zeros(6)}
-        buf.add_worker_step(obs, np.zeros(6, dtype=np.int64), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5)
-
-    def test_store_masks_requires_masks(self):
-        buf = FeudalRolloutBuffer(store_masks=True)
-        obs = {"grid": np.zeros((4, 4, 3)), "units": np.zeros((4, 4, 3)), "global_features": np.zeros(6)}
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError, match="masks"):
             buf.add_worker_step(obs, np.zeros(6, dtype=np.int64), 0.0, 0.0, np.zeros(3), 0.0, 0.0, False, 0.5)
 
     def test_finalize_stacks_masks(self):
-        buf = FeudalRolloutBuffer(store_masks=True)
+        buf = FeudalRolloutBuffer()
         obs = {"grid": np.zeros((4, 4, 3)), "units": np.zeros((4, 4, 3)), "global_features": np.zeros(6)}
         masks = {
             "atype": np.zeros(10, dtype=bool),
@@ -146,36 +139,19 @@ class TestRolloutBufferMaskStorage:
 
 
 class TestFeudalAgentMaskedRollout:
-    def test_rollout_stores_masks_when_ar_enabled(self, env):
+    def test_rollout_stores_masks(self, env):
         agent = FeudalRLAgent(
             env.observation_space,
             grid_width=env.grid_width,
             grid_height=env.grid_height,
             device="cpu",
-            autoregressive_worker=True,
         )
         agent.setup_training(learning_rate=1e-3)
         agent._last_obs = env.reset(seed=1)[0]
         buf = agent.collect_rollout(env, n_steps=8, gamma=0.99, gae_lambda=0.95)
-        assert buf.store_masks is True
         assert buf.w_mask_atype.shape[0] == 8
         assert buf.w_mask_atype.shape[1] == 10
         assert buf.w_mask_src.shape == (8, env.grid_height * env.grid_width)
-
-    def test_rollout_skips_mask_storage_when_ar_disabled(self, env):
-        agent = FeudalRLAgent(
-            env.observation_space,
-            grid_width=env.grid_width,
-            grid_height=env.grid_height,
-            device="cpu",
-            autoregressive_worker=False,
-        )
-        agent.setup_training(learning_rate=1e-3)
-        agent._last_obs = env.reset(seed=1)[0]
-        buf = agent.collect_rollout(env, n_steps=8, gamma=0.99, gae_lambda=0.95)
-        assert buf.store_masks is False
-        # Empty list because nothing was appended.
-        assert len(buf.w_mask_atype) == 0
 
     def test_rollout_actions_are_legal_under_ar_masks(self, env):
         agent = FeudalRLAgent(
@@ -183,7 +159,6 @@ class TestFeudalAgentMaskedRollout:
             grid_width=env.grid_width,
             grid_height=env.grid_height,
             device="cpu",
-            autoregressive_worker=True,
         )
         agent.setup_training(learning_rate=1e-3)
         agent._last_obs = env.reset(seed=2)[0]
@@ -206,7 +181,6 @@ class TestFeudalAgentMaskedRollout:
             grid_width=env.grid_width,
             grid_height=env.grid_height,
             device="cpu",
-            autoregressive_worker=True,
         )
         agent.setup_training(learning_rate=1e-3)
         agent._last_obs = env.reset(seed=3)[0]
@@ -238,7 +212,6 @@ class TestSelectActionWithStructuredMasks:
             grid_width=env.grid_width,
             grid_height=env.grid_height,
             device="cpu",
-            autoregressive_worker=True,
         )
         obs = env.reset(seed=4)[0]
         sm = env.structured_action_masks()
@@ -259,7 +232,6 @@ class TestSelectActionWithStructuredMasks:
             grid_width=env.grid_width,
             grid_height=env.grid_height,
             device="cpu",
-            autoregressive_worker=True,
         )
         obs = env.reset(seed=5)[0]
         sm = env.structured_action_masks()
@@ -270,53 +242,89 @@ class TestSelectActionWithStructuredMasks:
         assert sm.source[atype, sy, sx]
 
 
+class TestDeterministicEvaluate:
+    def test_untrained_agent_never_plays_an_invalid_action(self):
+        """The removed 6-head worker deadlocked here: its per-dimension argmax
+        was an illegal joint action, the state never changed, and the same
+        rejected action repeated until max_steps (every step invalid, turn 0)."""
+        env = StrategyGameEnv(map_file="maps/1v1/beginner.csv", opponent="random", render_mode=None, max_steps=60)
+        env.reset(seed=0)
+        agent = FeudalRLAgent(env.observation_space, grid_width=env.grid_width, grid_height=env.grid_height, device="cpu")
+        valid: list[bool] = []
+        turns: list[int] = []
+        step = env.step
+
+        def recording_step(action):
+            out = step(action)
+            valid.append(bool(out[4]["valid_action"]))
+            turns.append(env.game_state.turn_number)
+            return out
+
+        env.step = recording_step
+        agent.evaluate(env, n_episodes=1)
+        env.close()
+        assert valid and all(valid)
+        assert max(turns) > 0, "the game advanced past its first turn"
+
+
 # --------------------------------------------------------------------------- #
-# Checkpoint persists autoregressive_worker flag and refuses head mismatch
+# Checkpoints: the autoregressive worker round-trips; the removed 6-head worker is refused
 # --------------------------------------------------------------------------- #
 
 
-class TestCheckpointFlagPersistence:
-    def test_load_into_matching_flag_succeeds(self, env, tmp_path):
-        agent = FeudalRLAgent(
-            env.observation_space,
-            grid_width=env.grid_width,
-            grid_height=env.grid_height,
-            device="cpu",
-            autoregressive_worker=True,
-        )
-        agent.setup_training(learning_rate=1e-3)
-        path = tmp_path / "ar.pt"
-        agent.save_checkpoint(str(path))
+def _agent(env):
+    return FeudalRLAgent(env.observation_space, grid_width=env.grid_width, grid_height=env.grid_height, device="cpu")
 
-        agent2 = FeudalRLAgent(
-            env.observation_space,
-            grid_width=env.grid_width,
-            grid_height=env.grid_height,
-            device="cpu",
-            autoregressive_worker=True,
-        )
+
+def _saved_checkpoint(env, tmp_path) -> tuple[FeudalRLAgent, dict]:
+    agent = _agent(env)
+    agent.setup_training(learning_rate=1e-3)
+    path = tmp_path / "ar.pt"
+    agent.save_checkpoint(str(path))
+    return agent, torch.load(path, map_location="cpu", weights_only=True)
+
+
+class TestCheckpointWorkerHead:
+    def test_roundtrip(self, env, tmp_path):
+        agent, ckpt = _saved_checkpoint(env, tmp_path)
+        assert "autoregressive_worker" not in ckpt
+        assert "autoregressive_worker" not in ckpt["hyperparams"]
+
+        agent2 = _agent(env)
+        agent2.load_checkpoint(str(tmp_path / "ar.pt"))
+        for p1, p2 in zip(agent.worker.parameters(), agent2.worker.parameters()):
+            torch.testing.assert_close(p1, p2)
+
+    def test_checkpoint_recorded_as_autoregressive_still_loads(self, env, tmp_path):
+        """Checkpoints saved while both workers existed carry the flag in two places."""
+        agent, ckpt = _saved_checkpoint(env, tmp_path)
+        ckpt["autoregressive_worker"] = True
+        ckpt["hyperparams"]["autoregressive_worker"] = True
+        path = tmp_path / "old_ar.pt"
+        torch.save(ckpt, path)
+
+        agent2 = _agent(env)
         agent2.load_checkpoint(str(path))
         for p1, p2 in zip(agent.worker.parameters(), agent2.worker.parameters()):
             torch.testing.assert_close(p1, p2)
 
-    def test_load_into_mismatched_flag_raises(self, env, tmp_path):
-        agent = FeudalRLAgent(
-            env.observation_space,
-            grid_width=env.grid_width,
-            grid_height=env.grid_height,
-            device="cpu",
-            autoregressive_worker=True,
-        )
-        agent.setup_training(learning_rate=1e-3)
-        path = tmp_path / "ar.pt"
-        agent.save_checkpoint(str(path))
+    @pytest.mark.parametrize("where", ["top_level", "hyperparams", "both"])
+    def test_checkpoint_recorded_as_six_head_is_refused(self, env, tmp_path, where):
+        _, ckpt = _saved_checkpoint(env, tmp_path)
+        if where in ("top_level", "both"):
+            ckpt["autoregressive_worker"] = False
+        if where in ("hyperparams", "both"):
+            ckpt["hyperparams"]["autoregressive_worker"] = False
+        agent2 = _agent(env)
+        before = {k: v.clone() for k, v in agent2.worker.state_dict().items()}
+        with pytest.raises(ValueError, match="legacy 6-head worker.*has been removed"):
+            agent2.load_checkpoint(ckpt)
+        for k, v in agent2.worker.state_dict().items():
+            torch.testing.assert_close(v, before[k])
 
-        legacy = FeudalRLAgent(
-            env.observation_space,
-            grid_width=env.grid_width,
-            grid_height=env.grid_height,
-            device="cpu",
-            autoregressive_worker=False,
-        )
-        with pytest.raises(ValueError, match="autoregressive_worker"):
-            legacy.load_checkpoint(str(path))
+    def test_unflagged_six_head_weights_are_refused(self, env, tmp_path):
+        """Without a flag, the worker's own weight names give a 6-head checkpoint away."""
+        _, ckpt = _saved_checkpoint(env, tmp_path)
+        ckpt["worker"] = {"action_heads.0.weight": torch.zeros(10, 256), "action_heads.0.bias": torch.zeros(10)}
+        with pytest.raises(ValueError, match="legacy 6-head worker.*has been removed"):
+            _agent(env).load_checkpoint(ckpt)

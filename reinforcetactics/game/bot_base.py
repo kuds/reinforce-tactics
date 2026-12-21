@@ -5,8 +5,7 @@ Provides:
   * ``BaseBot`` -- abstract base class all bot implementations conform to.
     A bot owns a reference to a ``GameState`` and a player number, and must
     implement ``take_turn()``. Concrete bots include the scripted hierarchy
-    in :mod:`reinforcetactics.game.bot`, plus the model-driven and
-    LLM-driven bots.
+    in :mod:`reinforcetactics.game.bot`, plus the model-driven bots.
 
   * ``BotUnitMixin`` -- helper methods for bots that need to reason about
     enabled unit types, distances, heal-providing tiles, capture progress,
@@ -27,7 +26,7 @@ from reinforcetactics.core.actions import ACTOR_KEYS
 from reinforcetactics.core.legal_actions import find_paths, move_paths
 from reinforcetactics.core.mechanics import same_side
 from reinforcetactics.core.tile import Tile
-from reinforcetactics.rules import ABILITY_RANGES, CHARGE_MIN_DISTANCE
+from reinforcetactics.rules import ABILITY_RANGES, CHARGE_MIN_DISTANCE, STRUCTURE_HEAL_AMOUNTS
 
 # Strategic categories used by bot decision logic to bucket unit types by
 # role. Kept as tuples so they're immutable shared constants.
@@ -57,11 +56,9 @@ class BaseBot(ABC):
 
       * ``take_turn()`` must terminate. It must call
         ``game_state.end_turn()`` (or return without acting once
-        ``game_state.game_over`` is True), unless it raises because the bot
-        can't play at all: an LLM bot raises ``LLMBotError`` when its API
-        is unreachable or misconfigured, leaving the turn un-ended for the
-        caller. The tournament runner then records an errored game; the
-        GUI hands the seat to SimpleBot.
+        ``game_state.game_over`` is True), unless it raises. The tournament
+        runner then records an errored game; the GUI logs the error and
+        ends the turn for it.
       * ``self.game_state`` and ``self.bot_player`` must be set before
         ``take_turn()`` runs. ``BaseBot.__init__`` handles this; subclasses
         that override ``__init__`` should either call ``super().__init__``
@@ -307,17 +304,9 @@ class BotUnitMixin:
         """Filter ``unit_types`` down to the ones currently enabled."""
         return [u for u in unit_types if self.is_unit_enabled(u)]
 
-    def get_enabled_melee_units(self) -> list[str]:
-        """Get enabled melee unit types (W, K, R, B)."""
-        return self.get_enabled_units_in(MELEE_UNITS)
-
     def get_enabled_ranged_units(self) -> list[str]:
         """Get enabled ranged unit types (A, M, S)."""
         return self.get_enabled_units_in(RANGED_UNITS)
-
-    def get_enabled_support_units(self) -> list[str]:
-        """Get enabled support unit types (C, S)."""
-        return self.get_enabled_units_in(SUPPORT_UNITS)
 
     # ------------------------------------------------------------------
     # Ability queries (data-driven via ABILITY_PROVIDERS)
@@ -379,21 +368,17 @@ class BotUnitMixin:
         # A copy: callers shuffle and extend what they get.
         return list(self._memo(("reach", id(unit)), lambda: self.game_state.get_move_destinations(unit)))
 
-    # Heal amounts mirror GameState.heal_units_on_structures: tower=+1,
-    # HQ/building=+2 at the start of the owner's next turn.
-    _STRUCTURE_HEAL_AMOUNTS = {"t": 1, "h": 2, "b": 2}
-
     def heal_amount_at(self, x: int, y: int) -> int:
         """Return the per-turn HP a bot-owned unit would heal on tile (x, y)."""
         if self.game_state.fog_of_war:
             known = self.game_state.known_structure(self.bot_player, x, y)
             if known is None or known.owner != self.bot_player:
                 return 0
-            return self._STRUCTURE_HEAL_AMOUNTS.get(known.tile_type, 0)
+            return STRUCTURE_HEAL_AMOUNTS.get(known.tile_type, 0)
         tile = self.game_state.grid.get_tile(x, y)
         if tile is None or tile.player != self.bot_player:
             return 0
-        return self._STRUCTURE_HEAL_AMOUNTS.get(tile.type, 0)
+        return STRUCTURE_HEAL_AMOUNTS.get(tile.type, 0)
 
     def is_on_heal_tile(self, unit) -> bool:
         """True if the unit currently stands on one of our heal-providing tiles."""

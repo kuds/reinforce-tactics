@@ -3,12 +3,10 @@ Game rules: tile types, unit stats, economy, combat and status effects.
 
 This is the data the headless engine (``core``, ``game``, ``rl``) plays by.
 Rendering data (colours, sprite files, animation layout) lives in
-:mod:`reinforcetactics.ui.assets`, and :mod:`reinforcetactics.constants`
-re-exports both for older imports.
+:mod:`reinforcetactics.ui.assets`.
 """
 
 from enum import Enum
-from typing import Self
 
 
 class TileType(Enum):
@@ -23,14 +21,6 @@ class TileType(Enum):
     HEADQUARTERS = "h"
     TOWER = "t"
     OCEAN = "o"
-
-    @classmethod
-    def from_code(cls, code: str) -> Self:
-        """Get TileType from single-letter code."""
-        for tile_type in cls:
-            if tile_type.value == code:
-                return tile_type
-        raise ValueError(f"Unknown tile code: {code}")
 
     def is_walkable(self) -> bool:
         """Check if this tile type can be walked on."""
@@ -56,9 +46,35 @@ ALL_UNIT_TYPES = ["W", "M", "C", "A", "K", "R", "S", "B"]
 # Used by gym_env action masking and model_bot action translation.
 UNIT_TYPE_TO_IDX = {ut: i for i, ut in enumerate(ALL_UNIT_TYPES)}
 
-# Unit costs and stats. ``name`` is the display name bots and LLM prompts
-# use; sprite files and colours are ``ui.assets.UNIT_ASSETS``, keyed by the
-# same codes. engine_overrides["unit_data"] can change any of these fields
+
+def unknown_unit_codes(unit_codes) -> list:
+    """The entries of ``unit_codes`` that are not unit codes, in the given order."""
+    return [code for code in unit_codes if not isinstance(code, str) or code not in UNIT_TYPE_TO_IDX]
+
+
+def normalize_enabled_units(enabled_units) -> list[str]:
+    """``enabled_units`` as a validated list: known codes only, duplicates dropped.
+
+    The caller's order is kept (the engine lists create actions in it), and
+    an empty list is allowed: it is a game in which nothing can be recruited.
+
+    Raises:
+        TypeError: for a string, which would otherwise be read as one code
+            per character.
+        ValueError: if an entry is not one of ``ALL_UNIT_TYPES``.
+    """
+    if isinstance(enabled_units, str):
+        raise TypeError(f"enabled_units must be a list of unit codes, not the string {enabled_units!r}")
+    units = list(enabled_units)
+    unknown = unknown_unit_codes(units)
+    if unknown:
+        raise ValueError(f"Unknown enabled_units {unknown}; unit codes are {', '.join(ALL_UNIT_TYPES)}")
+    return list(dict.fromkeys(units))
+
+
+# Unit costs and stats. ``name`` is the unit's display name; sprite files
+# and colours are ``ui.assets.UNIT_ASSETS``, keyed by the same codes.
+# engine_overrides["unit_data"] can change any of these fields
 # per game (EngineConfig.from_overrides in core/engine_config.py).
 UNIT_DATA = {
     "W": {
@@ -149,6 +165,15 @@ HEADQUARTERS_MAX_HEALTH = 50
 
 # Structure regeneration rate (percentage of max HP per turn)
 STRUCTURE_REGEN_RATE = 0.5
+
+# HP a damaged unit regains at the start of its owner's turn while standing on
+# a structure that owner holds, by tile code. The owner pays for it (see
+# GameState.heal_units_on_structures).
+STRUCTURE_HEAL_AMOUNTS: dict[str, int] = {
+    TileType.TOWER.value: 1,
+    TileType.HEADQUARTERS.value: 2,
+    TileType.BUILDING.value: 2,
+}
 
 # Combat
 COUNTER_ATTACK_MULTIPLIER = 0.8

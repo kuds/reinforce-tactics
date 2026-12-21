@@ -21,11 +21,13 @@ all under `gs://<bucket>/jobs/<group>/`) are launched with
 # 1. Build + push the image (creates the Artifact Registry repo on first run)
 PROJECT_ID=your-project REGION=us-central1 ./scripts/cloud/build_image.sh
 
-# 2. Submit a job (BUCKET is required — where outputs are uploaded)
-BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh \
-  python3 main.py --mode train --algorithm ppo --timesteps 10000000
+# 2. Submit a job (BUCKET is required — where outputs are uploaded). With no
+#    command it runs the starter curriculum (one stage, at most 1M steps):
+#    python3 scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml
+BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh
 
-# ...or reproduce the ppo_bootstrap notebook (curriculum + charts + videos):
+# ...or name the command: the full curriculum, as in the ppo_bootstrap
+# notebook (charts + videos):
 BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_bootstrap.py --config configs/ppo/bootstrap.yaml --device cuda
 
@@ -33,8 +35,8 @@ BUCKET=your-bucket ./scripts/cloud/submit_vertex_job.sh \
 gcloud ai custom-jobs list --region=us-central1
 gcloud ai custom-jobs stream-logs JOB_ID --region=us-central1
 
-# 4. Fetch the trained model
-gcloud storage cp -r gs://your-bucket/jobs/JOB_NAME/models ./models
+# 4. Fetch the run (final_model.zip, per-stage checkpoints, charts, videos)
+gcloud storage cp -r gs://your-bucket/jobs/JOB_NAME ./bootstrap_run
 ```
 
 See **[docs/vertex_training.md](../../docs/vertex_training.md)** for prerequisites

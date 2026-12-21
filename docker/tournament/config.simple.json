@@ -5,8 +5,6 @@
     "games_per_matchup": 2,
     "max_turns": 100,
     "map_pool_mode": "all",
-    "should_reason": false,
-    "log_conversations": false,
     "save_replays": true
   },
   "output": {

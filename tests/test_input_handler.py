@@ -6,9 +6,9 @@ import pygame
 import pytest
 
 from reinforcetactics.app.input_handler import InputHandler
-from reinforcetactics.constants import TILE_SIZE
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.bot import SimpleBot
+from reinforcetactics.ui.assets import TILE_SIZE
 from reinforcetactics.ui.menus import UnitActionMenu
 
 

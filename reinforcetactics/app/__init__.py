@@ -2,9 +2,7 @@
 
 from reinforcetactics.app.action_executor import (
     ActionExecutionResult,
-    execute_unit_action,
     finish_unit_action,
-    handle_action_menu_result,
     resolve_action_menu_result,
     run_unit_action,
 )
@@ -22,9 +20,7 @@ __all__ = [
     "ActionExecutionResult",
     "create_bot",
     "create_bots_from_config",
-    "execute_unit_action",
     "finish_unit_action",
-    "handle_action_menu_result",
     "resolve_action_menu_result",
     "run_unit_action",
     "InputHandler",

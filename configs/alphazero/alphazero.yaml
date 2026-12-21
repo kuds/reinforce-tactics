@@ -1,29 +1,69 @@
-# AlphaZero training config.
+# AlphaZero training config (experimental: see docs/ROADMAP.md).
+# Every key of the alphazero section is an AlphaZeroTrainer argument; the ones
+# without a flag of their own are set here or with --set alphazero.<key>=<value>.
 algorithm: alphazero
+# The network's first weights, every game's combat and search noise, random
+# maps and the replay shuffle derive from it.
 seed: 0
 
 env:
+  # null: a new random 20x20 map per self-play game.
   map_file: null
+  fog_of_war: false
   # The self-play game length is alphazero.max_game_steps below;
   # train_alphazero.py does not read env.max_steps.
 
 alphazero:
+  # Network
   res_blocks: 6
   channels: 128
+
+  # Search
   num_simulations: 100
   c_puct: 1.5
   dirichlet_alpha: 0.3
+  dirichlet_epsilon: 0.25
+  eval_batch_size: 8        # leaf positions per network call
+  reuse_tree: true          # keep the chosen subtree between moves
+
+  # Run length
   iterations: 100
   games_per_iter: 25
-  epochs_per_iter: 10
+  epochs_per_iter: 10       # passes over the whole replay buffer
+  max_batches_per_epoch: null
   batch_size: 256
-  buffer_size: 100000
-  max_game_steps: 400
+  buffer_size: 100000       # examples, held dense in memory: size it to the machine
+
+  # Self-play
+  max_game_steps: 400       # actions (not turns) before a game is cut
   temperature_threshold: 30
-  eval_games: 20
-  eval_threshold: 0.55
+  # What a game cut at max_game_steps is worth to each player:
+  #   zero:     0 for both, like a draw. With a new network nearly every game
+  #             is cut, so the value head then has nothing to learn from.
+  #   material: +-0.5 * tanh(material balance / 4): who is ahead, at half the
+  #             weight of a win.
+  truncation_value: zero
+
+  # Arena against the best network so far
+  eval_games: 20            # 0: no arena
+  eval_interval: 5          # iterations between arenas
+  eval_threshold: 0.55      # score (win 1, draw 0.5) that makes the new network the best
+  # What a score below the threshold does:
+  #   promote: nothing; training continues from the new network (the best one
+  #            is still what the arena compares against).
+  #   revert:  the network and optimizer go back to the best one. An arena of
+  #            draws scores 0.5, so this throws away every iteration until
+  #            games are won.
+  gate_mode: promote
+  eval_opening_steps: 4     # sampled opening actions per arena game, so the games differ
+  eval_opening_temperature: 0.25
+
+  # Optimizer
   lr: 1.0e-3
   weight_decay: 1.0e-4
 
+  checkpoint_interval: 10   # iterations between alphazero_iter_NNNN.pt files
+
 logging:
+  # New runs are created under it: <log_dir>/alphazero_<UTC>[_s<seed>]/
   log_dir: ./checkpoints/alphazero

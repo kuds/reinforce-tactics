@@ -3,8 +3,8 @@
 ``to_dict`` dropped fields that ``from_dict`` reads or that the rules depend
 on (winning_action_index, healing_totals, per-unit has_moved, stats from
 engine overrides, the fog-of-war state), and ``from_dict``
-aliased its inputs. Saves now carry a format version; older saves (every file
-in saves/) still load. The property test at the bottom plays random games
+aliased its inputs. Saves now carry a format version; a save from before it
+(format 1) is refused with a clear error. The property test at the bottom plays random games
 with and without fog of war, for 2 and 3 players, and checks that a JSON
 round trip is exact and offers every player the same legal actions.
 """
@@ -17,12 +17,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from reinforcetactics.app.game_loop import restore_saved_game
-from reinforcetactics.constants import BUILDING_MAX_HEALTH
 from reinforcetactics.core.game_state import SAVE_FORMAT_VERSION, GameState
 from reinforcetactics.core.tile import Tile
 from reinforcetactics.core.unit import Unit
+from reinforcetactics.core.visibility import SHROUDED
 from reinforcetactics.game.bot import RandomBot, SimpleBot
+from reinforcetactics.rules import BUILDING_MAX_HEALTH
 from reinforcetactics.utils.file_io import FileIO
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +95,7 @@ class TestEveryFieldSurvivesAReload:
         assert loaded.healing_totals == {1: {"hp": 7, "gold": 93}, 2: {"hp": 0, "gold": 0}}
 
     def test_a_mid_turn_move_off_a_seized_structure_still_resets_it(self):
-        """has_moved was not saved, so end_turn skipped the vacated-structure reset after a load."""
+        """The reset reads the board, so a save in between changes nothing (it read has_moved, which was not saved)."""
         game = GameState(_map())
         warrior = game.place_unit("W", 3, 3, player=1)
         game.seize(warrior)
@@ -132,33 +132,24 @@ class TestEveryFieldSurvivesAReload:
             original_map_data=None,
         )
 
+        caplog.clear()  # only from_dict's records count, not move_unit's above
         with caplog.at_level(logging.WARNING, logger="reinforcetactics.core.game_state"):
             loaded = GameState.from_dict(data)
 
         assert _json(loaded.to_dict()) == _json(game.to_dict())
         assert not caplog.records
 
-    def test_a_save_with_padding_offsets_warns(self, caplog):
-        """Only a script calling the removed set_map_metadata could write one."""
-        data = _json(GameState(_map()).to_dict())
-        data.update(map_padding_offset_x=2, map_padding_offset_y=2)
-
-        with caplog.at_level(logging.WARNING, logger="reinforcetactics.core.game_state"):
-            GameState.from_dict(data)
-
-        assert "padding offsets (2, 2)" in caplog.text
-
     def test_fog_of_war_state_survives(self):
         """critic-integration-11: a reloaded fog game re-fogged the map and forgot structures."""
         game = GameState(_map(), fog_of_war=True)
         archer = game.place_unit("A", 7, 3, player=1)
         assert game.move_unit(archer, 7, 6)
-        explored = game.visibility_maps[1].get_explored_mask()
+        explored = game.visibility_maps[1].state >= SHROUDED
 
         loaded = _reload(game)
 
         np.testing.assert_array_equal(loaded.visibility_maps[1].state, game.visibility_maps[1].state)
-        assert loaded.visibility_maps[1].get_explored_mask().sum() == explored.sum() > 0
+        assert (loaded.visibility_maps[1].state >= SHROUDED).sum() == explored.sum() > 0
         assert loaded.visibility_maps[1].last_seen_structures == game.visibility_maps[1].last_seen_structures
         for player in (1, 2):
             for key, value in game.to_numpy(for_player=player).items():
@@ -229,33 +220,10 @@ class TestNoSharedContainers:
         assert game.player_gold[1] > 0 and game.healing_totals[1]["hp"] == 0
 
 
-SHIPPED_SAVES = sorted((REPO_ROOT / "saves").glob("*.json"))
-
-
-class TestOlderSavesStillLoad:
-    @pytest.mark.parametrize("path", SHIPPED_SAVES, ids=lambda p: p.name)
-    def test_every_shipped_save_loads(self, path):
-        data = json.loads(path.read_text())
-        # Shipped before versioning (format 1); a maintainer may re-save one later.
-        assert data.get("save_format_version", 1) <= SAVE_FORMAT_VERSION
-        data["map_file"] = str(REPO_ROOT / data["map_file"])
-
-        game = restore_saved_game(data)
-
-        assert len(game.units) == len(data["units"])
-        assert all(0 < u.health <= u.max_health for u in game.units)
-        assert game.get_legal_actions(game.current_player)["end_turn"]
-        # A loaded old save re-saves in the current format and round-trips exactly.
-        resaved = _json(game.to_dict())
-        assert resaved["save_format_version"] == SAVE_FORMAT_VERSION
-        assert _json(GameState.from_dict(resaved).to_dict()) == resaved
-
-    def test_the_shipped_saves_are_all_covered(self):
-        assert len(SHIPPED_SAVES) >= 8
-
+class TestSaveFormatVersions:
     @staticmethod
     def _as_version_1(data):
-        """Strip what format 2 added, leaving what the base commit wrote."""
+        """Strip what format 2 added, leaving what a format 1 save held."""
         for key in (
             "save_format_version",
             "winning_action_index",
@@ -269,24 +237,35 @@ class TestOlderSavesStillLoad:
             unit.pop("ambushed")
         return data
 
-    def test_a_version_1_fog_save_loads_with_fog_rebuilt_from_the_board(self):
+    def test_a_version_1_save_is_refused_with_the_reason(self):
+        """It used to load with defaults for everything format 2 records (fog rebuilt, ids missing)."""
         game = GameState(_map(), fog_of_war=True)
         game.place_unit("A", 7, 3, player=1)
         data = self._as_version_1(_json(game.to_dict()))
 
-        loaded = GameState.from_dict(data)
+        with pytest.raises(ValueError, match=r"save format v1 is no longer supported; only saves written in format v2"):
+            GameState.from_dict(data)
+        # The explicit-map form is refused the same way, not loaded on the caller's grid.
+        with pytest.raises(ValueError, match="save format v1 is no longer supported"):
+            GameState.from_dict(data, _map())
 
-        np.testing.assert_array_equal(loaded.visibility_maps[1].get_visible_mask(), game.visibility_maps[1].get_visible_mask())
-        assert loaded.known_structure(1, 9, 9).owner == 2  # HQs known, as in a new game
-        assert loaded.healing_totals == {1: {"hp": 0, "gold": 0}, 2: {"hp": 0, "gold": 0}}
+    def test_a_bare_version_1_save_is_refused_before_its_missing_fields_are_read(self):
+        """A format 1 file as shipped (no terrain, no ids): a clear ValueError, never a KeyError."""
+        data = {
+            "timestamp": "2026-05-08 00-00-00",
+            "current_player": 1,
+            "num_players": 2,
+            "player_gold": {"1": 250, "2": 250},
+            "turn_number": 1,
+            "map_file": "maps/1v1/skirmish.csv",
+            "player_configs": [],
+            "units": [{"type": "W", "x": 11, "y": 9, "player": 1, "health": 15}],
+            "tiles": [],
+            "action_history": [],
+        }
 
-    def test_a_version_1_save_infers_has_moved(self):
-        game = GameState(_map())
-        warrior = game.place_unit("W", 3, 3, player=1)
-        assert game.move_unit(warrior, 3, 5)
-        data = self._as_version_1(_json(game.to_dict()))
-
-        assert GameState.from_dict(data).units[0].has_moved
+        with pytest.raises(ValueError, match="save format v1 is no longer supported"):
+            GameState.from_dict(data)
 
     def test_a_newer_version_warns_and_loads(self, caplog):
         data = _json(GameState(_map()).to_dict())
@@ -297,18 +276,14 @@ class TestOlderSavesStillLoad:
 
         assert "newer" in caplog.text
 
-    def test_a_non_numeric_version_warns_and_loads(self, caplog):
-        """A hand-edited version must not crash the load (it raised TypeError)."""
-        game = GameState(_map())
-        game.place_unit("W", 5, 5, player=1)
-        data = _json(game.to_dict())
-        data["save_format_version"] = "2b"
+    @pytest.mark.parametrize("version", ["2b", None, [2]])
+    def test_a_non_numeric_version_is_refused(self, version):
+        """A hand-edited version is a clear ValueError (it once raised TypeError)."""
+        data = _json(GameState(_map()).to_dict())
+        data["save_format_version"] = version
 
-        with caplog.at_level(logging.WARNING, logger="reinforcetactics.core.game_state"):
-            loaded = GameState.from_dict(data)
-
-        assert "not a number" in caplog.text
-        assert len(loaded.units) == 1
+        with pytest.raises(ValueError, match="save_format_version must be an integer"):
+            GameState.from_dict(data)
 
 
 # ---------------------------------------------------------------------------

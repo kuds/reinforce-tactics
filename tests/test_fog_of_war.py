@@ -341,14 +341,14 @@ class TestPreMoveAttackFiltering:
 class TestMoveUnitAutoCapturesSnapshot:
     """Verify move_unit auto-captures the FOW snapshot for non-UI code paths.
 
-    The UI's input_handler captures at unit-selection time, but RL/LLM/bot
+    The UI's input_handler captures at unit-selection time, but RL/bot
     code paths drive ``move_unit`` directly. Without auto-capture, the
     pre-move attack restriction silently fell back to current visibility
     (defeating the "move to discover, then attack" prevention).
     """
 
     def test_move_without_prior_capture_still_blocks_discovered_attack(self, game_with_fow):
-        """RL/LLM path: no manual snapshot, but discovered enemy must not be attackable."""
+        """RL/bot path: no manual snapshot, but discovered enemy must not be attackable."""
         # Warrior vision 3, movement 3. HQ at (0,0) has vision 4.
         # Attacker at (5,1) -> Chebyshev to (5,5) is 4, outside both attacker
         # vision and HQ vision, so (5,5) starts hidden.
@@ -361,7 +361,7 @@ class TestMoveUnitAutoCapturesSnapshot:
         game_with_fow.update_visibility(player=1)
 
         assert not game_with_fow.is_position_visible(5, 5, player=1)
-        # Snapshot has not been captured (mimics RL/LLM/bot flow)
+        # Snapshot has not been captured (mimics RL/bot flow)
         assert attacker.visible_enemies_at_action_start is None
 
         # Move adjacent to target via move_unit; auto-capture fires here.

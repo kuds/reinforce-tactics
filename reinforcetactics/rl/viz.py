@@ -654,8 +654,26 @@ def plot_combat_summary(
     ax.plot(timesteps, per_game["damage_dealt"], "o-", color=_COMBAT_STAT_COLORS["damage_dealt"], label="dealt")
     ax.plot(timesteps, per_game["damage_taken"], "s-", color=_COMBAT_STAT_COLORS["damage_taken"], label="taken")
     delta = per_game["damage_dealt"] - per_game["damage_taken"]
-    ax.fill_between(timesteps, delta, 0, where=delta >= 0, color="#4caf50", alpha=0.15, label="net dealt")
-    ax.fill_between(timesteps, delta, 0, where=delta < 0, color="#f44336", alpha=0.15, label="net taken")
+    ax.fill_between(
+        timesteps,
+        per_game["damage_dealt"],
+        per_game["damage_taken"],
+        where=delta >= 0,
+        interpolate=True,
+        color="#4caf50",
+        alpha=0.18,
+        label="net dealt",
+    )
+    ax.fill_between(
+        timesteps,
+        per_game["damage_dealt"],
+        per_game["damage_taken"],
+        where=delta < 0,
+        interpolate=True,
+        color="#f44336",
+        alpha=0.18,
+        label="net taken",
+    )
     ax.axhline(0, color="black", linewidth=0.6, alpha=0.5)
     _draw_stage_boundaries(ax, stage_boundaries)
     ax.set_xlabel("Timesteps")
@@ -1067,6 +1085,12 @@ def plot_curriculum_metrics(
             "combat_summary": None,
         }
 
+    # Drop stage-entry carry-in rows across all curriculum-wide timelines so a
+    # carry-in snapshot never overlaps the previous stage's promoting eval on
+    # the shared cumulative-timestep axis (fall back to all_results if every
+    # row is marked carry-in).
+    plot_results = [r for r in all_results if not _is_carry_in(r)] or all_results
+
     sub_dir = None
     if charts_dir is not None:
         sub_dir = Path(charts_dir) / "curriculum"
@@ -1086,7 +1110,7 @@ def plot_curriculum_metrics(
     return {
         "episode_length": _renamed(
             plot_episode_length(
-                all_results,
+                plot_results,
                 charts_dir=sub_dir,
                 title_suffix="curriculum",
                 stage_boundaries=stage_boundaries,
@@ -1106,7 +1130,7 @@ def plot_curriculum_metrics(
         ),
         "reward_decomposition": _renamed(
             plot_reward_decomposition(
-                all_results,
+                plot_results,
                 charts_dir=sub_dir,
                 stage_boundaries=stage_boundaries,
             ),
@@ -1115,7 +1139,7 @@ def plot_curriculum_metrics(
         ),
         "action_distribution": _renamed(
             plot_action_distribution(
-                all_results,
+                plot_results,
                 charts_dir=sub_dir,
                 stage_boundaries=stage_boundaries,
             ),
@@ -1124,7 +1148,7 @@ def plot_curriculum_metrics(
         ),
         "unit_build_distribution": _renamed(
             plot_unit_build_distribution(
-                all_results,
+                plot_results,
                 charts_dir=sub_dir,
                 stage_boundaries=stage_boundaries,
             ),
@@ -1133,7 +1157,7 @@ def plot_curriculum_metrics(
         ),
         "combat_summary": _renamed(
             plot_combat_summary(
-                all_results,
+                plot_results,
                 charts_dir=sub_dir,
                 stage_boundaries=stage_boundaries,
             ),
@@ -1141,6 +1165,20 @@ def plot_curriculum_metrics(
             "curriculum_combat_summary.png",
         ),
     }
+
+
+def load_train_metrics_csv(csv_path: str | Path) -> list[dict[str, Any]]:
+    """Load a ``train_metrics.csv`` written by :class:`TrainingMetricsCallback` for plotting.
+
+    The file's one reader is ``experiments.artifacts.read_train_metrics_csv``
+    (torch-free, shared with the seed report), so a plot and the report see
+    the same rows: NaN / inf cells are kept, a row without ``timesteps`` is
+    dropped, and a file damaged part-way gives the rows before the damage
+    with a logged warning.
+    """
+    from reinforcetactics.experiments.artifacts import read_train_metrics_csv
+
+    return read_train_metrics_csv(csv_path)
 
 
 def plot_curriculum_composition_summary(
@@ -1162,19 +1200,18 @@ def plot_curriculum_composition_summary(
       * unit-build composition (Warrior% / Mage% / etc.) on the bar
       * Warrior% printed inline on the W segment (the dominant-unit
         red flag -- 100% on every v34 stage, oscillating in v35)
-      * HQ captures + building captures printed on the right
+      * HQ captures + building captures per episode printed on the right
         (zero on every v34 stage; non-zero on v35 late evals)
-      * Mage paralyze + Sorcerer haste counts printed on the right
+      * Mage paralyze + ability counts per episode printed on the right
         (zero on every v34 stage; the status-effect channels added in
         PR #383 have nothing to observe if the policy never builds
         the casters)
       * Best WR + promoted flag printed on the left
 
     Averaging window: by default the LAST ``final_evals_to_average=3``
-    evals per stage are pooled to smooth single-eval noise (compositions
-    on the last eval can be highly variable during recovery, as seen at
-    v35's beginner_random_10 stall: 7% W on eval 30 jumped to 10% W on
-    eval 31). Set to 1 to read off only the terminal eval.
+    evals per stage are pooled and normalized per episode so stages with
+    different eval counts or screened-out episode counts compare cleanly.
+    Set to 1 to read off only the terminal eval.
 
     Args:
         history: ``run_curriculum`` result's ``"history"`` list. Each
@@ -1195,12 +1232,15 @@ def plot_curriculum_composition_summary(
         if not results:
             continue
         tail = results[-max(1, int(final_evals_to_average)) :]
-        # Pool counters across the trailing evals.
+        # Pool counters across the trailing evals and normalize by total episodes
+        # so stages with 1 vs 3 evals or different n_eval_episodes stay comparable.
         ub_totals = {ut: 0.0 for ut in UNIT_TYPE_LETTERS}
         kills = 0.0
         para = haste = atk_buf = def_buf = 0.0
         hq_caps = building_caps = tower_caps = 0.0
+        total_eps = 0
         for r in tail:
+            total_eps += _episodes(r)
             for ut, v in (r.get("units_built") or {}).items():
                 if ut in ub_totals:
                     ub_totals[ut] += float(v or 0)
@@ -1220,6 +1260,7 @@ def plot_curriculum_composition_summary(
             # Stage has no build data at all -- skip to keep the
             # chart focused on stages where the question is meaningful.
             continue
+        denom = float(max(1, total_eps))
         pct = {ut: 100.0 * ub_totals[ut] / total_units for ut in UNIT_TYPE_LETTERS}
         rows.append(
             {
@@ -1227,13 +1268,14 @@ def plot_curriculum_composition_summary(
                 "promoted": bool(h.get("promoted", False)),
                 "best_wr": h.get("best_win_rate"),
                 "pct": pct,
-                "kills": kills,
-                "abilities": int(para + haste + atk_buf + def_buf),
-                "paralyze": int(para),
-                "hq_caps": int(hq_caps),
-                "building_caps": int(building_caps),
-                "tower_caps": int(tower_caps),
+                "kills_per_ep": kills / denom,
+                "abilities_per_ep": (para + haste + atk_buf + def_buf) / denom,
+                "paralyze_per_ep": para / denom,
+                "hq_caps_per_ep": hq_caps / denom,
+                "building_caps_per_ep": building_caps / denom,
+                "tower_caps_per_ep": tower_caps / denom,
                 "n_evals_pooled": len(tail),
+                "n_episodes_pooled": total_eps,
             }
         )
 
@@ -1294,15 +1336,13 @@ def plot_curriculum_composition_summary(
             fontfamily="monospace",
         )
 
-    # Right margin: strategic signals (HQ caps / building caps /
-    # paralyze / total ability use). These are the metrics that
-    # showed mono-Warrior elimination (hq=0, abilities=0) vs diverse
-    # comp (hq>0, abilities>0) in the v34 vs v35 comparison.
+    # Right margin: strategic signals normalized per episode so stages with
+    # variable eval counts / episode budgets compare directly.
     for i, row in enumerate(rows_plot):
         annot = (
-            f"  HQ:{row['hq_caps']:>2}  B:{row['building_caps']:>3}  T:{row['tower_caps']:>3}  "
-            f"|  para:{row['paralyze']:>4}  abil:{row['abilities']:>4}  "
-            f"|  kills:{int(row['kills']):>5}"
+            f"  HQ:{row['hq_caps_per_ep']:4.2f}  B:{row['building_caps_per_ep']:4.2f}  T:{row['tower_caps_per_ep']:4.2f}  "
+            f"|  para:{row['paralyze_per_ep']:4.2f}  abil:{row['abilities_per_ep']:4.2f}  "
+            f"|  kills:{row['kills_per_ep']:4.2f}/ep"
         )
         ax.text(102, y_positions[i], annot, ha="left", va="center", fontsize=8, fontfamily="monospace")
 
@@ -1373,6 +1413,11 @@ def plot_bc_training_curves(
     right. action_type_acc is the easier metric (10-way); full_action_acc
     requires all 6 dims to match and is structurally much lower -- both
     are plotted so trend (rising) and ceiling are visible.
+
+    When BC was given held-out episodes, their ``val_*`` metrics are drawn
+    dashed in the colour of the training metric they repeat (and the
+    end_turn recall dotted), so a widening gap reads as over-fitting. An
+    epoch without a value is left out of that series.
     """
     if not bc_stats:
         fig, ax = plt.subplots(figsize=(8, 4))
@@ -1398,12 +1443,32 @@ def plot_bc_training_curves(
     ax_acc.tick_params(axis="y", labelcolor="#1565c0")
     ax_acc.set_ylim(0.0, 1.0)
 
+    held_out = False
+    for ax, attr, color, linestyle, marker, label in (
+        (ax_loss, "val_loss", "#d32f2f", "--", "o", "val loss"),
+        (ax_acc, "val_accuracy_action_type", "#2e7d32", "--", "s", "val action_type acc"),
+        (ax_acc, "val_accuracy_full", "#1565c0", "--", "^", "val full_action acc"),
+        (ax_acc, "val_end_turn_recall", "#6a1b9a", ":", "d", "val end_turn recall"),
+    ):
+        points = [(s.epoch, value) for s in bc_stats if (value := getattr(s, attr, None)) is not None]
+        if points:
+            held_out = True
+            ax.plot(
+                [e for e, _ in points],
+                [v for _, v in points],
+                color=color,
+                linestyle=linestyle,
+                marker=marker,
+                markerfacecolor="none",
+                label=label,
+            )
+
     # Combined legend across both axes so the panel reads cleanly.
     lines_loss, labels_loss = ax_loss.get_legend_handles_labels()
     lines_acc, labels_acc = ax_acc.get_legend_handles_labels()
     ax_loss.legend(lines_loss + lines_acc, labels_loss + labels_acc, loc="center right")
 
-    ax_loss.set_title(f"BC training -- {len(bc_stats)} epochs")
+    ax_loss.set_title(f"BC training -- {len(bc_stats)} epochs" + (" (dashed: held-out episodes)" if held_out else ""))
     fig.tight_layout()
     return _save_and_return(fig, charts_dir, name)
 

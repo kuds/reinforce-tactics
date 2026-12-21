@@ -2,8 +2,8 @@
 
 ``.dockerignore`` used to let ``docker/tournament/.env`` into both images:
 each Dockerfile does ``COPY . .`` with the repo root as its build context,
-and ``docker/tournament/README.md`` tells users to put their
-OpenAI/Anthropic/Google API keys in that file and then push the image.
+and docker compose reads a deployment's settings, secrets included, from
+that file.
 
 The checks below evaluate the ignore files with the same matching rules as
 Docker, git and gcloud, so a reordered or overridden pattern fails here even
@@ -34,8 +34,9 @@ SECRET_PATHS = [
     # The Cloud Console's name for a downloaded service-account key.
     "my-project-0123456789ab.json",
     "configs/my-project-0123456789ab.json",
-    # Settings() writes the settings menu's LLM API keys to settings.json in
-    # whatever directory the game or a tournament was started from.
+    # Settings() writes settings.json in whatever directory the game or a
+    # tournament was started from; files from before the LLM bots were
+    # removed may still hold their API keys.
     "settings.json",
     "scripts/settings.json",
     "docker/tournament/settings.json",
@@ -45,8 +46,8 @@ SECRET_PATHS = [
 # payloads, working notes); the root .gitignore ignores them.
 SCRATCH_PATHS = ["_drive_crawl.json", "_notes.md", "_probe.py", "_dump.txt"]
 
-# Tournament results and LLM conversation logs: runtime output, mounted as a volume.
-TOURNAMENT_OUTPUT = "docker/tournament/output/conversations/game_001.json"
+# Tournament results and replays: runtime output, mounted as a volume.
+TOURNAMENT_OUTPUT = "docker/tournament/output/replays/game_001.json"
 
 # train_bootstrap.py's default run directory (critic-gaps-6).
 BOOTSTRAP_RUN_FILE = "benchmarks/bootstrap/20260926_120000/checkpoints/stage_1.zip"
@@ -70,7 +71,14 @@ SHIPPED_PATHS = [
     "scripts/cloud/vertex_train.py",
     "scripts/train/train_bootstrap.py",
     "configs/ppo/bootstrap.yaml",
+    # The image's default command: train_bootstrap.py --config configs/ppo/maskable_ppo.yaml.
+    "configs/ppo/maskable_ppo.yaml",
+    "maps/1v1/starter.csv",
     "maps/1v1/beginner.csv",
+    # The renderer's sprites and fonts: without them a job's replay videos fall
+    # back to letter tiles, unlike the same run's videos made locally.
+    "assets/sprites/tiles/city.png",
+    "assets/fonts/NotoSans-Regular.ttf",
 ]
 
 

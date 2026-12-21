@@ -7,6 +7,7 @@ including directional walking and per-team palette swaps.
 
 import os
 
+import numpy as np
 import pygame
 
 from reinforcetactics.ui.assets import (
@@ -72,6 +73,20 @@ def recolor_surface(surface, base_colors, team_colors):
         pxa.replace(src, dst, 0.01)
     del pxa  # unlock surface
     return recoloured
+
+
+def desaturate_surface(surface, saturation: float = 0.25, dim_factor: float = 0.72):
+    """Return a desaturated, gently dimmed copy of ``surface`` for acted/exhausted units.
+
+    Preserves exact per-pixel alpha and never mutates ``surface``.
+    """
+    result = surface.copy()
+    rgb = pygame.surfarray.pixels3d(result)
+    luma = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2])[:, :, np.newaxis]
+    blended = (rgb.astype(np.float32) * saturation + luma * (1.0 - saturation)) * dim_factor
+    rgb[:] = np.clip(blended, 0, 255).astype(np.uint8)
+    del rgb  # unlock surface
+    return result
 
 
 class SpriteAnimator:

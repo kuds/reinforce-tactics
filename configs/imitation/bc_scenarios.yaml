@@ -1,14 +1,25 @@
-# Behavior-cloning warm-start: ability-focused scenario mix.
-# All scenarios must share the same map dimensions; DemonstrationDataset
-# stacks observations into a single tensor.
+# Behavior-cloning warm-start: ability-focused scenario mix on crossroads.csv
+# (15x15). Three of the scenarios restrict the roster so the demonstrator has
+# to use one unit's abilities (Sorcerer buffs, Cleric heals, Mage paralyze).
+#
+# For a multi_discrete curriculum whose first stage is a 15x15 map and whose
+# env.enabled_units contains every unit named below:
+#   python scripts/build_bc_warmstart.py --curriculum-config <config> \
+#       --scenarios configs/imitation/bc_scenarios.yaml
+# A restricted roster is refused under flat_discrete, where the label is an
+# index into the table of legal actions and the purchasable units shift it.
+#
+# stochastic_tiebreak: both bots are deterministic, so without it every
+# episode of a scenario replays the same game (the 110 episodes below gave 4
+# unique games).
 scenarios:
   - name: all_units
     map_file: maps/1v1/crossroads.csv
-    enabled_units: null
     demonstrator: advanced
     opponent: medium
     n_episodes: 20
     max_turns: 200
+    stochastic_tiebreak: true
     weight: 1.0
 
   - name: sorcerer_buffs
@@ -18,6 +29,7 @@ scenarios:
     opponent: medium
     n_episodes: 30
     max_turns: 200
+    stochastic_tiebreak: true
     weight: 1.5
 
   - name: cleric_heals
@@ -27,6 +39,7 @@ scenarios:
     opponent: medium
     n_episodes: 30
     max_turns: 200
+    stochastic_tiebreak: true
     weight: 1.5
 
   - name: mage_paralyze
@@ -36,4 +49,5 @@ scenarios:
     opponent: medium
     n_episodes: 30
     max_turns: 200
+    stochastic_tiebreak: true
     weight: 1.5

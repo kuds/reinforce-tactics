@@ -4,12 +4,14 @@ from pathlib import Path
 
 import pygame
 
+from reinforcetactics.core.setup import is_startable_map
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.components.list_panel import ScrollList
 from reinforcetactics.ui.components.map_preview import MapPreviewGenerator
 from reinforcetactics.ui.menus.game_setup.modes import GAME_MODE_PLAYER_COUNTS
 from reinforcetactics.ui.menus.list_detail import ListDetailMenu
 from reinforcetactics.ui.widgets.text import ellipsize
+from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.fonts import get_font
 from reinforcetactics.utils.language import get_language
 
@@ -59,17 +61,19 @@ class MapSelectionMenu(ListDetailMenu):
         self.available_maps = [] if for_editor else ["random"]
         modes = (self.game_mode,) if self.game_mode else tuple(GAME_MODE_PLAYER_COUNTS)
         for mode in modes:
-            seats = set(range(1, GAME_MODE_PLAYER_COUNTS.get(mode, 2) + 1))
+            num_players = GAME_MODE_PLAYER_COUNTS.get(mode, 2)
             mode_dir = Path(self.maps_dir) / mode
             if not mode_dir.is_dir():
                 continue
             for path in sorted(mode_dir.glob("*.csv")):
                 map_file = str(path)
                 if not for_editor:
-                    # New Game starts with an empty board. Saved scenarios can
-                    # supply armies even on a layout with no production.
-                    _, metadata = self.preview_generator.generate_preview(map_file, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-                    if not seats.issubset(metadata.get("players_with_buildings", ())):
+                    # New Game starts with an empty board, so the map must fit
+                    # the mode's seats and let each of them recruit. Saved
+                    # scenarios can supply armies even on a layout with no
+                    # production; those layouts stay editable.
+                    map_data = FileIO.load_map(map_file)
+                    if map_data is None or not is_startable_map(map_data, num_players):
                         continue
                 self.available_maps.append(map_file)
 

@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "group": "20261219_082537_val",
+  "tag": "val",
+  "created_at": "2026-12-19T08:25:39+00:00",
+  "root": "benchmarks/bootstrap",
+  "backend": "local",
+  "config": "tests/data/base_8d9b90e_group/source.yaml",
+  "config_digest": "22456ef5c6dd8556db158f0d0a87febeab0591ab60230e37a7b392fc7eecb5b5",
+  "git": {
+    "commit": null,
+    "short": null,
+    "dirty": null
+  },
+  "seeds": [
+    5,
+    1005
+  ],
+  "train_args": [
+    "--skip-plots",
+    "--skip-videos",
+    "--no-gcs"
+  ],
+  "vertex": null,
+  "launch": {
+    "parallel": 1,
+    "cpu_sets": null,
+    "no_pin": true,
+    "gpus": null,
+    "device": "cpu",
+    "tee": null
+  },
+  "runs": {
+    "5": {
+      "run_dir": "20261219_082537_val_s5",
+      "job_name": null,
+      "job_resource": null,
+      "sessions": [
+        {
+          "started_at": "2026-12-19T08:25:39+00:00",
+          "ended_at": "2026-12-19T08:25:47+00:00",
+          "exit_code": 130,
+          "cmd": [
+            "/usr/local/bin/python",
+            "/work/base-8d9b90e/scripts/train/train_bootstrap.py",
+            "--config",
+            "/work/checkout/tests/data/base_8d9b90e_group/source.yaml",
+            "--seed",
+            "5",
+            "--output-dir",
+            "/work/checkout/benchmarks/bootstrap/20261219_082537_val_s5",
+            "--resume-if-exists",
+            "--device",
+            "cpu",
+            "--skip-plots",
+            "--skip-videos",
+            "--no-gcs"
+          ],
+          "cpu_set": null,
+          "gpu": "",
+          "pid": 25830,
+          "host": "vm",
+          "log": "/work/checkout/benchmarks/bootstrap/20261219_082537_val_s5/logs/train.20261219T082539Z.log",
+          "git": null
+        }
+      ],
+      "last_state": "interrupted"
+    },
+    "1005": {
+      "run_dir": "20261219_082537_val_s1005",
+      "job_name": null,
+      "job_resource": null,
+      "sessions": [],
+      "last_state": "pending"
+    }
+  },
+  "history": []
+}

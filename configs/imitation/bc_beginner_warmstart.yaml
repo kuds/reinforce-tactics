@@ -1,22 +1,34 @@
-# Behavior-cloning warm-start scenarios for v33_production_bc_warmstart.
+# Behavior-cloning warm-start scenarios on the 6x6 maps (starter, beginner).
+# The default --bc-scenarios of `train_bootstrap.py --build-bc`. Use it with a
+# curriculum whose first stage is 6x6, or a flat_discrete one whose padding
+# covers 6x6 (configs/ppo/bootstrap.yaml); the builder refuses any other
+# pairing before it plays a game.
 #
-# Tailored to the curriculum wall: a strong policy on beginner.csv with the
-# proven [W, M, C, A, K] roster, ready to slot into the production curriculum
-# via warm_start_path. The mix prioritises *diversity of opponent behaviour*
-# over teacher strength — a policy that's only seen MediumBot vs MediumBot
-# overfits to deterministic play and collapses against random opponents
-# (which is the wall we're trying to escape, so the lesson applies pre-emptively).
+# What the scenarios leave to the curriculum config they are built for
+# (imitation.build_bc_warmstart_for_config fills both in):
+#   * enabled_units: the config's env.enabled_units. A flat_discrete label is
+#     an index into the table of legal actions, and the purchasable units
+#     shift that table, so a roster of the scenario's own would label other
+#     actions than the training env decodes. (This file used to hard-code
+#     [W, M, C, A, K]; under bootstrap.yaml's eight units 18% of the labels,
+#     and 71% of the end_turn ones, then named a different action.)
+#   * demonstrator_player: the seats env.agent_seat trains -- both,
+#     alternating episode by episode, for `agent_seat: random`.
+# Set either key on a scenario to pin it; a roster the training env cannot
+# decode is an error.
 #
-# Constraints (current imitation.py infrastructure):
-#   * All scenarios must share map dimensions (DemonstrationDataset stacks
-#     observations into one tensor). starter.csv and beginner.csv are
-#     both 6x6, so both can coexist in the mix without infra changes.
-#   * enabled_units must be the same across scenarios. Locked to [W,M,C,A,K].
-#   * max_turns matches the curriculum's beginner-stage cap (75).
-#   * Demonstrations are NOT padded to the curriculum-wide (10,12) shape;
-#     v33 must use a beginner-only curriculum to match shapes. Extending to
-#     multi-size maps requires threading pad_to_size through
-#     collect_demonstrations -- deferred until the BC hypothesis is validated.
+# The mix prioritises *diversity of opponent behaviour* over teacher strength
+# -- a policy that has only seen MediumBot vs MediumBot overfits to
+# deterministic play and collapses against random opponents.
+#
+# Constraints:
+#   * In multi_discrete all scenarios must share map dimensions; starter.csv
+#     and beginner.csv are both 6x6. flat_discrete pads them to the
+#     curriculum's pad_to_size.
+#   * max_turns is the beginner stages' cap (75). It is not in the
+#     observation; a first stage with another cap only gets an INFO line.
+#   * stochastic_tiebreak on the scenarios whose two bots are both
+#     deterministic: without it every episode replays the same game.
 #
 # Map coverage rationale (post run 20260524_020449):
 # The first BC build trained only on beginner.csv. The curriculum's first
@@ -28,15 +40,14 @@
 # are wrong on starter.csv. starter scenarios are added below so the
 # policy sees both layouts during BC.
 #
-# Total demos: ~475 episodes (with weighting), ~310 on beginner.csv and
-# ~165 on starter.csv. Each ~50-100 demonstrator actions => ~25-50k
-# (obs, action, mask) tuples -- substantial supervised dataset.
+# 380 episodes (250 on beginner.csv, 130 on starter.csv); a tenth of each
+# scenario's episodes is held out for validation and the weights below
+# resample the rest.
 scenarios:
   # Anchor: balanced bot vs balanced bot. Teaches the basics -- build, advance,
-  # attack -- on the proven roster the curriculum uses.
+  # attack -- on the roster the curriculum uses.
   - name: medium_vs_medium
     map_file: maps/1v1/beginner.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: medium
     n_episodes: 60
@@ -49,7 +60,6 @@ scenarios:
   # the curriculum's reward shape rewards.
   - name: advanced_vs_medium
     map_file: maps/1v1/beginner.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: medium
     n_episodes: 40
@@ -63,7 +73,6 @@ scenarios:
   # covers the random_N stages the curriculum has been collapsing on.
   - name: medium_vs_random
     map_file: maps/1v1/beginner.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: random
     n_episodes: 60
@@ -72,7 +81,6 @@ scenarios:
 
   - name: advanced_vs_random
     map_file: maps/1v1/beginner.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: random
     n_episodes: 60
@@ -84,7 +92,6 @@ scenarios:
   # the BC policy direct exposure to its play patterns.
   - name: medium_vs_balanced_random
     map_file: maps/1v1/beginner.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: balanced_random
     n_episodes: 30
@@ -92,9 +99,8 @@ scenarios:
     weight: 1.0
 
   # ---- starter.csv scenarios ---------------------------------------
-  # v33's curriculum opens with starter_random / starter_simple /
-  # starter_medium -- four stages on starter.csv before reaching the
-  # beginner block. starter.csv is 6x6 with an impassable ocean border
+  # The bootstrap curriculum opens with its starter stages before reaching
+  # the beginner block. starter.csv is 6x6 with an impassable ocean border
   # and inner-corner HQs, structurally distinct from beginner.csv.
   # Without these scenarios the BC policy would face the first three
   # stages on a layout it has never seen, and the coord_conv-aware CNN
@@ -103,7 +109,6 @@ scenarios:
   # opponents) so the dataset stays roughly balanced across both maps.
   - name: medium_vs_medium_starter
     map_file: maps/1v1/starter.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: medium
     n_episodes: 40
@@ -113,7 +118,6 @@ scenarios:
 
   - name: medium_vs_random_starter
     map_file: maps/1v1/starter.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: random
     n_episodes: 40
@@ -122,7 +126,6 @@ scenarios:
 
   - name: advanced_vs_random_starter
     map_file: maps/1v1/starter.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: advanced
     opponent: random
     n_episodes: 30
@@ -131,7 +134,6 @@ scenarios:
 
   - name: medium_vs_balanced_random_starter
     map_file: maps/1v1/starter.csv
-    enabled_units: [W, M, C, A, K]
     demonstrator: medium
     opponent: balanced_random
     n_episodes: 20

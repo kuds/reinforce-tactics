@@ -39,6 +39,7 @@ class OverlayPopupMenu:
         *,
         board_origin: tuple[int, int] = (0, 0),
         board_rect: pygame.Rect | None = None,
+        anchor_screen_rect: pygame.Rect | None = None,
         title: str = "",
     ) -> None:
         self.screen = screen
@@ -46,6 +47,7 @@ class OverlayPopupMenu:
         self.anchor_tile = anchor_tile
         self.board_origin = board_origin
         self.board_rect = board_rect
+        self.anchor_screen_rect = anchor_screen_rect
         self.title = title
         self.running = True
 
@@ -151,12 +153,18 @@ class OverlayPopupMenu:
             self.max_visible_items = min(item_count, visible)
             menu_height = self.HEADER_HEIGHT + self.max_visible_items * self.ITEM_HEIGHT + self.BOTTOM_PADDING
 
-        # Convert anchor tile to screen coordinates
-        anchor_screen_x = self.board_origin[0] + self.anchor_tile[0] * TILE_SIZE
-        anchor_screen_y = self.board_origin[1] + self.anchor_tile[1] * TILE_SIZE
+        # Convert anchor tile to screen coordinates (supports zoomed/panned camera)
+        if self.anchor_screen_rect is not None:
+            anchor_screen_x = self.anchor_screen_rect.x
+            anchor_screen_y = self.anchor_screen_rect.y
+            anchor_tile_w = self.anchor_screen_rect.width
+        else:
+            anchor_screen_x = self.board_origin[0] + self.anchor_tile[0] * TILE_SIZE
+            anchor_screen_y = self.board_origin[1] + self.anchor_tile[1] * TILE_SIZE
+            anchor_tile_w = TILE_SIZE
 
         # Position menu to the right of the tile; flip left if it would cross bounds_right
-        menu_x = anchor_screen_x + TILE_SIZE + 10
+        menu_x = anchor_screen_x + anchor_tile_w + 10
         menu_y = anchor_screen_y
 
         if menu_x + menu_width > bounds_right:

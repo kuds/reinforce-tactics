@@ -84,7 +84,7 @@ def test_bot_is_the_historic_alias_of_simple():
     assert resolve_scripted("bot") is SimpleBot
 
 
-@pytest.mark.parametrize("member", [kind for kind in BotType if kind not in (BotType.LLM, BotType.MODEL)])
+@pytest.mark.parametrize("member", [kind for kind in BotType if kind not in (BotType.MODEL, BotType.ALPHAZERO)])
 def test_tournament_bot_types_resolve(game, member):
     assert canonical_name(member) == member.value
     assert resolve_scripted(member) is EXPECTED[member.value]
@@ -92,9 +92,12 @@ def test_tournament_bot_types_resolve(game, member):
     assert type(instance) is EXPECTED[member.value]
 
 
-@pytest.mark.parametrize("unknown", ["nope", "", "llm", "model", "ModelBot", "OpenAIBot", BotType.LLM, BotType.MODEL])
+@pytest.mark.parametrize(
+    "unknown",
+    ["nope", "", "llm", "model", "alphazero", "ModelBot", "OpenAIBot", BotType.MODEL, BotType.ALPHAZERO],
+)
 def test_unknown_names_raise_a_key_error_listing_the_known_bots(unknown):
-    """LLM and model bots are classified here but never built here."""
+    """Model bots are classified here but never built here; the removed LLM bots are unknown."""
     with pytest.raises(KeyError) as excinfo:
         canonical_name(unknown)
     message = excinfo.value.args[0]
@@ -135,7 +138,7 @@ def test_saved_computer_opponents_reopen_with_their_original_strategy(game, suff
     identifier = f"difficulty_{suffix}"
     game.player_configs = [{"type": "computer", "bot_type": key} for key in (legacy, identifier)]
     restored = GameState.from_dict(json.loads(json.dumps(game.to_dict())))
-    bots = create_bots_from_config(restored, restored.player_configs, settings=None)
+    bots = create_bots_from_config(restored, restored.player_configs)
     assert [cfg["bot_type"] for cfg in restored.player_configs] == [legacy, identifier]
     assert type(bots[1]) is EXPECTED[canonical_name(legacy)]
     assert type(bots[2]) is EXPECTED[identifier]
@@ -145,13 +148,6 @@ def test_saved_computer_opponents_reopen_with_their_original_strategy(game, suff
 @pytest.mark.parametrize(
     "bot_type,expected",
     [
-        # LLM bots, by class name and by the resolved type string.
-        ("OpenAIBot", "llm"),
-        ("ClaudeBot", "llm"),
-        ("GeminiBot", "llm"),
-        ("claudebot", "llm"),
-        ("llm", "llm"),
-        (BotType.LLM, "llm"),
         # Bots that play a trained network.
         ("ModelBot", "rl"),
         ("model", "rl"),
@@ -159,6 +155,8 @@ def test_saved_computer_opponents_reopen_with_their_original_strategy(game, suff
         (BotType.MODEL, "rl"),
         ("AlphaZeroBot", "rl"),
         ("alphazerobot", "rl"),
+        ("alphazero", "rl"),
+        (BotType.ALPHAZERO, "rl"),
         # Scripted bots, by any spelling, and anything unrecognised.
         ("SimpleBot", "bot"),
         ("simple", "bot"),
@@ -167,6 +165,9 @@ def test_saved_computer_opponents_reopen_with_their_original_strategy(game, suff
         ("mixed", "bot"),
         (BotType.ADVANCED, "bot"),
         ("something_else", "bot"),
+        # The removed LLM bots are no longer a type of their own.
+        ("ClaudeBot", "bot"),
+        ("llm", "bot"),
         ("", "bot"),
     ],
 )

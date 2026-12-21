@@ -1,9 +1,11 @@
 """Main menu for the game."""
 
+from pathlib import Path
 from typing import Any
 
 import pygame
 
+from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus.base import Menu, drain_events
 from reinforcetactics.ui.menus.credits_menu import CreditsMenu
 from reinforcetactics.ui.menus.game_setup.game_mode_menu import GameModeMenu
@@ -17,6 +19,21 @@ from reinforcetactics.ui.menus.settings.settings_menu import SettingsMenu
 from reinforcetactics.utils.language import get_language
 
 
+def _load_logo_emblem(size: int = 44) -> pygame.Surface | None:
+    """Attempt to load ``images/reinforce_tactics_logo.svg`` scaled to ``size``; None if unsupported."""
+    here = Path(__file__).resolve()
+    candidates = [Path.cwd() / "images" / "reinforce_tactics_logo.svg"]
+    candidates.extend(parent / "images" / "reinforce_tactics_logo.svg" for parent in here.parents)
+    for path in candidates:
+        if path.is_file():
+            try:
+                surf = pygame.image.load(str(path))
+                return pygame.transform.smoothscale(surf, (size, size))
+            except (pygame.error, OSError, ValueError):
+                return None
+    return None
+
+
 class MainMenu(Menu):
     """Main menu for the game. Handles navigation to sub-menus internally."""
 
@@ -25,7 +42,48 @@ class MainMenu(Menu):
         super().__init__(None, self._get_title())
         # ESC quits from here rather than going "back", so say so.
         self.footer_hint = get_language().get("main_menu.menu_hint", "Arrows: Move   Enter: Select   Esc: Quit")
+        self._logo_emblem: pygame.Surface | None = _load_logo_emblem(44)
         self._setup_options()
+
+    def _draw_background(self) -> None:
+        """Draw background, logo crest beside the title, and a framed panel behind the menu buttons."""
+        super()._draw_background()
+        screen_w = self.screen.get_width()
+
+        if self.title:
+            title_w = self.title_font.size(self.title)[0]
+            emblem_size = 44
+            title_cy = theme.TITLE_MARGIN_Y + self.title_font.get_height() // 2
+            emblem_x = max(theme.SCREEN_MARGIN_X, (screen_w - title_w) // 2 - emblem_size - 14)
+            emblem_rect = pygame.Rect(emblem_x, title_cy - emblem_size // 2, emblem_size, emblem_size)
+            if emblem_rect.right < (screen_w - title_w) // 2 - 4:
+                if self._logo_emblem is not None:
+                    self.screen.blit(self._logo_emblem, emblem_rect.topleft)
+                else:
+                    # Crisp geometric tactical crest fallback when SVG loader is unavailable
+                    cx, cy = emblem_rect.center
+                    shield = [
+                        (cx, emblem_rect.top + 3),
+                        (emblem_rect.right - 5, emblem_rect.top + 10),
+                        (emblem_rect.right - 7, cy + 8),
+                        (cx, emblem_rect.bottom - 3),
+                        (emblem_rect.left + 7, cy + 8),
+                        (emblem_rect.left + 5, emblem_rect.top + 10),
+                    ]
+                    pygame.draw.polygon(self.screen, theme.PANEL_BG, shield)
+                    pygame.draw.polygon(self.screen, theme.TITLE, shield, width=2)
+                    pygame.draw.line(self.screen, theme.SELECTED, (cx, emblem_rect.top + 10), (cx, emblem_rect.bottom - 10), 2)
+                    pygame.draw.line(self.screen, theme.SELECTED, (cx - 8, cy), (cx + 8, cy), 2)
+
+        option_rects = [rect for _, _, rect in self._layout_visible_options()]
+        if option_rects:
+            min_x = min(r.left for r in option_rects)
+            max_x = max(r.right for r in option_rects)
+            min_y = min(r.top for r in option_rects)
+            max_y = max(r.bottom for r in option_rects)
+            card = pygame.Rect(min_x - 18, min_y - 14, (max_x - min_x) + 36, (max_y - min_y) + 28)
+            pygame.draw.rect(self.screen, theme.PANEL_BG, card, border_radius=theme.BORDER_RADIUS_DIALOG)
+            pygame.draw.rect(self.screen, theme.PANEL_BORDER, card, width=1, border_radius=theme.BORDER_RADIUS_DIALOG)
 
     def _get_title(self) -> str:
         return get_language().get("main_menu.title", "Reinforce Tactics")
@@ -100,6 +158,7 @@ class MainMenu(Menu):
                         "num_players": player_config_result.get("num_players", len(player_config_result["players"])),
                         "players": player_config_result["players"],
                         "fog_of_war": player_config_result.get("fog_of_war", False),
+                        "max_turns": player_config_result.get("max_turns"),
                     }
                 step = 2  # Back to map selection
 

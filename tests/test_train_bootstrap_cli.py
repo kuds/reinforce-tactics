@@ -15,6 +15,7 @@ and checks the process exit status, which is what Vertex and vertex_train.py see
 
 import importlib.util
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -174,6 +175,36 @@ def test_sigterm_handler_does_not_write_through_sys_stdout(train_bootstrap, monk
     assert excinfo.value.code == 143
 
 
+@pytest.mark.parametrize("outcome", ["completed", "preempted", "check_only"])
+def test_main_gives_the_callers_sigterm_handler_back(run_main, train_bootstrap, outcome):
+    """An in-process caller (a notebook, a pytest worker) gets its own SIGTERM handler back.
+
+    main() ignores SIGTERM for the final upload. That used to outlast the call,
+    and every child process the caller started afterwards inherited the ignore,
+    so a scheduler test that terminated its children could hang.
+    """
+    run, _, output_dir = run_main
+
+    def callers_handler(signum, frame):
+        raise _SigtermNotHandled
+
+    signal.signal(signal.SIGTERM, callers_handler)  # sigterm_guard (via run_main) restores the original
+    if outcome == "completed":
+        assert run(lambda cfg, output_dir: {"history": [], "final_model_path": None}) == 0
+    elif outcome == "preempted":
+
+        def preempted(cfg, output_dir):
+            signal.raise_signal(signal.SIGTERM)
+            pytest.fail("SIGTERM did not interrupt training")
+
+        with pytest.raises(SystemExit) as excinfo:
+            run(preempted)
+        assert excinfo.value.code == 143
+    else:
+        assert train_bootstrap.main([*_argv(output_dir), "--check-only"]) == 0
+    assert signal.getsignal(signal.SIGTERM) is callers_handler
+
+
 # The child replaces the curriculum with a stand-in that writes a file and then
 # waits to be terminated, and replaces upload_tree (called by the real
 # _maybe_upload) with one that records what it would have uploaded.
@@ -246,6 +277,24 @@ def test_real_sigterm_uploads_the_run_and_exits_143(tmp_path):
     assert "stage_1/eval_results.jsonl" in uploaded[1:]
 
 
+def test_help_needs_no_training_stack():
+    """--help (and argument parsing) must not import torch, SB3, numpy or the rl package."""
+    code = (
+        "import runpy, sys\n"
+        f"sys.argv = [{str(SCRIPT)!r}, '--help']\n"
+        "try:\n"
+        f"    runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 0, exc.code\n"
+        "heavy = sorted(m for m in ('torch', 'stable_baselines3', 'sb3_contrib', 'numpy', 'matplotlib', 'yaml',"
+        " 'reinforcetactics.rl') if m in sys.modules)\n"
+        "assert not heavy, heavy\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=REPO_ROOT)
+    assert done.returncode == 0, done.stderr
+    assert "--resume-if-exists" in done.stdout
+
+
 # ---------------------------------------------------------------------------
 # --seed, --resume-if-exists, --check-only (the per-seed command of run_seeds.py)
 # ---------------------------------------------------------------------------
@@ -288,6 +337,17 @@ def _status(run: Path, status: str, final_model: bool = False) -> None:
     (run / "run_status.json").write_text(json.dumps(payload))
     if final_model:
         (run / "final_model.zip").write_bytes(b"zip")
+
+
+def _usage(train_bootstrap, argv: list[str], capsys) -> str:
+    """main(argv) ends with a usage error: exit 2 and one ``train_bootstrap.py: error:`` line on stderr."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as excinfo:
+        train_bootstrap.main(argv)
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("train_bootstrap.py: error: ") and len(err.splitlines()) == 1, err
+    return err
 
 
 class TestResumeIfExists:
@@ -376,12 +436,12 @@ class TestResumeIfExists:
             os.close(fd)
         assert train_bootstrap.main(argv) == 0 and len(calls) == n + 1
 
-    def test_usage(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_usage(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         _, config = fake_curriculum
-        with pytest.raises(SystemExit, match="needs --output-dir"):
-            train_bootstrap.main(["--config", str(config), "--resume-if-exists", *_COMMON])
-        with pytest.raises(SystemExit, match="drop --resume"):
-            train_bootstrap.main(["--resume", str(tmp_path), "--output-dir", str(tmp_path), "--resume-if-exists", *_COMMON])
+        argv = ["--config", str(config), "--resume-if-exists", *_COMMON]
+        assert "needs --output-dir" in _usage(train_bootstrap, argv, capsys)
+        argv = ["--resume", str(tmp_path), "--output-dir", str(tmp_path), "--resume-if-exists", *_COMMON]
+        assert "drop --resume" in _usage(train_bootstrap, argv, capsys)
 
     def test_a_different_config_is_refused_unless_forced(self, train_bootstrap, fake_curriculum, tmp_path):
         calls, config = fake_curriculum
@@ -406,7 +466,7 @@ class TestResumeIfExists:
 
 
 class TestSeedAndCheckOnly:
-    def test_seed_is_set_seed(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_seed_is_set_seed(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, config = fake_curriculum
         assert (
             train_bootstrap.main(["--config", str(config), "--output-dir", str(tmp_path / "a"), "--seed", "1042", *_COMMON])
@@ -421,8 +481,8 @@ class TestSeedAndCheckOnly:
         assert calls[0]["cfg"].seed == calls[1]["cfg"].seed == 1042
         a = (tmp_path / "a" / "resolved_config.yaml").read_text()
         assert a == (tmp_path / "b" / "resolved_config.yaml").read_text() and "seed: 1042" in a
-        with pytest.raises(SystemExit, match="--seed and --set seed"):
-            train_bootstrap.main(["--config", str(config), "--seed", "1", "--set", "seed=2", *_COMMON])
+        argv = ["--config", str(config), "--seed", "1", "--set", "seed=2", *_COMMON]
+        assert "--seed and --set seed" in _usage(train_bootstrap, argv, capsys)
 
     def test_check_only_writes_nothing(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         calls, config = fake_curriculum
@@ -433,10 +493,45 @@ class TestSeedAndCheckOnly:
         )
         assert not out.exists() and calls == []
         assert "Config OK" in capsys.readouterr().out
-        with pytest.raises(KeyError, match="Unknown config key"):
+        # An unknown --set key is a usage error (it used to be a KeyError traceback).
+        with pytest.raises(SystemExit) as excinfo:
             train_bootstrap.main(["--config", str(config), "--check-only", "--set", "curriculum.stages[s].bogus=1", *_COMMON])
+        assert excinfo.value.code == 2
+        assert "Unknown config key: 'curriculum.stages[s].bogus'" in capsys.readouterr().err
 
-    def test_torch_threads(self, train_bootstrap, fake_curriculum, tmp_path):
+    def test_set_syntax(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """--set goes through cli_config.parse_set_items: YAML values, a YAML null unsets, a bare word is refused."""
+        calls, config = fake_curriculum
+        argv = ["--config", str(config), "--output-dir", str(tmp_path / "r"), *_COMMON]
+        sets = ["--set", "env.enabled_units=[W, M]", "--set", "ppo.gamma=0.97", "--set", "env.max_turns=null"]
+        assert train_bootstrap.main([*argv, *sets]) == 0
+        cfg = calls[0]["cfg"]
+        assert (cfg.env.enabled_units, cfg.ppo.gamma, cfg.env.max_turns) == (["W", "M"], 0.97, None)
+        err = _usage(train_bootstrap, [*argv, "--check-only", "--set", "ppo.gamma"], capsys)
+        assert "--set expects KEY=VALUE, got: 'ppo.gamma'" in err
+
+    def test_the_record_keeps_the_device_as_given(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """cfg-13: 'auto' was resolved into resolved_config.yaml, so a resume elsewhere kept the first machine's device."""
+        import torch
+        import yaml
+
+        calls, config = fake_curriculum
+        common = [a for a in _COMMON if a not in ("--device", "cpu")]
+
+        def recorded(name: str, *extra: str) -> str:
+            out = tmp_path / name
+            assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *extra, *common]) == 0
+            return yaml.safe_load((out / "resolved_config.yaml").read_text())["ppo"]["device"]
+
+        assert recorded("default") == "auto"  # the config's own value, not this machine's answer to it
+        assert calls[-1]["cfg"].ppo.device == "auto"
+        machine = "cuda" if torch.cuda.is_available() else "cpu"
+        assert f" on {machine}\nOutput dir: " in capsys.readouterr().out  # the banner names the device in use
+        assert recorded("flag", "--device", "cpu") == "cpu"  # an explicit override is recorded like --set
+        assert recorded("set", "--set", "ppo.device=cpu") == "cpu"
+        assert recorded("explicit_auto", "--device", "auto") == "auto"
+
+    def test_torch_threads(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
         import torch
 
         config = str(fake_curriculum[1])
@@ -451,8 +546,415 @@ class TestSeedAndCheckOnly:
             assert torch.get_num_threads() == 1
         finally:
             torch.set_num_threads(before)
-        with pytest.raises(SystemExit, match="--torch-threads"):
-            train_bootstrap.main(["--config", config, "--torch-threads", "0", *_COMMON])
+        err = _usage(train_bootstrap, ["--config", config, "--torch-threads", "0", *_COMMON], capsys)
+        assert "--torch-threads must be >= 1, got 0" in err
+
+
+# ---------------------------------------------------------------------------
+# What is refused before anything is written, and --check-only agreeing with the real command
+# ---------------------------------------------------------------------------
+
+
+def _listing(path: Path) -> list[str]:
+    """Every path under ``path`` but the run lock (taken, and left, whenever an existing directory is read)."""
+    return sorted(str(p.relative_to(path)) for p in path.rglob("*") if p.name != ".train_bootstrap.lock")
+
+
+class TestRefusedBeforeAnyOutput:
+    @pytest.mark.parametrize(
+        ("override", "message"),
+        [
+            ("ppo.device=gpu", "ppo.device 'gpu' is not a torch device"),
+            ("ppo.policy=MlpPolicy", "ppo.policy 'MlpPolicy' cannot read"),
+            ("ppo.policy_kwargs={features_extractor_class: nope.X}", "features_extractor_class cannot be imported"),
+            ("seed=4294967296", "seed must be at most"),
+        ],
+    )
+    def test_a_config_that_would_crash_at_run_start(
+        self, train_bootstrap, fake_curriculum, tmp_path, capsys, override, message
+    ):
+        """cfg-6: --check-only said "Config OK", and the real run failed after its directory existed.
+
+        A usage error naming the config, as for any value that does not validate (it was exit 1, records-2).
+        """
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        argv = ["--config", str(config), "--output-dir", str(out), "--set", override]
+        for extra in (["--check-only"], ["--resume-if-exists", "--no-gcs"]):
+            err = _usage(train_bootstrap, [*argv, *extra], capsys)
+            assert f"{config}: " in err and message in err
+        assert not out.exists() and calls == []
+
+    def test_a_config_without_stages(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        calls, _ = fake_curriculum
+        config = tmp_path / "flat.yaml"
+        config.write_text("env: {n_envs: 1}\n", encoding="utf-8")
+        out = tmp_path / "run"
+        for extra in (["--check-only"], []):
+            argv = ["--config", str(config), "--output-dir", str(out), *_COMMON, *extra]
+            assert "curriculum.stages is empty" in _usage(train_bootstrap, argv, capsys)
+        assert not out.exists() and calls == []
+
+    def test_check_only_gives_the_real_answer_for_a_stalled_run(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """boot-5: "Config OK" for a run whose real --resume exited 1 after creating charts/."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        shutil.rmtree(out / "charts")
+        _status(out, "curriculum_stalled")
+        before = _listing(out)
+        for extra in (["--check-only"], []):
+            with pytest.raises(SystemExit, match="stalled at stage 's'.*--resume continues interrupted runs"):
+                train_bootstrap.main(["--resume", str(out), *_COMMON, *extra])
+        # ...and the exit code of the real --resume-if-exists command.
+        argv = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        assert train_bootstrap.main([*argv, "--check-only"]) == 3
+        assert "stalled at stage 's'" in capsys.readouterr().out
+        _status(out, "completed_curriculum", final_model=True)
+        assert train_bootstrap.main([*argv, "--check-only"]) == 0
+        assert "already complete" in capsys.readouterr().out
+        (out / "run_status.json").unlink()
+        (out / "final_model.zip").unlink()
+        # Nothing was written by any of them, and the curriculum ran once (the first start).
+        assert _listing(out) == [name for name in before if name != "run_status.json"] and len(calls) == 1
+        # An interrupted run passes the same check.
+        assert train_bootstrap.main(["--resume", str(out), *_COMMON, "--check-only"]) == 0
+        assert "Config OK" in capsys.readouterr().out and len(calls) == 1
+
+    def test_a_fresh_start_inside_an_existing_run_is_refused(self, train_bootstrap, fake_curriculum, tmp_path):
+        """boot-v1: it reset the manifest and appended to the old run's metrics and TensorBoard curve."""
+        import reinforcetactics.rl.bootstrap as bootstrap
+        from reinforcetactics.rl.config import load_config
+
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        (out / "s2").mkdir(parents=True)
+        (out / "s2" / "best_model.zip").write_bytes(b"zip")
+        (out / "run_manifest.json").write_text("{}")
+        cfg = load_config(config)
+        cfg.ppo.device = "cpu"
+        bootstrap.write_run_record(bootstrap.resolve_config(cfg), out)
+        before = _listing(out)
+        argv = ["--config", str(config), "--output-dir", str(out), *_COMMON]
+        for extra in ([], ["--check-only"]):
+            with pytest.raises(SystemExit, match=r"already holds a training run \(run_manifest.json, s2/\).*--resume"):
+                train_bootstrap.main([*argv, *extra])
+        assert calls == [] and _listing(out) == before
+        # The same directory through --resume-if-exists is a resume, as before.
+        assert train_bootstrap.main([*argv, "--resume-if-exists"]) == 0 and calls[-1]["resume"] is True
+        # A directory that only holds what other tools create is still a fresh start.
+        launched = tmp_path / "launched"
+        (launched / "logs").mkdir(parents=True)
+        (launched / "logs" / "launcher.log").write_text("session\n")
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(launched), *_COMMON]) == 0
+        assert "resume" not in calls[-1]
+
+    def test_a_record_that_cannot_be_written_ends_the_run(self, train_bootstrap, fake_curriculum, tmp_path, monkeypatch):
+        """boot-3: training went on without the record, and the run could then not be resumed."""
+        import reinforcetactics.rl.bootstrap as bootstrap
+
+        calls, config = fake_curriculum
+
+        def refuse(cfg, output_dir):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(bootstrap, "write_run_record", refuse)
+        out = tmp_path / "run"
+        with pytest.raises(SystemExit, match=r"could not write .*resolved_config\.yaml \(disk full\); not training"):
+            train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON])
+        assert calls == [] and not (out / "resolved_config.yaml").exists()
+        # The directory holds no training output, so the same command starts it once the disk is back.
+        monkeypatch.undo()
+        monkeypatch.setattr(bootstrap, "run_curriculum", lambda cfg, output_dir, **kw: calls.append(kw) or {"history": []})
+        monkeypatch.setattr(train_bootstrap, "_maybe_upload", lambda output_dir, args: None)
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        assert calls == [{}] and (out / "resolved_config.yaml").is_file()
+
+    def test_a_run_whose_record_was_lost_resumes_with_its_config_and_force(self, train_bootstrap, fake_curriculum, tmp_path):
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        (out / "resolved_config.yaml").unlink()
+        for argv in (
+            ["--resume", str(out)],
+            ["--resume", str(out), "--config", str(config)],
+            ["--resume", str(out), "--force"],
+        ):
+            with pytest.raises(SystemExit, match=r"no resolved_config\.yaml there.*--config and --force"):
+                train_bootstrap.main([*argv, *_COMMON])
+        assert len(calls) == 1
+        assert train_bootstrap.main(["--resume", str(out), "--config", str(config), "--force", *_COMMON]) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["force"] is True
+
+    def test_a_different_network_is_refused_even_with_force(self, train_bootstrap, fake_curriculum, tmp_path):
+        """boot-1: --force used to accept it and continue the checkpoint's network under the new record."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        base = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        assert train_bootstrap.main(base) == 0
+        record = (out / "resolved_config.yaml").read_text()
+        with pytest.raises(SystemExit, match=r"differs from the run's at ppo\.policy_kwargs, which .* even with --force"):
+            train_bootstrap.main([*base, "--force", "--set", "ppo.policy_kwargs={net_arch: [8]}"])
+        assert len(calls) == 1 and (out / "resolved_config.yaml").read_text() == record
+        assert not list(out.glob("resolved_config.before_resume_*"))
+        # A hyperparameter the resume can apply is still accepted with --force.
+        assert train_bootstrap.main([*base, "--force", "--set", "ppo.gamma=0.9"]) == 0
+        assert calls[-1]["cfg"].ppo.gamma == 0.9 and len(list(out.glob("resolved_config.before_resume_*"))) == 1
+
+
+BASE_FIXTURE = REPO_ROOT / "tests" / "data" / "base_8d9b90e_group"
+
+
+class TestARunTheBaseCommitRecorded:
+    """A run interrupted before the config defaults of other trainers changed continues with the same command.
+
+    The record (tests/data/base_8d9b90e_group, made by commit 8d9b90e as
+    tests/test_cross_version_records.py describes) holds that commit's
+    defaults for feudal.reward_scale, feudal.intrinsic_reward_scale and
+    self_play.min_win_rate_for_pool, which train_bootstrap.py never reads.
+    """
+
+    @pytest.fixture
+    def base_run(self, fake_curriculum, tmp_path):
+        calls, _ = fake_curriculum
+        run = tmp_path / "20261219_082537_val_s5"
+        run.mkdir()
+        shutil.copy(BASE_FIXTURE / "resolved_config.yaml", run / "resolved_config.yaml")
+        return calls, run
+
+    def _launcher_argv(self, run: Path) -> list[str]:
+        """The per-seed command run_seeds.py and the Vertex launcher build."""
+        source = str(BASE_FIXTURE / "source.yaml")
+        return ["--config", source, "--seed", "5", "--output-dir", str(run), "--resume-if-exists", "--strict", *_COMMON]
+
+    def test_the_launchers_command_resumes_it_without_force(self, train_bootstrap, base_run, capsys):
+        """prod-1 / cfgrun-1: it was refused for "differing" at three fields of sections the runner does not read."""
+        calls, run = base_run
+        argv = self._launcher_argv(run)
+        assert train_bootstrap.main([*argv, "--check-only"]) == 0 and calls == []
+        assert train_bootstrap.main(argv) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["force"] is False and calls[-1]["cfg"].seed == 5
+        # Not a forced resume: the record is the one the base commit wrote.
+        assert (run / "resolved_config.yaml").read_bytes() == (BASE_FIXTURE / "resolved_config.yaml").read_bytes()
+        assert not list(run.glob("resolved_config.before_resume_*"))
+
+    def test_a_difference_in_what_the_runner_reads_is_still_refused(self, train_bootstrap, base_run):
+        calls, run = base_run
+        with pytest.raises(SystemExit, match=r"differs from the run's resolved_config.yaml at:\n  ppo\.gamma\n"):
+            train_bootstrap.main([*self._launcher_argv(run), "--set", "ppo.gamma=0.9"])
+        assert calls == []
+
+    def test_resume_strict_reads_the_runs_own_record_without_complaint(self, train_bootstrap, base_run, recwarn):
+        """prod-2: --resume DIR --strict raised IgnoredConfigFieldError for defaults the old code had dumped."""
+        from reinforcetactics.rl.config import IgnoredConfigFieldWarning
+
+        calls, run = base_run
+        argv = ["--resume", str(run), "--strict", "--no-gcs", "--skip-plots", "--skip-videos", "--sanity-episodes", "0"]
+        assert train_bootstrap.main([*argv, "--check-only"]) == 0
+        assert train_bootstrap.main(argv) == 0
+        assert calls[-1]["resume"] is True and calls[-1]["cfg"].seed == 5
+        # Without --strict the same record used to be reported as "fields this config sets".
+        assert train_bootstrap.main(argv[:2] + argv[3:]) == 0
+        assert not [w for w in recwarn if issubclass(w.category, IgnoredConfigFieldWarning)]
+
+    def test_strict_still_judges_a_config_the_user_passes(self, train_bootstrap, base_run, tmp_path, capsys):
+        """Only the run's own record is exempt: --config FILE --strict on a resume is checked as on a fresh start."""
+        import yaml
+
+        calls, run = base_run
+        data = yaml.safe_load((BASE_FIXTURE / "source.yaml").read_text(encoding="utf-8"))
+        config = tmp_path / "edited.yaml"
+        config.write_text(yaml.safe_dump({**data, "feudal": {"manager_horizon": 3}}), encoding="utf-8")
+        argv = ["--config", str(config), "--seed", "5", "--output-dir", str(run), "--resume-if-exists", "--strict", *_COMMON]
+        with pytest.raises(SystemExit) as excinfo:
+            train_bootstrap.main(argv)
+        assert excinfo.value.code == 2 and calls == []
+        assert "feudal.manager_horizon = 3" in capsys.readouterr().err
+
+
+class TestConfigErrorsAreUsageErrors:
+    """A config that does not load or validate ends with one line on stderr and exit 2, not a traceback."""
+
+    def _refused(self, train_bootstrap, argv, capsys) -> str:
+        with pytest.raises(SystemExit) as excinfo:
+            train_bootstrap.main(argv)
+        assert excinfo.value.code == 2
+        err = capsys.readouterr().err
+        assert err.startswith("train_bootstrap.py: error: ") and "Traceback" not in err
+        return err
+
+    @pytest.mark.parametrize("override", ["env.per_turn_potential=true", "ppo.turn_discounting=true"])
+    def test_an_unpaired_shaping_setting_given_with_set(self, train_bootstrap, fake_curriculum, tmp_path, capsys, override):
+        """It was a ValueError traceback from TrainingConfig.validate (env-3's pairing rule)."""
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        for extra in (["--check-only"], []):
+            argv = ["--config", str(config), "--output-dir", str(out), "--set", override, *_COMMON, *extra]
+            err = self._refused(train_bootstrap, argv, capsys)
+            assert len(err.splitlines()) == 1 and "must be set together" in err and str(config) in err
+        assert calls == [] and not out.exists()
+
+    def test_an_unpaired_shaping_setting_in_the_config_file(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        calls, _ = fake_curriculum
+        config = tmp_path / "unpaired.yaml"
+        config.write_text("env: {per_turn_potential: true}\n", encoding="utf-8")
+        err = self._refused(
+            train_bootstrap, ["--config", str(config), "--output-dir", str(tmp_path / "run"), *_COMMON], capsys
+        )
+        assert len(err.splitlines()) == 1 and "must be set together" in err
+        assert calls == [] and not (tmp_path / "run").exists()
+
+    def test_check_only_on_a_warm_start_that_is_not_there(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """configs/ppo/skirmish_bc_selfplay.yaml carries a placeholder path until its BC checkpoint is built."""
+        calls, _ = fake_curriculum
+        config = REPO_ROOT / "configs" / "ppo" / "skirmish_bc_selfplay.yaml"
+        argv = ["--config", str(config), "--output-dir", str(tmp_path / "run"), "--check-only", *_COMMON]
+        err = self._refused(train_bootstrap, argv, capsys)
+        assert len(err.splitlines()) == 1
+        assert "warm_start_path 'benchmarks/bc/YYYYMMDD_HHMMSS/bc_warmstart.zip' does not exist" in err
+        # --build-bc replaces the placeholder, so the same config checks out with its 8x8 scenarios
+        # (the default ones are 6x6, which --check-only now refuses as the build does: see test_train_bootstrap_bc_preflight.py).
+        scenarios = REPO_ROOT / "configs" / "imitation" / "bc_skirmish_warmstart.yaml"
+        assert train_bootstrap.main([*argv, "--build-bc", "--bc-scenarios", str(scenarios)]) == 0
+        assert calls == [] and not (tmp_path / "run").exists()
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--set", "ppo.gamma=1.5"], "ppo.gamma must be in [0, 1]"),
+            (["--set", "ppo.nope=1"], "Unknown config key: 'ppo.nope'"),
+            (["--set", "env.n_envs=many"], "env.n_envs"),
+        ],
+    )
+    def test_a_bad_set_value_or_key(self, train_bootstrap, fake_curriculum, tmp_path, capsys, argv, message):
+        calls, config = fake_curriculum
+        err = self._refused(
+            train_bootstrap, ["--config", str(config), "--output-dir", str(tmp_path / "run"), *argv, *_COMMON], capsys
+        )
+        assert message in err and len(err.splitlines()) == 1
+        assert calls == [] and not (tmp_path / "run").exists()
+
+    def test_a_config_file_that_does_not_exist_or_parse(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        calls, _ = fake_curriculum
+        missing = tmp_path / "nope.yaml"
+        err = self._refused(train_bootstrap, ["--config", str(missing), *_COMMON], capsys)
+        assert err == f"train_bootstrap.py: error: Config file not found: {missing}\n"
+        broken = tmp_path / "broken.yaml"
+        broken.write_text("env: [1, 2\n  x: {", encoding="utf-8")
+        assert str(broken) in self._refused(train_bootstrap, ["--config", str(broken), *_COMMON], capsys)
+        assert calls == []
+
+
+class TestArgumentErrorsAreUsageErrors:
+    """records-2: the script's own argument checks exited 1 next to the usage errors' 2 (``--set foo`` 1, ``--set ppo.nosuch=1`` 2).
+
+    Every one is a usage error now, under --check-only as without it: exit 2,
+    one ``train_bootstrap.py: error:`` line and nothing written. So is a
+    config value the run-start checks refuse (an unknown device: it was 1
+    while an unknown policy was 2).
+    """
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (["--set", "foo"], "--set expects KEY=VALUE, got: 'foo'"),
+            (["--set", "=3"], "--set expects KEY=VALUE, got: '=3'"),
+            (["--set", "env.enabled_units=[W,"], "--set: a value is not YAML ("),
+            (["--seed", "3", "--set", "seed=4"], "--seed and --set seed=... both set the seed"),
+            (["--torch-threads", "0"], "--torch-threads must be >= 1, got 0"),
+            (["--force"], "--force only applies to --resume"),
+            (["--resume-if-exists"], "--resume-if-exists needs --output-dir"),
+            (["--resume-if-exists", "--resume", "{run}", "--output-dir", "{run}"], "drop --resume"),
+            (["--resume", "{run}", "--build-bc"], "--resume continues a run; it cannot be combined with --build-bc"),
+            (["--resume", "{run}", "--output-dir", "{other}"], "writes into that directory; drop --output-dir"),
+            (["--set", "ppo.device=tpu"], "ppo.device 'tpu' is not a torch device"),
+            (["--device", "tpu"], "ppo.device 'tpu' is not a torch device"),
+            (["--set", "ppo.policy=nope.Policy"], "ppo.policy 'nope.Policy' cannot be imported"),
+            (["--set", "seed=4294967296"], "seed must be at most 2**32 - 1"),
+        ],
+        ids=lambda value: " ".join(value) if isinstance(value, list) else None,
+    )
+    def test_is_exit_2_with_one_line_and_nothing_written(
+        self, train_bootstrap, fake_curriculum, tmp_path, capsys, argv, message
+    ):
+        calls, config = fake_curriculum
+        run, other = tmp_path / "run", tmp_path / "other"
+        argv = [a.format(run=run, other=other) for a in argv]
+        before = sorted(p.name for p in tmp_path.iterdir())
+        common = [a for a in _COMMON if a not in ("--device", "cpu")]  # the device is the config's (or the case's)
+        err = _usage(train_bootstrap, ["--config", str(config), *argv, "--check-only", *common], capsys)
+        assert message in err and "Traceback" not in err
+        assert sorted(p.name for p in tmp_path.iterdir()) == before and calls == []
+
+    def test_a_run_record_that_does_not_load_with_config(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """records-verify-m1: through --config (the launcher's command) a torn record was a yaml traceback, exit 1.
+
+        Through --resume without --config the same record was already the
+        one-line usage error; both name the record now.
+        """
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        assert train_bootstrap.main(["--config", str(config), "--output-dir", str(out), *_COMMON]) == 0
+        record = out / "resolved_config.yaml"
+        record.write_text(record.read_text(encoding="utf-8")[:-40] + "\n  x: [", encoding="utf-8")  # cut short
+        before = _listing(out)
+        launcher = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        for argv in (launcher, ["--resume", str(out), *_COMMON], ["--resume", str(out), "--config", str(config), *_COMMON]):
+            for extra in (["--check-only"], []):
+                err = _usage(train_bootstrap, [*argv, *extra], capsys)
+                assert err.startswith(f"train_bootstrap.py: error: {record}: ") and "Traceback" not in err
+        assert _listing(out) == before and len(calls) == 1
+
+
+class TestStallMessageAndStageTable:
+    def test_a_stalled_run_is_reported_with_its_recorded_verdict(self, train_bootstrap, fake_curriculum, tmp_path, capsys):
+        """rep-10: a Wilson stall read "peak gate WR 62.0%, threshold 0.6", as if it had cleared the bar."""
+        import json
+
+        calls, config = fake_curriculum
+        out = tmp_path / "run"
+        out.mkdir()
+        status = {
+            "status": "curriculum_stalled",
+            "stalled_stage": "S3",
+            "peak_win_rate": 0.62,
+            "threshold": 0.6,
+            "patience": 2,
+            "retries_used": 1,
+            "gate": {"criterion": "wilson", "confidence": 0.95, "peak_gate_value": 0.48, "passes": 0, "evals_judged": 5},
+        }
+        argv = ["--config", str(config), "--output-dir", str(out), "--resume-if-exists", *_COMMON]
+        # A record from before the verdict was written: derived from its gate record.
+        (out / "run_status.json").write_text(json.dumps(status))
+        assert train_bootstrap.main(argv) == 3
+        printed = capsys.readouterr().out
+        derived = "peak Wilson 95% lower bound of win_rate 48.0% did not reach threshold 60.0% (win_rate peaked at 62.0%)"
+        assert f"stalled at stage 'S3' ({derived}; 1 retry/retries)" in printed and "peak gate WR" not in printed
+        # A current record: the sentence the runner wrote.
+        (out / "run_status.json").write_text(json.dumps({**status, "verdict": "the recorded verdict"}))
+        assert train_bootstrap.main(argv) == 3
+        assert "stalled at stage 'S3' (the recorded verdict; 1 retry/retries)" in capsys.readouterr().out
+        # A record with neither still gets a line and the exit code.
+        (out / "run_status.json").write_text(json.dumps({"status": "curriculum_stalled", "stalled_stage": "S3"}))
+        assert train_bootstrap.main(argv) == 3
+        assert "stalled at stage 'S3' (no verdict recorded; 0 retry/retries)" in capsys.readouterr().out
+        assert calls == []
+
+    def test_the_stage_table_shows_gate_evals_and_warns_without_failing(self, train_bootstrap, capsys, sigterm_guard):
+        """boot-2: warn only -- the pilot is unpromotable on purpose and its documented command passes --strict."""
+        pilot = REPO_ROOT / "configs" / "ppo" / "advanced_bridge_pilot.yaml"
+        assert train_bootstrap.main(["--config", str(pilot), "--check-only", "--strict", "--device", "cpu"]) == 0
+        printed = capsys.readouterr().out
+        assert "gate_evals=0-1 (needs 2)" in printed
+        assert "[warn] stage 'beginner_public_advanced_bridge_25' cannot promote: at most 1 eval(s)" in printed
+        # The production config has no such stage; the finding's override gives it three.
+        argv = ["--config", str(CONFIG), "--check-only", "--strict", "--device", "cpu"]
+        assert train_bootstrap.main(argv) == 0
+        printed = capsys.readouterr().out
+        assert "[warn]" not in printed and "starter_simple" in printed and "gate_evals=4-5 (needs 2)" in printed
+        assert train_bootstrap.main([*argv, "--set", "eval.eval_freq=400000"]) == 0
+        printed = capsys.readouterr().out
+        assert printed.count("[warn] stage") == 3 and "[warn] stage 'starter_simple' cannot promote" in printed
 
 
 @pytest.mark.slow

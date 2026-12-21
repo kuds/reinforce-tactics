@@ -19,7 +19,9 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
 
+from reinforcetactics.rl.imitation import BCStats  # noqa: E402
 from reinforcetactics.rl.viz import (  # noqa: E402
+    plot_bc_training_curves,
     plot_curriculum_summary,
     plot_episode_length,
     plot_eval_curves,
@@ -425,3 +427,57 @@ class TestPlotStageDiagnostics:
             assert figures[name] is not None
             assert (tmp_path / f"{name}.png").is_file(), name
             plt.close(figures[name])
+
+
+class TestPlotBCTrainingCurves:
+    @staticmethod
+    def _lines(fig) -> dict[str, Any]:
+        return {line.get_label(): line for ax in fig.axes for line in ax.get_lines()}
+
+    def test_held_out_metrics_are_drawn_with_the_training_ones(self, tmp_path):
+        stats = [
+            BCStats(
+                1,
+                2.0,
+                0.40,
+                0.10,
+                val_loss=2.2,
+                val_accuracy_action_type=0.35,
+                val_accuracy_full=0.08,
+                val_end_turn_recall=0.5,
+            ),
+            # An epoch with no held-out pass is left out of those series.
+            BCStats(2, 1.5, 0.55, 0.20),
+            BCStats(
+                3, 1.2, 0.65, 0.30, val_loss=1.9, val_accuracy_action_type=0.5, val_accuracy_full=0.15, val_end_turn_recall=0.7
+            ),
+        ]
+        fig = plot_bc_training_curves(stats, charts_dir=tmp_path)
+        try:
+            lines = self._lines(fig)
+            assert list(lines["loss"].get_xdata()) == [1, 2, 3]
+            expected = {
+                "val loss": [2.2, 1.9],
+                "val action_type acc": [0.35, 0.5],
+                "val full_action acc": [0.08, 0.15],
+                "val end_turn recall": [0.5, 0.7],
+            }
+            for label, values in expected.items():
+                assert list(lines[label].get_xdata()) == [1, 3] and list(lines[label].get_ydata()) == values
+            # The loss is on the loss axis, the rest on the accuracy axis.
+            assert lines["val loss"].axes is lines["loss"].axes
+            assert lines["val full_action acc"].axes is lines["full_action acc"].axes
+            legend = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
+            assert set(expected) <= set(legend)
+            assert "held-out" in fig.axes[0].get_title()
+            assert (tmp_path / "bc_training_curves.png").exists()
+        finally:
+            plt.close(fig)
+
+    def test_without_held_out_episodes_only_the_training_metrics(self):
+        fig = plot_bc_training_curves([BCStats(1, 2.0, 0.4, 0.1), BCStats(2, 1.5, float("nan"), 0.2)])
+        try:
+            assert set(self._lines(fig)) == {"loss", "action_type acc", "full_action acc"}
+            assert "held-out" not in fig.axes[0].get_title()
+        finally:
+            plt.close(fig)

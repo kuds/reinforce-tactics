@@ -11,6 +11,8 @@ from pathlib import Path
 
 from bot_ladder import WDL, Board, GameRecord, build_parser, resolve_inputs
 
+from reinforcetactics import logsetup
+
 TIERS = ("difficulty_beginner", "difficulty_medium", "difficulty_advanced", "difficulty_master")
 
 
@@ -128,7 +130,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("ladder_json", type=Path, nargs="+", help="One full ladder or one JSON per adjacent pair")
     parser.add_argument("--config", default="configs/ppo/bootstrap.yaml", help="Boards, turn limits and engine settings")
     parser.add_argument("--tiers", nargs=4, default=TIERS, metavar=("LOW", "MID", "HIGH", "TOP"))
+    logsetup.add_log_level_argument(parser)
     args = parser.parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="WARNING", log_file=False)
     try:
         ladder_args = build_parser().parse_args(["--config", args.config])
         boards, _, _ = resolve_inputs(ladder_args)

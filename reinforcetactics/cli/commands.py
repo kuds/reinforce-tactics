@@ -2,13 +2,11 @@
 CLI Commands for Reinforce Tactics.
 
 This module contains the command implementations for different modes:
-- train: RL agent training
 - evaluate: Model evaluation
 - play: Interactive gameplay
 - stats: Display training statistics
 """
 
-import sys
 import traceback
 from pathlib import Path
 
@@ -16,99 +14,6 @@ from pathlib import Path
 # after this many failures in a row: an error the menu hits on every attempt
 # (no display, a broken first frame) would otherwise loop forever.
 MAX_CONSECUTIVE_PLAY_ERRORS = 3
-
-
-def train_mode(args):
-    """Training mode for RL agents."""
-    from stable_baselines3 import A2C, DQN, PPO
-    from stable_baselines3.common.monitor import Monitor
-
-    from reinforcetactics.rl.gym_env import StrategyGameEnv
-
-    print(f"\n{'=' * 60}")
-    print(f"🚀 Training {args.algorithm.upper()} Agent")
-    print(f"{'=' * 60}\n")
-
-    # Create environment
-    print("Creating environment...")
-    env_settings = {
-        "map_file": args.map_file,
-        "opponent": args.opponent,
-        "action_space_type": "flat_discrete" if args.algorithm == "dqn" else "multi_discrete",
-        "reward_config": {
-            "win": 1000.0,
-            "loss": -1000.0,
-            "income_diff": args.reward_income,
-            "unit_diff": args.reward_units,
-            "structure_control": args.reward_structures,
-            "invalid_action": -10.0,
-        },
-    }
-    env = StrategyGameEnv(**env_settings)
-    # Single-opponent CLI runs share models/ and checkpoints/. Carry the
-    # individual run settings in each archive for standalone evaluation.
-    env.action_space.policy_env_settings.update(env_settings)
-    env = Monitor(env)
-
-    # Create model
-    print(f"Creating {args.algorithm.upper()} model...")
-
-    if args.algorithm.lower() == "ppo":
-        model = PPO(
-            "MultiInputPolicy",
-            env,
-            verbose=1,
-            tensorboard_log="./tensorboard/",
-            learning_rate=3e-4,
-            n_steps=2048,
-            batch_size=64,
-            n_epochs=10,
-        )
-    elif args.algorithm.lower() == "a2c":
-        model = A2C("MultiInputPolicy", env, verbose=1, tensorboard_log="./tensorboard/", learning_rate=3e-4, n_steps=5)
-    elif args.algorithm.lower() == "dqn":
-        model = DQN(
-            "MultiInputPolicy", env, verbose=1, tensorboard_log="./tensorboard/", learning_rate=1e-4, buffer_size=50000
-        )
-    else:
-        print(f"❌ Unknown algorithm: {args.algorithm}")
-        return
-
-    # Setup callbacks
-    checkpoint_dir = Path("checkpoints")
-    checkpoint_dir.mkdir(exist_ok=True)
-
-    from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, save_model_atomically
-
-    # Atomic saves, as in the maintained trainers: a Ctrl-C or kill mid-save
-    # must not leave a truncated checkpoint behind.
-    checkpoint_callback = AtomicCheckpointCallback(
-        save_freq=10000, save_path=str(checkpoint_dir), name_prefix=f"{args.algorithm}_strategy"
-    )
-
-    # Train
-    print(f"🎮 Training for {args.timesteps} timesteps...")
-    print(f"Opponent: {args.opponent}")
-    print("Tensorboard: tensorboard --logdir ./tensorboard/\n")
-
-    try:
-        model.learn(total_timesteps=args.timesteps, callback=checkpoint_callback, progress_bar=True)
-    except KeyboardInterrupt:
-        print("\n⚠️  Training interrupted by user")
-
-    # Save final model
-    models_dir = Path("models")
-    models_dir.mkdir(exist_ok=True)
-
-    model_name = args.model_name or f"{args.algorithm}_final"
-    model_path = models_dir / model_name
-    if not model_path.suffix:
-        model_path = model_path.with_suffix(".zip")
-
-    save_model_atomically(model, model_path)
-    print(f"\n✅ Model saved to {model_path}")
-
-    env.close()
 
 
 def evaluate_mode(args):
@@ -140,8 +45,6 @@ def play_mode(_args):
     print("\n🎮 Starting Interactive Play Mode...\n")
 
     try:
-        sys.path.insert(0, str(Path(__file__).parent.parent))
-
         # Import game components to validate they exist
         import pygame
 
@@ -176,15 +79,12 @@ def play_mode(_args):
                 if pending_new_game:
                     pending_new_game = False
                     main_menu = MainMenu()
-                    if hasattr(main_menu, "_new_game"):
-                        menu_result = main_menu._new_game()
-                        if menu_result is None:
-                            if pygame.event.peek(pygame.QUIT):
-                                menu_result = {"type": "exit"}
-                            else:
-                                menu_result = main_menu.run()
-                    else:
-                        menu_result = main_menu.run()
+                    menu_result = main_menu._new_game()
+                    if menu_result is None:
+                        if pygame.event.peek(pygame.QUIT):
+                            menu_result = {"type": "exit"}
+                        else:
+                            menu_result = main_menu.run()
                 else:
                     menu_result = MainMenu().run()
 
@@ -196,11 +96,12 @@ def play_mode(_args):
                 game_result = None
                 if menu_result["type"] == "new_game":
                     game_result = start_new_game(
-                        mode=menu_result.get("mode", "human_vs_computer"),
+                        mode=menu_result.get("mode", "1v1"),
                         selected_map=menu_result.get("map"),
                         player_configs=menu_result.get("players"),
                         fog_of_war=menu_result.get("fog_of_war", False),
                         num_players=menu_result.get("num_players"),
+                        max_turns=menu_result.get("max_turns"),
                     )
                 elif menu_result["type"] == "load_game":
                     # The main menu already let the player pick (and parsed) the

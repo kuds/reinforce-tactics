@@ -1,24 +1,26 @@
 """Apply recorded action outcomes directly to a GameState during replay.
 
-Replay schema v2 (see ``replay_schema_version`` in saved game_info)
-carries enough information per action -- HP after, killed flags,
-counter damage, etc. -- that the replay player can mutate state
-directly instead of re-calling the engine. That sidesteps two
+A replay (``replay_schema_version`` 3 in its game_info, the only schema
+this module plays) carries enough information per action -- HP after,
+killed flags, counter damage, etc. -- that the replay player can mutate
+state directly instead of re-calling the engine. That sidesteps two
 divergence sources:
 
   * RNG inside ``mechanics.attack_unit`` (Rogue evade roll)
   * Cascading state drift once any single action's recomputation
     disagrees with the recorded outcome
 
-Schema v3 keeps the v2 outcome fields and additionally tags every
-action with the stable ``actor_unit_id`` / ``target_unit_id`` of
-the units involved. The v3 helpers look up units by id so position
-drift (e.g. a buggy bot iteration that calls ``move_unit`` on a
-unit whose ``unit.x, unit.y`` are stale) can't silently mis-route
-the action in the replay. When the recorded id isn't in
-``self.units`` (real divergence), the v3 helpers emit a warning
-and fall back to position-based recovery so the cascade stops
-loudly instead of quietly.
+Every action is also tagged with the stable ``actor_unit_id`` /
+``target_unit_id`` of the units involved. The helpers look up units by
+id so position drift (e.g. a buggy bot iteration that calls
+``move_unit`` on a unit whose ``unit.x, unit.y`` are stale) can't
+silently mis-route the action in the replay. When the recorded id isn't
+in ``self.units`` (real divergence), the helpers emit a warning and fall
+back to position-based recovery so the cascade stops loudly instead of
+quietly.
+
+Schemas 1 and 2 (games recorded before unit ids) are no longer played
+back: :func:`get_schema_version` refuses them.
 
 These helpers are shared by :mod:`reinforcetactics.utils.replay_player`
 and :mod:`reinforcetactics.utils.video` so the two playback paths
@@ -30,15 +32,36 @@ from collections.abc import Callable
 from typing import Any
 
 from reinforcetactics.core.actions import ACTOR_KEYS
-from reinforcetactics.core.legal_actions import TARGET_RULES
-from reinforcetactics.rules import HASTE_COOLDOWN
 
 logger = logging.getLogger(__name__)
 
 
+# The schema every writer emits (``serialization.build_replay_game_info``:
+# ``GameState.save_replay_to_file`` and the tournament runner) and the oldest
+# one playback accepts.
+REPLAY_SCHEMA_VERSION = 3
+
+
 def get_schema_version(game_info: dict[str, Any]) -> int:
-    """Return the replay schema version, defaulting to 1 for older replays."""
-    return int(game_info.get("replay_schema_version", 1))
+    """Return the replay's schema version; ``ValueError`` if it is one playback no longer supports.
+
+    Schemas 1 and 2 (a game_info with no ``replay_schema_version`` is
+    schema 1) recorded units by position only and were played back by
+    re-running the engine, which no longer reproduces those games. They
+    are refused here, before any action is applied, rather than played
+    back wrongly.
+    """
+    raw = game_info.get("replay_schema_version", 1)
+    try:
+        version = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"replay_schema_version must be an integer, got {raw!r}") from None
+    if version < REPLAY_SCHEMA_VERSION:
+        raise ValueError(
+            f"replay schema v{version} is no longer supported; "
+            f"only replays recorded with schema v{REPLAY_SCHEMA_VERSION} or later can be played back"
+        )
+    return version
 
 
 def replay_game_state_kwargs(game_info: dict[str, Any]) -> dict[str, Any]:
@@ -53,17 +76,10 @@ def replay_game_state_kwargs(game_info: dict[str, Any]) -> dict[str, Any]:
     before game_info carried them fall back to the defaults they were
     always played back with -- free-for-all included, even on a map whose
     codes declare teams (the old 2v2 map put one player on two teams).
-    Those replays of games with three or more seats were also played by
-    the old end rules (any HQ capture won, nobody was eliminated), so they
-    play back with ``legacy_end_rules`` (see ``GameState``); with two seats
-    the rules are unchanged. ``eliminated_players`` has been in game_info
-    since the new rules, so its absence marks an old replay.
     """
     teams = {int(p): int(t) for p, t in (game_info.get("teams") or {}).items()} or None
     num_players = game_info.get("num_players", 2)
     engine_overrides = dict(game_info.get("engine_overrides") or {})
-    if num_players > 2 and "eliminated_players" not in game_info:
-        engine_overrides["legacy_end_rules"] = True
     enabled_units = game_info.get("enabled_units")
     if not isinstance(enabled_units, list) or not enabled_units:
         enabled_units = None
@@ -78,10 +94,58 @@ def replay_game_state_kwargs(game_info: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def new_replay_game(game_info: dict[str, Any], map_data, translate_fn: Callable | None = None):
+    """The game a replay's actions are applied to, as it stood before the first one.
+
+    Built on ``map_data`` with what the replay recorded
+    (:func:`replay_game_state_kwargs`), then put in the replay's recorded
+    starting position if it has one. A game continued from a save that
+    carried no action log (the bundled scenarios) starts with armies, gold
+    and structure owners that no action created; its replay records them as
+    ``game_info["initial_state"]``. ``translate_fn`` maps recorded
+    coordinates onto ``map_data`` when the caller framed the map for
+    display, as for :func:`execute_replay_action`.
+    """
+    from reinforcetactics.core.game_state import GameState
+    from reinforcetactics.core.serialization import restore_starting_position
+
+    game_state = GameState(map_data, **replay_game_state_kwargs(game_info))
+    initial_state = game_info.get("initial_state")
+    if initial_state:
+        restore_starting_position(game_state, initial_state, translate_fn)
+    return game_state
+
+
+def replay_summary(game_info: dict[str, Any]) -> dict[str, Any]:
+    """What a list of replays shows about one, whichever writer recorded it.
+
+    Returns ``total_turns``, ``map_file``, ``game_over`` and ``winner``
+    (``None`` unless a player won). Every replay written since
+    ``build_replay_game_info`` records these under the same keys. Tournament
+    replays written before it recorded ``turns`` and ``map`` instead, and
+    still record a draw as winner ``0`` where a GameState replay has
+    ``None``; both readings are folded in here so a caller needs neither.
+    Values are returned as recorded (a caller listing files it did not
+    write coerces them itself).
+    """
+    total_turns = game_info.get("total_turns")
+    if total_turns is None:
+        total_turns = game_info.get("turns")
+    map_file = game_info.get("map_file")
+    if map_file is None:
+        map_file = game_info.get("map")
+    return {
+        "total_turns": total_turns,
+        "map_file": map_file,
+        "game_over": bool(game_info.get("game_over", False)),
+        "winner": game_info.get("winner") or None,
+    }
+
+
 def find_unit_by_id(game_state, unit_id: int | None):
     """Locate a unit in ``game_state.units`` by its stable id.
 
-    Returns ``None`` for missing or null ids -- the v3 dispatchers
+    Returns ``None`` for missing or null ids -- the dispatchers
     log a warning in that case so any future bot bug that produces
     a stale unit reference (the original "Knight ghost" symptom)
     surfaces in tests instead of cascading silently.
@@ -95,42 +159,8 @@ def find_unit_by_id(game_state, unit_id: int | None):
 
 
 # ---------------------------------------------------------------------------
-# Inner helpers (take Unit objects, not action dicts) shared by v2 + v3.
-# Position lookup vs id lookup is the only thing that differs between the
-# two schema generations; everything below is identical.
+# Inner helpers (take Unit objects, not action dicts).
 # ---------------------------------------------------------------------------
-
-
-def _apply_legacy_haste_on_paralyzed(game_state, sorcerer, target) -> bool:
-    """Replay a haste the old engine allowed on a paralyzed unit; True if applied.
-
-    Games before September 2026 could haste a paralyzed unit (review
-    core-8); the engine now refuses it, so their replays would diverge
-    here: the Sorcerer would keep its action and its cooldown. This applies
-    what the old engine did (the target is marked hasted, the Sorcerer's
-    cooldown starts and its action is spent) when that is the only reason
-    for the refusal.
-    """
-    if not target.is_paralyzed():
-        return False
-    paralyzed_turns, target.paralyzed_turns = target.paralyzed_turns, 0
-    try:
-        allowed = TARGET_RULES["haste"](game_state, sorcerer, target)
-    finally:
-        target.paralyzed_turns = paralyzed_turns
-    if (
-        not allowed
-        or game_state.game_over
-        or sorcerer.player != game_state.current_player
-        or sorcerer.is_paralyzed()
-        or not sorcerer.can_attack
-    ):
-        return False
-    target.is_hasted = True
-    sorcerer.haste_cooldown = HASTE_COOLDOWN
-    game_state._consume_action(sorcerer)
-    game_state._invalidate_cache()
-    return True
 
 
 def _refresh_hasted_actor(game_state, unit, slot: str = "can_attack") -> None:
@@ -154,13 +184,13 @@ def _refresh_hasted_actor(game_state, unit, slot: str = "can_attack") -> None:
     and cure, the other refreshes, are recorded and replayed), so do the
     same here and let the engine judge the action on every other rule
     (turn, range, target, cooldown). A unit that is not hasted is left
-    alone: a repeat action from it is a real rules violation, e.g. a
-    pre-enforcement v1 LLM SEIZE-spam, and is refused and reported.
+    alone: a repeat action from it is a real rules violation and is
+    refused and reported.
 
-    The v2/v3 outcome helpers bypass the engine's gates, but they refresh
+    The outcome helpers bypass the engine's gates, but they refresh
     too: the refresh also restarts the unit's move bookkeeping
-    (``original_x/y``, ``has_moved``, ``distance_moved``), and end_turn
-    reads that to reset a structure the unit seized and then walked off.
+    (``original_x/y``, ``has_moved``, ``distance_moved``), which a
+    recorded ``cancel_move`` reads.
     """
     if unit is not None and unit.is_hasted and not getattr(unit, slot):
         game_state.end_unit_turn(unit)
@@ -273,11 +303,11 @@ def _apply_heal_outcome(game_state, action: dict[str, Any], healer, target) -> N
 def _apply_move_outcome(game_state, action: dict[str, Any], unit, to_x: int, to_y: int) -> None:
     """Apply a recorded move directly to ``unit``.
 
-    Unlike v1/v2 (which call ``game_state.move_unit``), the v3 path
-    sets ``unit.x``/``unit.y`` from the recorded destination so the
-    engine's ``can_move`` / reachable / fog-of-war / occupancy gates
-    can't reject a legitimately-recorded second move (e.g. after a
-    Sorcerer Haste resets ``can_move``). ``distance_moved`` is
+    Sets ``unit.x``/``unit.y`` from the recorded destination (instead of
+    calling ``game_state.move_unit``) so the engine's ``can_move`` /
+    reachable / fog-of-war / occupancy gates can't reject a
+    legitimately-recorded second move (e.g. after a Sorcerer Haste
+    resets ``can_move``). ``distance_moved`` is
     computed from the recorded ``from`` -> ``to`` to keep Knight
     Charge bookkeeping faithful to the original.
     """
@@ -309,52 +339,25 @@ def _apply_move_outcome(game_state, action: dict[str, Any], unit, to_x: int, to_
 
 
 # ---------------------------------------------------------------------------
-# v2 helpers (position-based lookup). Kept for backward compatibility with
-# replays written before the unit_id schema bump.
-# ---------------------------------------------------------------------------
-
-
-def apply_recorded_attack(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v2: locate attacker/target by recorded position, then apply outcome."""
-    attacker_pos = translate_fn(*action["attacker_pos"])
-    target_pos = translate_fn(*action["target_pos"])
-    attacker = game_state.get_unit_at_position(*attacker_pos)
-    target = game_state.get_unit_at_position(*target_pos)
-    _apply_attack_outcome(game_state, action, attacker, target, action.get("player"))
-
-
-def apply_recorded_seize(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v2: tile state is positional regardless of schema."""
-    position = translate_fn(*action["position"])
-    unit = game_state.get_unit_at_position(*position)
-    _apply_seize_outcome(game_state, action, position, unit)
-
-
-def apply_recorded_heal(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v2: locate healer/target by recorded position, then apply outcome."""
-    healer_pos = translate_fn(*action["healer_pos"])
-    target_pos = translate_fn(*action["target_pos"])
-    healer = game_state.get_unit_at_position(*healer_pos)
-    target = game_state.get_unit_at_position(*target_pos)
-    _apply_heal_outcome(game_state, action, healer, target)
-
-
-# ---------------------------------------------------------------------------
-# v3 helpers (id-based lookup). Used when ``replay_schema_version >= 3`` AND
-# the action carries the relevant ``*_unit_id`` field. Missing-id lookups log
-# a warning and fall through to v2 position-based recovery -- this is the
-# "loud failure" the schema bump is meant to provide.
+# Record helpers (id-based lookup). A missing-id lookup logs a warning and
+# falls back to position-based recovery, so a divergence is loud.
 # ---------------------------------------------------------------------------
 
 
 def _resolve_or_warn(game_state, unit_id: int | None, position, label: str):
-    """Find unit by id; warn and fall back to position lookup on miss."""
+    """Find unit by id; warn and fall back to position lookup on miss.
+
+    A record with no id is looked up by position alone; when nothing stands
+    there either the unit is missing from the playback altogether, which is
+    reported too (it used to pass silently, so a replay that started
+    without its armies played back as an empty board with no complaint).
+    """
     unit = find_unit_by_id(game_state, unit_id)
     if unit is not None:
         return unit
     if unit_id is not None:
         logger.warning(
-            "v3 replay: %s unit_id=%s not in game_state.units; "
+            "replay: %s unit_id=%s not in game_state.units; "
             "falling back to position %s. This indicates state divergence "
             "from the recorded game -- check for bot bugs that pass stale "
             "unit references to engine APIs.",
@@ -362,13 +365,18 @@ def _resolve_or_warn(game_state, unit_id: int | None, position, label: str):
             unit_id,
             position,
         )
-    if position is not None:
-        return game_state.get_unit_at_position(*position)
-    return None
+    unit = game_state.get_unit_at_position(*position) if position is not None else None
+    if unit is None and unit_id is None:
+        logger.warning(
+            "replay: %s has no unit id and no unit stands at %s; playback has diverged from the recorded game",
+            label,
+            position,
+        )
+    return unit
 
 
-def apply_recorded_attack_v3(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v3: locate attacker/target by ``attacker_unit_id``/``target_unit_id``."""
+def apply_recorded_attack(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
+    """Locate attacker/target by ``attacker_unit_id``/``target_unit_id`` and apply the recorded outcome."""
     attacker_pos = translate_fn(*action["attacker_pos"])
     target_pos = translate_fn(*action["target_pos"])
     attacker = _resolve_or_warn(game_state, action.get("attacker_unit_id"), attacker_pos, "attack attacker")
@@ -376,15 +384,15 @@ def apply_recorded_attack_v3(game_state, action: dict[str, Any], translate_fn: C
     _apply_attack_outcome(game_state, action, attacker, target, action.get("player"))
 
 
-def apply_recorded_seize_v3(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v3: tile state is positional but the seizer lockout is id-based."""
+def apply_recorded_seize(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
+    """Apply a recorded seize: tile state is positional but the seizer lockout is id-based."""
     position = translate_fn(*action["position"])
     unit = _resolve_or_warn(game_state, action.get("actor_unit_id"), position, "seize actor")
     _apply_seize_outcome(game_state, action, position, unit)
 
 
-def apply_recorded_heal_v3(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v3: locate healer/target by id."""
+def apply_recorded_heal(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
+    """Locate healer/target by id and apply the recorded outcome."""
     healer_pos = translate_fn(*action["healer_pos"])
     target_pos = translate_fn(*action["target_pos"])
     healer = _resolve_or_warn(game_state, action.get("actor_unit_id"), healer_pos, "heal healer")
@@ -392,12 +400,12 @@ def apply_recorded_heal_v3(game_state, action: dict[str, Any], translate_fn: Cal
     _apply_heal_outcome(game_state, action, healer, target)
 
 
-def apply_recorded_move_v3(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
-    """v3: locate mover by id, set position directly.
+def apply_recorded_move(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
+    """Locate mover by id, set position directly.
 
     Sidesteps the engine's ``can_move`` / reachable / occupancy
-    checks that legitimately rejected recorded second-moves under
-    Sorcerer Haste in earlier schemas. The recorded ``to_x, to_y``
+    checks, which would reject a legitimately recorded second move
+    under Sorcerer Haste. The recorded ``to_x, to_y``
     is the authoritative destination -- no validation, just apply.
     """
     from_x, from_y = translate_fn(action["from_x"], action["from_y"])
@@ -412,28 +420,26 @@ def apply_recorded_move_v3(game_state, action: dict[str, Any], translate_fn: Cal
     _apply_move_outcome(game_state, action, unit, to_x, to_y)
 
 
-def _warn_refused(action: dict[str, Any], schema_version: int) -> None:
+def _warn_refused(action: dict[str, Any]) -> None:
     """Log that the engine refused a recorded action the replay re-executes.
 
-    The engine now enforces the rules itself (turn, spent actions, range,
-    targets, spawn tiles), so a replay recorded before it did -- e.g. a v1
-    LLM game with a repeated SEIZE or an out-of-range attack -- can hold
-    actions it refuses. Playback then diverges from the recorded game;
-    say so loudly instead of silently dropping the action.
+    The engine enforces the rules itself (turn, spent actions, range,
+    targets, spawn tiles), so a recorded action it refuses means playback
+    has diverged from the recorded game; say so loudly instead of silently
+    dropping the action.
     """
     logger.warning(
-        "Replay (schema v%d): the engine refused recorded %s action %r; playback diverges from the recorded game",
-        schema_version,
+        "Replay: the engine refused recorded %s action %r; playback diverges from the recorded game",
         action.get("type"),
         {k: v for k, v in action.items() if k != "timestamp"},
     )
 
 
-def _rerun_targeted_action(game_state, action: dict[str, Any], translate_fn: Callable, schema_version: int) -> None:
+def _rerun_targeted_action(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
     """Re-run a recorded targeted action through the engine; warn if the engine refuses it.
 
-    For the records with no outcome to apply: paralyze, cure and the buffs
-    in every schema, attack and heal in v1. The actor is found at its
+    For the records with no outcome to apply: paralyze, cure and the
+    buffs. The actor is found at its
     recorded position (``<actor>_pos``, e.g. ``paralyzer_pos``: the engine
     records it under its ``ACTOR_KEYS`` name) and the target at
     ``target_pos``; a hasted actor first gets the refresh the original did
@@ -446,10 +452,10 @@ def _rerun_targeted_action(game_state, action: dict[str, Any], translate_fn: Cal
     if actor and target:
         _refresh_hasted_actor(game_state, actor)
         if not game_state.apply_action(kind, {actor_key: actor, "target": target}).accepted:
-            _warn_refused(action, schema_version)
+            _warn_refused(action)
 
 
-def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Callable, schema_version: int = 1) -> None:
+def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Callable) -> None:
     """Execute a single replay action on ``game_state``.
 
     The one shared dispatcher for both playback paths (the interactive
@@ -460,18 +466,13 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
     Coordinates in ``action`` are on the replay's recorded ``initial_map``
     (the grid the game was played on, including padding recorded by older GUI games);
     ``translate_fn`` maps them onto ``game_state``, which the playback path
-    built from that map with display padding of its own.
-    ``schema_version`` selects between v3 (id-based lookup), v2 (apply
-    recorded outcome), and v1 (re-run engine). v2+ are the only paths
-    safe against the Rogue-evade RNG and missing counter-kill info in
-    v1 attack records.
+    built from that map with display padding of its own. The caller has
+    already checked the replay's schema (:func:`get_schema_version`).
     """
     action_type = action.get("type")
 
-    # Defensive guard: v1 replays may carry trailing post-victory actions
-    # (bots that didn't break out of their per-unit loop on game_over --
-    # since fixed, but old saved replays still contain them). Skipping
-    # them keeps playback from advancing past the actual end of the game.
+    # Defensive guard: skip anything recorded after the game ended, so
+    # playback never advances past the actual end of the game.
     if game_state.game_over:
         return
 
@@ -483,8 +484,8 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
             )
             unit = created.result
             if not created.accepted:
-                _warn_refused(action, schema_version)
-            elif schema_version >= 3 and "unit_id" in action:
+                _warn_refused(action)
+            elif "unit_id" in action:
                 # Pin the unit's id to the recorded value so later actions
                 # can look it up. The engine's natural id assignment is
                 # monotonic, so values normally already match, but pinning
@@ -493,54 +494,15 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
                 unit.unit_id = action["unit_id"]
                 game_state._next_unit_id = max(game_state._next_unit_id, unit.unit_id + 1)
         elif action_type == "move":
-            if schema_version >= 3 and "actor_unit_id" in action:
-                apply_recorded_move_v3(game_state, action, translate_fn)
-            else:
-                fx, fy = translate_fn(action["from_x"], action["from_y"])
-                tx, ty = translate_fn(action["to_x"], action["to_y"])
-                unit = game_state.get_unit_at_position(fx, fy)
-                if unit and unit.player == action["player"]:
-                    # Trust the recorded action: a unit that legitimately
-                    # moved a second time in the original turn (Sorcerer
-                    # Haste resets can_move/can_attack) was rejected here
-                    # without this override -- silent failure that diverged
-                    # downstream state and produced ghost-action symptoms.
-                    # Consuming the haste first also resets the unit's
-                    # move origin as the original refresh did, so the
-                    # second leg's distance (Knight charge) is not
-                    # measured from where the turn started.
-                    _refresh_hasted_actor(game_state, unit, "can_move")
-                    unit.can_move = True
-                    if not game_state.apply_action("move", {"unit": unit, "to_x": tx, "to_y": ty}).accepted:
-                        _warn_refused(action, schema_version)
+            apply_recorded_move(game_state, action, translate_fn)
         elif action_type == "attack":
-            if schema_version >= 3 and "attacker_unit_id" in action:
-                apply_recorded_attack_v3(game_state, action, translate_fn)
-            elif schema_version >= 2:
-                apply_recorded_attack(game_state, action, translate_fn)
-            else:
-                _rerun_targeted_action(game_state, action, translate_fn, schema_version)
+            apply_recorded_attack(game_state, action, translate_fn)
         elif action_type == "seize":
-            if schema_version >= 3 and "actor_unit_id" in action:
-                apply_recorded_seize_v3(game_state, action, translate_fn)
-            elif schema_version >= 2:
-                apply_recorded_seize(game_state, action, translate_fn)
-            else:
-                pos = translate_fn(*action["position"])
-                unit = game_state.get_unit_at_position(*pos)
-                if unit:
-                    _refresh_hasted_actor(game_state, unit)
-                    if not game_state.apply_action("seize", {"unit": unit}).accepted:
-                        _warn_refused(action, schema_version)
+            apply_recorded_seize(game_state, action, translate_fn)
         elif action_type == "heal":
-            if schema_version >= 3 and "actor_unit_id" in action:
-                apply_recorded_heal_v3(game_state, action, translate_fn)
-            elif schema_version >= 2:
-                apply_recorded_heal(game_state, action, translate_fn)
-            else:
-                _rerun_targeted_action(game_state, action, translate_fn, schema_version)
+            apply_recorded_heal(game_state, action, translate_fn)
         elif action_type in ("paralyze", "cure", "defence_buff", "attack_buff"):
-            _rerun_targeted_action(game_state, action, translate_fn, schema_version)
+            _rerun_targeted_action(game_state, action, translate_fn)
         elif action_type == "haste":
             sp = translate_fn(*action["sorcerer_pos"])
             tp = translate_fn(*action["target_pos"])
@@ -554,9 +516,8 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
                 # before a second Sorcerer re-hasted it.
                 if target.is_hasted:
                     game_state.end_unit_turn(target)
-                hasted = game_state.apply_action("haste", {"sorcerer": sorcerer, "target": target})
-                if not hasted.accepted and not _apply_legacy_haste_on_paralyzed(game_state, sorcerer, target):
-                    _warn_refused(action, schema_version)
+                if not game_state.apply_action("haste", {"sorcerer": sorcerer, "target": target}).accepted:
+                    _warn_refused(action)
         elif action_type == "resign":
             game_state.resign(action["player"])
         elif action_type == "eliminate":
@@ -573,7 +534,7 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
             fx, fy = translate_fn(action["from_x"], action["from_y"])
             unit = _resolve_or_warn(game_state, action.get("actor_unit_id"), (fx, fy), "cancel_move actor")
             if unit is None or not game_state.cancel_move(unit):
-                _warn_refused(action, schema_version)
+                _warn_refused(action)
         elif action_type == "end_turn":
             # Don't re-record this action while replaying it
             old_history = game_state.action_history
@@ -581,6 +542,6 @@ def execute_replay_action(game_state, action: dict[str, Any], translate_fn: Call
             game_state.end_turn()
             game_state.action_history = old_history
         else:
-            logger.warning("Unknown replay action type %r (schema v%d); skipping", action_type, schema_version)
+            logger.warning("Unknown replay action type %r; skipping", action_type)
     except Exception as e:  # noqa: BLE001
         logger.warning("Error executing replay action %s: %s", action_type, e)

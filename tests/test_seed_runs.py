@@ -178,22 +178,7 @@ def _write(path: Path, text: str = "x") -> None:
 
 
 class TestClassifyRun:
-    def test_states(self, tmp_path):
-        assert sr.classify_run(tmp_path / "missing") == sr.PENDING
-        run = tmp_path / "run"
-        _write(run / "logs" / "train.log")
-        assert sr.classify_run(run) == sr.PENDING
-        _write(run / "resolved_config.yaml", "seed: 1\n")
-        assert sr.classify_run(run) == sr.INTERRUPTED
-        _write(run / "run_status.json", json.dumps({"status": "completed_curriculum"}))
-        assert sr.classify_run(run) == sr.INTERRUPTED  # no final_model.zip yet: --resume-if-exists rebuilds it
-        _write(run / "final_model.zip")
-        assert sr.classify_run(run) == sr.COMPLETED
-        _write(run / "run_status.json", json.dumps({"status": "curriculum_stalled"}))
-        assert sr.classify_run(run) == sr.STALLED
-        _write(run / "run_status.json", "{torn")
-        assert sr.classify_run(run) == sr.INTERRUPTED
-
+    # The run-dir states themselves (run_state.classify_run) are in tests/test_experiments_run_state.py.
     def test_states_after_an_exit_and_the_launcher_exit_code(self, tmp_path):
         assert sr.state_after_exit(tmp_path, 143) == sr.INTERRUPTED
         assert sr.state_after_exit(tmp_path, 1) == sr.FAILED
@@ -297,6 +282,59 @@ class TestClassifyRun:
         _write(partial / "run_status.json", json.dumps({"status": "curriculum_stalled"}))
         assert sr.seed_state(partial, {"last_state": sr.COMPLETED, "job_resource": job}) == sr.STALLED
 
+    def test_a_run_in_gcs_is_classified_by_the_same_rule(self):
+        """gcs_run_state feeds the bucket's run_status.json and final_model.zip to run_state.classify."""
+
+        class NotFound(Exception):  # google.api_core.exceptions.NotFound carries the HTTP code
+            code = 404
+
+        class Forbidden(Exception):
+            code = 403
+
+        class Blob:
+            def __init__(self, objects, name):
+                self.objects, self.name = objects, name
+
+            def download_as_text(self):
+                if self.objects.get("forbidden"):
+                    raise Forbidden("403 GET: caller does not have storage.objects.get access")
+                if self.name not in self.objects:
+                    raise NotFound(f"404 GET: no such object: {self.name}")
+                return self.objects[self.name]
+
+            def exists(self):
+                if self.objects.get("fail_exists"):
+                    raise RuntimeError("503")
+                return self.name in self.objects
+
+        class Client:
+            def __init__(self, objects):
+                self.objects = objects
+
+            def bucket(self, name):
+                assert name == "b"
+                return self
+
+            def blob(self, name):
+                return Blob(self.objects, name)
+
+        def state(**objects):
+            return sr.gcs_run_state("gs://b/runs", "g_s1", client=Client(objects))
+
+        status, model = "runs/g_s1/run_status.json", "runs/g_s1/final_model.zip"
+        assert state(**{status: json.dumps({"status": "curriculum_stalled"})}) == sr.STALLED
+        assert state(**{status: json.dumps({"status": "completed_curriculum"}), model: "zip"}) == sr.COMPLETED
+        # Without its final model a completed run is not finished (a resume rebuilds it), as for a local run dir.
+        assert state(**{status: json.dumps({"status": "completed_curriculum"})}) is None
+        assert state() is None and state(**{status: "{torn"}) is None and state(**{status: "[]"}) is None
+        assert state(**{status: json.dumps({"status": "failed_oom"})}) is None
+        # A bucket that could not be read is not "not finished": that answer got a finished seed resubmitted
+        # (any exception, a 403 from an expired login included, used to read as None).
+        with pytest.raises(sr.GcsStateError, match="run_status.json .*storage.objects.get"):
+            state(forbidden="1")
+        with pytest.raises(sr.GcsStateError, match="final_model.zip .*503"):
+            state(**{status: json.dumps({"status": "completed_curriculum"}), model: "zip", "fail_exists": "1"})
+
     def test_failed_job_exit_status(self):
         message = (
             "The replica workerpool0-0 exited with a non-zero status of 143. To find out more about why your job "
@@ -305,10 +343,28 @@ class TestClassifyRun:
         assert sr.job_exit_status(message) == 143
         assert sr.job_exit_status("Job exceeded the timeout") is None
         fake = SimpleNamespace(returncode=0, stdout=f"JOB_STATE_FAILED\t{message}\n", stderr="")
-        assert sr.describe_job("projects/p/locations/r/customJobs/1", runner=lambda *a, **k: fake) == (
-            "JOB_STATE_FAILED",
-            message,
-        )
+        job = "projects/p/locations/r/customJobs/1"
+        assert sr.describe_job(job, runner=lambda *a, **k: fake) == sr.JobDescription("JOB_STATE_FAILED", message)
+
+    def test_an_unknown_job_state_says_why(self):
+        """gcloud's stderr used to be dropped, so an expired login read as "in an unknown state"."""
+        job = "projects/p/locations/r/customJobs/1"
+        stderr = "ERROR: (gcloud.ai.custom-jobs.describe) You do not currently have an active account selected.\n"
+        failed = SimpleNamespace(returncode=1, stdout="", stderr=stderr + "Please run:\n\n  $ gcloud auth login\n")
+        described = sr.describe_job(job, runner=lambda *a, **k: failed)
+        assert described.state is None and described.problem == stderr.strip()
+        other = SimpleNamespace(returncode=1, stdout="", stderr="Traceback ...\nsomething else broke\n")
+        assert sr.describe_job(job, runner=lambda *a, **k: other).problem == "something else broke"
+        silent = SimpleNamespace(returncode=1, stdout="", stderr="")
+        assert sr.describe_job(job, runner=lambda *a, **k: silent) == sr.JobDescription(None, problem="gcloud exited 1")
+        empty = SimpleNamespace(returncode=0, stdout="\n", stderr="")
+        assert sr.describe_job(job, runner=lambda *a, **k: empty).problem == "gcloud printed no state"
+
+        def no_gcloud(*args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "gcloud")
+
+        described = sr.describe_job(job, runner=no_gcloud)
+        assert described.state is None and "gcloud could not be run" in described.problem
 
 
 class TestCpus:
@@ -427,6 +483,51 @@ class TestManifest:
         assert sr.manifest_mismatches(manifest, digest=digest, seeds=[42, 1042], train_args=["--strict"]) == []
         problems = sr.manifest_mismatches(manifest, digest="0" * 64, seeds=[42], train_args=[])
         assert len(problems) == 3
+
+    def test_the_digest_scheme_is_recorded_and_an_older_one_is_not_compared(self):
+        """A digest over the whole config dump (scheme 1, unrecorded) cannot be recomputed by code with another schema."""
+        made = {"group": GROUP, "root": "r", "backend": "local", "config": "c.yaml", "seeds": [42], "train_args": []}
+        manifest = sr.new_group_manifest(digest="a" * 64, **made)
+        assert manifest["config_digest_scheme"] == sr.CONFIG_DIGEST_SCHEME == sr.digest_scheme(manifest) == 2
+        assert sr.manifest_mismatches(manifest, digest="b" * 64, seeds=[42], train_args=[]) == [
+            "config digest bbbbbbbbbbbb != the group's aaaaaaaaaaaa"
+        ]
+        # Written before the scheme was recorded: not refused on the digest; seeds and args are compared as ever.
+        legacy = {k: v for k, v in manifest.items() if k != "config_digest_scheme"}
+        assert sr.digest_scheme(legacy) == 1 and sr.digest_scheme({"config_digest_scheme": None}) == 1
+        assert sr.manifest_mismatches(legacy, digest="b" * 64, seeds=[42], train_args=[]) == []
+        assert len(sr.manifest_mismatches(legacy, digest="b" * 64, seeds=[7], train_args=["--strict"])) == 2
+        # Written by a later tool: its digest means something this one does not compute.
+        newer = {**manifest, "config_digest_scheme": sr.CONFIG_DIGEST_SCHEME + 1}
+        assert sr.manifest_mismatches(newer, digest="a" * 64, seeds=[42], train_args=[]) == [
+            "the group's config digest has scheme 3; this tool computes scheme 2"
+        ]
+
+    def test_the_launchers_digest_ignores_what_the_curriculum_runner_does_not_read(self, run_seeds):
+        """It covered every section, so a default changed in another trainer's section changed every group's digest."""
+        from reinforcetactics.rl.config import apply_overrides
+
+        cfg = load_config(BOOTSTRAP)
+        digest = sr.config_digest(run_seeds._consumed(cfg))
+        unread = {"feudal.reward_scale": 0.5, "self_play.pool_size": 3, "alphazero.c_puct": 2.0, "logging.log_dir": "x"}
+        assert sr.config_digest(run_seeds._consumed(apply_overrides(cfg, unread))) == digest
+        assert sr.config_digest(run_seeds._consumed(apply_overrides(cfg, {"seed": 7, "ppo.device": "cuda"}))) == digest
+        for read in ({"ppo.gamma": 0.9}, {"eval.n_eval_episodes": 5}, {"env.max_steps": 100}, {"curriculum.max_retries": 0}):
+            assert sr.config_digest(run_seeds._consumed(apply_overrides(cfg, read))) != digest
+
+    def test_a_manifest_that_cannot_be_read_says_which_file(self, tmp_path):
+        """A torn manifest raised json.JSONDecodeError ('Expecting value: line 1 ...'), which names no file."""
+        path = tmp_path / "seed_group.json"
+        with pytest.raises(FileNotFoundError, match="seed_group.json"):
+            sr.read_group(path)
+        for text, why in (('{"group": "g", "ru', "is not valid JSON"), ("[]", "holds a list"), ("{}", "is not a seed_group")):
+            path.write_text(text)
+            with pytest.raises(ValueError, match=why) as raised:
+                sr.read_group(path)
+            assert str(raised.value).startswith(str(path))
+        path.write_text(json.dumps({"group": "g", "runs": {}, "version": sr.MANIFEST_VERSION + 1}))
+        with pytest.raises(ValueError, match="this tool reads version"):
+            sr.read_group(path)
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +665,26 @@ class TestLocalScheduler:
         out = capsys.readouterr().out
         assert "completed" in out and "stalled" in out and "last exit" in out
 
+    def test_without_device_or_gpus_the_config_decides_the_device(self, run_seeds, stub, tmp_path, monkeypatch, capsys):
+        """No --device is passed on (it would override the config's ppo.device), and the GPUs are not hidden."""
+        script, set_plan = stub
+        set_plan({0: ["complete"]})
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        root = tmp_path / "root"
+        base = ["--config", str(_tiny_config(tmp_path / "tiny.yaml")), "--seeds", "0", "--tag", "dev", "--root", str(root)]
+        argv = [*base, "--train-script", str(script), "--", "--strict"]
+        assert run_seeds.main([*argv[:-2], "--dry-run", *argv[-2:]]) == 0
+        (line,) = [ln for ln in capsys.readouterr().out.splitlines() if "would run" in ln]
+        assert "--device" not in line and line.endswith("--resume-if-exists --strict")
+        assert run_seeds.main(argv) == 0
+        (call,) = _calls(root, 0)
+        assert call["argv"][6:] == ["--resume-if-exists", "--strict"] and call["cuda"] == "<unset>"
+        (group_dir,) = (root / sr.GROUPS_DIR).iterdir()
+        assert sr.read_group(group_dir / sr.GROUP_MANIFEST)["launch"]["device"] is None
+        # --gpus still implies cuda.
+        assert run_seeds.main([*base, "--new-group", "--gpus", "0", "--dry-run"]) == 0
+        assert "--resume-if-exists --device cuda" in capsys.readouterr().out
+
     @pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="CPU pinning is Linux-only")
     def test_pinned_slots_and_torch_threads(self, run_seeds, stub, tmp_path):
         script, set_plan = stub
@@ -615,6 +736,27 @@ class TestLocalScheduler:
         assert "share random streams" in capsys.readouterr().err
         assert run_seeds.main(["--config", str(config), "--tag", "x", "--seeds", "0", "--", "--seed", "3"]) == 2
         assert run_seeds.main(["--config", str(config), "--tag", "x", "--seeds", "0", "--dry-run"]) == 0
+
+    @pytest.mark.parametrize(
+        "extra", [["--set", "foo"], ["--set=foo"], ["--set"], ["--set", "ppo.nosuch=1"], ["--set", "ppo.gamma=[1"]]
+    )
+    def test_a_set_item_every_trainer_would_refuse_is_a_usage_error(self, run_seeds, stub, tmp_path, capsys, extra):
+        """An item without '=' was skipped here, so the launch went ahead and every seed's trainer then failed on it.
+
+        A value that is not YAML ended in a traceback (review r4rb-3).
+        """
+        script, _ = stub
+        config = _tiny_config(tmp_path / "tiny.yaml")
+        root = tmp_path / "root"
+        launch = ["--config", str(config), "--seeds", "0", "--tag", "x", "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*launch, "--", *extra]) == 2
+        (line,) = capsys.readouterr().err.strip().splitlines()
+        assert any(
+            text in line
+            for text in ("--set expects KEY=VALUE", "Unknown config key: 'ppo.nosuch'", "--set: a value is not YAML")
+        )
+        assert not root.exists() and _calls(root, 0) == []
+        assert run_seeds.main([*launch, "--dry-run", "--", "--set", "ppo.gamma=0.9"]) == 0
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
     @pytest.mark.parametrize(
@@ -752,13 +894,46 @@ class TestLocalScheduler:
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pids: list[int] = []
+
+        def recorded_running() -> list[int] | None:
+            """The children's pids once the launcher's group file records both as running, else None."""
+            try:
+                runs = sr.read_group(sr.group_manifest_path(root, GROUP))["runs"]
+            except (OSError, ValueError):
+                return None
+            found = []
+            for seed in (0, 1000):
+                record = runs.get(str(seed)) or {}
+                sessions = record.get("sessions") or []
+                if record.get("last_state") != sr.RUNNING or not sessions or not sessions[-1].get("pid"):
+                    return None
+                found.append(int(sessions[-1]["pid"]))
+            return found
+
         try:
+            # Wait for the children to be up *and* for the launcher to have
+            # recorded them: the stub takes no run lock, so the group file is
+            # what tells a later launcher they run. A child can be up before
+            # its record lands (the launcher preempted under load); killing
+            # the launcher then made the relaunch below start that seed again.
             deadline = time.monotonic() + 120
-            while not all((root / f"{GROUP}_s{s}" / "waiting").exists() for s in (0, 1000)):
-                assert proc.poll() is None and time.monotonic() < deadline, "the children never started"
+            while True:
+                if all((root / f"{GROUP}_s{s}" / "waiting").exists() for s in (0, 1000)):
+                    recorded = recorded_running()
+                    if recorded is not None:
+                        pids = recorded
+                        break
+                assert proc.poll() is None and time.monotonic() < deadline, "the children never started and were recorded"
                 time.sleep(0.05)
+            # While that launcher lives it holds the group: a second one is refused, not let loose on its queue.
+            relaunch = ["--group", GROUP, "--root", str(root), "--train-script", str(script)]
+            assert run_seeds.main(relaunch) == 2
+            assert "is being launched by another run_seeds.py" in capsys.readouterr().err
             proc.kill()
             proc.wait()
+            # Its lock died with it (the children did not inherit it): the group can be continued.
+            assert run_seeds.main(relaunch) == 1  # both seeds still run under their own locks: nothing to start
+            capsys.readouterr()
             manifest = sr.read_group(sr.group_manifest_path(root, GROUP))
             pids = [manifest["runs"][str(s)]["sessions"][-1]["pid"] for s in (0, 1000)]
             for pid in pids:
@@ -838,6 +1013,430 @@ class TestLocalScheduler:
 
 
 # ---------------------------------------------------------------------------
+# One launcher per group; a child that cannot be started
+# ---------------------------------------------------------------------------
+
+_HOLD_GROUP_LOCK = """
+import sys, time
+from pathlib import Path
+from reinforcetactics.experiments import seed_runs as sr
+
+sr.acquire_group_lock(sys.argv[1], sys.argv[2])
+Path(sys.argv[3]).write_text("held")
+time.sleep(120)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+class TestAGroupTheBaseCommitLaunched:
+    """tests/data/base_8d9b90e_group: a group commit 8d9b90e launched and SIGINT stopped (tests/test_cross_version_records.py).
+
+    Its manifest holds a digest of that commit's whole config dump and no
+    scheme. Seed 5 was interrupted; seed 1005 had not started.
+    """
+
+    FIXTURE = REPO_ROOT / "tests" / "data" / "base_8d9b90e_group"
+    GROUP = "20261219_082537_val"
+
+    @pytest.fixture
+    def base_group(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        path = sr.group_manifest_path(root, self.GROUP)
+        path.parent.mkdir(parents=True)
+        path.write_bytes((self.FIXTURE / "seed_group.json").read_bytes())
+        run = root / f"{self.GROUP}_s5"
+        run.mkdir()
+        (run / "resolved_config.yaml").write_bytes((self.FIXTURE / "resolved_config.yaml").read_bytes())
+        monkeypatch.chdir(REPO_ROOT)  # the manifest names its config as the launch did, relative to the checkout
+        return root, path
+
+    def test_it_continues_with_the_command_its_launcher_printed(self, run_seeds, stub, base_group, capsys):
+        """cfgrun-1: "config digest ... != the group's ..." and exit 2; with --force, every child refused its run dir."""
+        script, set_plan = stub
+        root, path = base_group
+        before = sr.read_group(path)
+        assert "config_digest_scheme" not in before
+        set_plan({5: ["complete"], 1005: ["complete"]})
+        # "continue with: run_seeds.py --group <id> --root <root>  (same settings)"
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*argv, "--dry-run"]) == 0
+        assert sr.read_group(path) == before
+        capsys.readouterr()
+        assert run_seeds.main(argv) == 0
+        err = capsys.readouterr().err
+        assert f"group {self.GROUP} was started before config digests were versioned" in err
+        assert "compared with seed 5's resolved_config.yaml instead" in err and "differs from the group" not in err
+        for seed in (5, 1005):
+            (call,) = _calls(root, seed)
+            assert call["argv"] == [
+                "--config",
+                str(self.FIXTURE / "source.yaml"),
+                "--seed",
+                str(seed),
+                "--output-dir",
+                str(root / f"{self.GROUP}_s{seed}"),
+                "--resume-if-exists",
+                "--device",
+                "cpu",
+                "--skip-plots",
+                "--skip-videos",
+                "--no-gcs",
+            ]
+        manifest = sr.read_group(path)
+        assert {s: manifest["runs"][s]["last_state"] for s in ("5", "1005")} == {"5": "completed", "1005": "completed"}
+        # The digest is re-recorded in the current scheme, so the next continuation is checked on it.
+        assert manifest["config_digest_scheme"] == sr.CONFIG_DIGEST_SCHEME
+        assert manifest["config_digest"] == sr.config_digest(run_seeds._consumed(load_config(self.FIXTURE / "source.yaml")))
+        (event,) = manifest["history"]
+        assert event["event"] == "config digest re-recorded" and event["previous_digest"] == before["config_digest"]
+
+    def _changed_config(self, tmp_path, **sections) -> Path:
+        data = yaml.safe_load((self.FIXTURE / "source.yaml").read_text(encoding="utf-8"))
+        for name, values in sections.items():
+            data[name] = {**data.get(name, {}), **values}
+        changed = tmp_path / "changed.yaml"
+        changed.write_text(yaml.safe_dump(data), encoding="utf-8")
+        return changed
+
+    def test_a_changed_config_is_refused_on_what_a_started_seed_recorded(self, run_seeds, stub, base_group, tmp_path, capsys):
+        """No digest to compare: without this, seed 1005 (no run dir yet) would start on the changed config."""
+        script, _ = stub
+        root, path = base_group
+        before = path.read_bytes()
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9}))]) == 2
+        err = capsys.readouterr().err
+        assert "differs from the group: the config differs from seed 5's resolved_config.yaml at ppo.gamma" in err
+        assert path.read_bytes() == before and _calls(root, 5) == [] and _calls(root, 1005) == []
+        # What the curriculum runner does not read is not a difference (dry runs: nothing is recorded).
+        unread = self._changed_config(tmp_path, feudal={"manager_horizon": 3}, self_play={"pool_size": 3})
+        assert run_seeds.main([*argv, "--config", str(unread), "--dry-run"]) == 0
+        # No seed has a record here (a Vertex group that was not fetched): the launch is taken as the group's.
+        (root / f"{self.GROUP}_s5" / "resolved_config.yaml").unlink()
+        capsys.readouterr()
+        assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9})), "--dry-run"]) == 0
+        assert "no seed has a resolved_config.yaml here to compare" in capsys.readouterr().err
+
+    def test_it_continues_from_any_working_directory(self, run_seeds, stub, base_group, tmp_path, monkeypatch, capsys):
+        """Review r4rbv-m1: the record was compared in the launcher's directory, where the configs' map paths do not resolve.
+
+        The children run in the repository root, so the comparison does too.
+        A group launched with an absolute --config records it that way.
+        """
+        script, _ = stub
+        root, path = base_group
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["config"] = str(self.FIXTURE / "source.yaml")
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        assert run_seeds.main(["--group", self.GROUP, "--root", str(root), "--train-script", str(script), "--dry-run"]) == 0
+        err = capsys.readouterr().err
+        assert "compared with seed 5's resolved_config.yaml instead" in err and "cannot be compared" not in err
+
+    def test_a_record_that_cannot_be_read_refuses_the_launch(self, run_seeds, stub, base_group, tmp_path, capsys):
+        """Review records-verify-m1: a cut-short record was taken for no record at all.
+
+        The launch was then accepted on a changed setting the runner reads,
+        with a note that no seed had a record, and the changed config's
+        digest was recorded as the group's.
+        """
+        script, set_plan = stub
+        root, path = base_group
+        record = root / f"{self.GROUP}_s5" / "resolved_config.yaml"
+        record.write_bytes(record.read_bytes()[:1500])
+        before = path.read_bytes()
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        changed = str(self._changed_config(tmp_path, ppo={"learning_rate": 0.0005}))
+        assert run_seeds.main([*argv, "--config", changed]) == 2
+        err = capsys.readouterr().err
+        assert (
+            "differs from the group: seed 5's resolved_config.yaml cannot be compared with this launch's config: "
+            "ScannerError: while scanning a simple key" in err
+        )
+        assert "no seed has a resolved_config.yaml" not in err
+        assert path.read_bytes() == before and _calls(root, 5) == [] and _calls(root, 1005) == []
+        # The group's own config is not compared either: refused the same way.
+        assert run_seeds.main([*argv, "--dry-run"]) == 2
+        # --force continues, as a forced relaunch that names the reason, not a digest re-recorded after a check.
+        set_plan({5: ["complete"], 1005: ["complete"]})
+        assert run_seeds.main([*argv, "--config", changed, "--force"]) == 0
+        manifest = sr.read_group(path)
+        (event,) = manifest["history"]
+        assert event["event"] == "forced relaunch" and "cannot be compared" in event["differences"][0]
+        assert manifest["config"] == changed and manifest["config_digest_scheme"] == sr.CONFIG_DIGEST_SCHEME
+
+    def test_once_re_recorded_a_changed_config_is_refused_again(self, run_seeds, stub, base_group, tmp_path, capsys):
+        script, set_plan = stub
+        root, _ = base_group
+        set_plan({5: ["interrupt"], 1005: ["interrupt"]})
+        argv = ["--group", self.GROUP, "--root", str(root), "--train-script", str(script)]
+        assert run_seeds.main(argv) == 143
+        capsys.readouterr()
+        assert run_seeds.main([*argv, "--config", str(self._changed_config(tmp_path, ppo={"gamma": 0.9})), "--dry-run"]) == 2
+        assert "differs from the group: config digest" in capsys.readouterr().err
+        # A change the runner does not read is not a different config.
+        unread = self._changed_config(tmp_path, feudal={"manager_horizon": 3})
+        assert run_seeds.main([*argv, "--config", str(unread), "--dry-run"]) == 0
+
+    def test_the_launch_command_run_again_still_finds_it(self, run_seeds, stub, base_group, capsys):
+        """Its config cannot be compared, and passing it over would start its seeds from step 0 in a new group."""
+        script, _ = stub
+        root, _ = base_group
+        launch = ["--config", str(self.FIXTURE / "source.yaml"), "--seeds", "5,1005", "--tag", "val", "--root", str(root)]
+        assert run_seeds.main([*launch, "--train-script", str(script), "--dry-run"]) == 2
+        err = capsys.readouterr().err
+        assert f"unfinished group {self.GROUP}: s5 interrupted, s1005 pending (started before config digests" in err
+        assert f"--group {self.GROUP}" in err
+        assert run_seeds.main([*launch, "--train-script", str(script), "--new-group", "--dry-run"]) == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+class TestGroupLock:
+    @pytest.fixture
+    def other_launcher(self, tmp_path):
+        """Another process holding the group's launcher lock under ``root``; returns ``(root, stop)``."""
+        root = tmp_path / "root"
+        held = tmp_path / "held"
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        proc = subprocess.Popen([sys.executable, "-c", _HOLD_GROUP_LOCK, str(root), GROUP, str(held)], env=env)
+        deadline = time.monotonic() + 60
+        while not held.exists():
+            assert proc.poll() is None and time.monotonic() < deadline, "the lock holder never started"
+            time.sleep(0.02)
+
+        def stop() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        yield root, stop
+        stop()
+
+    def test_the_lock_is_exclusive_between_processes_and_ends_with_its_holder(self, other_launcher):
+        root, stop = other_launcher
+        with pytest.raises(sr.GroupLockedError, match=rf"group {GROUP} is being launched by another run_seeds.py \(pid \d+"):
+            sr.acquire_group_lock(root, GROUP, attempts=1)
+        stop()  # killed: no stale lock is left behind
+        try:
+            fd = sr.acquire_group_lock(root, GROUP, attempts=1)
+            assert fd is not None and sr.acquire_group_lock(root, GROUP) == fd  # the same process may ask again
+        finally:
+            sr.release_group_lock(root, GROUP)
+        assert str(sr.group_dir(root, GROUP).resolve() / sr.GROUP_LOCK) not in sr._HELD_LOCKS
+
+    def test_a_second_launcher_on_the_group_is_refused(self, run_seeds, stub, other_launcher, tmp_path, capsys):
+        """It used to start the seeds the first launcher had queued behind --parallel and overwrite its manifest."""
+        script, set_plan = stub
+        set_plan({0: ["complete"], 1000: ["complete"]})
+        root, stop = other_launcher
+        config = _tiny_config(tmp_path / "tiny.yaml")
+        argv = ["--config", str(config), "--seeds", "0,1000", "--group", GROUP, "--root", str(root)]
+        argv += ["--train-script", str(script)]
+        assert run_seeds.main(argv) == 2
+        assert "is being launched by another run_seeds.py" in capsys.readouterr().err
+        assert _calls(root, 0) == [] and _calls(root, 1000) == []
+        assert not sr.group_manifest_path(root, GROUP).exists()  # nothing of the other launcher's was overwritten
+        # Looking is always allowed.
+        assert run_seeds.main([*argv, "--dry-run"]) == 0
+        assert capsys.readouterr().out.count("would run") == 2
+        # Once that launcher is gone the group can be launched, and the lock is given back on return:
+        # the next launch in this process gets it again.
+        stop()
+        assert run_seeds.main(argv) == 0
+        assert run_seeds.main(argv[4:]) == 0
+        assert [len(_calls(root, s)) for s in (0, 1000)] == [1, 1]
+
+    def test_a_vertex_relaunch_takes_the_lock_too(self, run_seeds, other_launcher, monkeypatch, capsys):
+        root, _ = other_launcher
+        fake = _FakeGcloud()
+        monkeypatch.setattr(run_seeds, "RUNNER", fake)
+        monkeypatch.setenv("BUCKET", "bkt")
+        monkeypatch.setenv("TAG", "abc1234")
+        monkeypatch.delenv("IMAGE_URI", raising=False)
+        argv = ["--backend", "vertex", "--config", str(BOOTSTRAP), "--seeds", "42", "--group", GROUP, "--root", str(root)]
+        assert run_seeds.main(argv) == 2 and fake.submissions() == []
+        assert "is being launched by another run_seeds.py" in capsys.readouterr().err
+
+
+class TestRecordSession:
+    def test_only_the_seeds_own_record_is_written(self, tmp_path):
+        """A launcher's hours-old copy of the manifest must not undo what was recorded for the other seeds."""
+        path = sr.group_manifest_path(tmp_path, GROUP)
+        mine = sr.new_group_manifest(
+            group=GROUP,
+            root=tmp_path,
+            backend="local",
+            config="c.yaml",
+            digest="0" * 64,
+            seeds=[0, 1000],
+            train_args=[],
+            git={},
+            launch={},
+        )
+        sr.write_group(path, mine)
+        # Another process records seed 1000 and a history entry after this launcher read the file.
+        theirs = sr.read_group(path)
+        theirs["runs"]["1000"]["sessions"].append({"pid": 7, "started_at": "t0", "exit_code": 143})
+        theirs["runs"]["1000"]["last_state"] = "interrupted"
+        theirs["history"].append({"event": "theirs"})
+        sr.write_group(path, theirs)
+
+        session = {"pid": 11, "started_at": "t1", "ended_at": None, "exit_code": None}
+        record = sr.record_session(path, mine, 0, session, sr.RUNNING)
+        assert record["sessions"] == [session] and record["last_state"] == "running"
+        session.update(ended_at="t2", exit_code=0)
+        sr.record_session(path, mine, 0, session, sr.COMPLETED)
+
+        on_disk = sr.read_group(path)
+        assert on_disk["runs"]["0"]["sessions"] == [session] and on_disk["runs"]["0"]["last_state"] == "completed"
+        assert on_disk["runs"]["1000"]["sessions"] == [{"pid": 7, "started_at": "t0", "exit_code": 143}]
+        assert on_disk["runs"]["1000"]["last_state"] == "interrupted" and on_disk["history"] == [{"event": "theirs"}]
+        # The launcher's copy took the other seed's record: its final table reads the same as the file.
+        assert mine["runs"]["1000"]["last_state"] == "interrupted"
+        # An unreadable file is rewritten from the launcher's copy.
+        path.write_text("{torn")
+        sr.record_session(path, mine, 0, session, sr.COMPLETED)
+        assert sr.read_group(path)["runs"]["1000"]["last_state"] == "interrupted"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+class TestChildThatCannotStart:
+    def _spec(self, tmp_path, seed, cmd, **kwargs):
+        return sr.ChildSpec(seed=seed, run_dir=tmp_path / f"s{seed}", cmd=cmd, env=dict(os.environ), cwd=tmp_path, **kwargs)
+
+    def test_it_is_a_failed_session_and_the_other_seeds_run(self, tmp_path):
+        """Popen raising used to end run_local with a traceback and leave the seeds already running unrecorded."""
+        events: list[tuple[str, int, int | None]] = []
+
+        def make_spec(seed: int, slot: int) -> sr.ChildSpec:
+            if seed == 1000:
+                return self._spec(tmp_path, seed, [str(tmp_path / "no-such-interpreter"), "x.py"])
+            return self._spec(tmp_path, seed, [sys.executable, "-c", "import time; time.sleep(0.3)"])
+
+        result = sr.run_local(
+            [0, 1000, 2000],
+            make_spec,
+            parallel=2,
+            tee=False,
+            handle_signals=False,
+            poll_interval=0.02,
+            on_start=lambda spec, session: events.append(("start", spec.seed, session["pid"])),
+            on_exit=lambda spec, session: events.append(("exit", spec.seed, session["exit_code"])),
+        )
+        assert result.exit_codes == {0: 0, 1000: 1, 2000: 0}
+        # The failed start is a session of its own, started and ended, with the reason; its slot went to seed 2000.
+        assert ("start", 1000, None) in events and ("exit", 1000, 1) in events
+        assert events.index(("exit", 1000, 1)) < [e[:2] for e in events].index(("start", 2000))
+        (log,) = (tmp_path / "s1000" / "logs").glob("train.*")
+        assert "could not start: FileNotFoundError" in log.read_text()
+
+    @pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="CPU pinning is Linux-only")
+    def test_a_cpu_set_the_machine_lacks(self, run_seeds, stub, tmp_path, capsys):
+        script, set_plan = stub
+        set_plan({0: ["complete"], 1000: ["complete"]})
+        cpu = sr.available_cpus()[0]
+        absent = max(sr.available_cpus()) + 4096
+        root = tmp_path / "root"
+        config = str(_tiny_config(tmp_path / "tiny.yaml"))
+        argv = ["--config", config, "--seeds", "0,1000", "--group", GROUP, "--root", str(root)]
+        argv += ["--train-script", str(script), "--parallel", "2"]
+        # Explicit sets were not checked: seed 0 started, seed 1000's pinning failed inside Popen, the launcher died.
+        assert run_seeds.main([*argv, "--cpu-sets", f"{cpu},{absent}-{absent + 1}"]) == 2
+        err = capsys.readouterr().err
+        assert f"--cpu-sets set 1 ({absent}-{absent + 1}) names no CPU this process may use" in err
+        assert _calls(root, 0) == [] and not sr.group_manifest_path(root, GROUP).exists()
+        # A set that is partly here still pins (the kernel leaves the absent CPUs out), with a warning.
+        assert run_seeds.main([*argv, "--cpu-sets", f"{cpu},{cpu}-{absent}", "--dry-run"]) == 0
+        assert "name CPUs this process may not use" in capsys.readouterr().err
+
+        # The scheduler itself survives a pin that fails (a CPU taken offline between the check and the start).
+        def make_spec(seed: int, slot: int) -> sr.ChildSpec:
+            return self._spec(tmp_path, seed, [sys.executable, "-c", "pass"], cpu_set=[absent] if seed == 0 else [cpu])
+
+        sessions: dict[int, dict] = {}
+        result = sr.run_local(
+            [0, 1000],
+            make_spec,
+            tee=False,
+            handle_signals=False,
+            poll_interval=0.02,
+            on_exit=lambda spec, session: sessions.__setitem__(spec.seed, dict(session)),
+        )
+        assert result.exit_codes == {0: 1, 1000: 0}
+        assert "SubprocessError" in sessions[0]["error"] and sessions[0]["ended_at"] and "error" not in sessions[1000]
+
+    def test_the_launcher_records_the_seed_as_failed(self, run_seeds, stub, tmp_path, monkeypatch, capsys):
+        script, set_plan = stub
+        set_plan({0: ["complete"]})
+        root = tmp_path / "root"
+        argv = ["--config", str(_tiny_config(tmp_path / "tiny.yaml")), "--seeds", "0,1000", "--group", GROUP]
+        argv += ["--root", str(root), "--train-script", str(script)]
+        real = sr.build_child_command
+
+        def build(config, seed, *args, **kwargs):
+            cmd = real(config, seed, *args, **kwargs)
+            return [str(tmp_path / "no-such-interpreter"), *cmd[1:]] if seed == 1000 else cmd
+
+        monkeypatch.setattr(sr, "build_child_command", build)
+        assert run_seeds.main(argv) == 1
+        out = capsys.readouterr().out
+        assert "seed 1000 could not be started (FileNotFoundError" in out and "started seed 1000" not in out
+        manifest = sr.read_group(sr.group_manifest_path(root, GROUP))
+        assert manifest["runs"]["0"]["last_state"] == "completed"
+        assert manifest["runs"]["1000"]["last_state"] == "failed"
+        (session,) = manifest["runs"]["1000"]["sessions"]
+        assert session["exit_code"] == 1 and session["pid"] is None and session["ended_at"]
+        assert session["error"].startswith("FileNotFoundError")
+
+    def test_a_crash_in_the_scheduler_stops_the_children_first(self, tmp_path):
+        """Any other exception: the running children are stopped and recorded before it propagates."""
+        exits: list[tuple[int, int]] = []
+
+        def make_spec(seed: int, slot: int) -> sr.ChildSpec:
+            child = (
+                "import signal, sys, time, pathlib\n"
+                f"signal.signal(signal.SIGTERM, lambda *a: (pathlib.Path({str(tmp_path / f'terminated_{seed}')!r})"
+                ".write_text('1'), sys.exit(143)))\n"
+                f"pathlib.Path({str(tmp_path / f'ready_{seed}')!r}).write_text('1')\n"
+                "time.sleep(120)\n"
+            )
+            return self._spec(tmp_path, seed, [sys.executable, "-c", child])
+
+        def on_start(spec: sr.ChildSpec, session: dict) -> None:
+            if spec.seed == 1000:
+                # Crash only once *both* children handle SIGTERM. Both used to
+                # write one shared ready file, so seed 0's could release this
+                # before seed 1000's child had its handler; a SIGTERM then
+                # found the disposition it inherited, which is SIG_IGN in a
+                # pytest worker after an in-process train_bootstrap.main()
+                # (its finally ignores SIGTERM): the child slept on until the
+                # SIGKILL at kill_timeout, recorded as 137.
+                deadline = time.monotonic() + 120
+                while not all((tmp_path / f"ready_{s}").exists() for s in (0, 1000)):
+                    assert time.monotonic() < deadline, "the children never got ready"
+                    time.sleep(0.02)
+                raise OSError(28, "No space left on device")  # the group file cannot be written
+
+        with pytest.raises(OSError, match="No space left"):
+            sr.run_local(
+                [0, 1000],
+                make_spec,
+                parallel=2,
+                tee=False,
+                handle_signals=False,
+                poll_interval=0.02,
+                kill_timeout=30,
+                on_start=on_start,
+                on_exit=lambda spec, session: exits.append((spec.seed, session["exit_code"])),
+            )
+        # Both children checkpointed (their handlers ran) and were recorded.
+        assert all((tmp_path / f"terminated_{s}").exists() for s in (0, 1000))
+        assert sorted(exits) == [(0, 143), (1000, 143)]
+
+
+# ---------------------------------------------------------------------------
 # Vertex: one job per seed through submit_vertex_job.sh
 # ---------------------------------------------------------------------------
 
@@ -847,11 +1446,14 @@ class _FakeGcloud:
         self.calls: list[tuple[list[str], dict]] = []
         self.state = "JOB_STATE_RUNNING"
         self.message = ""  # the job's error.message
+        self.describe_error: str | None = None  # gcloud's stderr when describe fails
         self.next_id = 100
 
     def __call__(self, cmd, **kwargs):
         self.calls.append((list(cmd), kwargs))
         if cmd[:4] == ["gcloud", "ai", "custom-jobs", "describe"]:
+            if self.describe_error:
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"{self.describe_error}\nPlease run:\n")
             fields = "\t".join(v for v in (self.state, self.message) if v) if "error.message" in cmd[5] else self.state
             return SimpleNamespace(returncode=0, stdout=f"{fields}\n", stderr="")
         self.next_id += 1
@@ -902,8 +1504,10 @@ class TestVertex:
         assert fake.calls == [] and not root.exists()
         out = capsys.readouterr().out
         assert f"JOB_NAME=rt-t-20260928-120000-s42 OUTPUT_URI=gs://bkt/jobs/{GROUP}" in out
+        # Vertex keeps its cuda default, and the plan says that it overrides the config.
+        assert "device: cuda (the Vertex default" in out and "--device cuda" in out
 
-    def test_submission_spec_and_no_double_submit(self, run_seeds, vertex):
+    def test_submission_spec_and_no_double_submit(self, run_seeds, vertex, capsys):
         fake, gcs, root, argv = vertex
         assert run_seeds.main(argv) == 0
         subs = fake.submissions()
@@ -955,6 +1559,13 @@ class TestVertex:
         fake.state = "JOB_STATE_FAILED"
         gcs["state"] = "completed"
         assert run_seeds.main(argv) == 0 and fake.submissions() == []
+        # ... unless the job said that its output did not all reach the bucket (the wrapper's exit 74).
+        fake.message = "The replica workerpool0-0 exited with a non-zero status of 74. To find out more ..."
+        capsys.readouterr()
+        assert run_seeds.main(argv) == 1 and fake.submissions() == []
+        assert f"s42: completed, but the job could not store all of its output (exit 74): gs://bkt/jobs/{GROUP}/{run} is" in (
+            capsys.readouterr().out
+        )
         gcs["state"] = None
         fake.message = "The replica workerpool0-0 exited with a non-zero status of 143. To find out more ..."
         assert run_seeds.main(argv) == 0
@@ -965,12 +1576,38 @@ class TestVertex:
         assert run_seeds.main(argv) == 1 and fake.submissions() == []
         assert sr.read_group(sr.group_manifest_path(root, GROUP))["runs"]["42"]["last_state"] == "failed"
         assert run_seeds.main([*argv[:-3], "--retry-failed", *argv[-3:]]) == 0 and len(fake.submissions()) == 2
-        # Without google-cloud-storage, only --only-seeds resubmits.
+        # Without google-cloud-storage, only --only-seeds resubmits. The relaunch that could not tell
+        # whether the ended jobs' runs finished exits 1 (it was 0: a wrapper script read it as "all is well").
         fake.calls.clear()
         gcs["state"] = ImportError("no google-cloud-storage")
-        assert run_seeds.main(argv) == 0 and fake.submissions() == []
+        assert run_seeds.main(argv) == 1 and fake.submissions() == []
         assert run_seeds.main([*argv[:-3], "--only-seeds", "1042", *argv[-3:]]) == 0
         assert [c[7] for c, _ in fake.submissions()] == ["1042"]
+
+    def test_a_state_that_cannot_be_learned_is_reported_and_exits_1(self, run_seeds, vertex, capsys):
+        """An expired gcloud login, or a bucket that cannot be read: nothing is resubmitted, and that is not exit 0."""
+        fake, gcs, root, argv = vertex
+        assert run_seeds.main(argv) == 0
+        fake.calls.clear()
+        capsys.readouterr()
+        login = "ERROR: (gcloud.ai.custom-jobs.describe) You do not currently have an active account selected."
+        fake.describe_error = login
+        assert run_seeds.main(argv) == 1 and fake.submissions() == []
+        out = capsys.readouterr().out
+        assert out.count(f"({login}); not resubmitting") == 2 and "cannot tell the state of job" in out
+        # status --jobs: the table shows "?" and the reason follows it.
+        assert run_seeds.main(["status", "--group", GROUP, "--root", str(root), "--jobs"]) == 1
+        out = capsys.readouterr().out
+        assert f"s42: cannot tell the state of job projects/p/locations/us-central1/customJobs/101 ({login})" in out
+        assert run_seeds.main(["status", "--group", GROUP, "--root", str(root)]) == 0  # gcloud was not asked
+
+        # The jobs ended, and the bucket cannot be read (it used to count as "not finished": resubmitted).
+        fake.describe_error = None
+        fake.state, fake.message = "JOB_STATE_SUCCEEDED", ""
+        gcs["state"] = sr.GcsStateError("cannot read gs://bkt/jobs/g/run_status.json (Forbidden: 403)")
+        capsys.readouterr()
+        assert run_seeds.main(argv) == 1 and fake.submissions() == []
+        assert "job JOB_STATE_SUCCEEDED; cannot read gs://bkt/jobs/g/run_status.json" in capsys.readouterr().out
 
     def test_continuing_keeps_the_bucket_image_and_machine(self, run_seeds, vertex, monkeypatch, capsys):
         fake, _, root, argv = vertex
@@ -1026,6 +1663,8 @@ class TestVertex:
         out = capsys.readouterr().out
         assert "completed" in out and out.count("submitted") == 1
         assert not re.search(run_seeds.FETCH_EXCLUDE, "final_model.zip")
+        assert not re.search(run_seeds.FETCH_EXCLUDE, "bc_warmstart.zip")
+        assert re.search(run_seeds.FETCH_EXCLUDE, "starter_simple/final_model.zip")
         assert re.search(run_seeds.FETCH_EXCLUDE, "starter_simple/best_model.zip")
         assert re.search(run_seeds.FETCH_EXCLUDE, "starter_simple/latest.zip")
 
@@ -1073,6 +1712,37 @@ class TestVertex:
         assert r"\.zip$" in seen[0][2]
         assert run_seeds.main(["fetch", "--group", GROUP, "--root", str(root), "--include-checkpoints"]) == 0
         assert r"\.zip$" not in seen[-1][2]
+
+    def test_a_fetch_that_gets_nothing_does_not_exit_0(self, run_seeds, vertex, monkeypatch, capsys):
+        """Without the library, with a failing download, or with an empty prefix it printed "Fetched 0 file(s)", exit 0."""
+        from reinforcetactics.cloud import storage
+
+        fake, _, root, argv = vertex
+        assert run_seeds.main(argv) == 0
+        capsys.readouterr()
+        fetch = ["fetch", "--group", GROUP, "--root", str(root)]
+        # No google-cloud-storage (the real download_tree).
+        monkeypatch.setattr(storage, "is_available", lambda: False)
+        assert run_seeds.main(fetch) == 1
+        captured = capsys.readouterr()
+        assert "google-cloud-storage is not installed" in captured.err and "Fetched" not in captured.out
+        # One seed's download fails (an expired login), the other's prefix is empty.
+        fetched = {f"{GROUP}_s42": RuntimeError("401 Invalid Credentials"), f"{GROUP}_s1042": 0}
+
+        def download_tree(src, local, *, exclude=None, **kw):
+            result = fetched[Path(local).name]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(storage, "download_tree", download_tree)
+        assert run_seeds.main(fetch) == 1
+        captured = capsys.readouterr()
+        assert "s42: download failed (RuntimeError: 401 Invalid Credentials)" in captured.out
+        assert "nothing was fetched for seed(s) [42, 1042]" in captured.err
+        # Files for every submitted seed: exit 0.
+        fetched.update({f"{GROUP}_s42": 3, f"{GROUP}_s1042": 1})
+        assert run_seeds.main(fetch) == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="bash")

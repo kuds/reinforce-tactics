@@ -270,6 +270,44 @@ scenarios:
         with pytest.raises(ValueError, match="non-empty"):
             load_scenarios_from_yaml(str(path))
 
+    @pytest.mark.parametrize(
+        ("entry", "message"),
+        [
+            # They failed in the scenario's first episode, or after every
+            # episode (no demonstrations), or with a TypeError (removal-verify-m1).
+            ({"demonstrator": "mediumm"}, r"scenarios\[1\] \('b'\): demonstrator 'mediumm' is not a scripted bot \(known: "),
+            ({"opponent": "randomm"}, r"scenarios\[1\] \('b'\): opponent 'randomm' is not a scripted bot"),
+            ({"opponent": None}, r"opponent None is not a scripted bot"),
+            ({"demonstrator": 3}, r"demonstrator 3 is not a scripted bot"),
+            ({"n_episodes": 0}, r"scenarios\[1\] \('b'\): n_episodes must be a positive integer, got 0"),
+            ({"n_episodes": -2}, r"n_episodes must be a positive integer, got -2"),
+            ({"n_episodes": "abc"}, r"n_episodes must be a positive integer, got 'abc'"),
+            ({"n_episodes": 2.5}, r"n_episodes must be a positive integer, got 2.5"),
+            ({"n_episodes": True}, r"n_episodes must be a positive integer, got True"),
+            ({"max_turns": "four"}, r"max_turns must be a positive integer, got 'four'"),
+            ({"max_turns": 0}, r"max_turns must be a positive integer, got 0"),
+        ],
+    )
+    def test_a_value_no_episode_can_be_played_with_raises(self, tmp_path, entry, message):
+        import yaml
+
+        path = tmp_path / "scenarios.yaml"
+        good = {"name": "a", "demonstrator": "medium", "opponent": "random", "n_episodes": 2, "max_turns": 4}
+        path.write_text(yaml.safe_dump({"scenarios": [good, {**good, "name": "b", **entry}]}))
+        with pytest.raises(ValueError, match=message):
+            load_scenarios_from_yaml(str(path))
+
+    def test_bot_names_resolve_as_the_registry_does(self, tmp_path):
+        """Any name the episode's factory resolves is accepted: aliases, class names, any case."""
+        path = tmp_path / "scenarios.yaml"
+        path.write_text(
+            "scenarios:\n  - {demonstrator: MediumBot, opponent: bot}\n  - {demonstrator: ADVANCED, opponent: noop}\n"
+        )
+        assert [(s.demonstrator, s.opponent) for s in load_scenarios_from_yaml(str(path))] == [
+            ("MediumBot", "bot"),
+            ("ADVANCED", "noop"),
+        ]
+
 
 class TestRecorderKeepsOnlyAcceptedActions:
     """Refused bot moves must not become demonstrations (review critic-integration-1)."""

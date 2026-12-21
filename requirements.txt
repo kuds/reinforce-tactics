@@ -16,12 +16,6 @@ PyYAML
 tqdm
 rich
 
-# Optional: LLM bot dependencies
-# Uncomment the ones you need for your LLM provider:
-# openai            # For OpenAIBot
-# anthropic>=0.87.0 # For ClaudeBot
-# google-genai      # For GeminiBot
-
 # Optional: Cloud training (uploads training artifacts to GCS for Vertex AI jobs)
 # Installed automatically in the Docker image via the [cloud] extra.
 # google-cloud-storage

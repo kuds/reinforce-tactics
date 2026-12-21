@@ -3,12 +3,11 @@
 Docker Tournament Runner for Reinforce Tactics.
 
 Reads tournament configuration from config.json and runs a round-robin tournament
-between specified bots. Supports built-in scripted bots and
-LLM bots (OpenAI, Anthropic, Google).
+between specified bots. Supports built-in scripted bots and trained model bots.
 
 Features:
 - Resume interrupted tournaments by passing --resume with a folder path
-- Upload replays and conversation logs to Google Cloud Storage
+- Upload results and replays to Google Cloud Storage
 - Concurrent game execution
 
 This script is a thin wrapper around the tournament library with Docker-specific
@@ -20,7 +19,6 @@ Usage:
 
 import argparse
 import json
-import logging
 import os
 import sys
 from collections import defaultdict
@@ -31,6 +29,7 @@ from typing import Any
 # Add parent directory to path for imports
 sys.path.insert(0, "/app")
 
+from reinforcetactics import logsetup
 from reinforcetactics.tournament import (
     BotDescriptor,
     BotType,
@@ -38,12 +37,10 @@ from reinforcetactics.tournament import (
     TournamentConfig,
     TournamentRunner,
 )
-from reinforcetactics.tournament.bots import SCRIPTED_TOURNAMENT_TYPES
+from reinforcetactics.tournament.config import parse_bots_from_config
 from reinforcetactics.tournament.schedule import CompletedMatchInfo
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-logger = logging.getLogger(__name__)
+logger = logsetup.script_logger(__file__)
 
 
 class GCSUploader:
@@ -219,52 +216,21 @@ def load_config(config_path: str) -> dict[str, Any]:
 
 
 def create_bots_from_config(config: dict[str, Any]) -> list[BotDescriptor]:
-    """Create BotDescriptor instances from config."""
+    """The config's bots, without the ones this container cannot run.
+
+    The tournament library parses the entries, so an unknown bot type raises
+    ``ValueError`` here as it does everywhere else (``Unknown bot type: llm``
+    for the LLM bots, which were removed). A model bot whose file is missing
+    is left out with a warning, so that one config serves every deployment.
+    """
     bots = []
-
-    for bot_config in config["bots"]:
-        name = bot_config["name"]
-        bot_type = bot_config["type"]
-
-        if bot_type in SCRIPTED_TOURNAMENT_TYPES:
-            bots.append(BotDescriptor(name=name, bot_type=BotType(bot_type)))
-        elif bot_type == "llm":
-            provider = bot_config.get("provider")
-            model = bot_config.get("model")
-            temperature = bot_config.get("temperature")
-            max_tokens = bot_config.get("max_tokens", 8000)
-
-            # Validate API keys
-            if provider == "openai":
-                if not os.environ.get("OPENAI_API_KEY"):
-                    logger.warning(f"Skipping {name}: OPENAI_API_KEY not set")
-                    continue
-            elif provider == "anthropic":
-                if not os.environ.get("ANTHROPIC_API_KEY"):
-                    logger.warning(f"Skipping {name}: ANTHROPIC_API_KEY not set")
-                    continue
-            elif provider == "google":
-                if not os.environ.get("GOOGLE_API_KEY"):
-                    logger.warning(f"Skipping {name}: GOOGLE_API_KEY not set")
-                    continue
-
-            bots.append(
-                BotDescriptor(
-                    name=name,
-                    bot_type=BotType.LLM,
-                    provider=provider,
-                    model=model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-            )
-        elif bot_type == "model":
-            model_path = bot_config.get("model_path")
-            if model_path and Path(model_path).exists():
-                bots.append(BotDescriptor(name=name, bot_type=BotType.MODEL, model_path=model_path))
-            else:
-                logger.warning(f"Skipping {name}: model file not found at {model_path}")
-
+    for bot in parse_bots_from_config(config):
+        if bot.bot_type in (BotType.MODEL, BotType.ALPHAZERO):
+            if not bot.model_path or not Path(bot.model_path).exists():
+                kind = "AlphaZero model" if bot.bot_type == BotType.ALPHAZERO else "model"
+                logger.warning("Skipping %s: %s file not found at %s", bot.name, kind, bot.model_path)
+                continue
+        bots.append(bot)
     return bots
 
 
@@ -275,7 +241,9 @@ def main():
     parser.add_argument(
         "--resume", type=str, default=None, help="Path to folder containing previous tournament output to resume from"
     )
+    logsetup.add_log_level_argument(parser)
     args = parser.parse_args()
+    logsetup.configure_logging(args.log_level, default="INFO")
 
     # Load configuration
     logger.info(f"Loading configuration from: {args.config}")
@@ -286,9 +254,13 @@ def main():
         sys.exit(1)
 
     # Create bots
-    bots = create_bots_from_config(raw_config)
+    try:
+        bots = create_bots_from_config(raw_config)
+    except ValueError as e:
+        logger.error("Invalid bot in config: %s", e)
+        sys.exit(1)
     if len(bots) < 2:
-        logger.error("Need at least 2 bots for a tournament. Check API keys and config.")
+        logger.error("Need at least 2 bots for a tournament. Check the config and model paths.")
         sys.exit(1)
 
     logger.info(f"Created {len(bots)} bots from config")
@@ -307,10 +279,6 @@ def main():
         output_dir=output_data.get("results_dir", "/app/output/results"),
         save_replays=tournament_data.get("save_replays", True),
         replay_dir=output_data.get("replay_dir", "/app/output/replays"),
-        log_conversations=tournament_data.get("log_conversations", False),
-        conversation_log_dir=output_data.get("conversation_log_dir"),
-        should_reason=tournament_data.get("should_reason", False),
-        llm_api_delay=tournament_data.get("llm_api_delay", 1.0),
         concurrent_games=tournament_data.get("concurrent_games", 1),
         enabled_units=tournament_data.get("enabled_units"),
         rng_seed=tournament_data.get("rng_seed"),
@@ -340,6 +308,10 @@ def main():
             logger.info("No completed matches found, starting fresh")
             completed_matches = None
 
+    if not config.validate():  # a config TournamentRunner.run() refuses opens no run log
+        logsetup.set_context(tournament=Path(config.output_dir).resolve().name)
+        logsetup.add_log_file(Path(config.output_dir) / "logs", "tournament")
+
     # Create runner
     runner = TournamentRunner(config)
 
@@ -363,10 +335,6 @@ def main():
             # Upload results directory
             gcs_uploader.upload_directory(config.output_dir, "results")
 
-            # Upload conversation logs
-            if config.conversation_log_dir and os.path.exists(config.conversation_log_dir):
-                gcs_uploader.upload_directory(config.conversation_log_dir, "conversations")
-
             # Upload replays
             if config.replay_dir and os.path.exists(config.replay_dir):
                 gcs_uploader.upload_directory(config.replay_dir, "replays")
@@ -379,7 +347,7 @@ def main():
         logger.info("\nTournament interrupted by user")
         sys.exit(1)
     except Exception as e:
-        logger.error(f"Tournament failed: {e}", exc_info=True)
+        logger.exception("Tournament failed: %s", e)
         sys.exit(1)
 
 

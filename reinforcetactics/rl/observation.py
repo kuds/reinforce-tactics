@@ -106,6 +106,8 @@ GRID_CHANNELS = NUM_TILE_TYPES + 2 + 1  # 11: 8 tile + 2 owner (self/opp) + 1 hp
 # the policy *what it can do*, but the policy can't observe the
 # *consequences* of an opponent's buff/debuff on units it already sees.
 UNIT_CHANNELS = NUM_UNIT_TYPES + 2 + 1 + 1 + 4
+# Per-cell unit slots of ``GameState.to_numpy`` (type, owner, hp, exhausted, four status), read below.
+RAW_UNIT_CHANNELS = 8
 GLOBAL_FEATURES_DIM = 5
 FLAT_POLICY_READINESS_VERSION = 4
 
@@ -283,6 +285,10 @@ def build_observation(
     #   [..., 5] = is_hasted (0.0 / 1.0)
     #   [..., 6] = defence_buff_turns (raw int, 0..SORCERER_BUFF_DURATION)
     #   [..., 7] = attack_buff_turns (raw int, 0..SORCERER_BUFF_DURATION)
+    if raw_units.shape[-1] != RAW_UNIT_CHANNELS:
+        raise ValueError(
+            f"GameState.to_numpy returned {raw_units.shape[-1]} unit channels; build_observation reads {RAW_UNIT_CHANNELS}"
+        )
     units = np.zeros((h, w, UNIT_CHANNELS), dtype=np.float32)
     unit_type_idx = raw_units[..., 0].astype(np.int64)
     has_unit = unit_type_idx > 0
@@ -297,24 +303,15 @@ def build_observation(
     # own_exhausted: gated by own_mask because (a) opponent move/attack
     # flags are stale on our turn (they're reset at *their* turn start) and
     # (b) the policy only cares which of *its own* units are spent.
-    if raw_units.shape[-1] > 3:
-        units[..., NUM_UNIT_TYPES + 2] = (raw_units[..., 3] * own_mask).astype(np.float32)
+    units[..., NUM_UNIT_TYPES + 2] = (raw_units[..., 3] * own_mask).astype(np.float32)
     units[..., NUM_UNIT_TYPES + 3] = raw_units[..., 2].astype(np.float32) / 100.0
-    # Status-effect channels. Guarded against the older 4-channel
-    # raw_units layout (pre-status-effect-channels schema) so a stale
-    # GameState binary doesn't crash observation construction -- the
-    # extra channels stay zero, matching "no status active". Visibility
-    # filtering is handled by GameState.to_numpy (hidden enemy cells
-    # have zero across every raw_units slot), so the status channels
-    # are correctly zeroed under fog of war.
-    if raw_units.shape[-1] > 4:
-        units[..., UNIT_CH_PARALYZE] = raw_units[..., 4].astype(np.float32) / float(PARALYZE_DURATION + 1)
-    if raw_units.shape[-1] > 5:
-        units[..., UNIT_CH_HASTE] = raw_units[..., 5].astype(np.float32)
-    if raw_units.shape[-1] > 6:
-        units[..., UNIT_CH_DEFENCE_BUFF] = raw_units[..., 6].astype(np.float32) / float(SORCERER_BUFF_DURATION)
-    if raw_units.shape[-1] > 7:
-        units[..., UNIT_CH_ATTACK_BUFF] = raw_units[..., 7].astype(np.float32) / float(SORCERER_BUFF_DURATION)
+    # Status-effect channels. Visibility filtering is handled by
+    # GameState.to_numpy (hidden enemy cells have zero across every
+    # raw_units slot), so they are correctly zeroed under fog of war.
+    units[..., UNIT_CH_PARALYZE] = raw_units[..., 4].astype(np.float32) / float(PARALYZE_DURATION + 1)
+    units[..., UNIT_CH_HASTE] = raw_units[..., 5].astype(np.float32)
+    units[..., UNIT_CH_DEFENCE_BUFF] = raw_units[..., 6].astype(np.float32) / float(SORCERER_BUFF_DURATION)
+    units[..., UNIT_CH_ATTACK_BUFF] = raw_units[..., 7].astype(np.float32) / float(SORCERER_BUFF_DURATION)
 
     if pad_to is not None:
         pad_h, pad_w = int(pad_to[0]), int(pad_to[1])

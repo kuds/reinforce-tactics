@@ -13,11 +13,11 @@ import numpy as np
 import pygame
 import pytest
 
-from reinforcetactics.app.action_executor import apply_targeted_action, execute_unit_action
+from reinforcetactics.app.action_executor import apply_targeted_action, run_unit_action
 from reinforcetactics.app.input_handler import InputHandler
-from reinforcetactics.constants import TILE_SIZE
 from reinforcetactics.core import legal_actions
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.ui.assets import TILE_SIZE
 from reinforcetactics.ui.menus.in_game.unit_action_menu import UnitActionMenu
 
 
@@ -105,39 +105,38 @@ class TestMenuTargetsComeFromTheEngine:
         assert "attack" not in _menu_targets(screen, game, attacker)
 
 
+def _selection(result):
+    """Whether a target must be picked, for which action, and the unit that keeps its action."""
+    return (result.target_selection_mode, result.target_selection_action, result.target_selection_unit)
+
+
 class TestRefusedActionsKeepTheUnitsAction:
     def test_refused_single_target_attack_does_not_end_the_turn(self, game):
         warrior = game.place_unit("W", 2, 2, player=1)
         far_enemy = game.place_unit("W", 2, 7, player=2)
-        selected = [warrior]
+        result = run_unit_action(game, {"type": "attack", "targets": [far_enemy]}, warrior, selected_unit=warrior)
 
-        result = execute_unit_action(game, {"type": "attack", "targets": [far_enemy]}, warrior, selected)
-
-        assert result == (False, None, warrior)
+        assert _selection(result) == (False, None, warrior)
         assert warrior.can_attack and warrior.can_move
         assert far_enemy.health == far_enemy.max_health
         assert _attack_count(game) == 0
-        assert selected[0] is warrior
+        assert result.selected_unit is warrior
 
     def test_accepted_attack_ends_the_turn(self, game):
         warrior = game.place_unit("W", 2, 2, player=1)
         enemy = game.place_unit("W", 2, 3, player=2)
-        selected = [warrior]
+        result = run_unit_action(game, {"type": "attack", "targets": [enemy]}, warrior, selected_unit=warrior)
 
-        result = execute_unit_action(game, {"type": "attack", "targets": [enemy]}, warrior, selected)
-
-        assert result == (False, None, None)
+        assert _selection(result) == (False, None, None)
         assert not warrior.can_attack
         assert _attack_count(game) == 1
 
     def test_refused_capture_does_not_end_the_turn(self, game):
         # Standing on its own HQ: seizing is illegal.
         warrior = game.place_unit("W", 0, 0, player=1)
-        selected = [warrior]
+        result = run_unit_action(game, {"type": "capture", "targets": None}, warrior, selected_unit=warrior)
 
-        result = execute_unit_action(game, {"type": "capture", "targets": None}, warrior, selected)
-
-        assert result == (False, None, warrior)
+        assert _selection(result) == (False, None, warrior)
         assert warrior.can_attack and warrior.can_move
 
     def test_apply_targeted_action_reports_the_engines_decision(self, game):

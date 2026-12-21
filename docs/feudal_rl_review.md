@@ -94,9 +94,28 @@ sanity-check and training rollouts, and the metrics figure plots both
 gradient norms (log scale) and value losses (log scale) so the value-target
 range is immediately visible.
 
+Since then the scales have one default, `FeudalConfig`'s: `reward_scale = 0.001`
+and `intrinsic_reward_scale = 0.1` (the flags, `configs/feudal/feudal_rl.yaml`
+and a bare `collect_rollout()` all read it). The flag default used to be
+`reward_scale = 1.0` with the goal reward unscaled, which on
+`maps/1v1/beginner.csv` gave worker value losses near 20,000 at the first
+update against about 1 at the defaults. The worker's reward is the sum
+`intrinsic_reward_scale * intrinsic + worker_reward_alpha * reward_scale * extrinsic`:
+`worker_reward_alpha` weighs the env reward only and is not a mix. The
+trainer logs `train/invalid_action_rate`, warns once when an entropy falls
+below a tenth of its first update's, and stops with an error on non-finite
+weights. On SIGTERM or Ctrl-C it saves `interrupted_model.pt` and exits 143
+or 130; `final_model.pt` is written only by a run that reached its total.
+
 ---
 
 ## Still open
+
+> Since this review: the legacy 6-head worker, the `autoregressive_worker` flag /
+> `--autoregressive-worker` and `scripts/ab_feudal_ar.py` were removed. The
+> autoregressive worker is the only worker, an env without
+> `structured_action_masks()` is an error rather than an unmasked fallback, and
+> item 1's A/B is moot.
 
 These are research / exploration items, not blockers. All system-integration
 gaps from the prior pass are closed.

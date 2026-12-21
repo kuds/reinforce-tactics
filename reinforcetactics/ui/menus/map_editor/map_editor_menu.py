@@ -100,7 +100,7 @@ class MapEditorMenu(Menu):
 
         # Load the raw map without injecting a UI ocean border so saving
         # preserves the map's real dimensions.
-        map_data = FileIO.load_map(selected_map, for_ui=False)
+        map_data = FileIO.load_map(selected_map)
         if map_data is None:
             print(f"Failed to load map: {selected_map}")
             return None

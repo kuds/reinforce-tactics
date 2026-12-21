@@ -1,10 +1,10 @@
 """Small statistics helpers for the seed-replication tooling (stdlib only).
 
-``reinforcetactics.rl`` pulls in torch and SB3 at import, so the aggregator
-(``run_summary``) cannot borrow ``rl.evaluation.wilson_lower_bound``; the
-formula is repeated here and ``tests/test_run_summary.py`` checks that both
-give the same bound. There is no scipy dependency, so the Student-t quantiles
-of the across-seed confidence intervals come from a table.
+``reinforcetactics.rl`` pulls in torch and SB3 at import, so the Wilson score
+bound lives here (:func:`wilson_bounds`) and ``rl.evaluation`` imports it:
+the promotion gate and the aggregator (``run_summary``) share one formula.
+There is no scipy dependency, so the Student-t quantiles of the across-seed
+confidence intervals come from a table.
 """
 
 from __future__ import annotations
@@ -68,22 +68,61 @@ def z_two_sided(confidence: float) -> float:
     return float(NormalDist().inv_cdf(1.0 - (1.0 - confidence) / 2.0))
 
 
-def wilson_interval(successes: float, n: int, confidence: float = 0.95) -> tuple[float, float]:
-    """Two-sided Wilson score interval for ``successes`` out of ``n`` at ``confidence``.
+def z_one_sided(confidence: float) -> float:
+    """The normal quantile of a one-sided bound at ``confidence`` (0.95 -> 1.645)."""
+    if not 0.0 < confidence < 1.0:
+        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+    return float(NormalDist().inv_cdf(confidence))
 
-    The same formula as ``reinforcetactics.rl.evaluation.wilson_lower_bound``
-    (whose ``z`` here is the two-sided quantile). ``n == 0`` gives (0, 1):
-    nothing measured.
+
+def wilson_bounds(successes: float, n: int, z: float) -> tuple[float, float]:
+    """Lower and upper end of the Wilson score interval for ``successes`` out of ``n`` at quantile ``z``.
+
+    The one Wilson implementation: the promotion gate
+    (``rl.evaluation.wilson_lower_bound`` / ``wilson_upper_bound``) and
+    :func:`wilson_interval` both call it, so the order of the floating-point
+    operations below is part of the gate's contract. ``successes`` may be
+    fractional (a draw scored as half a win) and is clamped to ``[0, n]``.
+    ``n <= 0`` gives (0, 1): nothing measured.
     """
     if n <= 0:
         return 0.0, 1.0
-    z = z_two_sided(confidence)
     p = min(max(float(successes) / n, 0.0), 1.0)
     z2 = z * z
     denom = 1.0 + z2 / n
     centre = p + z2 / (2.0 * n)
     margin = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
     return max(0.0, (centre - margin) / denom), min(1.0, (centre + margin) / denom)
+
+
+def wilson_interval(successes: float, n: int, confidence: float = 0.95) -> tuple[float, float]:
+    """Two-sided Wilson score interval for ``successes`` out of ``n`` at ``confidence``."""
+    return wilson_bounds(successes, n, z_two_sided(confidence))
+
+
+def paired_seat_interval(seat_counts: Sequence[tuple[int, int]], confidence: float = 0.95) -> tuple[float, float] | None:
+    """Bonferroni-adjusted Wilson interval of a win rate measured on seats that share their eval seeds.
+
+    ``seat_counts`` is ``(wins, episodes)`` per seat. Paired seats are
+    correlated, so pooling them into one Wilson interval understates the
+    uncertainty; instead each seat that played gets a two-sided Wilson
+    interval at ``1 - (1 - confidence) / k`` (0.975 per seat for 2 seats at
+    0.95 overall) and the bounds are combined weighted by episode count.
+    The same arithmetic as ``checkpoint_eval.score_checkpoint`` and
+    ``bot_ladder.wilson_paired_seats``. None with fewer than two seats that
+    played: there is nothing paired to adjust for.
+    """
+    active = [(int(wins), int(episodes)) for wins, episodes in seat_counts if int(episodes) > 0]
+    if len(active) < 2:
+        return None
+    seat_conf = 1.0 - (1.0 - confidence) / len(active)
+    total = sum(episodes for _, episodes in active)
+    lo = hi = 0.0
+    for wins, episodes in active:
+        seat_lo, seat_hi = wilson_interval(wins, episodes, seat_conf)
+        lo += episodes / total * seat_lo
+        hi += episodes / total * seat_hi
+    return lo, hi
 
 
 def finite(values: Iterable[Any]) -> list[float]:

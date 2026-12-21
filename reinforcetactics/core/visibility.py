@@ -68,7 +68,7 @@ class StructureSnapshot:
     """Snapshot of structure information when last visible.
 
     Frozen because ``GameState.known_structure`` hands the stored memory out
-    to observers (observations, renderer, LLM prompts); none may edit it.
+    to observers (observations, renderer); none may edit it.
     """
 
     tile_type: str
@@ -351,22 +351,6 @@ class VisibilityMap:
         if 0 <= x < self.width and 0 <= y < self.height:
             return int(self.state[y, x])
         return UNEXPLORED
-
-    def get_visible_mask(self) -> np.ndarray:
-        """Get a boolean mask of currently visible tiles.
-
-        Returns:
-            2D numpy array where True = visible
-        """
-        return self.state == VISIBLE
-
-    def get_explored_mask(self) -> np.ndarray:
-        """Get a boolean mask of explored tiles.
-
-        Returns:
-            2D numpy array where True = explored (visible or shrouded)
-        """
-        return self.state >= SHROUDED
 
     def get_last_seen_structure(self, x: int, y: int) -> StructureSnapshot | None:
         """Get the last-seen structure info at a position.

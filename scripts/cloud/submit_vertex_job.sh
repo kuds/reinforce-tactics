@@ -4,8 +4,9 @@
 #
 # Everything passed as positional arguments becomes the training command run
 # inside the container (it is appended to the image ENTRYPOINT, which is the
-# GCS-sync wrapper scripts/cloud/vertex_train.py). If no command is given, a
-# default PPO run is used.
+# GCS-sync wrapper scripts/cloud/vertex_train.py). If no command is given, the
+# starter curriculum runs (the image's default command):
+#   python3 scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml
 #
 # Configuration via environment variables (defaults shown):
 #   PROJECT_ID         GCP project              (default: current gcloud project)
@@ -38,6 +39,10 @@
 #                      to the container, where the image has no .git, so run
 #                      records name it; run_seeds.py sets it when TAG names a
 #                      commit of its checkout)
+#   RT_LOG_LEVEL       Log level SPEC for the job (optional; see
+#                      reinforcetactics/logsetup.py)
+#   RT_LOG_CONTEXT     Log context JSON for the job (optional; run_seeds.py sets
+#                      the run, seed and job that name its log files)
 #   SERVICE_ACCOUNT    Run-as service account    (optional)
 #
 # On success the script prints JOB_RESOURCE=projects/.../customJobs/<id>
@@ -45,7 +50,7 @@
 #
 # Example:
 #   BUCKET=my-bucket ./scripts/cloud/submit_vertex_job.sh \
-#     python3 main.py --mode train --algorithm ppo --timesteps 10000000
+#     python3 scripts/train/train_bootstrap.py --config configs/ppo/bootstrap.yaml --device cuda
 
 set -euo pipefail
 
@@ -92,11 +97,12 @@ fi
 # leading '-', etc. can never corrupt the generated config.
 yaml_squote() { printf "'%s'" "${1//\'/\'\'}"; }
 
-# Training command (defaults to a PPO run if none supplied).
+# Training command. The default is the starter curriculum (one stage, at most
+# 500k steps, 1M with its retry); keep it equal to the Dockerfile's CMD.
 if [[ "$#" -gt 0 ]]; then
   TRAIN_CMD=("$@")
 else
-  TRAIN_CMD=(python3 main.py --mode train --algorithm ppo --timesteps 1000000)
+  TRAIN_CMD=(python3 scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml)
 fi
 
 # Normalise the bucket into a gs:// base output directory for this job, unless
@@ -142,7 +148,7 @@ trap 'rm -f "${CONFIG_FILE}"' EXIT
   echo "      imageUri: $(yaml_squote "${IMAGE_URI}")"
   echo "      args:"
   for arg in "${TRAIN_CMD[@]}"; do
-    # Single-quote every token so flags (--mode), numbers (1000000), and any
+    # Single-quote every token so flags (--config), numbers (1000000), and any
     # value with backslashes/colons stay literal strings.
     printf '        - %s\n' "$(yaml_squote "${arg}")"
   done
@@ -162,6 +168,14 @@ trap 'rm -f "${CONFIG_FILE}"' EXIT
   if [[ -n "${RT_GIT_COMMIT:-}" ]]; then
     echo "        - name: RT_GIT_COMMIT"
     echo "          value: $(yaml_squote "${RT_GIT_COMMIT}")"
+  fi
+  if [[ -n "${RT_LOG_LEVEL:-}" ]]; then
+    echo "        - name: RT_LOG_LEVEL"
+    echo "          value: $(yaml_squote "${RT_LOG_LEVEL}")"
+  fi
+  if [[ -n "${RT_LOG_CONTEXT:-}" ]]; then
+    echo "        - name: RT_LOG_CONTEXT"
+    echo "          value: $(yaml_squote "${RT_LOG_CONTEXT}")"
   fi
   echo "baseOutputDirectory:"
   echo "  outputUriPrefix: $(yaml_squote "${BASE_OUTPUT}")"

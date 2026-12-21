@@ -31,6 +31,14 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "deps(docker)"
+    ignore:
+      # Keep nvidia/cuda aligned with PyTorch's default CUDA 13.2 wheels and
+      # retain cuda-compat-13-2 forward compatibility for Vertex AI drivers;
+      # allow 13.2.x patch updates, bump minor/major intentionally with PyTorch.
+      - dependency-name: "nvidia/cuda"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
 
   - package-ecosystem: "docker"
     directory: "/docker/tournament"

@@ -12,8 +12,8 @@ teammate's unit buffed outside its owner's turn.
 
 import numpy as np
 
-from reinforcetactics.constants import PARALYZE_DURATION, SORCERER_BUFF_DURATION
 from reinforcetactics.core.game_state import GameState
+from reinforcetactics.rules import PARALYZE_DURATION, SORCERER_BUFF_DURATION
 
 
 def _game(num_players=2, teams=None):

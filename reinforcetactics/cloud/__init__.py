@@ -2,9 +2,12 @@
 
 from reinforcetactics.cloud.storage import (
     DEFAULT_OUTPUT_DIRS,
+    GCSUnavailableError,
     GCSUploader,
+    SyncResult,
     is_available,
     parse_gcs_uri,
+    require_gcs,
     resolve_output_base,
     sync_directories,
     upload_tree,
@@ -12,9 +15,12 @@ from reinforcetactics.cloud.storage import (
 
 __all__ = [
     "DEFAULT_OUTPUT_DIRS",
+    "GCSUnavailableError",
     "GCSUploader",
+    "SyncResult",
     "is_available",
     "parse_gcs_uri",
+    "require_gcs",
     "resolve_output_base",
     "sync_directories",
     "upload_tree",

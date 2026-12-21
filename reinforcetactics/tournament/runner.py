@@ -9,19 +9,20 @@ import hashlib
 import logging
 import os
 import random
-import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from reinforcetactics import logsetup
 from reinforcetactics.core.game_state import GameState, derive_seed
+from reinforcetactics.core.serialization import build_replay_game_info
+from reinforcetactics.core.setup import GameSetup, new_game
 from reinforcetactics.game.bot_registry import player_type as bot_player_type
 from reinforcetactics.utils.file_io import FileIO
 
-from .bots import BotDescriptor, BotType, create_bot_instance
+from .bots import BotDescriptor, create_bot_instance
 from .config import TournamentConfig
 from .elo import EloRatingSystem
 from .results import GameResult, ResultsExporter, TournamentResults
@@ -51,7 +52,7 @@ class TournamentRunner:
 
     Example usage:
         config = TournamentConfig(
-            maps=["maps/1v1/6x6_beginner.csv"],
+            maps=["maps/1v1/beginner.csv"],
             games_per_side=2
         )
         runner = TournamentRunner(config)
@@ -82,9 +83,6 @@ class TournamentRunner:
         # For concurrent execution
         self._results_lock = Lock()
 
-        # Progress callback
-        self._progress_callback: Callable[[int, int, GameResult], None] | None = None
-
         # Completed matches for resume support
         self._completed_matches: dict[str, list[CompletedMatchInfo]] | None = None
 
@@ -98,18 +96,6 @@ class TournamentRunner:
         if self.config.save_replays and self.config.replay_dir:
             os.makedirs(self.config.replay_dir, exist_ok=True)
 
-        if self.config.log_conversations and self.config.conversation_log_dir:
-            os.makedirs(self.config.conversation_log_dir, exist_ok=True)
-
-    def set_progress_callback(self, callback: Callable[[int, int, GameResult], None]) -> None:
-        """
-        Set a callback for progress updates.
-
-        Args:
-            callback: Function(completed, total, last_result) called after each game
-        """
-        self._progress_callback = callback
-
     def set_completed_matches(self, completed: dict[str, list[CompletedMatchInfo]]) -> None:
         """
         Set completed matches for resume support.
@@ -119,6 +105,7 @@ class TournamentRunner:
         """
         self._completed_matches = completed
 
+    @logsetup.context_scope
     def run(self, bots: list[BotDescriptor]) -> TournamentResults:
         """
         Run the tournament.
@@ -196,16 +183,15 @@ class TournamentRunner:
     ) -> int:
         """Run games sequentially."""
         for game in games:
-            logger.info(f"  Game {completed_count + 1}/{total_games}: {game.bot1.name} vs {game.bot2.name}")
+            # The lines about a game, logged here, name it as its own records do.
+            with logsetup.log_context(game=game.game_id):
+                logger.info(f"  Game {completed_count + 1}/{total_games}: {game.bot1.name} vs {game.bot2.name}")
 
-            result = self._execute_game(game)
-            self.results.add_game_result(result)
-            completed_count += 1
+                result = self._execute_game(game)
+                self.results.add_game_result(result)
+                completed_count += 1
 
-            logger.info(f"    Result: {result.winner_name} ({result.turns} turns)")
-
-            if self._progress_callback:
-                self._progress_callback(completed_count, total_games, result)
+                logger.info(f"    Result: {result.winner_name} ({result.turns} turns)")
 
         return completed_count
 
@@ -225,21 +211,21 @@ class TournamentRunner:
 
             for future in as_completed(future_to_game):
                 game = future_to_game[future]
-                try:
-                    result = future.result()
-                    with self._results_lock:
-                        round_results.append(result)
+                # The lines about a game, logged here, name it as its own records do.
+                with logsetup.log_context(game=game.game_id):
+                    try:
+                        result = future.result()
+                        with self._results_lock:
+                            round_results.append(result)
+                            completed_count += 1
+                            logger.info(
+                                f"  [{completed_count}/{total_games}] "
+                                f"{game.bot1.name} vs {game.bot2.name}: "
+                                f"{result.winner_name} ({result.turns} turns)"
+                            )
+                    except Exception as e:
+                        logger.error(f"  Error in game {game.game_id}: {e}")
                         completed_count += 1
-                        logger.info(
-                            f"  [{completed_count}/{total_games}] "
-                            f"{game.bot1.name} vs {game.bot2.name}: "
-                            f"{result.winner_name} ({result.turns} turns)"
-                        )
-                        if self._progress_callback:
-                            self._progress_callback(completed_count, total_games, result)
-                except Exception as e:
-                    logger.error(f"  Error in game {game.game_id}: {e}")
-                    completed_count += 1
 
         # Apply incremental Elo updates in deterministic schedule order so
         # concurrent tournaments reproduce sequential Elo ratings exactly.
@@ -306,45 +292,38 @@ class TournamentRunner:
         Returns:
             GameResult with outcome
         """
+        # Every record of the game, on whichever thread plays it, names the game.
+        with logsetup.log_context(game=scheduled_game.game_id):
+            return self._play_game(scheduled_game)
+
+    def _play_game(self, scheduled_game: ScheduledGame) -> GameResult:
+        """Play ``scheduled_game`` to its end; see :meth:`_execute_game`."""
         bot1_desc = scheduled_game.bot1
         bot2_desc = scheduled_game.bot2
         map_config = scheduled_game.map_config
 
         # Set up directories for this game
         replay_path = None
-        matchup_log_dir = None
 
         if self.config.save_replays and self.config.replay_dir:
             replay_subdir = Path(self.config.replay_dir) / map_config.stem
             replay_subdir.mkdir(parents=True, exist_ok=True)
 
-        if self.config.log_conversations and self.config.conversation_log_dir:
-            matchup_log_dir = str(
-                Path(self.config.conversation_log_dir) / map_config.stem / f"{bot1_desc.name}_vs_{bot2_desc.name}"
-            )
-            os.makedirs(matchup_log_dir, exist_ok=True)
-
-        # Create session ID for logging (include game_id to avoid same-second collisions)
-        session_id = (
-            f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_id{scheduled_game.game_id:04d}_{bot1_desc.name}_vs_{bot2_desc.name}"
-        )
-
-        # Check if LLM bots are involved (for API delay)
-        has_llm = BotType.LLM in (bot1_desc.bot_type, bot2_desc.bot_type)
         game_state: GameState | None = None
 
         try:
             # Load map and create game state inside try so a bad map file
             # records an errored GameResult instead of aborting the tournament.
-            map_data = FileIO.load_map(map_config.path)
-            game_state = GameState(
-                map_data,
-                num_players=2,
-                enabled_units=self.config.enabled_units,
-                seed=self._engine_seed_for_game(scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name),
-            )
             max_turns = map_config.max_turns or self.config.max_turns
-            game_state.max_turns = max_turns
+            game_state = new_game(
+                GameSetup(
+                    map_file=map_config.path,
+                    num_players=2,
+                    max_turns=max_turns,
+                    enabled_units=self.config.enabled_units,
+                    seed=self._engine_seed_for_game(scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name),
+                )
+            )
 
             # Per-game stochastic tiebreak seeds. When the tournament-level
             # ``rng_seed`` is None every bot stays fully deterministic and the
@@ -359,32 +338,14 @@ class TournamentRunner:
                 scheduled_game.game_id, map_config.stem, bot1_desc.name, bot2_desc.name
             )
 
-            # Bots are built inside the try: an LLM bot whose SDK isn't
-            # installed raises ImportError here, and a missing key raises
-            # ValueError. Outside it, that aborted a sequential tournament
-            # (and was only logged per game in concurrent mode); inside it,
-            # the game becomes an errored result like one whose bot raised
-            # LLMBotError mid-game.
-            bot1 = create_bot_instance(
-                bot1_desc,
-                game_state,
-                player=1,
-                log_conversations=self.config.log_conversations,
-                conversation_log_dir=matchup_log_dir,
-                game_session_id=session_id,
-                should_reason=self.config.should_reason,
-                rng=bot1_rng,
-            )
-            bot2 = create_bot_instance(
-                bot2_desc,
-                game_state,
-                player=2,
-                log_conversations=self.config.log_conversations,
-                conversation_log_dir=matchup_log_dir,
-                game_session_id=session_id,
-                should_reason=self.config.should_reason,
-                rng=bot2_rng,
-            )
+            # Bots are built inside the try: a model bot whose framework isn't
+            # installed raises ImportError here, and a missing model file
+            # raises FileNotFoundError. Outside it, that aborted a sequential
+            # tournament (and was only logged per game in concurrent mode);
+            # inside it, the game becomes an errored result like one whose
+            # bot raised mid-game.
+            bot1 = create_bot_instance(bot1_desc, game_state, player=1, rng=bot1_rng)
+            bot2 = create_bot_instance(bot2_desc, game_state, player=2, rng=bot2_rng)
             bots = {1: bot1, 2: bot2}
 
             # Play the game; force end_turn if a bot returns without advancing
@@ -402,8 +363,18 @@ class TournamentRunner:
                 iterations += 1
                 current_player = game_state.current_player
                 turn_before = game_state.turn_number
+                logsetup.update_context(turn=turn_before, player=current_player)
                 current_bot = bots[current_player]
                 current_bot.take_turn()
+                if getattr(current_bot, "turn_errors", 0):
+                    # ModelBot and AlphaZeroBot end their turn on an exception
+                    # instead of raising it, so the game would go on and be
+                    # recorded as a clean result. It is an errored game.
+                    failed_name = bot1_desc.name if current_player == 1 else bot2_desc.name
+                    raise RuntimeError(
+                        f"bot '{failed_name}' (player {current_player}) gave up its turn on an exception: "
+                        f"{getattr(current_bot, 'last_turn_error', None)}"
+                    )
                 if (
                     not game_state.game_over
                     and game_state.current_player == current_player
@@ -431,21 +402,26 @@ class TournamentRunner:
 
             # Save replay
             if self.config.save_replays and self.config.replay_dir:
-                replay_path = self._save_replay(
-                    game_state,
-                    bot1_desc,
-                    bot2_desc,
-                    winner,
-                    winner_name,
-                    map_config,
-                    scheduled_game.game_id,
-                    bot1=bot1,
-                    bot2=bot2,
-                )
+                try:
+                    replay_path = self._save_replay(
+                        game_state,
+                        bot1_desc,
+                        bot2_desc,
+                        winner,
+                        winner_name,
+                        map_config,
+                        scheduled_game.game_id,
+                        bot1=bot1,
+                        bot2=bot2,
+                    )
+                except OSError as e:
+                    # The game was played and its result stands; only the
+                    # replay is lost (the result then names no replay).
+                    logger.error("Could not save the replay of game %d: %s", scheduled_game.game_id, e)
 
-            # Apply LLM API delay
-            if has_llm and self.config.llm_api_delay > 0:
-                time.sleep(self.config.llm_api_delay)
+            end_reason = game_state.end_reason
+            if end_reason is None and game_state.game_over and winner == 0:
+                end_reason = "max_turns_draw"
 
             return GameResult(
                 game_id=scheduled_game.game_id,
@@ -456,10 +432,11 @@ class TournamentRunner:
                 turns=game_state.turn_number,
                 map_name=map_config.name,
                 replay_path=replay_path,
+                end_reason=end_reason,
             )
 
         except Exception as e:
-            logger.error(f"Error in game: {e}", exc_info=True)
+            logger.exception("Error in game: %s", e)
             return GameResult(
                 game_id=scheduled_game.game_id,
                 bot1_name=bot1_desc.name,
@@ -483,7 +460,7 @@ class TournamentRunner:
         bot1: Any | None = None,
         bot2: Any | None = None,
     ) -> str:
-        """Save game replay and return path."""
+        """Save game replay and return path (OSError if it cannot be written)."""
         # ``game_id`` is included in the filename to disambiguate multiple
         # games of the same matchup that complete within the same second.
         # Without it, the second-precision timestamp causes silent replay
@@ -497,39 +474,22 @@ class TournamentRunner:
         assert self.config.replay_dir is not None
         replay_path = str(Path(self.config.replay_dir) / map_config.stem / replay_filename)
 
-        # Inline the unpadded map data so the replay is self-contained --
-        # video rendering and the replay viewer no longer need the source
-        # CSV to still exist at ``map_config.path`` and the
-        # balance_analysis notebook's special-case "load map from path"
-        # workaround can be retired for replays produced from here on.
-        initial_map = None
-        try:
-            initial_map = FileIO.load_map_with_metadata(map_config.path)["original_map_data"]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not inline initial_map from %s: %s", map_config.path, exc)
-
         # Prefer the engine's classification (set by _set_game_over). Fall
         # back to max_turns_draw when the tournament loop exited on the
         # turn check without the engine recording a reason (rare -- end_turn
-        # normally sets it, but the loop's redundant turn-limit check at
-        # runner.py:316 covers paths that don't go through end_turn).
+        # normally sets it, but the loop's own turn-limit check covers paths
+        # that don't go through end_turn).
         end_reason = game_state.end_reason
         if end_reason is None and game_state.game_over and winner == 0:
             end_reason = "max_turns_draw"
 
-        from reinforcetactics import __version__ as _rt_version
-
-        # Final-state snapshot. Used by the replay-determinism test as a
-        # checksum -- after running the action log through the replay
-        # player, the simulated game_state.units must match these counts
-        # and HP totals or the replay diverged.
         final_units_p1 = [u for u in game_state.units if u.player == 1]
         final_units_p2 = [u for u in game_state.units if u.player == 2]
 
         # Capability telemetry (Step 1): scripted bots tally how often each
         # decision heuristic fired. Stored per-player in game_info so the
         # balance notebook can correlate decision frequency with outcome.
-        # Bots without the BaseBot hook (or LLM/RL bots that don't record)
+        # Bots without the BaseBot hook (or RL bots that don't record)
         # contribute an empty dict.
         def _capabilities_for(b: Any | None) -> dict[str, int]:
             if b is None:
@@ -542,66 +502,49 @@ class TournamentRunner:
                     return {}
             return dict(getattr(b, "capabilities_fired", {}) or {})
 
-        capabilities_p1 = _capabilities_for(bot1)
-        capabilities_p2 = _capabilities_for(bot2)
-
-        game_info = {
+        # The tournament's own entries. Everything a replay list, the replay
+        # viewer and playback read (map, turn count, the rule options the
+        # game was played under, the recorded terrain, final-state
+        # checksums) comes from build_replay_game_info, the layout every
+        # replay shares. ``turns``, ``map`` and the per-seat totals repeat
+        # entries of that layout under the names this runner has always
+        # written: the resume scan and the balance notebooks read them.
+        tournament_info = {
             "bot1": bot1_desc.name,
             "bot2": bot2_desc.name,
             "bot1_player": 1,
             "bot2_player": 2,
+            # 0 for a draw, as in the results files (the engine's own
+            # record of a draw is None).
             "winner": winner,
             "winner_name": winner_name,
-            "capabilities_p1": capabilities_p1,
-            "capabilities_p2": capabilities_p2,
+            "capabilities_p1": _capabilities_for(bot1),
+            "capabilities_p2": _capabilities_for(bot2),
             "turns": game_state.turn_number,
-            "max_turns": map_config.max_turns or self.config.max_turns,
             "map": map_config.path,
-            "initial_map": initial_map,
-            "game_over": game_state.game_over,
             "end_reason": end_reason,
-            "winning_action_index": game_state.game_over_action_index,
-            # Seed of the game's combat RNG, so the game can be re-run.
-            "seed": game_state.seed,
-            "library_version": _rt_version,
-            "replay_schema_version": 3,
             "final_units_p1": len(final_units_p1),
             "final_units_p2": len(final_units_p2),
             "final_hp_total_p1": sum(u.health for u in final_units_p1),
             "final_hp_total_p2": sum(u.health for u in final_units_p2),
             # Structure auto-heal economics (HP restored / gold spent over
-            # the game). Lets the balance notebook read the auto-heal
-            # subsidy per side straight from game_info instead of
-            # re-simulating the action log; also an extra determinism
-            # checksum since playback re-executes end_turn.
+            # the game), per seat, for the balance notebook.
             "heal_hp_p1": game_state.healing_totals.get(1, {}).get("hp", 0),
             "heal_gold_p1": game_state.healing_totals.get(1, {}).get("gold", 0),
             "heal_hp_p2": game_state.healing_totals.get(2, {}).get("hp", 0),
             "heal_gold_p2": game_state.healing_totals.get(2, {}).get("gold", 0),
-            # The temperature is read from the bot when it has one: an LLM
-            # bot drops a configured temperature its model rejects (Claude
-            # Opus 4.7+, GPT-5 mini, ...), and the replay should record the
-            # value the games were actually played with.
             "player_configs": [
                 GameState.build_player_config(
-                    player_no=1,
-                    name=bot1_desc.name,
-                    player_type=bot_player_type(bot1_desc.bot_type),
-                    temperature=getattr(bot1, "temperature", bot1_desc.temperature),
-                    max_tokens=bot1_desc.max_tokens,
+                    player_no=1, name=bot1_desc.name, player_type=bot_player_type(bot1_desc.bot_type)
                 ),
                 GameState.build_player_config(
-                    player_no=2,
-                    name=bot2_desc.name,
-                    player_type=bot_player_type(bot2_desc.bot_type),
-                    temperature=getattr(bot2, "temperature", bot2_desc.temperature),
-                    max_tokens=bot2_desc.max_tokens,
+                    player_no=2, name=bot2_desc.name, player_type=bot_player_type(bot2_desc.bot_type)
                 ),
             ],
         }
+        game_info = build_replay_game_info(game_state, map_file=map_config.path, extra=tournament_info)
 
-        FileIO.save_replay(game_state.action_history, game_info, replay_path)
-        return replay_path
+        return FileIO.save_replay(game_state.action_history, game_info, replay_path)
 
     def _log_tournament_start(self, bots: list[BotDescriptor]) -> None:
         """Log tournament start information."""
@@ -626,10 +569,6 @@ class TournamentRunner:
 
         if self.config.concurrent_games > 1:
             logger.info(f"Concurrent games: {self.config.concurrent_games}")
-        if self.config.should_reason:
-            logger.info("LLM Reasoning: ENABLED")
-        if self.config.log_conversations:
-            logger.info("Conversation Logging: ENABLED")
         if self.config.save_replays:
             logger.info("Replay Saving: ENABLED")
 

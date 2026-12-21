@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 import pygame
 
-from reinforcetactics.rules import TileType
 from reinforcetactics.ui import theme
 from reinforcetactics.ui.assets import PLAYER_COLORS, TILE_COLORS
 from reinforcetactics.utils.file_io import FileIO
@@ -211,7 +210,7 @@ class MapPreviewGenerator:
         # Load the raw (unpadded) map: UI padding inflates small maps to
         # the 20x20 minimum, which made the metadata report padded
         # dimensions/difficulty and left thumbnails mostly ocean.
-        map_data = FileIO.load_map(map_path, for_ui=False)
+        map_data = FileIO.load_map(map_path)
         if map_data is None:
             return None, {}
 
@@ -243,7 +242,6 @@ class MapPreviewGenerator:
         # Count terrain types and player structures
         terrain_counts: dict[str, int] = {}
         player_count = 0
-        players_with_buildings: set[int] = set()
 
         for row in values:
             for cell in row:
@@ -256,8 +254,6 @@ class MapPreviewGenerator:
                     if len(parts) > 1 and parts[1].strip().isdigit():
                         player_num = int(parts[1])
                         player_count = max(player_count, player_num)
-                        if base_type == TileType.BUILDING.value:
-                            players_with_buildings.add(player_num)
 
                         # Count as the base type with player prefix
                         terrain_name = TERRAIN_DISPLAY_NAMES.get(base_type, "Unknown")
@@ -286,7 +282,6 @@ class MapPreviewGenerator:
             "width": map_width,
             "height": map_height,
             "player_count": player_count,
-            "players_with_buildings": sorted(players_with_buildings),
             "terrain_breakdown": terrain_breakdown,
             "difficulty": difficulty,
         }
@@ -360,10 +355,6 @@ class MapPreviewGenerator:
             fallback.fill((0, 0, 0))
             return fallback
         return preview
-
-    def _get_tile_color(self, tile: str) -> tuple[int, int, int]:
-        """Get the color for a tile type."""
-        return get_tile_color(tile)
 
     def clear_cache(self):
         """Clear the preview cache."""

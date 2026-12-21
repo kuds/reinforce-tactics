@@ -28,7 +28,12 @@ Launch rules:
   ``REPLICA_COUNT`` / ``SERVICE_ACCOUNT`` / ``RESTART_ON_WORKER_RESTART``)
   default to the group's. A different config, seeds, args, bucket or image
   is refused unless ``--force`` (recorded in the manifest's history);
-  scheduling options given again replace the stored ones.
+  scheduling options given again replace the stored ones. The config is
+  compared on its digest over what train_bootstrap.py reads
+  (``seed_runs.CONFIG_DIGEST_SCHEME``); a group whose manifest predates the
+  scheme is compared with a started seed's ``resolved_config.yaml`` instead
+  (a record that cannot be read refuses the launch like a difference), and
+  its digest is re-recorded.
 * Re-running a launch command without ``--group`` would start a new group
   from step 0, so it is refused while an unfinished group with the same tag
   and config exists under ``--root`` (the message names it); ``--new-group``
@@ -39,9 +44,15 @@ Launch rules:
 * Local: seeds that are pending or interrupted are queued (failed ones only
   with ``--retry-failed``), at most ``--parallel`` at a time; a seed whose
   trainer is still running (it holds its run dir's lock, e.g. an orphan of
-  a launcher that lost its terminal) is skipped and shown as running. With
+  a launcher that lost its terminal) is skipped and shown as running. One
+  launcher works on a group at a time: it holds a lock in the group's
+  directory until it returns, and a second one is refused (exit 2) rather
+  than starting the queued seeds twice. A child that cannot be started is a
+  failed session of its seed; the other seeds run on. With
   K > 1 each gets its own contiguous CPU set (``os.sched_setaffinity``) and
-  ``--torch-threads`` of its size. Each session's output goes to
+  ``--torch-threads`` of its size. ``--device`` reaches the trainer only
+  when given (``--gpus`` implies ``cuda``); otherwise the config's
+  ``ppo.device`` decides. Each session's output goes to
   ``<run dir>/logs/train.<UTC stamp>.log`` (and the console with ``--tee``,
   the default for K = 1). SIGINT / SIGTERM / SIGHUP reach every child as
   that signal (SIGHUP as SIGTERM), and each checkpoints and exits; after
@@ -57,7 +68,9 @@ Launch rules:
   restores its run dir from there first. A seed whose job is still active,
   or whose run in GCS finished or stalled, is never resubmitted (reading
   run_status.json needs google-cloud-storage; without it name the seeds to
-  resubmit with ``--only-seeds``). A job that ended FAILED is resubmitted
+  resubmit with ``--only-seeds``). A seed whose job state (gcloud) or run
+  state (GCS) cannot be learned is not resubmitted either: the reason is
+  printed and the command exits 1. A job that ended FAILED is resubmitted
   only when its exit status was an interrupt (130 / 137 / 143: preempted,
   cancelled); any other failure (exit 1, a timeout) needs
   ``--retry-failed``, as a failed local seed does. Each job gets
@@ -69,8 +82,11 @@ Launch rules:
 
 Exit codes: 0 every seed completed; 3 some stalled (none failed or
 interrupted); 1 a seed failed or is not finished (pending, still running
-under another launcher, a submission failed); 129 / 130 / 143 interrupted;
-2 a usage error (a refused relaunch or seed overlap included).
+under another launcher, a submission failed), a Vertex seed's state could
+not be learned, or ``fetch`` could not download a run (``status --jobs``:
+a job's state could not be learned); 129 / 130 / 143 interrupted; 2 a usage
+error (a refused relaunch or seed overlap, a group another launcher is
+working on, CPU sets this machine lacks).
 
 Examples:
     python3 scripts/train/run_seeds.py --config configs/ppo/bootstrap.yaml --n-seeds 3 --tag val \\
@@ -96,12 +112,16 @@ from typing import Any
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from reinforcetactics import logsetup  # noqa: E402
+from reinforcetactics.experiments import run_summary as rs  # noqa: E402
 from reinforcetactics.experiments import seed_runs as sr  # noqa: E402
 
 SUBCOMMANDS = ("launch", "status", "fetch")
 DEFAULT_KILL_TIMEOUT = 600.0
 # final_model.zip is fetched: without it a finished run reads as interrupted.
-FETCH_EXCLUDE = r"(?<!^final_model)\.zip$|(^|/)(traces|videos|tensorboard)/"
+# So is a --build-bc run's bc_warmstart.zip: the report recognises a warm start
+# the run built itself by finding it in the run directory.
+FETCH_EXCLUDE = r"(?<!^final_model)(?<!^bc_warmstart)\.zip$|(^|/)(traces|videos|tensorboard)/"
 FETCH_EXCLUDE_KEEP_ZIPS = r"(^|/)(traces|videos|tensorboard)/"
 
 # Seams for the tests: the command runner (gcloud, the submit script) and the
@@ -166,7 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument(
         "--device",
         choices=("cpu", "cuda", "auto"),
-        help="train_bootstrap.py --device (default: the group's, else auto; cuda on Vertex)",
+        help="train_bootstrap.py --device (default: the group's; else, locally, none is passed and the "
+        "config's ppo.device decides, cuda with --gpus; cuda on Vertex)",
     )
     launch.add_argument("--backend", choices=("local", "vertex"), help="Where the seeds run (default: local, or the group's)")
     launch.add_argument("--retry-failed", action="store_true", help="Also relaunch seeds whose last session failed")
@@ -191,12 +212,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     launch.add_argument("--train-script", help=argparse.SUPPRESS)
     launch.add_argument("--kill-timeout", type=float, default=DEFAULT_KILL_TIMEOUT, help=argparse.SUPPRESS)
+    logsetup.add_log_level_argument(launch)
     status = sub.add_parser("status", help="Per-seed progress of a group")
     _add_group_args(status)
     status.add_argument("--jobs", action="store_true", help="Vertex: also ask gcloud for each job's state")
+    logsetup.add_log_level_argument(status)
     fetch = sub.add_parser("fetch", help="Vertex: download the group's runs from GCS into --root")
     _add_group_args(fetch)
-    fetch.add_argument("--include-checkpoints", action="store_true", help="Also download the .zip checkpoints")
+    fetch.add_argument(
+        "--include-checkpoints",
+        action="store_true",
+        help="Also download the .zip checkpoints (final_model.zip and bc_warmstart.zip always are)",
+    )
+    logsetup.add_log_level_argument(fetch)
     return p
 
 
@@ -214,35 +242,95 @@ def parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
 
 
 def _passthrough_sets(passthrough: Sequence[str]) -> dict[str, Any]:
-    """The ``--set KEY=VALUE`` overrides among the passthrough args, parsed as train_bootstrap.py does."""
-    import yaml
+    """The ``--set KEY=VALUE`` overrides among the passthrough args, parsed as train_bootstrap.py does.
+
+    Raises:
+        ValueError: An item without ``=`` (or a ``--set`` with nothing after
+            it), which every seed's trainer would refuse.
+    """
+    from reinforcetactics.rl.cli_config import parse_set_items
 
     items: list[str] = []
     args = list(passthrough)
     for i, arg in enumerate(args):
-        if arg == "--set" and i + 1 < len(args):
-            items.append(args[i + 1])
+        if arg == "--set":
+            items.append(args[i + 1] if i + 1 < len(args) else "")
         elif arg.startswith("--set="):
             items.append(arg.split("=", 1)[1])
-    overrides: dict[str, Any] = {}
-    for item in items:
-        key, sep, raw = item.partition("=")
-        if sep:
-            value = yaml.safe_load(raw)
-            overrides[key.strip()] = "null" if value is None else value
-    return overrides
+    return parse_set_items(items)
 
 
 def _load_config(config: str, passthrough: Sequence[str]) -> tuple[Any, Any]:
     """``(the config, the config each seed actually runs: with the passthrough --set applied)``."""
+    import yaml
+
     from reinforcetactics.rl.config import apply_overrides, load_config
 
     try:
-        cfg = load_config(config)
         sets = _passthrough_sets(passthrough)
+    except ValueError as exc:
+        raise UsageError(f"{exc} (in the train_bootstrap.py arguments)") from None
+    except yaml.YAMLError as exc:
+        detail = " ".join(str(exc).split())
+        raise UsageError(f"--set: a value is not YAML ({detail}) (in the train_bootstrap.py arguments)") from None
+    try:
+        cfg = load_config(config)
         return cfg, (apply_overrides(cfg, sets) if sets else cfg)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise UsageError(f"cannot load {config} with the given --set values: {exc}") from None
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
+        detail = " ".join(str(exc).split())
+        raise UsageError(f"cannot load {config} with the given --set values: {detail}") from None
+
+
+def _consumed(cfg: Any) -> dict[str, Any]:
+    """The part of ``cfg`` that train_bootstrap.py reads, which is what a group's config digest covers."""
+    from reinforcetactics.rl.bootstrap import consumed_config
+
+    return consumed_config(cfg)
+
+
+def _differences_from_a_seeds_record(
+    root: Path, manifest: dict[str, Any], effective: Any, train_args: Sequence[str]
+) -> tuple[int | None, list[str]]:
+    """``(seed, problems)``: this launch's config against a started seed's record, for a group without a comparable digest.
+
+    A seed that has started holds the group's config in its run directory's
+    ``resolved_config.yaml`` (the first such seed is the one compared), and
+    the comparison is the one its trainer makes when it resumes
+    (``bootstrap.resume_config_differences``), without what the launcher
+    sets per seed. ``problems`` says where the two differ or, when the record
+    is there but cannot be compared (cut short, a value this code refuses),
+    names the seed and the error: the launch is then refused like a
+    difference, not taken as the group's on a comparison that never
+    happened (review records-verify-m1). ``(None, [])`` when no seed has a
+    record under ``root`` (a Vertex group not fetched, a group nothing
+    started in); each trainer then decides for its own run directory.
+
+    The comparison runs in the repository root, where the children run and
+    the configs' relative map paths resolve, whatever the launcher's own
+    working directory.
+    """
+    import contextlib
+
+    from reinforcetactics.rl import bootstrap
+
+    per_seed = {"seed"} | ({"warm_start_path"} if "--build-bc" in train_args else set())
+    for seed in manifest.get("seeds") or []:
+        record = (manifest.get("runs") or {}).get(str(seed)) or {}
+        run_dir = (root / str(record.get("run_dir"))).absolute()
+        if not (run_dir / "resolved_config.yaml").is_file():
+            continue
+        try:
+            with contextlib.chdir(sr.REPO_ROOT):
+                differences = bootstrap.resume_config_differences(effective, run_dir)
+        except Exception as exc:  # noqa: BLE001 - whatever stops the comparison is reported, on one line
+            detail = " ".join(f"{type(exc).__name__}: {exc}".split())
+            return int(seed), [f"seed {seed}'s resolved_config.yaml cannot be compared with this launch's config: {detail}"]
+        differences = [d for d in differences if d not in per_seed]
+        if not differences:
+            return int(seed), []
+        shown = ", ".join(differences[:8]) + (", ..." if len(differences) > 8 else "")
+        return int(seed), [f"the config differs from seed {seed}'s resolved_config.yaml at {shown}"]
+    return None, []
 
 
 def _resolve_manifest(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
@@ -329,15 +417,24 @@ def _resolve_launch(args: argparse.Namespace, stored: dict[str, Any]) -> tuple[d
     return launch, reused
 
 
-def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[tuple[str, dict[int, str]]]:
-    """Groups under ``root`` with this tag and config digest that have a seed not finished: ``[(group, {seed: state})]``."""
+def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[tuple[str, dict[int, str], bool]]:
+    """Groups under ``root`` with this tag and config that have a seed not finished: ``[(group, {seed: state}, compared)]``.
+
+    ``compared`` is False for a group whose digest is of an older scheme
+    (``sr.digest_scheme``): its config cannot be compared with this
+    launch's, and it is listed all the same. Passing it over would start its
+    seeds again from step 0 in a new group, which is what this check is for.
+    """
     found = []
     for path in sorted((root / sr.GROUPS_DIR).glob(f"*_{tag}/{sr.GROUP_MANIFEST}")):
         try:
             other = sr.read_group(path)
         except (OSError, ValueError):
             continue
-        if other.get("group") == exclude or other.get("tag") != tag or other.get("config_digest") != digest:
+        if other.get("group") == exclude or other.get("tag") != tag:
+            continue
+        compared = sr.digest_scheme(other) == sr.CONFIG_DIGEST_SCHEME
+        if compared and other.get("config_digest") != digest:
             continue
         runs = other.get("runs") or {}
         states = {}
@@ -346,7 +443,7 @@ def _unfinished_groups(root: Path, tag: str, digest: str, exclude: str) -> list[
             states[int(seed)] = sr.seed_state(root / str(record.get("run_dir")), record)
         unfinished = {s: st for s, st in states.items() if st not in sr.DONE_STATES}
         if unfinished:
-            found.append((str(other.get("group")), unfinished))
+            found.append((str(other.get("group")), unfinished, compared))
     return found
 
 
@@ -409,7 +506,7 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     backend = args.backend or (manifest or {}).get("backend") or "local"
     if continuing and manifest.get("backend") != backend:  # type: ignore[union-attr]
         raise UsageError(f"the group runs on {manifest.get('backend')}; it cannot continue on {backend}")  # type: ignore[union-attr]
-    digest = sr.config_digest(effective)
+    digest = sr.config_digest(_consumed(effective))
     git = sr.git_info()
     if not continuing and not args.new_group:
         # Re-running a launch command without --group would start every seed
@@ -417,12 +514,14 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
         # unfinished, and name it.
         others = _unfinished_groups(root, sr.parse_group_id(group)[1], digest, group)
         if others:
-            for other, states in others:
+            for other, states, compared in others:
                 shown = ", ".join(f"s{s} {st}" for s, st in states.items())
-                print(f"  unfinished group {other}: {shown}", file=sys.stderr)
+                note = "" if compared else " (started before config digests were versioned: its config was not compared)"
+                print(f"  unfinished group {other}: {shown}{note}", file=sys.stderr)
             newest = others[-1][0]
+            same = "and config" if all(compared for _, _, compared in others) else "(its config may be this one)"
             raise UsageError(
-                f"an unfinished group with this tag and config exists under {root}; continue it with "
+                f"an unfinished group with this tag {same} exists under {root}; continue it with "
                 f"`{Path(sys.argv[0]).name} --group {newest} --root {root}` (its config, seeds, args and "
                 "scheduling are reused), or pass --new-group to start another group from scratch"
             )
@@ -431,6 +530,15 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
     if continuing:
         assert manifest is not None
         problems = sr.manifest_mismatches(manifest, digest=digest, seeds=seeds, train_args=train_args)
+        # A group started before digests were versioned: its digest covers the
+        # whole config dump of the code that wrote it, which this code cannot
+        # recompute, so the launch is not refused on it. What a started seed
+        # recorded is compared instead.
+        unversioned = sr.digest_scheme(manifest) < sr.CONFIG_DIGEST_SCHEME
+        compared_seed: int | None = None
+        if unversioned:
+            compared_seed, record_problems = _differences_from_a_seeds_record(root, manifest, effective, train_args)
+            problems[:0] = record_problems
         if problems:
             for line in problems:
                 print(f"  differs from the group: {line}", file=sys.stderr)
@@ -439,7 +547,37 @@ def _prepare_group(args: argparse.Namespace, passthrough: list[str]) -> dict[str
             manifest["history"].append(
                 {"at": sr.utc_now(), "event": "forced relaunch", "differences": problems, "git": git.get("short")}
             )
-            manifest.update(config=str(config), config_digest=digest, seeds=seeds, train_args=train_args)
+            manifest.update(
+                config=str(config),
+                config_digest=digest,
+                config_digest_scheme=sr.CONFIG_DIGEST_SCHEME,
+                seeds=seeds,
+                train_args=train_args,
+            )
+        if sr.digest_scheme(manifest) < sr.CONFIG_DIGEST_SCHEME:
+            checked = (
+                f"this launch's config was compared with seed {compared_seed}'s resolved_config.yaml instead (no "
+                "difference in what train_bootstrap.py reads), and each seed's trainer still compares it with its own "
+                "run directory's record when it resumes"
+                if compared_seed is not None
+                else "no seed has a resolved_config.yaml here to compare this launch's config with, so it is taken as "
+                "the group's (each seed's trainer still compares it with its own run directory's record on resume)"
+            )
+            print(
+                f"  note: group {group} was started before config digests were versioned, so its digest cannot be "
+                f"checked; {checked}",
+                file=sys.stderr,
+            )
+            manifest["history"].append(
+                {
+                    "at": sr.utc_now(),
+                    "event": "config digest re-recorded",
+                    "previous_digest": manifest.get("config_digest"),
+                    "scheme": sr.CONFIG_DIGEST_SCHEME,
+                    "git": git.get("short"),
+                }
+            )
+            manifest.update(config_digest=digest, config_digest_scheme=sr.CONFIG_DIGEST_SCHEME)
         for s in seeds:
             manifest["runs"].setdefault(
                 str(s),
@@ -512,12 +650,24 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             raise UsageError(f"--cpu-sets: {exc}") from None
         if len(cpu_sets) < parallel:
             raise UsageError(f"--cpu-sets gives {len(cpu_sets)} set(s) for --parallel {parallel}")
-        missing = sorted({c for cs in cpu_sets for c in cs} - set(sr.available_cpus()))
+        available = set(sr.available_cpus())
+        missing = sorted({c for cs in cpu_sets for c in cs} - available)
         if missing and "cpu_sets" in plan["launch_reused"]:
             raise UsageError(
                 f"the group's --cpu-sets {launch['cpu_sets']} name CPUs this machine lacks ({missing}); "
                 "pass --cpu-sets or --no-pin"
             )
+        # A set with no CPU of this machine cannot be pinned to at all (the
+        # child would fail to start); one that is partly here still works,
+        # the kernel leaves the absent CPUs out.
+        for i, cs in enumerate(cpu_sets[:parallel]):
+            if not available.intersection(cs):
+                raise UsageError(
+                    f"--cpu-sets set {i} ({sr.format_cpu_set(cs)}) names no CPU this process may use "
+                    f"({sr.format_cpu_set(sorted(available))})"
+                )
+        if missing:
+            print(f"  warning: --cpu-sets name CPUs this process may not use ({missing}); they are left out", file=sys.stderr)
     elif parallel > 1 and not launch["no_pin"]:
         try:
             cpu_sets = sr.split_cpus(sr.available_cpus(), parallel)
@@ -528,7 +678,9 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     if cpu_sets and not hasattr(os, "sched_setaffinity"):
         print("  warning: CPU pinning needs Linux (os.sched_setaffinity); children run unpinned", file=sys.stderr)
     gpus = [g.strip() for g in launch["gpus"].split(",") if g.strip()] if launch["gpus"] else []
-    device = launch["device"] or ("cuda" if gpus else "auto")
+    # No --device and no --gpus: pass none, so the config's ppo.device decides
+    # (a CPU-pinned sweep writes device: cpu there).
+    device = launch["device"] or ("cuda" if gpus else None)
     config = str(Path(plan["config"]).resolve())
 
     def make_spec(seed: int, slot: int) -> sr.ChildSpec:
@@ -583,17 +735,17 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
 
     def on_start(spec: sr.ChildSpec, session: dict[str, Any]) -> None:
         session["git"] = git_short
-        record = runs[str(spec.seed)]
-        record["sessions"].append(session)
-        record["last_state"] = sr.RUNNING
-        sr.write_group(path, manifest)
-        _say(f"  started seed {spec.seed} (pid {session['pid']}); log: {session['log']}")
+        sr.record_session(path, manifest, spec.seed, session, sr.RUNNING)
+        if not session.get("error"):
+            _say(f"  started seed {spec.seed} (pid {session['pid']}); log: {session['log']}")
 
     def on_exit(spec: sr.ChildSpec, session: dict[str, Any]) -> None:
-        record = runs[str(spec.seed)]
-        record["last_state"] = sr.state_after_exit(spec.run_dir, int(session["exit_code"]))
-        sr.write_group(path, manifest)
-        _say(f"  seed {spec.seed} exited {session['exit_code']}: {record['last_state']}")
+        state = sr.state_after_exit(spec.run_dir, int(session["exit_code"]))
+        sr.record_session(path, manifest, spec.seed, session, state)
+        if session.get("error"):
+            _say(f"  seed {spec.seed} could not be started ({session['error']}): {state}; log: {session['log']}")
+        else:
+            _say(f"  seed {spec.seed} exited {session['exit_code']}: {state}")
 
     result = sr.run_local(
         queue,
@@ -604,6 +756,7 @@ def _local(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         on_exit=on_exit,
         kill_timeout=args.kill_timeout,
     )
+    runs = manifest["runs"]  # record_session takes the other seeds' records from the file
     final = {s: sr.seed_state(root / runs[str(s)]["run_dir"], runs[str(s)]) for s in seeds}
     try:
         print(f"Group {plan['group']}:")
@@ -747,9 +900,12 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
     runner = _runner()
     path = plan["manifest_path"]
     failed = False
+    unknown = False  # a seed whose job or run state could not be learned: not resubmitted, and not a success
     print(f"Group {group}: {len(plan['seeds'])} seed(s) on Vertex -> {output_uri}")
     if machine:
         print("  machine: " + " ".join(f"{k}={v}" for k, v in machine.items()))
+    if not plan["launch"]["device"]:
+        print(f"  device: {device} (the Vertex default; it overrides the config's ppo.device, pass --device to change)")
     for seed in plan["seeds"]:
         if only is not None and seed not in only:
             continue
@@ -757,24 +913,43 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         run = record["run_dir"]
         resource = record.get("job_resource")
         if resource:
-            state, message = sr.describe_job(resource, runner=runner)
+            job = sr.describe_job(resource, runner=runner)
+            state, message = job.state, job.message
+            if state is None:
+                unknown = True
+                print(f"  s{seed}: cannot tell the state of job {resource} ({job.problem}); not resubmitting")
+                continue
             if state not in sr.TERMINAL_JOB_STATES:
-                print(f"  s{seed}: job {resource} is {state or 'in an unknown state'}; not resubmitting")
+                print(f"  s{seed}: job {resource} is {state}; not resubmitting")
                 continue
             if only is None:
                 try:
                     run_state = _gcs_state(output_uri, run)
                 except ImportError:
+                    unknown = True
                     print(
                         f"  s{seed}: job {state}; cannot read its run_status.json without google-cloud-storage: "
                         "pass --only-seeds to resubmit it"
                     )
                     continue
-                if run_state in sr.DONE_STATES:
-                    record["last_state"] = run_state
-                    print(f"  s{seed}: {run_state} ({state}); nothing to resubmit")
+                except sr.GcsStateError as exc:
+                    unknown = True
+                    print(f"  s{seed}: job {state}; {exc}: not resubmitting (pass --only-seeds to resubmit it)")
                     continue
                 code = sr.job_exit_status(message)
+                if run_state in sr.DONE_STATES:
+                    record["last_state"] = run_state
+                    if code == sr.EXIT_UPLOAD_INCOMPLETE:
+                        # The run ended, and the job said its last upload did not all arrive.
+                        failed = True
+                        print(
+                            f"  s{seed}: {run_state}, but the job could not store all of its output (exit {code}): "
+                            f"{output_uri}/{run} is missing files; read its log "
+                            f"(gcloud ai custom-jobs stream-logs {resource})"
+                        )
+                    else:
+                        print(f"  s{seed}: {run_state} ({state}); nothing to resubmit")
+                    continue
                 interrupted = code in sr.INTERRUPT_CODES | sr.KILLED_CODES
                 if state == "JOB_STATE_FAILED" and not interrupted and not args.retry_failed:
                     # Exit 1 would fail again the same way, and a failure that
@@ -806,11 +981,11 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         proc = runner(argv, env={**os.environ, **env}, cwd=str(sr.REPO_ROOT), capture_output=True, text=True, check=False)
         output = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
         sys.stdout.write(output)
-        job = sr.parse_job_resource(output)
+        submitted = sr.parse_job_resource(output)
         session = {
             "submitted_at": sr.utc_now(),
             "job_name": env["JOB_NAME"],
-            "job_resource": job,
+            "job_resource": submitted,
             "exit_code": getattr(proc, "returncode", None),
             "cmd": argv,
             "git": sr.git_info().get("short"),
@@ -819,28 +994,53 @@ def _vertex(args: argparse.Namespace, plan: dict[str, Any]) -> int:
             "machine": machine,
         }
         record["sessions"].append(session)
-        if proc.returncode != 0 or not job:
+        if proc.returncode != 0 or not submitted:
             failed = True
             record["last_state"] = sr.FAILED
-            print(f"  s{seed}: submission failed (exit {proc.returncode}{', no job resource printed' if not job else ''})")
+            print(
+                f"  s{seed}: submission failed (exit {proc.returncode}{', no job resource printed' if not submitted else ''})"
+            )
         else:
-            record["job_resource"] = job
+            record["job_resource"] = submitted
             record["last_state"] = sr.SUBMITTED
         sr.write_group(path, manifest)
     if not args.dry_run:
         sr.write_group(path, manifest)
         print(f"  status: {Path(sys.argv[0]).name} status --group {group} --root {plan['root']} --jobs")
         print(f"  fetch:  {Path(sys.argv[0]).name} fetch --group {group} --root {plan['root']}")
-    return sr.EXIT_FAILED if failed else sr.EXIT_OK
+    return sr.EXIT_FAILED if failed or unknown else sr.EXIT_OK
+
+
+def _lock_group(root: Path, group: str) -> str:
+    """Take the group's launcher lock (the caller releases it); a group another launcher works on is refused."""
+    try:
+        sr.acquire_group_lock(root, group)
+    except sr.GroupLockedError as exc:
+        raise UsageError(str(exc)) from None
+    return group
 
 
 def cmd_launch(args: argparse.Namespace, passthrough: list[str]) -> int:
-    plan = _prepare_group(args, passthrough)
-    if plan["backend"] == "vertex":
-        if args.dry_run:
-            print(f"(dry run: {plan['manifest_path']} is not written)")
-        return _vertex(args, plan)
-    return _local(args, plan)
+    # One launcher per group (a dry run only looks): a second one would start
+    # the seeds the first has queued behind --parallel, or submit a Vertex
+    # seed's job twice, and write its own copy of the manifest over the first's.
+    root = Path(args.root)
+    locked: str | None = None
+    try:
+        if args.group and not args.dry_run and sr.group_manifest_path(root, args.group).is_file():
+            # Continuing: locked before the manifest is read, so it is the last launcher's final word.
+            locked = _lock_group(root, args.group)
+        plan = _prepare_group(args, passthrough)
+        if not args.dry_run and locked is None:
+            locked = _lock_group(root, plan["group"])
+        if plan["backend"] == "vertex":
+            if args.dry_run:
+                print(f"(dry run: {plan['manifest_path']} is not written)")
+            return _vertex(args, plan)
+        return _local(args, plan)
+    finally:
+        if locked is not None:
+            sr.release_group_lock(root, locked)
 
 
 # ---------------------------------------------------------------------------
@@ -852,10 +1052,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     path, manifest = _resolve_manifest(args)
     root = _root_of(path)
     rows = []
+    problems: list[str] = []
+    unknown_jobs = False
     for seed in manifest["seeds"]:
         record = manifest["runs"][str(seed)]
         run_dir = root / record["run_dir"]
-        progress = sr.run_progress(run_dir) if run_dir.is_dir() else {}
+        progress = rs.run_progress(run_dir) if run_dir.is_dir() else {}
+        problems += [f"  s{seed}: {problem}" for problem in progress.get("problems") or []]
         sessions = record.get("sessions") or []
         last_exit = sessions[-1].get("exit_code") if sessions else None
         stage = progress.get("stage")
@@ -874,7 +1077,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         ]
         if args.jobs:
             resource = record.get("job_resource")
-            row.append((sr.describe_job_state(resource, runner=_runner()) or "?") if resource else "—")
+            job = sr.describe_job(resource, runner=_runner()) if resource else None
+            if job is not None and job.state is None:
+                unknown_jobs = True
+                problems.append(f"  s{seed}: cannot tell the state of job {resource} ({job.problem})")
+            row.append("—" if job is None else job.state or "?")
         rows.append(row)
     header = ["seed", "state", "stage", "steps", "last gate WR", "cleared", "resumes", "sessions", "last exit", "steps/h"]
     if args.jobs:
@@ -883,11 +1090,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"Group {manifest['group']} ({manifest.get('backend')}, config {manifest.get('config')}, git {(manifest.get('git') or {}).get('short')})"
     )
     _print_table(header, rows)
-    return sr.EXIT_OK
+    for line in problems:
+        print(line)
+    # --jobs was asked for and could not be answered; a table full of "?" is not a success.
+    return sr.EXIT_FAILED if unknown_jobs else sr.EXIT_OK
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
-    from reinforcetactics.cloud.storage import download_tree
+    from reinforcetactics.cloud.storage import GCSUnavailableError, download_tree
 
     path, manifest = _resolve_manifest(args)
     vertex = manifest.get("vertex") or {}
@@ -897,18 +1107,42 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     root = _root_of(path)
     exclude = re.compile(FETCH_EXCLUDE_KEEP_ZIPS if args.include_checkpoints else FETCH_EXCLUDE)
     total = 0
+    not_fetched: list[int] = []
     for seed in manifest["seeds"]:
-        run = manifest["runs"][str(seed)]["run_dir"]
-        count = download_tree(f"{output_uri}/{run}", root / run, exclude=exclude)
+        record = manifest["runs"][str(seed)]
+        run = record["run_dir"]
+        try:
+            count = download_tree(f"{output_uri}/{run}", root / run, exclude=exclude)
+        except (ValueError, GCSUnavailableError) as exc:
+            # Not a property of this seed: no seed can be fetched.
+            print(f"run_seeds.py: cannot fetch from {output_uri}: {exc}", file=sys.stderr)
+            return sr.EXIT_FAILED
+        except Exception as exc:  # google.api_core / auth / network errors, whatever the library raises
+            print(f"  s{seed}: download failed ({type(exc).__name__}: {exc})")
+            not_fetched.append(seed)
+            continue
         total += count
         print(f"  s{seed}: {count} file(s) -> {root / run}")
+        # A seed whose job was submitted has output to fetch (resolved_config.yaml
+        # within its first minute); none at all means the wrong bucket or prefix.
+        if count == 0 and record.get("job_resource"):
+            not_fetched.append(seed)
     print(f"Fetched {total} file(s)")
+    if not_fetched:
+        print(
+            f"run_seeds.py: nothing was fetched for seed(s) {not_fetched} under {output_uri} (a job that has "
+            "not written anything yet, a download that failed, or the wrong bucket)",
+            file=sys.stderr,
+        )
+        return sr.EXIT_FAILED
     return sr.EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args, passthrough = parse_args(list(sys.argv[1:] if argv is None else argv))
+        # No log file of the launcher's own; each seed's trainer writes its run's.
+        logsetup.configure_logging(args.log_level, default="INFO", log_file=False)
         if args.command == "status":
             return cmd_status(args)
         if args.command == "fetch":

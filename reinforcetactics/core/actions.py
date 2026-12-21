@@ -2,7 +2,7 @@
 
 An action is named the way ``GameState.get_legal_actions`` lists it: a kind
 (one of its keys) and a payload (one of that key's entries). The GUI, the
-rule bots, MCTS, the gym env and the LLM bots used to each keep their own
+rule bots, MCTS and the gym env used to each keep their own
 table from that shape to the engine method to call and to how its return
 value says whether the engine carried the action out (review core-14).
 """

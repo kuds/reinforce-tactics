@@ -2,7 +2,10 @@
 
 import json
 import os
+import sys
 import tempfile
+
+import pytest
 
 from reinforcetactics.utils.settings import Settings
 
@@ -10,15 +13,26 @@ from reinforcetactics.utils.settings import Settings
 class TestSettingsBasics:
     """Tests for basic Settings functionality."""
 
-    def test_default_settings_created(self):
-        """Settings creates defaults when no file exists."""
+    def test_defaults_without_a_file_and_reading_writes_nothing(self):
+        """With no file the defaults apply, and only a setter creates the file."""
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "settings.json")
             s = Settings(settings_file=path)
-            assert s.settings is not None
+            assert s.settings == Settings.DEFAULT_SETTINGS
+            assert s.settings is not Settings.DEFAULT_SETTINGS
             assert s.get("language") == "english"
-            # File should be created
-            assert os.path.exists(path)
+            assert s.get_enabled_units() == ["W", "M", "C", "A", "K", "R", "S", "B"]
+            assert os.listdir(tmpdir) == []  # reading never writes
+
+            s.set("language", "french")
+            assert os.listdir(tmpdir) == ["settings.json"]
+            assert Settings(settings_file=path).get("language") == "french"
+
+    def test_unused_sections_are_gone_from_the_defaults(self):
+        """Nothing reads file paths, audio or a resolution, so none is offered."""
+        assert "paths" not in Settings.DEFAULT_SETTINGS
+        assert "audio" not in Settings.DEFAULT_SETTINGS
+        assert Settings.DEFAULT_SETTINGS["video"] == {"fullscreen": False, "fps": 60}
 
     def test_load_existing_settings(self):
         """Settings loads from existing file."""
@@ -52,7 +66,7 @@ class TestSettingsBasics:
             assert s.get("language") == "spanish"
             # Default values filled in
             assert s.get("video.fullscreen") is False
-            assert s.get("audio.enabled") is True
+            assert s.get("game.confirm_end_turn") is False
 
 
 class TestSettingsGetSet:
@@ -64,7 +78,7 @@ class TestSettingsGetSet:
             path = os.path.join(tmpdir, "settings.json")
             s = Settings(settings_file=path)
             assert s.get("video.fps") == 60
-            assert s.get("audio.music_volume") == 0.7
+            assert s.get("graphics.pixel_art") is True
 
     def test_get_nonexistent_key_returns_default(self):
         """get() returns default for missing keys."""
@@ -113,100 +127,43 @@ class TestSettingsLanguage:
             assert s.get_language() == "korean"
 
 
-class TestSettingsPaths:
-    """Tests for path management."""
+class TestRetiredSettings:
+    """Keys an older settings.json holds that nothing reads any more."""
 
-    def test_get_path(self):
-        """get_path returns configured path."""
+    OLD_KEYS = {"openai": "sk-old-openai", "anthropic": "sk-ant-old", "google": "AIza-old"}
+
+    def _write_old_file(self, path):
+        with open(path, "w") as f:
+            json.dump({"language": "french", "llm_api_keys": self.OLD_KEYS}, f)
+
+    def test_an_old_file_with_llm_api_keys_loads_without_them(self):
+        """The file loads, its other values apply, and the keys are not offered."""
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "settings.json")
+            self._write_old_file(path)
             s = Settings(settings_file=path)
-            # get_path returns whatever is in the paths dict
-            assert isinstance(s.get_path("maps"), str)
+            assert s.get("language") == "french"
+            assert "llm_api_keys" not in s.settings
+            assert s.get("llm_api_keys") is None
+            assert not hasattr(s, "get_api_key") and not hasattr(s, "set_api_key")
 
-    def test_set_path(self):
-        """set_path updates a path setting."""
+    def test_the_next_save_drops_the_old_keys_from_the_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "settings.json")
+            self._write_old_file(path)
             s = Settings(settings_file=path)
-            s.set_path("maps", "/custom/maps")
-            assert s.get_path("maps") == "/custom/maps"
+            with open(path) as f:
+                assert "llm_api_keys" in json.load(f)  # loading alone writes nothing
 
-    def test_set_path_creates_paths_dict(self):
-        """set_path creates paths dict if missing."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            del s.settings["paths"]
-            s.set_path("maps", "new_maps")
-            assert s.get_path("maps") == "new_maps"
-
-    def test_ensure_directories(self):
-        """ensure_directories creates all path directories."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            # Point paths to subdirectories of tmpdir
-            s.settings["paths"] = {
-                "maps": os.path.join(tmpdir, "maps"),
-                "saves": os.path.join(tmpdir, "saves"),
-            }
-            s.ensure_directories()
-            assert os.path.isdir(os.path.join(tmpdir, "maps"))
-            assert os.path.isdir(os.path.join(tmpdir, "saves"))
-
-
-class TestSettingsAPIKeys:
-    """Tests for API key management."""
-
-    def test_get_api_key_default(self):
-        """get_api_key returns empty string by default."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            assert s.get_api_key("openai") == ""
-
-    def test_set_and_get_api_key(self):
-        """set_api_key stores and retrieves API key."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            s.set_api_key("openai", "sk-test-123")
-            assert s.get_api_key("openai") == "sk-test-123"
-
-    def test_get_api_key_creates_dict_if_missing(self):
-        """get_api_key creates llm_api_keys dict if not present."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            del s.settings["llm_api_keys"]
-            assert s.get_api_key("anthropic") == ""
-            assert "llm_api_keys" in s.settings
-
-    def test_set_api_key_creates_dict_if_missing(self):
-        """set_api_key creates llm_api_keys dict if not present."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            del s.settings["llm_api_keys"]
-            s.set_api_key("google", "goog-key")
-            assert s.get_api_key("google") == "goog-key"
-
-    def test_settings_file_restricted_permissions_on_posix(self):
-        """settings.json is created and tightened to 0o600 on POSIX."""
-        if os.name != "posix":
-            return
-        import stat
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-
-            # Simulate a pre-existing world-readable settings.json and verify save() tightens it.
-            os.chmod(path, 0o644)
-            s.set_api_key("openai", "sk-test-secret")
-            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+            s.set("game.confirm_end_turn", True)
+            with open(path) as f:
+                text = f.read()
+            saved = json.loads(text)
+            assert "llm_api_keys" not in saved
+            assert not any(value in text for value in self.OLD_KEYS.values())
+            assert saved["language"] == "french"
+            assert saved["game"]["confirm_end_turn"] is True
+            assert Settings(settings_file=path).settings == s.settings
 
 
 class TestSettingsUnits:
@@ -325,17 +282,8 @@ class TestSettingsSpritePaths:
             s.settings["graphics"]["sprites_path"] = ""
 
 
-class TestSettingsReset:
-    """Tests for reset functionality."""
-
-    def test_reset_to_defaults(self):
-        """reset_to_defaults restores default settings."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "settings.json")
-            s = Settings(settings_file=path)
-            s.set("language", "korean")
-            s.reset_to_defaults()
-            assert s.get("language") == "english"
+class TestSettingsSave:
+    """Tests for writing the settings file."""
 
     def test_save_returns_true_on_success(self):
         """save() returns True on successful write."""
@@ -350,3 +298,52 @@ class TestSettingsReset:
         # Override settings to avoid load error
         s.settings = Settings.DEFAULT_SETTINGS.copy()
         assert s.save() is False
+
+
+class TestHeadlessCallersLeaveNoFiles:
+    """Reading settings, or running a CLI mode that needs none, writes nothing to the cwd.
+
+    ``Settings.load`` used to save the defaults whenever the file was missing,
+    and ``cli.main`` loaded the settings and created maps/, models/, replays/,
+    saves/ and videos/ before it parsed its arguments, so even ``--help`` left
+    six entries behind.
+    """
+
+    @staticmethod
+    def _fresh_cwd(tmp_path, monkeypatch):
+        from reinforcetactics.utils import language as language_module
+        from reinforcetactics.utils import settings as settings_module
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(settings_module, "_settings_instance", None)
+        monkeypatch.setattr(language_module, "_language_instance", None)
+
+    def test_cli_help_creates_no_files(self, tmp_path, monkeypatch, capsys):
+        from reinforcetactics.cli import main as cli
+
+        self._fresh_cwd(tmp_path, monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["main.py", "--help"])
+        with pytest.raises(SystemExit) as exit_info:
+            cli.main()
+        assert exit_info.value.code == 0
+        assert capsys.readouterr().out.startswith("usage: main.py")  # nothing printed above the usage text
+        assert os.listdir(tmp_path) == []
+
+    def test_cli_stats_mode_creates_no_files(self, tmp_path, monkeypatch):
+        from reinforcetactics.cli import main as cli
+        from reinforcetactics.utils import settings as settings_module
+
+        self._fresh_cwd(tmp_path, monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["main.py", "--mode", "stats"])
+        cli.main()
+        assert os.listdir(tmp_path) == []
+        assert settings_module._settings_instance is None  # a headless mode never loads the settings
+
+    def test_reading_the_global_settings_creates_no_file(self, tmp_path, monkeypatch):
+        from reinforcetactics.utils.language import get_language
+        from reinforcetactics.utils.settings import get_settings
+
+        self._fresh_cwd(tmp_path, monkeypatch)
+        assert get_settings().get_enabled_units() == ["W", "M", "C", "A", "K", "R", "S", "B"]
+        assert get_language().get_current_language() == "english"
+        assert os.listdir(tmp_path) == []

@@ -27,7 +27,7 @@ from reinforcetactics.core.serialization import SAVE_FORMAT_VERSION as SAVE_FORM
 from reinforcetactics.core.terrain_rules import TerrainRules
 from reinforcetactics.core.unit import Unit
 from reinforcetactics.core.visibility import UNEXPLORED, VISIBLE, StructureSnapshot, VisibilityMap
-from reinforcetactics.rules import ALL_UNIT_TYPES, TileType
+from reinforcetactics.rules import ALL_UNIT_TYPES, STRUCTURE_HEAL_AMOUNTS, TileType, normalize_enabled_units
 
 # Debug mode: with RT_CHECK_CACHE=1, every legal-action cache hit is
 # recomputed and compared, so a mutator that forgets to invalidate fails
@@ -109,11 +109,6 @@ class GameState:
     def begin_first_turn(self) -> bool:
         """Whether Player 1 got start-of-turn processing on turn 0."""
         return self.engine_config.begin_first_turn
-
-    @property
-    def legacy_end_rules(self) -> bool:
-        """Whether the game plays by the pre-2026-09 end rules (old replays only)."""
-        return self.engine_config.legacy_end_rules
 
     @staticmethod
     def map_team_declarations(map_data: Any, num_players: int) -> dict[int, int]:
@@ -225,7 +220,10 @@ class GameState:
                 list of lists
             num_players: Number of players (default 2)
             max_turns: Maximum turns for the game (None = unlimited)
-            enabled_units: List of enabled unit types (default all units enabled)
+            enabled_units: Unit codes that can be recruited, in the order
+                create actions list them (default: all of them). Unknown
+                codes raise ``ValueError`` and a string ``TypeError``
+                (``rules.normalize_enabled_units``); duplicates are dropped.
             fog_of_war: Enable fog of war (default False for backward compatibility)
             rng: Optional random source exposing ``random()`` used for
                 engine-side stochastic outcomes -- currently only the Rogue
@@ -256,7 +254,6 @@ class GameState:
                       "damage_model": "flat" | "hp_scaled",  # combat model
                       "max_units_per_player": int,  # per-player unit cap
                       "begin_first_turn": bool,    # P1 turn-0 start-of-turn
-                      "legacy_end_rules": bool,    # pre-2026-09 replays only
                       "unit_data": {CODE: {field: value}},  # sparse deltas
                       # optional terrain rules, see core/terrain_rules.py:
                       "terrain_move_cost": {TILE_CODE: cost},
@@ -355,15 +352,18 @@ class GameState:
         self.fog: FogOfWar = FogOfWar(self, fog_of_war)
 
         # Enabled unit types (defaults to all if not specified)
-        self.enabled_units: list[str] = enabled_units if enabled_units is not None else self.ALL_UNIT_TYPES.copy()
+        self.enabled_units: list[str] = (
+            normalize_enabled_units(enabled_units) if enabled_units is not None else self.ALL_UNIT_TYPES.copy()
+        )
 
         # Optional map file reference for saving
         self.map_file_used: str | None = None
 
         # The tile codes the grid was built from (a 2D list), for saves and
         # replays. Every coordinate the engine uses or records -- units,
-        # structures, action_history -- is on this grid. This includes legacy
-        # GUI saves whose recorded terrain contains a decorative border.
+        # structures, action_history -- is on this grid. This includes saves
+        # whose recorded terrain contains a decorative border (the bundled
+        # scenarios).
         self.initial_map_data: list[list[str]] = np.asarray(map_data, dtype=object).tolist()
 
         # Player configurations (human vs bot)
@@ -374,6 +374,11 @@ class GameState:
 
         # Action history for replay
         self.action_history: list[dict[str, Any]] = []
+        # The position action_history starts from, for a game continued from
+        # a save that carried no history (serialization.starting_position);
+        # None for a game that started from the bare map. Never changed
+        # once set.
+        self.initial_state: dict[str, Any] | None = None
         self.game_start_time: datetime = datetime.now()
 
         # Called as ``listener(unit, path)`` after every accepted move, with
@@ -519,26 +524,7 @@ class GameState:
         """
         if any(u.player == defeated_player for u in self.units):
             return
-        if self.legacy_end_rules:
-            self._legacy_last_player_standing(defeated_player, "elimination")
-            return
         self._eliminate_player(defeated_player, "elimination", by_player=self.current_player)
-
-    def _legacy_last_player_standing(self, defeated_player: int, reason: str) -> None:
-        """The pre-September-2026 end check after ``defeated_player`` lost its units (see ``legacy_end_rules``).
-
-        Two seats: the other player wins. More: the game ends when only one
-        player has units left (after a resign, also when none has). Nobody
-        is eliminated otherwise.
-        """
-        if self.num_players == 2:
-            self._set_game_over(winner=2 if defeated_player == 1 else 1, end_reason=reason)
-            return
-        players_with_units = {u.player for u in self.units}
-        if len(players_with_units) == 1:
-            self._set_game_over(winner=players_with_units.pop(), end_reason=reason)
-        elif not players_with_units and reason == "resign":
-            self._set_game_over(winner=None, end_reason=reason)
 
     def _on_hq_captured(self, capturer: int, previous_owner: int | None) -> None:
         """Apply the end rule for an HQ that ``capturer`` just took from ``previous_owner``.
@@ -551,7 +537,7 @@ class GameState:
         """
         if previous_owner is None or self.game_over:
             return
-        if self.legacy_end_rules or self._starting_team_count() <= 2:
+        if self._starting_team_count() <= 2:
             self._set_game_over(winner=capturer, end_reason="hq_capture")
         elif not self._player_owns_hq(previous_owner):
             self._eliminate_player(previous_owner, "hq_capture", by_player=capturer)
@@ -560,7 +546,7 @@ class GameState:
     # Fog of war (the code is in core/fog.py)
     # ------------------------------------------------------------------
     # ``self.fog`` owns the visibility maps and the fog-of-war rules; these
-    # keep the names the renderer, the observation builder, the LLM bot,
+    # keep the names the renderer, the observation builder, the bots,
     # the gym env, the tests and the notebooks have always called.
 
     @property
@@ -777,7 +763,7 @@ class GameState:
             return None
         steps = legal_actions.move_paths(self, unit, came_from=came_from).get((to_x, to_y))
         if steps is None and log:
-            logger.debug(f"Cannot move to ({to_x}, {to_y}): not reachable or occupied")
+            logger.debug("Cannot move to (%s, %s): not reachable or occupied", to_x, to_y)
         return steps
 
     def _may_create(self, unit_type: str, x: int, y: int, player: int, log: bool = True) -> bool:
@@ -827,7 +813,7 @@ class GameState:
         may move again (a fresh move, so a Knight's charge distance restarts
         here) and act again. Before this lived here, only callers that ran
         ``end_unit_turn`` after an action (the GUI, the rule bots) granted
-        the extra action; the RL env, MCTS and LLM bots never did.
+        the extra action; the RL env and MCTS never did.
 
         ``haste_refreshed`` marks the refreshed unit until it moves or acts
         again, so ``end_unit_turn`` called right after the action (as the
@@ -943,7 +929,7 @@ class GameState:
         # actions can find this unit even after it moves.
         self.record_action("create_unit", unit_type=unit_type, x=x, y=y, player=player, unit_id=unit.unit_id)
 
-        logger.debug(f"Player {player} created {unit_type} at ({x}, {y})")
+        logger.debug("Player %s created %s at (%s, %s)", player, unit_type, x, y)
         return unit
 
     def move_unit(self, unit: Unit, to_x: int, to_y: int) -> bool:
@@ -973,7 +959,7 @@ class GameState:
         from_x, from_y = unit.x, unit.y
 
         # The move rule (see _move_steps). Its actor gate (_may_act) rejects,
-        # among other things, duplicate moves -- bot/RL/LLM call sites don't
+        # among other things, duplicate moves -- bot/RL call sites don't
         # all gate on ``unit.can_move`` before calling, and
         # ``get_reachable_positions`` ignores it, so a unit could otherwise
         # move more than once per turn -- and stale references: a unit can
@@ -987,7 +973,7 @@ class GameState:
 
         # FOW: Snapshot pre-move enemy visibility so the unit cannot attack
         # enemies it discovers by moving (the UI's input_handler captures this
-        # at unit-selection time; for RL/LLM/bot code paths that drive
+        # at unit-selection time; for RL/bot code paths that drive
         # move_unit directly it is captured lazily here), and remember what
         # the mover's side saw, so a cancel_move can take back what the move
         # revealed (review core-9).
@@ -1009,7 +995,13 @@ class GameState:
                 steps = path.index((to_x, to_y))
                 del path[steps + 1 :]
                 logger.debug(
-                    f"{unit.type} ambushed by {ambusher.type} at ({ambusher.x}, {ambusher.y}); stopped at ({to_x}, {to_y})"
+                    "%s ambushed by %s at (%s, %s); stopped at (%s, %s)",
+                    unit.type,
+                    ambusher.type,
+                    ambusher.x,
+                    ambusher.y,
+                    to_x,
+                    to_y,
                 )
 
         # Execute move
@@ -1038,7 +1030,7 @@ class GameState:
             **({"ambushed": True} if ambusher is not None else {}),
         )
 
-        logger.debug(f"Moved {unit.type} from ({from_x}, {from_y}) to ({to_x}, {to_y})")
+        logger.debug("Moved %s from (%s, %s) to (%s, %s)", unit.type, from_x, from_y, to_x, to_y)
         self._invalidate_cache()
 
         # Update visibility for the moving player
@@ -1330,7 +1322,7 @@ class GameState:
         structure its player does not own) changes and records nothing and
         returns a result without ``damage``. Checking ``can_attack`` here is
         what stops one unit from seizing several times a turn -- repeated
-        SEIZEs from an LLM took a 50-HP HQ in one turn (review aibots-1).
+        SEIZEs from one bot took a 50-HP HQ in one turn (review aibots-1).
         """
         tile = self.grid.get_tile(unit.x, unit.y)
         if not self._may_seize(unit):
@@ -1416,21 +1408,10 @@ class GameState:
             if not tile or tile.player != player:
                 continue
 
-            # Determine heal amount based on structure type
-            heal_amount = 0
-            structure_name = ""
-
-            if tile.type == TileType.TOWER.value:
-                heal_amount = 1
-                structure_name = "Tower"
-            elif tile.type == TileType.HEADQUARTERS.value:
-                heal_amount = 2
-                structure_name = "Headquarters"
-            elif tile.type == TileType.BUILDING.value:
-                heal_amount = 2
-                structure_name = "Building"
+            heal_amount = STRUCTURE_HEAL_AMOUNTS.get(tile.type, 0)
 
             if heal_amount > 0:
+                structure_name = TileType(tile.type).name.capitalize()
                 distance = float("inf")
                 if enemy_hq_pos:
                     distance = abs(unit.x - enemy_hq_pos[0]) + abs(unit.y - enemy_hq_pos[1])
@@ -1491,8 +1472,15 @@ class GameState:
                 )
 
                 logger.debug(
-                    f"Healed {unit.type} on {structure_name} at ({unit.x}, {unit.y}): "
-                    f"{actual_heal} HP ({old_health} → {unit.health}) for ${actual_cost}"
+                    "Healed %s on %s at (%s, %s): %s HP (%s → %s) for $%s",
+                    unit.type,
+                    structure_name,
+                    unit.x,
+                    unit.y,
+                    actual_heal,
+                    old_health,
+                    unit.health,
+                    actual_cost,
                 )
 
         # Game-lifetime accumulator (see __init__): the per-call stats
@@ -1525,14 +1513,9 @@ class GameState:
         # Record action
         self.record_action("end_turn", player=self.current_player)
 
-        # Reset structures that were vacated this turn
-        for unit in self.units:
-            if unit.player == self.current_player and unit.has_moved:
-                old_tile = self.grid.get_tile(unit.original_x, unit.original_y)
-                if (unit.x, unit.y) != (unit.original_x, unit.original_y):
-                    self.mechanics.reset_structure_if_vacated(old_tile, self.units)
-
-        # Regenerate structures
+        # Half-seized structures nobody stands on return to full HP; the ones
+        # whose seizer was killed regenerate gradually instead.
+        self.mechanics.reset_vacated_structures(self.grid, self.units)
         self.mechanics.regenerate_structures(self.grid, self.units)
 
         # Vision a move revealed can no longer be taken back (cancel_move).
@@ -1633,9 +1616,6 @@ class GameState:
         self.units[:] = [u for u in self.units if u.player != player]
         self._invalidate_cache()
 
-        if self.legacy_end_rules:
-            self._legacy_last_player_standing(player, "resign")
-            return
         self._eliminate_player(player, "resign")
 
     def end_unit_turn(self, unit: Unit, force_end: bool = False) -> bool:
@@ -1749,7 +1729,7 @@ class GameState:
     # Actions by name
     # ------------------------------------------------------------------
     # The entry point for code that picks actions the way get_legal_actions
-    # lists them (bots, MCTS, the gym env, the LLM bots, the GUI): a kind
+    # lists them (bots, MCTS, the gym env, the GUI): a kind
     # (a get_legal_actions key, see ``core.actions.ACTION_KINDS``) and a
     # payload (one of that key's entries). Each of them used to keep its own
     # table from that shape to an action method, and from the method's
@@ -1907,6 +1887,7 @@ class GameState:
             "mechanics",
             "enabled_units",
             "initial_map_data",
+            "initial_state",
             "player_configs",
             "game_start_time",
         }
@@ -2097,18 +2078,17 @@ class GameState:
         """The game as a JSON-ready save dict ``from_dict`` resumes exactly (``serialization.game_to_dict``)."""
         return serialization.game_to_dict(self)
 
-    def save_to_file(self, filepath: str | None = None) -> str | None:
-        """Save the game to a JSON file (auto-named if ``filepath`` is None); returns its path, None on failure."""
+    def save_to_file(self, filepath: str | None = None) -> str:
+        """Save the game to a JSON file (auto-named if ``filepath`` is None); returns its path, raises OSError on failure."""
         return serialization.save_to_file(self, filepath)
 
-    def save_replay_to_file(self, filepath: str | None = None) -> str | None:
-        """Save the game's replay (action log and ``game_info``); returns its path, None on failure."""
+    def save_replay_to_file(self, filepath: str | None = None) -> str:
+        """Save the game's replay (action log and ``game_info``); returns its path, raises OSError on failure."""
         return serialization.save_replay_to_file(self, filepath)
 
-    # Standardized replay-log player config: {"player_no", "type", "name"}
-    # plus the LLM sampling fields for type "llm".
+    # Standardized replay-log player config: {"player_no", "type", "name"}.
     build_player_config = staticmethod(serialization.build_player_config)
-    # The terrain a save recorded (a DataFrame), or None for older saves.
+    # The terrain a save recorded (a DataFrame), or None if it recorded none.
     saved_map_data = staticmethod(serialization.saved_map_data)
 
     @classmethod
@@ -2116,6 +2096,8 @@ class GameState:
         """Restore a game ``to_dict`` saved (``serialization.game_from_dict``).
 
         ``map_data`` None rebuilds the grid from the terrain the save
-        recorded; raises ValueError for a save too old to have it.
+        recorded. Raises ValueError for a save in a format older than
+        ``SAVE_FORMAT_VERSION`` (format 1), or one that records no terrain
+        when ``map_data`` is None.
         """
         return serialization.game_from_dict(cls, save_data, map_data)

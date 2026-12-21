@@ -41,14 +41,17 @@ Usage:
 import copy
 import logging
 import random
+import shutil
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import gymnasium as gym
 import numpy as np
 
+from reinforcetactics.cloud.storage import PARTIAL_SUFFIX
 from reinforcetactics.rl.gym_env import (
     StrategyGameEnv,
     build_flat_actions,
@@ -232,13 +235,6 @@ class OpponentPool:
             logger.warning("Could not copy model params: %s", exc)
             return {}
 
-    def _load_model_params(self, model: Any, params: dict[str, np.ndarray]) -> None:
-        """Load parameters into a model's policy."""
-        try:
-            _load_numpy_state_dict(model.policy, params)
-        except Exception as exc:
-            logger.warning("Could not load model params: %s", exc)
-
     def _update_selection_weights(self) -> None:
         """Update selection weights based on strategy."""
         num_models = len(self.models)
@@ -318,17 +314,6 @@ class OpponentPool:
             self.metadata[model_idx]["win_rate"] = float(new_win_rate)
             self._update_selection_weights()
 
-    def update_win_rate_by_timestep(self, timestep: int, new_win_rate: float) -> bool:
-        """Update a pool member's win rate keyed by its recorded timestep."""
-        updated = False
-        for meta in self.metadata:
-            if int(meta.get("timestep", -1)) == int(timestep):
-                meta["win_rate"] = float(new_win_rate)
-                updated = True
-        if updated:
-            self._update_selection_weights()
-        return updated
-
     def record_outcome_by_timestep(
         self,
         timestep: int,
@@ -366,52 +351,68 @@ class OpponentPool:
         return {int(meta.get("timestep", idx)): float(meta.get("win_rate", 0.5)) for idx, meta in enumerate(self.metadata)}
 
     @staticmethod
-    def _opponent_file_sort_key(path: Path) -> tuple[int, int, str]:
-        """Sort ``opponent_<timestep>.zip`` numerically by timestep instead of lexicographically."""
-        parts = path.stem.split("_", 1)
-        if len(parts) == 2:
-            try:
-                return (0, int(parts[1]), path.name)
-            except ValueError:
-                pass
-        return (1, 0, path.name)
+    def _snapshot_timestep(path: Path) -> int | None:
+        """The timestep in an ``opponent_<timestep>.zip`` name; None for any other name."""
+        prefix, _, timestep = path.stem.partition("_")
+        return int(timestep) if prefix == "opponent" and timestep.isdecimal() else None
 
-    def load_from_disk(self, model_class: Any) -> int:
+    def load_from_disk(self, source_dir: str | Path | None = None, *, max_timestep: int | None = None) -> int:
         """
-        Load all saved opponents from disk.
+        Fill the pool from the ``opponent_<timestep>.zip`` snapshots :meth:`add_model` saved.
+
+        The snapshots enter oldest first, as they were added, and only the
+        newest ``max_size`` are read: the members the pool held when the
+        last of them was saved. Their weights come straight from each
+        archive's ``policy`` entry, so no model is built and no random
+        number is drawn. The per-opponent win rates were never saved: each
+        entry starts at the neutral 0.5 again.
 
         Args:
-            model_class: SB3 model class (e.g., PPO, MaskablePPO)
+            source_dir: Directory to read (default: this pool's ``save_dir``).
+                When it is another run's pool directory, each snapshot read
+                is also copied into ``save_dir``, so this run's directory
+                holds its whole pool and can itself be resumed from.
+            max_timestep: Skip snapshots saved after this timestep (the step
+                count of the checkpoint a run resumes from: an earlier
+                checkpoint of that run never played the later ones).
 
         Returns:
-            Number of models loaded
+            Number of opponents loaded.
+
+        Raises:
+            RuntimeError: A snapshot could not be read. A pool that is
+                silently missing members is not the pool that was saved.
         """
-        if not self.save_dir or not self.save_dir.exists():
+        source = Path(source_dir) if source_dir is not None else self.save_dir
+        if source is None or not source.is_dir():
             return 0
 
-        loaded = 0
-        for path in sorted(self.save_dir.glob("opponent_*.zip"), key=self._opponent_file_sort_key):
-            try:
-                model = model_class.load(str(path))
-                params = self._copy_model_params(model)
-                timestep = int(path.stem.split("_")[1])
-                self.models.append(params)
-                self.metadata.append(
-                    {
-                        "timestep": timestep,
-                        "win_rate": 0.5,
-                        "games": 0,
-                        "wins": 0,
-                        "index": len(self.models) - 1,
-                    }
-                )
-                loaded += 1
-            except Exception as exc:
-                logger.warning("Failed to load opponent %s: %s", path, exc)
+        from stable_baselines3.common.save_util import load_from_zip_file
 
-        self._update_selection_weights()
-        logger.info("Loaded %d opponents from %s", loaded, self.save_dir)
-        return loaded
+        snapshots = sorted(
+            (timestep, path)
+            for path in source.glob("opponent_*.zip")
+            if (timestep := self._snapshot_timestep(path)) is not None and (max_timestep is None or timestep <= max_timestep)
+        )
+        snapshots = snapshots[max(0, len(snapshots) - self.max_size) :]
+        copy_to = self.save_dir if self.save_dir is not None and self.save_dir.resolve() != source.resolve() else None
+        for timestep, path in snapshots:
+            try:
+                _, archive, _ = load_from_zip_file(path, device="cpu", load_data=False)
+                params = {name: value.detach().cpu().numpy().copy() for name, value in archive["policy"].items()}
+            except Exception as exc:
+                raise RuntimeError(f"could not load the opponent snapshot {path}: {exc}") from exc
+            if copy_to is not None:
+                partial = copy_to / f"{path.name}{PARTIAL_SUFFIX}"
+                try:
+                    shutil.copyfile(path, partial)
+                    partial.replace(copy_to / path.name)
+                finally:
+                    partial.unlink(missing_ok=True)
+            self.add_params(params, timestep=timestep, win_rate=0.5)
+
+        logger.info("Loaded %d opponents from %s", len(snapshots), source)
+        return len(snapshots)
 
     @property
     def size(self) -> int:
@@ -580,9 +581,8 @@ class SelfPlayEnv(gym.Wrapper):
         """Set the model the opponent plays with (in-process only).
 
         The opponent uses the live model's policy until a frozen snapshot
-        is installed with :meth:`update_opponent_from_current` (or
-        :meth:`set_opponent_snapshot`, which is what SelfPlayCallback uses
-        and which also works across processes).
+        is installed with :meth:`set_opponent_snapshot` (which is what
+        SelfPlayCallback uses and which also works across processes).
 
         Raises:
             FlatActionVersionMismatch: A flat_discrete ``model`` whose
@@ -634,19 +634,18 @@ class SelfPlayEnv(gym.Wrapper):
         self._current_pool_timestep = None
         self._pending_snapshot = None
 
-    def update_opponent_from_current(self) -> None:
-        """Snapshot ``opponent_model``'s current weights as the opponent."""
-        if self.opponent_model is not None:
-            self.set_opponent_snapshot(policy_snapshot(self.opponent_model))
-
     def update_opponent_from_pool(self) -> bool:
         """
         Sample a new opponent from the pool (drawn from the env's np_random).
 
         Returns:
             True if the opponent now plays a pool member, False if the pool
-            is empty, no opponent architecture is known yet (no snapshot has
-            been installed), or the sampled weights could not be loaded.
+            is empty or no opponent architecture is known yet (no snapshot
+            has been installed).
+
+        Raises:
+            RuntimeError: The sampled weights do not load into the opponent
+                policy.
         """
         if self.opponent_pool is None or self.opponent_pool.size == 0:
             return False
@@ -723,12 +722,13 @@ class SelfPlayEnv(gym.Wrapper):
         try:
             _load_numpy_state_dict(self._opponent_policy, params)
         except Exception as exc:
-            logger.warning("Could not load %s opponent parameters (%s); keeping the latest snapshot", source, exc)
-            if self._latest_params is not None and self._opponent_params is not self._latest_params:
-                _load_numpy_state_dict(self._opponent_policy, self._latest_params)
-                self._opponent_params = self._latest_params
-                self._opponent_source = "latest"
-            return False
+            # Not a fallback to the latest snapshot: the pool would keep
+            # offering these weights, and the run would quietly train
+            # against fewer opponents than it records.
+            raise RuntimeError(
+                f"the {source} opponent's parameters do not load into the opponent policy "
+                f"({type(self._opponent_policy).__name__}): {exc}"
+            ) from exc
         self._opponent_params = params
         self._opponent_source = source
         return True
@@ -759,7 +759,9 @@ class SelfPlayEnv(gym.Wrapper):
         Called from ``StrategyGameEnv.reset`` after ``np_random`` has been
         seeded and before player 1's opening turn, so the per-episode
         opponent draw is reproducible and in place for the opponent's first
-        move.
+        move. An error here (a snapshot that cannot be built, pool weights
+        that do not load) leaves the env through ``reset``: an episode with
+        no opponent is not self-play.
         """
         self._opponent_acted = False
         self._select_episode_opponent()
@@ -839,8 +841,10 @@ class SelfPlayEnv(gym.Wrapper):
             raw = self._predict_opponent(policy, obs, mask if accepts_masks else None)
             return np.asarray(raw).reshape(-1)
         except Exception as exc:
-            logger.warning("Error getting opponent action: %s", exc)
-            return self._get_random_valid_action(player)
+            # Playing a random move instead would turn self-play into
+            # training against RandomBot, with a warning per action as the
+            # only sign.
+            raise RuntimeError(f"the self-play opponent (seat {player}) could not choose an action: {exc}") from exc
 
     def _predict_opponent(self, policy: Any, obs: dict[str, np.ndarray], action_masks: np.ndarray | None) -> Any:
         kwargs: dict[str, Any] = {"deterministic": self.opponent_deterministic}
@@ -1090,7 +1094,7 @@ def _make_callback_class():
             env: SelfPlayEnv | Any = None,
             update_freq: int = 10000,
             add_to_pool_freq: int = 50000,
-            min_win_rate_for_pool: float = 0.55,
+            min_win_rate_for_pool: float = 0.0,
             verbose: int = 1,
             *,
             envs: list[SelfPlayEnv] | None = None,
@@ -1111,7 +1115,10 @@ def _make_callback_class():
                 add_to_pool_freq: How often (in calls) to consider adding
                     the model to the opponent pool
                 min_win_rate_for_pool: Minimum win rate, over the games
-                    finished since the previous pool check, to add to pool
+                    finished since the previous pool check, to add to pool.
+                    The default 0.0 admits every snapshot: until the pool
+                    holds one, every game is against a near copy of the
+                    agent, whose win rate cannot be expected above 0.5.
                 verbose: Verbosity level
                 envs: Explicit list of in-process ``SelfPlayEnv`` instances
                     (skips discovery).
@@ -1146,6 +1153,7 @@ def _make_callback_class():
             # (agent_wins, total_games) at the previous pool check: the pool
             # gate judges the games played since then, not the whole run.
             self._pool_window_start = (0, 0)
+            self._log_window_start = (0, 0)
             self._primed = False
 
         # -- target plumbing ------------------------------------------------
@@ -1302,12 +1310,18 @@ def _make_callback_class():
                 return
             total_wins, total_games = self._collect_stats()
             avg_win_rate = total_wins / total_games if total_games else 0.5
+            prev_wins, prev_games = self._log_window_start
+            self._log_window_start = (total_wins, total_games)
+            window_games = total_games - prev_games
+            window_wr = (total_wins - prev_wins) / window_games if window_games > 0 else avg_win_rate
 
             if self.verbose >= 1:
                 logger.info(
-                    "Step %d: Win rate: %.2f%%, Total games: %d, Wins: %d",
+                    "Step %d: Win rate: %.2f%% (window %.2f%% over %d), Total games: %d, Wins: %d",
                     self.num_timesteps,
                     avg_win_rate * 100,
+                    window_wr * 100,
+                    window_games,
                     total_games,
                     total_wins,
                 )
@@ -1316,10 +1330,18 @@ def _make_callback_class():
             sb3_logger = getattr(self, "logger", None)
             if sb3_logger is not None:
                 sb3_logger.record("self_play/win_rate", avg_win_rate)
+                sb3_logger.record("self_play/window_win_rate", window_wr)
+                sb3_logger.record("self_play/window_games", window_games)
                 sb3_logger.record("self_play/total_games", total_games)
+                sb3_logger.record("self_play/pool_additions", self.pool_additions)
                 pool = self._resolve_pool()
                 if pool is not None:
                     sb3_logger.record("self_play/pool_size", pool.size)
+                    opp_wrs = list(pool.win_rates_by_timestep().values())
+                    if opp_wrs:
+                        sb3_logger.record("self_play/pool_mean_opponent_wr", float(sum(opp_wrs) / len(opp_wrs)))
+                        sb3_logger.record("self_play/pool_min_opponent_wr", float(min(opp_wrs)))
+                        sb3_logger.record("self_play/pool_max_opponent_wr", float(max(opp_wrs)))
 
         def _add_to_pool(self) -> None:
             """Add current model to opponent pool if its recent win rate is good enough."""
@@ -1371,132 +1393,42 @@ def _make_callback_class():
 SelfPlayCallback = _make_callback_class()
 
 
-def _env_kwargs(
-    *,
-    map_file: str | None,
-    max_steps: int,
-    max_turns: int | None,
-    reward_config: dict[str, float] | None,
-    enabled_units: list[str] | None,
-    action_space_type: str,
-    max_flat_actions: int,
-    max_actions_per_turn: int | None,
-    gamma: float,
-    pad_to_size: tuple[int, int] | None,
-    fog_of_war: bool,
-    engine_overrides: dict[str, Any] | None,
-    gold_scale: float | None,
-    turn_scale: float | None,
-    unit_count_scale: float | None,
-    flat_action_version: int | None,
-    agent_seat: int | str = 1,
-    per_turn_potential: bool = False,
-    include_action_descriptors: bool = False,
-) -> dict[str, Any]:
-    """The StrategyGameEnv construction kwargs shared by self-play and bot workers.
-
-    Every EnvConfig field a self-play run can honour. ``engine_overrides``,
-    the observation scales and ``fog_of_war`` used to be hard-coded to the
-    defaults here, so ``train_self_play.py --config`` with a balance overlay
-    or fog of war silently trained the default game. ``opponent_kwargs`` is
-    set per worker kind (self-play workers take none).
-    """
-    return {
-        "map_file": map_file,
-        "render_mode": None,
-        "max_steps": max_steps,
-        "max_turns": max_turns,
-        "reward_config": reward_config,
-        "enabled_units": enabled_units,
-        "action_space_type": action_space_type,
-        "max_flat_actions": max_flat_actions,
-        "max_actions_per_turn": max_actions_per_turn,
-        "opponent_kwargs": None,
-        "gamma": gamma,
-        "pad_to_size": tuple(pad_to_size) if pad_to_size is not None else None,
-        "engine_overrides": engine_overrides,
-        "gold_scale": gold_scale,
-        "turn_scale": turn_scale,
-        "unit_count_scale": unit_count_scale,
-        "fog_of_war": bool(fog_of_war),
-        "flat_action_version": flat_action_version,
-        # The bot workers' seat. A self-play worker's seat follows
-        # ``swap_players`` instead: SelfPlayEnv sets it on the base env.
-        "agent_seat": agent_seat,
-        "per_turn_potential": bool(per_turn_potential),
-        "include_action_descriptors": bool(include_action_descriptors),
-    }
-
-
-def _build_self_play_env(
-    env_kwargs: dict[str, Any],
-    opponent_pool: OpponentPool | None,
-    swap_players: bool,
-    latest_opponent_prob: float = 0.0,
-) -> SelfPlayEnv:
-    from reinforcetactics.rl.masking import ActionMaskedEnv, _build_strategy_env
-
-    base_env = _build_strategy_env(opponent="self", **env_kwargs)
-    return SelfPlayEnv(
-        ActionMaskedEnv(base_env),
-        opponent_pool=opponent_pool,
-        swap_players=swap_players,
-        latest_opponent_prob=latest_opponent_prob,
-    )
+# Env keywords the self-play factories set themselves: the base env plays
+# ``opponent='self'`` (SelfPlayEnv supplies the opponent), and the scripted
+# opponent of mixed training's bot workers is ``bot_opponent`` /
+# ``bot_opponent_kwargs``.
+_SELF_PLAY_RESERVED = ("opponent", "opponent_kwargs")
 
 
 def make_self_play_env(
-    map_file: str | None = None,
+    *,
     max_steps: int = 500,
-    reward_config: dict[str, float] | None = None,
     opponent_pool: OpponentPool | None = None,
     swap_players: bool = True,
-    enabled_units: list[str] | None = None,
-    action_space_type: str = "multi_discrete",
-    max_flat_actions: int = 512,
-    max_turns: int | None = None,
-    max_actions_per_turn: int | None = None,
-    gamma: float = 0.99,
-    pad_to_size: tuple[int, int] | None = None,
-    seed: int | None = None,
-    fog_of_war: bool = False,
-    engine_overrides: dict[str, Any] | None = None,
-    gold_scale: float | None = None,
-    turn_scale: float | None = None,
-    unit_count_scale: float | None = None,
-    flat_action_version: int | None = None,
     latest_opponent_prob: float = 0.0,
-    agent_seat: int | str = 1,
-    per_turn_potential: bool = False,
-    include_action_descriptors: bool = False,
+    seed: int | None = None,
+    **env_kwargs: Any,
 ) -> SelfPlayEnv:
     """
-    Create a single self-play environment.
+    Create a single self-play environment:
+    ``SelfPlayEnv(ActionMaskedEnv(StrategyGameEnv(opponent="self")))``.
 
     Args:
-        map_file: Path to map CSV file. None for random map.
-        max_steps: Maximum steps per episode
-        reward_config: Custom reward configuration
+        max_steps: Maximum steps per episode (500 here; the env's own
+            default is 200)
         opponent_pool: Pool of historical opponents
         swap_players: Whether to randomly swap player order
-        enabled_units: List of enabled unit types
-        action_space_type: 'multi_discrete' (default) or 'flat_discrete'
-        max_flat_actions: Max actions for flat_discrete mode (default 512)
-        max_turns: Game-turn limit before a draw (None = unlimited)
-        max_actions_per_turn: Optional per-turn action budget (both seats)
-        gamma: Discount for potential-based shaping; match the trainer's
-        pad_to_size: Optional ``(pad_h, pad_w)`` observation padding
-            (flat_discrete only)
-        seed: Optional seed for an initial ``reset(seed=...)``
-        fog_of_war: Partial observability (each seat sees its own view)
-        engine_overrides: Sparse overlay over the engine constants
-        gold_scale / turn_scale / unit_count_scale: Observation tanh
-            divisors (``None`` keeps the env defaults)
-        flat_action_version: flat_discrete decode-table layout (``None``
-            keeps the env default, the latest version)
         latest_opponent_prob: See :class:`SelfPlayEnv`.
-        agent_seat: Accepted for a uniform env-kwargs set and ignored: a
-            self-play env's seat follows ``swap_players``.
+        seed: Optional seed for an initial ``reset(seed=...)``, made through
+            the SelfPlayEnv so the seat draw is part of the seeded stream.
+        **env_kwargs: Any other ``StrategyGameEnv`` keyword (``map_file``,
+            ``max_turns``, ``reward_config``, ``action_space_type``,
+            ``gamma``, ``fog_of_war``, ``map_seed``, ...; see
+            :func:`reinforcetactics.rl.masking.build_env`) except
+            ``opponent`` / ``opponent_kwargs``. ``gamma`` is the discount of
+            the potential-based shaping: match the trainer's. ``agent_seat``
+            is accepted and has no effect: a self-play env's seat follows
+            ``swap_players``.
 
     Returns:
         SelfPlayEnv ready for training
@@ -1507,78 +1439,13 @@ def make_self_play_env(
         callback = SelfPlayCallback(env, update_freq=10000)
         model.learn(total_timesteps=1000000, callback=callback)
     """
-    env = _build_self_play_env(
-        _env_kwargs(
-            map_file=map_file,
-            max_steps=max_steps,
-            max_turns=max_turns,
-            reward_config=reward_config,
-            enabled_units=enabled_units,
-            action_space_type=action_space_type,
-            max_flat_actions=max_flat_actions,
-            max_actions_per_turn=max_actions_per_turn,
-            gamma=gamma,
-            pad_to_size=pad_to_size,
-            fog_of_war=fog_of_war,
-            engine_overrides=engine_overrides,
-            gold_scale=gold_scale,
-            turn_scale=turn_scale,
-            unit_count_scale=unit_count_scale,
-            flat_action_version=flat_action_version,
-            agent_seat=agent_seat,
-            per_turn_potential=per_turn_potential,
-            include_action_descriptors=include_action_descriptors,
-        ),
-        opponent_pool,
-        swap_players,
-        latest_opponent_prob,
+    from reinforcetactics.rl.masking import build_env, check_env_kwargs
+
+    check_env_kwargs(env_kwargs, where="make_self_play_env", reserved=_SELF_PLAY_RESERVED)
+    wrapper = partial(
+        SelfPlayEnv, opponent_pool=opponent_pool, swap_players=swap_players, latest_opponent_prob=latest_opponent_prob
     )
-    if seed is not None:
-        env.reset(seed=seed)
-    return env
-
-
-def _make_self_play_env_fn(
-    rank: int,
-    seed: int,
-    *,
-    env_kwargs: dict[str, Any],
-    opponent_pool: OpponentPool | None,
-    swap_players: bool,
-    latest_opponent_prob: float = 0.0,
-) -> Callable[[], SelfPlayEnv]:
-    """Create a function that creates a self-play environment."""
-
-    def _init() -> SelfPlayEnv:
-        env = _build_self_play_env(env_kwargs, opponent_pool, swap_players, latest_opponent_prob)
-        # Seed through the wrapper so the seat draw is part of the seeded
-        # stream too.
-        env.reset(seed=seed + rank)
-        return env
-
-    return _init
-
-
-def _make_bot_env_fn(
-    rank: int,
-    seed: int,
-    *,
-    env_kwargs: dict[str, Any],
-    opponent: str,
-    opponent_kwargs: dict[str, Any] | None = None,
-) -> Callable[[], gym.Env]:
-    """A scripted-bot worker for a mixed VecEnv (same spaces as the self-play workers)."""
-
-    def _init() -> gym.Env:
-        from reinforcetactics.rl.masking import ActionMaskedEnv, _build_strategy_env
-
-        env = _build_strategy_env(opponent=opponent, **{**env_kwargs, "opponent_kwargs": opponent_kwargs})
-        env.reset(seed=seed + rank)
-        # No Monitor here, matching the self-play workers: the caller wraps
-        # the whole VecEnv in VecMonitor.
-        return ActionMaskedEnv(env)
-
-    return _init
+    return cast(SelfPlayEnv, build_env(seed=seed, wrapper=wrapper, opponent="self", max_steps=max_steps, **env_kwargs))
 
 
 def check_worker_split(
@@ -1627,74 +1494,52 @@ def check_worker_split(
 
 def make_self_play_vec_env(
     n_envs: int = 4,
-    map_file: str | None = None,
+    *,
     max_steps: int = 500,
-    reward_config: dict[str, float] | None = None,
     seed: int = 0,
     use_subprocess: bool = True,
     opponent_pool: OpponentPool | None = None,
     swap_players: bool = True,
-    enabled_units: list[str] | None = None,
-    action_space_type: str = "multi_discrete",
-    max_flat_actions: int = 512,
-    max_turns: int | None = None,
-    max_actions_per_turn: int | None = None,
-    gamma: float = 0.99,
-    pad_to_size: tuple[int, int] | None = None,
     bot_ratio: float = 0.0,
     bot_opponent: str = "bot",
-    fog_of_war: bool = False,
-    engine_overrides: dict[str, Any] | None = None,
-    gold_scale: float | None = None,
-    turn_scale: float | None = None,
-    unit_count_scale: float | None = None,
-    flat_action_version: int | None = None,
     bot_opponent_kwargs: dict[str, Any] | None = None,
     latest_opponent_prob: float = 0.0,
-    agent_seat: int | str = 1,
-    per_turn_potential: bool = False,
-    include_action_descriptors: bool = False,
+    **env_kwargs: Any,
 ):
     """
     Create vectorized self-play environments for parallel training.
 
     Args:
         n_envs: Number of parallel environments
-        map_file: Path to map CSV file. None for random maps.
-        max_steps: Maximum steps per episode
-        reward_config: Custom reward configuration
+        max_steps: Maximum steps per episode (500 here; the env's own
+            default is 200)
         seed: Random seed (each env gets seed + rank)
         use_subprocess: Use SubprocVecEnv (True) or DummyVecEnv (False)
         opponent_pool: Shared opponent pool
         swap_players: Whether to randomly swap player order
-        enabled_units: List of enabled unit types
-        action_space_type: 'multi_discrete' (default) or 'flat_discrete'
-        max_flat_actions: Max actions for flat_discrete mode (default 512)
-        max_turns: Game-turn limit before a draw (None = unlimited)
-        max_actions_per_turn: Optional per-turn action budget (both seats)
-        gamma: Discount for potential-based shaping; match the trainer's
-        pad_to_size: Optional ``(pad_h, pad_w)`` observation padding
         bot_ratio: Fraction of workers that play a scripted bot instead of
             self-play (mixed training). ``round(n_envs * bot_ratio)``
             workers, which must leave at least one of each kind when > 0.
         bot_opponent: Opponent type for the bot workers: a scripted bot
             from the registry (``bot_registry.accepted_names()``).
-        fog_of_war, engine_overrides, gold_scale, turn_scale,
-            unit_count_scale, flat_action_version: Forwarded to every
-            worker's env (see :func:`make_self_play_env`).
         bot_opponent_kwargs: Constructor kwargs for the bot workers'
             opponent (validated against it).
         latest_opponent_prob: Per-episode probability that a self-play
             worker plays the latest snapshot rather than a pool sample once
             the pool has entries (see :class:`SelfPlayEnv`). The default 0.0
             keeps the long-standing pool-only behaviour.
-        agent_seat: The bot workers' seat (``1``, ``2`` or ``"random"``).
-            The self-play workers' seat follows ``swap_players``.
+        **env_kwargs: Any other ``StrategyGameEnv`` keyword, forwarded to
+            every worker's env (see :func:`make_self_play_env`), except
+            ``opponent`` / ``opponent_kwargs`` and ``render_mode``.
+            ``agent_seat`` is the bot workers' seat (``1``, ``2`` or
+            ``"random"``); the self-play workers' seat follows
+            ``swap_players``.
 
     Returns:
         Vectorized environment ready for MaskablePPO. Wrap it in
-        ``VecMonitor`` for episode statistics, and pass it (not a list of
-        envs) to :class:`SelfPlayCallback`.
+        ``VecMonitor`` for episode statistics (the workers carry no Monitor
+        of their own), and pass it (not a list of envs) to
+        :class:`SelfPlayCallback`.
 
     Example:
         pool = OpponentPool(max_size=10)
@@ -1703,8 +1548,9 @@ def make_self_play_vec_env(
         callback = SelfPlayCallback(vec_env, update_freq=1250, opponent_pool=pool)
         model.learn(total_timesteps=1000000, callback=callback)
     """
-    from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+    from reinforcetactics.rl.masking import build_vec_env, check_env_kwargs, make_env_fn
 
+    check_env_kwargs(env_kwargs, where="make_self_play_vec_env", reserved=(*_SELF_PLAY_RESERVED, "render_mode"))
     n_bot = check_worker_split(
         n_envs,
         bot_ratio,
@@ -1713,46 +1559,18 @@ def make_self_play_vec_env(
         latest_opponent_prob=latest_opponent_prob,
     )
 
-    env_kwargs = _env_kwargs(
-        map_file=map_file,
-        max_steps=max_steps,
-        max_turns=max_turns,
-        reward_config=reward_config,
-        enabled_units=enabled_units,
-        action_space_type=action_space_type,
-        max_flat_actions=max_flat_actions,
-        max_actions_per_turn=max_actions_per_turn,
-        gamma=gamma,
-        pad_to_size=pad_to_size,
-        fog_of_war=fog_of_war,
-        engine_overrides=engine_overrides,
-        gold_scale=gold_scale,
-        turn_scale=turn_scale,
-        unit_count_scale=unit_count_scale,
-        flat_action_version=flat_action_version,
-        agent_seat=agent_seat,
-        per_turn_potential=per_turn_potential,
-        include_action_descriptors=include_action_descriptors,
+    wrapper = partial(
+        SelfPlayEnv, opponent_pool=opponent_pool, swap_players=swap_players, latest_opponent_prob=latest_opponent_prob
     )
-    env_fns: list[Callable[[], gym.Env]] = [
-        _make_self_play_env_fn(
-            i,
-            seed,
-            env_kwargs=env_kwargs,
-            opponent_pool=opponent_pool,
-            swap_players=swap_players,
-            latest_opponent_prob=latest_opponent_prob,
-        )
-        for i in range(n_envs - n_bot)
+    shared = {"max_steps": max_steps, **env_kwargs}
+    # No per-worker Monitor for either kind: the caller wraps the whole
+    # VecEnv in VecMonitor.
+    env_fns = [
+        make_env_fn(rank, seed, monitor=False, wrapper=wrapper, opponent="self", **shared) for rank in range(n_envs - n_bot)
     ]
+    # Scripted-bot workers for mixed training, with the same spaces.
     env_fns += [
-        _make_bot_env_fn(i, seed, env_kwargs=env_kwargs, opponent=bot_opponent, opponent_kwargs=bot_opponent_kwargs)
-        for i in range(n_envs - n_bot, n_envs)
+        make_env_fn(rank, seed, monitor=False, opponent=bot_opponent, opponent_kwargs=bot_opponent_kwargs, **shared)
+        for rank in range(n_envs - n_bot, n_envs)
     ]
-
-    if use_subprocess and n_envs > 1:
-        vec_env = SubprocVecEnv(env_fns)
-    else:
-        vec_env = DummyVecEnv(env_fns)
-
-    return vec_env
+    return build_vec_env(env_fns, use_subprocess=use_subprocess)

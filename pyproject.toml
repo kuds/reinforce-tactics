@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reinforcetactics"
-version = "0.3.3"
+version = "0.3.4"
 description = "A turn-based strategy game built with Pygame and Gymnasium for reinforcement learning research"
 readme = "README.md"
 license = "Apache-2.0"
@@ -36,10 +36,15 @@ dependencies = [
     "tensorboard",
     "pandas",
     "PyYAML",
-    # SB3's model.learn(progress_bar=True) (the CLI's --mode train, the
-    # training scripts and the examples) raises ImportError at the start of
-    # training unless both are installed. stable-baselines3 lists them only in
-    # its [extra], and scripts/eval_agent.py imports tqdm directly.
+    # The training charts (reinforcetactics/rl/viz.py): a default
+    # scripts/train/train_bootstrap.py run writes them, so the base install
+    # must be able to (--skip-plots runs without it).
+    "matplotlib",
+    # SB3's model.learn(progress_bar=True) imports both and raises ImportError
+    # at the start of training without them: scripts/train/train_self_play.py
+    # asks for it by default (--progress-bar), notebooks/ppo_training.ipynb
+    # passes it and run_curriculum (reinforcetactics/rl/bootstrap.py) can
+    # forward it. stable-baselines3 lists them only in its [extra].
     "tqdm",
     "rich",
 ]
@@ -48,7 +53,6 @@ dependencies = [
 gui = [
     "pygame-ce",
     "opencv-python",
-    "matplotlib",
     # >=13.0.0 includes fixes for GHSA-5x8w-8jj5-q52h and GHSA-xcvg-w56q-r89m.
     "Pillow>=13.0.0",
     # Replay video export (reinforcetactics/utils/video.py) imports both.
@@ -56,12 +60,6 @@ gui = [
     # `pip install reinforcetactics[gui]` could not export a video.
     "imageio",
     "imageio-ffmpeg",
-]
-llm = [
-    "openai",
-    # >=0.87.0 includes fixes for GHSA-w828-4qhx-vxx3 and GHSA-q5f5-3gjm-7mfm.
-    "anthropic>=0.87.0",
-    "google-genai",
 ]
 cloud = [
     "google-cloud-storage",
@@ -77,7 +75,6 @@ dev = [
 ]
 all = [
     "reinforcetactics[gui]",
-    "reinforcetactics[llm]",
     "reinforcetactics[cloud]",
     "reinforcetactics[dev]",
 ]
@@ -100,14 +97,65 @@ target-version = "py311"
 line-length = 127
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "C90", "I", "UP"]
+# LOG, G, T20 and TID251 enforce the logging conventions in
+# docs/REVIEW_logging_design_2026-12-18.md: %-style log arguments, no print()
+# in library code, and logging configured only by reinforcetactics/logsetup.py.
+select = ["E", "F", "W", "C90", "I", "UP", "LOG", "G", "T20", "TID251"]
 ignore = [
     "E501",   # line too long (handled by formatter)
     "C901",   # function complexity - tracked but not blocking
 ]
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"logging.basicConfig".msg = "Call reinforcetactics.logsetup.configure_logging() (or logsetup.notebook() in a notebook)."
+"logging.config.dictConfig".msg = "Call reinforcetactics.logsetup.configure_logging(); it is the only code that configures logging."
+"logging.config.fileConfig".msg = "Call reinforcetactics.logsetup.configure_logging(); it is the only code that configures logging."
+"logging.captureWarnings".msg = "logsetup.configure_logging() installs a warnings hook; captureWarnings is undone by any catch_warnings block it runs in."
+"logging.FileHandler".msg = "Call reinforcetactics.logsetup.add_log_file()."
+"logging.NullHandler".msg = "The package relies on logging.lastResort for unconfigured importers; see the logging design doc."
+
 [tool.ruff.lint.per-file-ignores]
-"notebooks/**" = ["E402"]  # imports after code is normal in notebooks
+"notebooks/**" = ["E402", "T20"]  # imports after code is normal in notebooks; cells print results
+# Applications print their output; library code logs (or uses logsetup.say()).
+"scripts/**" = ["T20"]
+"examples/**" = ["T20"]
+"benchmarks/**" = ["T20"]
+"docker/**" = ["T20"]
+"./main.py" = ["T20"]  # anchored: a bare "main.py" would also match reinforcetactics/cli/main.py
+"tests/**" = ["T20"]
+"reinforcetactics/logsetup.py" = ["TID251"]  # the one module that configures logging
+# Shrink-only lists, with per-file counts in tests/test_logging_conventions.py:
+# a file may lose violations but never gain them, and an entry goes when its
+# file is converted. No banned API is used outside logsetup.py any more; the
+# two deliberate captureWarnings calls in tests/test_logsetup.py carry a
+# line-level "# noqa: TID251" instead, so nothing else banned can slip in there.
+# f-string log calls, converted to %-style in the tournament step:
+"scripts/tournament.py" = ["G004"]
+"docker/tournament/run_tournament.py" = ["G004"]
+"reinforcetactics/tournament/bots.py" = ["G004"]
+"reinforcetactics/tournament/results.py" = ["G004"]
+"reinforcetactics/tournament/runner.py" = ["G004"]
+# Library files that still print, converted to a logger or logsetup.say() per area:
+"reinforcetactics/app/action_executor.py" = ["T20"]
+"reinforcetactics/app/game_loop.py" = ["T20"]
+"reinforcetactics/app/input_handler.py" = ["T20"]
+"reinforcetactics/cli/commands.py" = ["T20"]
+"reinforcetactics/cli/main.py" = ["T20"]
+"reinforcetactics/rl/bootstrap.py" = ["T20"]
+"reinforcetactics/rl/callbacks.py" = ["T20"]
+"reinforcetactics/rl/imitation.py" = ["T20"]
+"reinforcetactics/rl/saved_policy.py" = ["T20"]
+"reinforcetactics/rl/viz.py" = ["T20"]
+"reinforcetactics/ui/menus/game_setup/player_config_menu.py" = ["T20"]
+"reinforcetactics/ui/menus/in_game/pause_menu.py" = ["T20"]
+"reinforcetactics/ui/menus/map_editor/map_editor.py" = ["T20"]
+"reinforcetactics/ui/menus/map_editor/map_editor_menu.py" = ["T20"]
+"reinforcetactics/ui/menus/save_load/load_game_menu.py" = ["T20"]
+"reinforcetactics/utils/dependency_checker.py" = ["T20"]
+"reinforcetactics/utils/file_io.py" = ["T20"]
+"reinforcetactics/utils/language.py" = ["T20"]
+"reinforcetactics/utils/settings.py" = ["T20"]
+"reinforcetactics/utils/video.py" = ["T20"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

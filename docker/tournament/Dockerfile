@@ -26,27 +26,25 @@ RUN pip3 install --no-cache-dir \
     sb3-contrib \
     numpy \
     pandas \
+    matplotlib \
     tensorboard \
     PyYAML \
     tqdm \
     rich
 
-# LLM provider SDKs and Google Cloud Storage for GCS upload support
+# Google Cloud Storage for GCS upload support
 RUN pip3 install --no-cache-dir \
-    openai \
-    "anthropic>=0.87.0" \
-    google-genai \
     google-cloud-storage
 
 # Copy the game code
 COPY . .
 
 # Install the game package (dependencies above already satisfy its
-# requirements; the extras make the LLM/GCS support explicit)
-RUN pip3 install --no-cache-dir -e ".[llm,cloud]"
+# requirements; the extra makes the GCS support explicit)
+RUN pip3 install --no-cache-dir -e ".[cloud]"
 
 # Create output directories and run as a non-root user (UID 1000)
-RUN mkdir -p /app/output/results /app/output/conversations /app/output/replays /app/config \
+RUN mkdir -p /app/output/results /app/output/replays /app/config \
     && useradd --uid 1000 --create-home --shell /bin/bash appuser
 
 # Copy the tournament runner script

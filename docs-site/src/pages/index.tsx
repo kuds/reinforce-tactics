@@ -99,7 +99,7 @@ const structuredData = {
   name: 'Reinforce Tactics',
   applicationCategory: 'GameApplication',
   operatingSystem: 'Cross-platform',
-  description: 'A turn-based strategy game environment for reinforcement learning research and LLM evaluation. Benchmark AI models on tactical reasoning and strategic planning.',
+  description: 'A turn-based strategy game environment for reinforcement learning research. Benchmark AI models on tactical reasoning and strategic planning.',
   offers: {
     '@type': 'Offer',
     price: '0',
@@ -110,7 +110,7 @@ const structuredData = {
     name: 'Reinforce Tactics',
     url: 'https://reinforcetactics.com',
   },
-  keywords: 'reinforcement learning, LLM evaluation, AI benchmark, turn-based strategy, tactical AI, GPT evaluation, Claude benchmark, Gemini testing, game AI, Gymnasium environment',
+  keywords: 'reinforcement learning, AI benchmark, turn-based strategy, tactical AI, game AI, Gymnasium environment',
 };
 
 // ===== Hero Section =====
@@ -125,7 +125,7 @@ function HeroSection(): ReactNode {
             <span className={styles.heroTitleAccent}>Benchmark</span>
           </Heading>
           <p className={styles.heroSubtitle}>
-            Evaluate LLMs and train RL agents on turn-based tactical combat.
+            Train and evaluate RL agents on turn-based tactical combat.
             Compare models head-to-head in competitive tournaments.
           </p>
           <div className={styles.heroButtons}>
@@ -152,7 +152,7 @@ function HeroSection(): ReactNode {
           <div className={styles.terminalBody}>
             <code>
               <span className={styles.terminalPrompt}>$</span>{' '}
-              <span className={styles.terminalCmd}>pip install</span> &quot;.[llm]&quot;
+              <span className={styles.terminalCmd}>pip install</span> .
               {'\n\n'}
               <span className={styles.terminalPrompt}>$</span>{' '}
               <span className={styles.terminalCmd}>python3</span> scripts/tournament.py \{'\n'}
@@ -162,9 +162,9 @@ function HeroSection(): ReactNode {
               <span className={styles.terminalOutput}>
                 {'Round-robin tournament complete\n'}
                 {'───────────────────────────────\n'}
-                {'  #1  AdvancedBot       ELO 1702\n'}
-                {'  #2  Gemini 3.0 Flash  ELO 1646\n'}
-                {'  #3  MediumBot         ELO 1618\n'}
+                {'  #1  MasterBot         ELO 1683\n'}
+                {'  #2  AdvancedBot       ELO 1657\n'}
+                {'  #3  MediumBot         ELO 1414\n'}
               </span>
             </code>
           </div>
@@ -183,10 +183,10 @@ function ValuePropsSection(): ReactNode {
         <div className={styles.valueGrid}>
           <div className={styles.valueCard}>
             <div className={styles.valueIcon}>
-              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
             </div>
-            <h3>LLM Evaluation</h3>
-            <p>Benchmark GPT, Claude, Gemini, and custom models on strategic reasoning, spatial awareness, and multi-step planning.</p>
+            <h3>Scripted Opponents</h3>
+            <p>Benchmark your models against Beginner, Medium, Advanced and Master scripted bots on strategic reasoning, spatial awareness, and multi-step planning.</p>
           </div>
           <div className={styles.valueCard}>
             <div className={styles.valueIcon}>
@@ -289,14 +289,14 @@ function HowItWorksSection(): ReactNode {
             <div className={styles.stepNumber}>1</div>
             <span className={styles.stepConnector} />
             <h3>Install</h3>
-            <p>Clone the repo and install via pip with optional GUI, LLM, and cloud extras. Works on Python 3.11–3.13.</p>
-            <code className={styles.stepCode}>pip install &quot;.[llm]&quot;</code>
+            <p>Clone the repo and install via pip with optional GUI and cloud extras. Works on Python 3.11–3.13.</p>
+            <code className={styles.stepCode}>pip install &quot;.[gui]&quot;</code>
           </div>
           <div className={styles.step}>
             <div className={styles.stepNumber}>2</div>
             <span className={styles.stepConnector} />
             <h3>Configure</h3>
-            <p>Add LLM API keys in settings.json, drop trained models into models/, or benchmark built-in scripted bots.</p>
+            <p>Drop trained models into models/, or benchmark built-in scripted bots.</p>
             <code className={styles.stepCode}>--maps maps/1v1/crossroads.csv</code>
           </div>
           <div className={styles.step}>
@@ -354,7 +354,7 @@ function FeaturesSection(): ReactNode {
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
             </div>
             <h4>Multiple AI Backends</h4>
-            <p>OpenAI, Anthropic, and Google Gemini SDKs built-in. Plug in any LLM via API.</p>
+            <p>Scripted bots, Stable-Baselines3 and Feudal RL checkpoints, and AlphaZero with MCTS play in the same tournaments.</p>
           </div>
           <div className={styles.featureItem}>
             <div className={styles.featureIcon}>
@@ -398,10 +398,10 @@ function CTASection(): ReactNode {
 export default function Home(): ReactNode {
   return (
     <Layout
-      title="LLM Evaluation & Reinforcement Learning Benchmark"
-      description="Evaluate GPT, Claude, Gemini and other LLMs on strategic reasoning. Open-source turn-based strategy environment for AI research, reinforcement learning, and model benchmarking.">
+      title="Reinforcement Learning Benchmark for Tactical AI"
+      description="Open-source turn-based strategy environment for AI research, reinforcement learning, and model benchmarking.">
       <Head>
-        <meta name="keywords" content="LLM evaluation, LLM benchmark, GPT evaluation, Claude benchmark, Gemini testing, reinforcement learning, AI benchmark, strategic reasoning, tactical AI, game AI, Gymnasium environment, turn-based strategy, AI research, machine learning" />
+        <meta name="keywords" content="reinforcement learning, AI benchmark, strategic reasoning, tactical AI, game AI, Gymnasium environment, turn-based strategy, AI research, machine learning" />
         <meta name="author" content="Reinforce Tactics" />
         <meta property="og:type" content="website" />
         <meta property="og:site_name" content="Reinforce Tactics" />

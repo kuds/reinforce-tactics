@@ -3,7 +3,7 @@
 A prioritized, phased plan for growing Reinforce Tactics from a solid alpha into a
 complete RL education platform. Each phase builds on the previous one.
 
-> **Last updated:** May 2026
+> **Last updated:** December 2026 (LLM bot items dropped; the phase progress figures were last reviewed in May 2026)
 > Status legend: ✅ Complete | 🟡 Partial | ⬚ Not Started
 
 ---
@@ -15,7 +15,7 @@ complete RL education platform. Each phase builds on the previous one.
 | **Phase 1** | Fix Foundations & Quick Wins | **75%** — 3 of 4 items complete |
 | **Phase 2** | Educational Scaffolding | **0%** — 0 of 4 items complete |
 | **Phase 3** | RL Depth & Model Zoo | **~25%** — 0 of 7 items complete, 2 partial (3.2 is 4 of 6 sub-tasks done) |
-| **Phase 4** | LLM & Benchmark Polish | **12%** — 0 of 4 items complete, 2 partial |
+| **Phase 4** | Benchmark Polish | **12%** — 0 of 2 items complete, 1 partial (the two LLM items were dropped when LLM bot support was removed) |
 | **Phase 5** | Platform Expansion | **10%** — 0 of 5 items complete, 2 partial |
 
 ---
@@ -29,21 +29,21 @@ present in the latest `tournament_results/` directory.
 
 | | Code | Config | Training notebook | In tournament | Status / biggest gap |
 |---|---|---|---|---|---|
-| **PPO (MaskablePPO)** | ✅ `make_maskable_env`, `masking.py` | ✅ `maskable_ppo.yaml`, `ppo_baseline.yaml`, `self_play.yaml` | ✅ `ppo_training.ipynb` | ❌ | Trained checkpoint not yet entered into the ladder |
-| **Feudal RL** | ✅ `feudal_rl.py`, action masking + AR head opt-in | ✅ `feudal_rl.yaml` | ✅ `feudal_rl_training.ipynb` | ❌ | Trained checkpoint not entered; no A/B between independent and AR worker yet |
-| **AlphaZero** | ✅ `alphazero_net.py`, MCTS | ✅ `alphazero.yaml` | ❌ | ❌ | No training notebook, no checkpoint, policy head bakes in grid size (`alphazero_net.py:90`) so won't share weights or AR head with PPO/feudal |
-| **Autoregressive head** (AlphaStar-style) | ✅ in feudal worker (`AutoregressiveActionHead`, `StructuredMaskProvider`, mask-plumbed PPO update) | shares `feudal_rl.yaml` via `--autoregressive-worker` flag | shares feudal notebook | ❌ | Architecture in place + 42 tests; never actually trained, no PPO or AlphaZero variant yet |
+| **PPO (MaskablePPO)** | ✅ `make_maskable_env`, `masking.py` | ✅ `maskable_ppo.yaml`, `bootstrap.yaml`, `self_play.yaml` | ✅ `ppo_training.ipynb` | ❌ | Trained checkpoint not yet entered into the ladder |
+| **Feudal RL** | ✅ `feudal_rl.py`, autoregressive worker with exact per-stage masking | ✅ `feudal_rl.yaml` | ✅ `feudal_rl_training.ipynb` | ❌ | Trained checkpoint not entered |
+| **AlphaZero** | ✅ `alphazero_net.py`, MCTS | ✅ `alphazero.yaml` | ❌ | ❌ | No training notebook, no checkpoint; the policy head (a 1×1 conv over 18 action planes, the only layout) names an action's type and target cell but not the acting unit, so it doesn't share the AR head with PPO/feudal |
+| **Autoregressive head** (AlphaStar-style) | ✅ in feudal worker (`AutoregressiveActionHead`, `StructuredMaskProvider`, mask-plumbed PPO update) | shares `feudal_rl.yaml` (it is the feudal worker's only head) | shares feudal notebook | ❌ | Architecture in place + 42 tests; never actually trained, no PPO or AlphaZero variant yet |
 
 ### Bots (inference only)
 
 | | Status | Notes |
 |---|---|---|
-| **LLM bots** (Claude, ChatGPT, Gemini) | ✅ in `bot_tournament.ipynb`, `llm_bot_tournament.ipynb` | Already on the ladder; `Gemini 3.0 Flash` placed 2nd, others below `MediumBot` |
+| **LLM bots** (Claude, ChatGPT, Gemini) | ❌ removed | LLM bot support was removed; their 0.1.x results stay in `tournament_results/` and on the docs site's Bot Tournaments page |
 | **Scripted bots** (Random/Noop/Simple/Medium/Advanced) | ✅ done | `AdvancedBot` is currently top of the tournament |
 
 ### Top-level gaps (cross-cutting)
 
-1. **None of the three trainers have a checkpoint on the tournament ladder.** The ladder shows AdvancedBot beats LLMs, but says nothing about PPO/Feudal/AlphaZero vs. AdvancedBot — the actual point of the project.
+1. **None of the three trainers have a checkpoint on the tournament ladder.** The ladder ranks the scripted bots, but says nothing about PPO/Feudal/AlphaZero vs. AdvancedBot — the actual point of the project.
 2. **AlphaZero is the least-validated trainer:** no training notebook, no checkpoint, and the flat policy head will need the same AR-head retrofit as feudal got before it can scale beyond small maps.
 3. **The AR head only lives inside feudal.** Standalone PPO and AlphaZero variants of Phase 3.2 are still open.
 
@@ -64,14 +64,22 @@ tracked here:
 - Tile variant auto-discovery for visual terrain variety
 - Sprite sheet splitting utility and unified `sprites_path` with auto-discovery
 
-### AlphaZero Implementation ✅
+### AlphaZero Implementation 🟡 (experimental: the pipeline runs, no trained agent yet)
 - Full AlphaZero with MCTS (`alphazero_net.py`, `alphazero_trainer.py`, `mcts.py`)
 - Dual-head CNN: residual blocks with policy head and value head
 - MCTS with PUCT selection, Dirichlet noise, neural evaluation, action masking
 - Self-play data generation, replay buffer, LR scheduling, checkpointing
 - Game-compatible `AlphaZeroBot` for tournament play
-- 22 comprehensive tests in `test_alphazero.py`
-- Training script: `scripts/train/train_alphazero.py`
+- Tests: `test_alphazero.py`, `test_alphazero_training.py` (arena gate, stop and resume,
+  replay buffer file, seeding), `test_mcts_tactics.py` (forced lines),
+  `test_train_alphazero_cli.py`
+- Training script: `scripts/train/train_alphazero.py`: a directory per run, `--resume` with
+  the checkpoint's settings and replay buffer, SIGTERM saves a resumable checkpoint, `--seed`
+  reproduces a run
+- Not shown yet: that it learns. A new network's self-play games are cut at
+  `max_game_steps` and are worth 0 to both players unless
+  `alphazero.truncation_value: material` is set; the arena's default (`gate_mode: promote`)
+  no longer throws training away when every arena game is a draw
 
 ### Feudal RL (Hierarchical) Implementation ✅
 - Manager-Worker PPO with variable-step GAE and intrinsic rewards
@@ -90,7 +98,7 @@ tracked here:
 
 ### Critical Bug Fix Round 2 ✅
 - Dead attacker state mutation: guard `can_move`/`can_attack` with `attacker_alive` check
-- ClaudeBot `max_tokens` crash: Anthropic API requires `max_tokens`; defaults to 4096 when None
+- ClaudeBot `max_tokens` crash: Anthropic API requires `max_tokens`; defaults to 4096 when None (LLM bots since removed)
 - Bare exception catch in `_execute_action`: `TypeError`/`AttributeError` now re-raised instead of silenced
 - Mountain vision bonus: `calculate_vision_radius()` now wired into `PlayerVisibility.update()` (mountain +1 range works)
 - Self-play `swap_players` fix: `agent_player` attribute added to `StrategyGameEnv`; `_execute_action`, `_get_obs`, `_compute_potential`, and `step()` use it instead of hardcoded player 1; `SelfPlayEnv` propagates `agent_player` to base env on reset
@@ -102,12 +110,12 @@ tracked here:
 
 ### Tournament Improvements ✅
 - `enabled_units` config to restrict unit types per tournament
-- `ClaudeBot` JSON serialization support (`to_dict()` / `from_dict()`)
-- Token tracking in `LLMBot` (`total_input_tokens`, `total_output_tokens`, `get_token_usage()`)
+- `ClaudeBot` JSON serialization support (`to_dict()` / `from_dict()`) (LLM bots since removed)
+- Token tracking in `LLMBot` (`total_input_tokens`, `total_output_tokens`, `get_token_usage()`) (LLM bots since removed)
 
 ### Package & Infrastructure ✅
 - `pyproject.toml` for pip install support (version 0.2.0)
-- Dependency split: headless base, `[gui]`, `[llm]`, `[dev]`, `[all]` extras
+- Dependency split: headless base, `[gui]`, `[cloud]`, `[dev]`, `[all]` extras (an `[llm]` extra was removed with LLM bot support)
 - Fog of War: every HQ known from the start, buildings/towers hidden until scouted and remembered as last seen, ambushes by hidden enemies (see README)
 - 2v2 FoW perspective support
 - Documentation site sync with current codebase
@@ -192,7 +200,6 @@ Add these pages to `docs-site/docs/`:
   5. Self-play training
   6. AlphaZero deep-dive
   7. Feudal RL (hierarchical)
-  8. LLM bots and RL-vs-LLM comparison
 - Each step links to the relevant doc page, example script, and expected results.
 
 ### 2.4 Expand Example Scripts ⬚
@@ -259,18 +266,18 @@ The `src_xy → tgt_xy` joint heads replace the original `from_x → from_y → 
    and `evaluate` mirror the joint factorization. Source-position embedding feeds the
    unit_type and target heads so each is genuinely conditioned on the chosen source.
 
-3. ✅ **Feudal RL integration** — `autoregressive_worker=True` flag on `FeudalRLAgent`.
-   `AutoregressiveWorkerNetwork` is a drop-in for `WorkerNetwork`. Conditional masks
-   applied at sample time are stored in the buffer (`FeudalRolloutBuffer(store_masks=True)`)
-   and replayed through `evaluate_action` during the PPO update so old/new log-probs are
-   computed under identical mask supports.
+3. ✅ **Feudal RL integration** — `AutoregressiveWorkerNetwork` is the worker of
+   `FeudalRLAgent` (the 6-head `WorkerNetwork` and the `autoregressive_worker` flag that
+   chose between them are removed). Conditional masks applied at sample time are stored
+   in `FeudalRolloutBuffer` and replayed through `evaluate_action` during the PPO update
+   so old/new log-probs are computed under identical mask supports.
 
 4. ⬚ **Standalone PPO mode** — `action_space_type='autoregressive'` on `StrategyGameEnv`,
    plus an SB3-compatible policy wrapper so the AR head works without the feudal hierarchy.
    *Still open.*
 
-5. ⬚ **Training CLI** — `--autoregressive-worker` flag on `scripts/train/train_feudal_rl.py`,
-   plus `--mode autoregressive` once 3.2.4 lands. *Still open.*
+5. ⬚ **Training CLI** — `scripts/train/train_feudal_rl.py` trains the AR
+   worker (the script is feudal-only; its flat `--mode` is gone); a standalone entry point once 3.2.4 lands. *Still open.*
 
 6. ✅ **Tests** — 42 new tests across `test_structured_masks.py`,
    `test_autoregressive_head.py`, `test_autoregressive_rollout.py`. End-to-end check
@@ -279,12 +286,9 @@ The `src_xy → tgt_xy` joint heads replace the original `from_x → from_y → 
    during training).
 
 **Open follow-ups inside this work:**
-- 3.2.4 + 3.2.5 above (standalone PPO + CLI flag).
-- Inference-time masking for the AR worker's `select_action` — currently unmasked because
-  `select_action` has no env reference; tractable as a small follow-up if we thread an
-  `action_masks` argument or env handle.
-- Apply the AR head retrofit to AlphaZero (`alphazero_net.py:90` is the same flat
-  `Linear(32·H·W, A·H·W)` shape that 3.2 fixes for feudal).
+- 3.2.4 + 3.2.5 above (standalone PPO + CLI mode).
+- Apply the AR head retrofit to AlphaZero (its policy is still one flat distribution
+  over `18·H·W` cells, which cannot say which unit acts).
 
 **Prerequisite for:** Training on maps larger than 6×6 at competitive sample efficiency.
 Should be completed before large-map curriculum stages in Phase 5.1.
@@ -319,13 +323,17 @@ Currently `AutoregressiveActionHead` lives inside `feudal_rl.py`. Two natural ex
 - **MaskablePPO + AR head.** Extract `AutoregressiveActionHead` to
   `reinforcetactics/rl/autoregressive.py`, build an SB3-compatible policy that uses it,
   wire the structured-mask path through the PPO rollout buffer.
-- **AlphaZero + AR head.** The `Linear(32·H·W, A·H·W)` policy head in `alphazero_net.py`
-  is the same shape problem the feudal worker had. Replace with the AR head, joint priors
+- **AlphaZero + AR head.** The dense `Linear(32·H·W, A·H·W)` policy head is gone
+  (`alphazero_net.py` has one layout: a 1×1 conv over 18 action planes), but the policy
+  is still a flat distribution over `18·H·W` cells that names an action's target, not
+  the unit that acts. Replace with the AR head, joint priors
   computed via the chain rule for MCTS compatibility. Lets AlphaZero scale to larger maps
   and share architecture work with the other two trainers.
 
-### 3.7 Validate the AR Worker (A/B vs. Legacy Feudal) ⬚
-**Priority:** High — decision-grade test of whether the 3.2 work was worth shipping.
+### 3.7 Validate the AR Worker (A/B vs. Legacy Feudal) — moot
+**Moot:** the legacy 6-head worker was removed (in deterministic play its argmax was almost
+always illegal, so the game never advanced) and `scripts/ab_feudal_ar.py` went with it; the
+AR worker is the only feudal worker. The plan below is kept as history.
 
 Train two feudal runs from the same seed, identical hyperparameters, single difference:
 `autoregressive_worker=False` vs. `=True`. Expected results:
@@ -367,11 +375,11 @@ each have at least one trained checkpoint on the tournament ladder beating `Adva
 
 ---
 
-## Phase 4: LLM & Benchmark Polish (4–8 weeks)
+## Phase 4: Benchmark Polish (4–8 weeks)
 
-Formalize the RL-vs-LLM comparison that makes this project unique.
+Formalize the benchmark that compares trained agents with the scripted bots.
 
-### 4.1 RL vs. LLM Benchmark Suite ⬚
+### 4.1 RL Benchmark Suite ⬚
 **Priority:** Medium-High — unique value proposition.
 - Define a standardized benchmark: fixed maps, fixed starting conditions, N games per
   matchup.
@@ -380,32 +388,22 @@ Formalize the RL-vs-LLM comparison that makes this project unique.
 - Automate: `python -m reinforcetactics.benchmark run` produces a JSON results file.
 - Publish results on docs site as "Tactical Reasoning Leaderboard."
 
-### 4.2 Local LLM Support (Ollama) ⬚
-**Priority:** Medium — removes cost barrier for experimentation.
-- Add `OllamaBot` subclass of `LLMBot` that talks to a local Ollama server.
-- Support models like Llama 3, Mistral, etc.
-- Great for students who can't afford API costs.
+### 4.2 Local LLM Support (Ollama) — dropped
+Dropped: LLM bot support was removed from the project.
 
-### 4.3 LLM Cost Tracking 🟡
-**Priority:** Low-Medium
-- Track tokens (input + output) and estimated cost per game.
-- Log to the conversation JSON files that already exist.
-- Add a summary command: `python main.py --mode stats --llm-costs`
-
-> **Note:** Token tracking is partially implemented — `LLMBot` already tracks
-> `total_input_tokens` and `total_output_tokens` with a `get_token_usage()` method.
-> What remains is dollar-cost estimation per model and the CLI summary command.
+### 4.3 LLM Cost Tracking — dropped
+Dropped: LLM bot support was removed from the project.
 
 ### 4.4 Tournament CI Automation 🟡
 **Priority:** Low-Medium
 - GitHub Actions workflow that runs a tournament on each release.
-- Publishes updated ELO ratings and RL-vs-LLM results to the docs site.
+- Publishes updated ELO ratings to the docs site.
 
 > **Note:** CI infrastructure exists (deploy-docusaurus.yml, python-package.yml,
 > pylint.yml) but no tournament-specific automation is in place yet.
 
-**Milestone:** At the end of Phase 4, "How does GPT-5 compare to a 1M-step PPO agent
-at tactical reasoning?" has a quantified, reproducible answer.
+**Milestone:** At the end of Phase 4, "How does a 1M-step PPO agent compare to
+`AdvancedBot` at tactical reasoning?" has a quantified, reproducible answer.
 
 ---
 
@@ -422,9 +420,10 @@ Bigger efforts that grow the project's reach and research utility.
 
 > **Status:** Implemented as the bootstrap stage runner
 > (`reinforcetactics/rl/bootstrap.py` + `configs/ppo/bootstrap.yaml`).
-> Win-rate-gated auto-advancement is live; sweep variants live under
-> `configs/ppo/bootstrap_sweep/`. The previous `make_curriculum_env()`
-> three-preset API was removed in favour of this richer pipeline.
+> Win-rate-gated auto-advancement is live; the archive of sweep variants
+> (`configs/ppo/bootstrap_sweep/`) was removed after commit `8d9b90e`. The
+> previous `make_curriculum_env()` three-preset API was removed in favour of
+> this richer pipeline.
 >
 > **Dependency:** The 10×14 and 20×20 map stages require Phase 3.2 (Auto-Regressive
 > Action Decomposition) to be completed first. Without it, the combinatorial action
@@ -470,7 +469,7 @@ Bigger efforts that grow the project's reach and research utility.
 Week  1-2   ████ Phase 1: Fix Foundations        [██████████████░░░░░░] 75%
 Week  3-6   ████████ Phase 2: Educational         [░░░░░░░░░░░░░░░░░░░░]  0%
 Week  7-12  ████████████ Phase 3: RL Depth         [█████░░░░░░░░░░░░░░░] 25%
-Week 13-20  ████████████████ Phase 4: LLM Polish   [██░░░░░░░░░░░░░░░░░░] 12%
+Week 13-20  ████████████████ Phase 4: Benchmarks   [██░░░░░░░░░░░░░░░░░░] 12%
 Week 21+    ████████████████████ Phase 5: Platform  [██░░░░░░░░░░░░░░░░░░] 10%
 ```
 
@@ -485,7 +484,7 @@ Based on current progress, the highest-impact work to tackle next:
 
 1. **Get trained checkpoints onto the tournament ladder** (covers Phase 3.1 for PPO and
    Feudal, plus an AlphaZero training notebook as an extension). Right now the ladder
-   shows `AdvancedBot` and LLMs but says nothing about whether any of the three trainers
+   ranks `AdvancedBot` and the other scripted bots but says nothing about whether any of the three trainers
    actually beats `AdvancedBot` — which is the project's headline question.
 
 2. **Phase 3.7 — Validate the AR worker (A/B vs. legacy feudal)**. Settles whether the
@@ -507,8 +506,8 @@ Based on current progress, the highest-impact work to tackle next:
    existing RL infrastructure accessible. The code is solid; the docs are the gap.
 
 7. **Phase 3.6 — Extend AR head to PPO and AlphaZero**: Closes the standalone-PPO
-   subtask of 3.2 and lets AlphaZero scale beyond 6×6 (its policy head is the same
-   flat `Linear(32·H·W, A·H·W)` shape that 3.2 fixed for feudal).
+   subtask of 3.2 and lets AlphaZero scale beyond 6×6 (its policy is a flat
+   distribution over `18·H·W` cells that cannot say which unit acts).
 
 8. **Phase 3.3 — AlphaZero & Feudal RL Docs**: Both algorithms are fully implemented
    and tested but have zero documentation. Writing these pages would surface work

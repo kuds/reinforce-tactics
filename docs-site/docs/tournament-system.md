@@ -20,7 +20,6 @@ The tournament system automatically discovers and runs competitions between:
 - **AdvancedBot**: Built-in sophisticated bot extending MediumBot with map analysis, enhanced unit composition, mountain positioning, ranged combat prioritization, and special ability usage (always included)
 - **MasterBot**: Master-tier bot extending AdvancedBot with threat maps, HP-ascending focus fire, HQ-snipe priority, and Haste follow-through
 - **MixedBot**: Curriculum-only bot that samples one of two inner bots per episode (used for bootstrap training, not for standings)
-- **LLM Bots**: OpenAI, Claude, and Gemini bots (if API keys configured)
 - **Model Bots**: Trained Stable-Baselines3 models (from `models/` directory)
 
 ## Quick Start
@@ -45,26 +44,25 @@ python3 scripts/tournament.py [OPTIONS]
 
 ### Options
 
-- `--map PATH`: Path to single map file (for backward compatibility)
 - `--maps PATH [PATH ...]`: List of map file paths to use in evaluation
-- `--map-dir PATH`: Directory to load all maps from (alternative to listing individual maps)
+- `--map-dir PATH`: Directory to load all maps from (alternative to listing individual maps). Maps a two-player game cannot be played out on are skipped, each with a logged reason: maps for another number of players, files that are not a rectangular grid of tile codes, and the scenario terrain in `maps/1v1` on which no player owns a building
 - `--map-pool-mode {cycle,random,all}`: How to select maps: `cycle` (default), `random`, or `all`
 - `--models-dir PATH`: Directory containing trained models (default: `models/`)
 - `--output-dir PATH`: Directory for results and replays (default: `tournament_results/`)
 - `--games-per-side INT`: Number of games per side in each matchup (default: 2)
 - `--max-turns INT`: Maximum turns per game (default: 500)
 - `--test`: Test mode - adds duplicate SimpleBots for testing
-- `--log-conversations`: Enable LLM conversation logging to JSON files
-- `--conversation-log-dir PATH`: Directory for conversation logs (default: `output_dir/llm_conversations/`)
 - `--concurrent INT`: Number of concurrent games (default: 1, sequential)
-- `--no-llm`: Skip LLM bot discovery
+- `--include-difficulty-tiers`: Add the Beginner through Master game levels to the roster
 - `--no-models`: Skip trained model bot discovery
+- `--rng-seed INT`: Seed for reproducible games and random maps
+- `--log-level SPEC`: Log level, `LEVEL` or `LEVEL,logger=LEVEL,...` (default: `$RT_LOG_LEVEL`, else the command's default); see [Logging](https://github.com/kuds/reinforce-tactics/blob/main/docs/logging.md)
 
 ### Examples
 
 Run a tournament on a specific map:
 ```bash
-python3 scripts/tournament.py --map maps/1v1/beginner.csv
+python3 scripts/tournament.py --maps maps/1v1/beginner.csv
 ```
 
 Run a tournament across multiple maps:
@@ -87,9 +85,9 @@ Save results to a custom directory:
 python3 scripts/tournament.py --output-dir my_tournament
 ```
 
-Run with concurrent games (no LLM bots):
+Run with concurrent games:
 ```bash
-python3 scripts/tournament.py --no-llm --concurrent 4
+python3 scripts/tournament.py --concurrent 4
 ```
 
 Test the tournament system:
@@ -116,49 +114,6 @@ All scripted bots accept an optional `rng` (a `random.Random` instance). When pr
 ### Curriculum Bridge (MixedBot)
 
 `MixedBot` is not a standalone strategy — it is a training-time curriculum bridge. On construction it samples one of two inner bots with probability `p_hard` and delegates `take_turn()` to that instance for the lifetime of the episode (the environment reconstructs the opponent on every `reset()`, so the choice effectively resamples per episode). Configure it via `opponent_kwargs` in `configs/ppo/bootstrap.yaml`, e.g. `{easy: simple, hard: medium, p_hard: 0.5}` for the simple→medium bridge.
-
-### LLM Bots
-Automatically included if:
-1. API key is configured in `settings.json`
-2. Required package is installed (`openai`, `anthropic`, or `google-genai`)
-3. API connection test passes
-
-#### Supported Models
-
-**OpenAI (Default: gpt-5-mini-2025-08-07)**
-- GPT-5.2: `gpt-5.2`
-- GPT-5: `gpt-5-2025-08-07`, `gpt-5-mini-2025-08-07` (recommended for cost-effectiveness), `gpt-5-nano-2025-08-07`
-- `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, the `-pro` models and the o-series only accept the default temperature, so OpenAIBot ignores `temperature` for them
-
-**Anthropic Claude (Default: claude-haiku-4-5-20251001)**
-- Claude 5.x: `claude-fable-5-1`, `claude-fable-5`, `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5`
-- Claude 4.6–4.8: `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`
-- Claude 4.5: `claude-haiku-4-5-20251001` (recommended), `claude-opus-4-5-20251101`, `claude-sonnet-4-5-20250929`
-- Opus 4.7, Opus 4.8 and the 5.x models reject sampling parameters, so ClaudeBot ignores `temperature` for them
-- Don't use `claude-opus-4-1-20250805` (retired 2026-08-05) or the deprecated `claude-sonnet-4-20250514` / `claude-opus-4-20250514`
-
-**Google Gemini (Default: gemini-2.5-flash)**
-- Gemini 3 (preview): `gemini-3-pro-preview`, `gemini-3-flash-preview`
-- Gemini 2.5: `gemini-2.5-flash` (recommended), `gemini-2.5-pro`, `gemini-2.5-flash-lite`
-
-Configure API keys in `settings.json`:
-```json
-{
-  "llm_api_keys": {
-    "openai": "sk-...",
-    "anthropic": "sk-ant-...",
-    "google": "AIza..."
-  }
-}
-```
-
-You can also specify custom models by setting environment variables or modifying bot initialization code.
-
-#### When an LLM bot can't play
-
-Rate limits, overloads, timeouts and connection errors are retried with jittered backoff (honouring `Retry-After`): at least 3 attempts, and more while the request has taken less than 60 seconds in all; a turn whose retries run out is passed. An LLM bot raises `LLMBotError` instead of passing turns when the failure can't fix itself (missing SDK, rejected API key, unknown model, malformed request) or after 3 turns in a row in which the API gave no reply at all. The tournament then ends that game as an error: it is reported with an `error` message in the results JSON, counted under `errors` in the standings, and left out of wins, losses, draws and Elo.
-
-A reply that arrives but holds no usable actions (an empty reply, a refusal or safety block, prose, or JSON cut off at `max_tokens`) is the model's own play, not an infrastructure failure: the turn is passed, the game goes on and is scored normally, and the reply is counted as `llm_empty_reply` or `llm_unparseable_reply` in the replay's `game_info.capabilities_p1` / `capabilities_p2`. Actions that aren't legal at the moment they would run are skipped and counted as `llm_illegal_action` (and `llm_illegal_<type>`).
 
 ### Model Bots
 Place checkpoints trained on the Reinforce Tactics environment in `models/` for automatic discovery. Tournaments load MaskablePPO, PPO, A2C and DQN from `.zip` files, and Feudal RL agents from `.pt` files.
@@ -199,45 +154,53 @@ The tournament tracks ELO ratings for all bots:
 
 ## Output Files
 
-The tournament generates the following outputs:
+Every run writes its files into `--output-dir` (default `tournament_results/`), named with the run's start time (`<ts>` is `YYYYMMDD_HHMMSS`):
 
-### `tournament_results/tournament_results.json`
-Complete tournament data in JSON format:
+| File | Contents |
+|---|---|
+| `tournament_results_<ts>.json` | Everything below in one file |
+| `tournament_standings_<ts>.csv` | One row per bot: `Bot,Wins,Losses,Draws,Total Games,Win Rate,Elo,Elo Change` |
+| `tournament_matchups_<ts>.csv` | One row per pairing: `Bot 1,Bot 2,Bot 1 Wins,Bot 2 Wins,Draws` |
+| `tournament_matrix_<ts>.csv` | Head-to-head matrix; each cell is the row bot's `wins-losses-draws` against the column bot |
+| `replays/<map>/game_<ts>_id<NNNN>_<Bot1>_vs_<Bot2>_<map>.json` | One replay per game, which the game's replay viewer plays back |
+| `logs/tournament.<UTC time>.p<pid>.log` | The run's log |
+
+### `tournament_results_<ts>.json`
+
+Top-level keys:
+
+- `timestamp`, `start_time`, `end_time`
+- `maps_used`, `total_games`, `errored_games`
+- `end_reasons` and `end_reasons_by_map`: how games ended: `hq_capture`, `elimination`, `resign` or `max_turns_draw`
+- `seat_summary`: games, `p1_wins`, `p2_wins`, draws and each seat's win rate
+- `bradley_terry`: Bradley-Terry ratings, `overall` and `by_map`
+- `standings`: one entry per bot, sorted best first
+- `matchups`: per pairing, `bot1`, `bot2`, `bot1_wins`, `bot2_wins`, `draws`
+- `elo_history`: each bot's Elo after every game
+- `games`: per game, `game_id`, `bot1`, `bot2`, `winner`, `winner_name`, `turns`, `map`, `replay_path` and `end_reason`
+- `config`: the settings the run used (maps, map pool mode, games per side, max turns, concurrency, enabled units, RNG seed and so on)
+- `metadata`
+
+A `standings` entry looks like this:
+
 ```json
 {
-  "timestamp": "2025-12-10T22:09:52.145889",
-  "map": "maps/1v1/beginner.csv",
-  "games_per_side": 2,
-  "rankings": [
-    {
-      "bot": "SimpleBot",
-      "wins": 5,
-      "losses": 1,
-      "draws": 2,
-      "total_games": 8,
-      "win_rate": 0.625,
-      "elo": 1564,
-      "elo_change": 64
-    }
-  ],
-  "matchups": [...],
-  "elo_history": {...}
+  "bot": "AdvancedBot",
+  "wins": 5,
+  "losses": 1,
+  "draws": 0,
+  "total_games": 6,
+  "win_rate": 0.833,
+  "win_rate_ci95": [0.4365, 0.9699],
+  "elo": 1554.0,
+  "elo_change": 54.0,
+  "bradley_terry_elo": 176.58,
+  "bradley_terry_se": 117.46,
+  "seat_stats": {"p1": {"wins": 3, "losses": 0, "draws": 0, "win_rate": 1.0}, "p2": {"wins": 2, "losses": 1, "draws": 0, "win_rate": 0.6667}},
+  "per_map_stats": {"beginner.csv": {"wins": 5, "losses": 1, "draws": 0}},
+  "errors": 0
 }
 ```
-
-### `tournament_results/tournament_results.csv`
-Simple CSV format for spreadsheet import:
-```csv
-Bot,Wins,Losses,Draws,Total Games,Win Rate,Elo,Elo Change
-SimpleBot,5,1,2,8,0.625,1564,+64
-OpenAIBot,3,3,2,8,0.375,1436,-64
-```
-
-### `tournament_results/replays/`
-Replay files for every game:
-- Format: `matchup{N}_game{M}_{BotA}_vs_{BotB}.json`
-- Example: `matchup001_game01_SimpleBot_vs_OpenAIBot.json`
-- Can be played back using the game's replay system
 
 ## ModelBot Integration
 
@@ -266,19 +229,20 @@ The saved model will be automatically discovered and used in tournaments.
 
 ### Action Translation
 
-For a Stable-Baselines3 checkpoint, ModelBot reads the saved action space. A `MultiDiscrete` policy returns `[action_type, unit_type, from_x, from_y, to_x, to_y]`. A `flat_discrete` policy returns an index into the current position's action table. ModelBot uses the checkpoint's saved table version to look up that index. Older checkpoints without a version use the original v1 ordering.
+For a Stable-Baselines3 checkpoint, ModelBot reads the saved action space. A `MultiDiscrete` policy returns `[action_type, unit_type, from_x, from_y, to_x, to_y]`. A `flat_discrete` policy returns an index into the current position's action table. ModelBot uses the checkpoint's saved table version to look up that index. Older checkpoints without a version use the original v1 ordering. The action is then carried out by the same function the training environment's `step` uses (`gym_env.execute_game_action`).
+
+### Faults and Mismatched Settings
+
+- If a model bot raises during its turn, it logs the exception and ends the turn, so a game someone is playing goes on. A tournament does not count such a game: it is recorded with an `error` and left out of the standings and Elo, like a game whose bot raised.
+- ModelBot compares the roster (`enabled_units`), the turn limit (`max_turns`) and the rules (`engine_overrides`) the checkpoint's training recorded with the game it is asked to play, and logs one warning per difference. The record is the `config.json` or `resolved_config.yaml` next to the checkpoint; a checkpoint copied away from its run directory has none, and nothing is compared.
+- `ModelBot(..., strict=True)` raises instead in both cases. `scripts/eval/bot_ladder.py` takes it per opponent: `model:<path>,strict=true`.
 
 ## Troubleshooting
 
 ### "Need at least 2 bots for a tournament"
 - Only SimpleBot was found
-- Add LLM API keys or train some models
+- Train some models
 - Or use `--test` flag to add a duplicate SimpleBot
-
-### LLM bot not discovered
-- Check API key in `settings.json`
-- Install required package: `pip install openai` (or `anthropic`, `google-genai`)
-- Verify API key is valid and has credits
 
 ### Model bot not discovered
 - Ensure `.zip` file is in `models/` directory
@@ -312,7 +276,7 @@ python3 scripts/tournament.py --test --games-per-side 1 --output-dir /tmp/test
 4. **ELO Rating**: Rating system with configurable K-factor
 5. **TournamentSchedule**: Round-robin scheduling with resume support
 6. **ModelBot**: Wrapper for Stable-Baselines3 models
-7. **Bot discovery**: Automatic detection of available bots (built-in, LLM, model)
+7. **Bot discovery**: Automatic detection of available bots (built-in, model)
 8. **Results tracking**: Win/loss/draw statistics with CSV/JSON export
 
 ### Code Structure
@@ -323,7 +287,6 @@ scripts/
 reinforcetactics/
   game/
     bot.py                   # SimpleBot, MediumBot, AdvancedBot, MasterBot, MixedBot
-    llm_bot.py               # LLM bot implementations (OpenAI, Claude, Gemini)
     model_bot.py             # ModelBot for trained models
   tournament/
     bots.py                  # Bot descriptors and discovery
@@ -352,7 +315,6 @@ The Docker tournament runner includes:
 - **Resume capability**: Continue interrupted tournaments from where they left off
 - **Google Cloud Storage**: Upload results to GCS for cloud deployments
 - **Multi-map tournaments**: Play across multiple maps with per-map configuration
-- **LLM API rate limiting**: Configurable delay between API calls
 
 See `docker/tournament/README.md` for detailed configuration options.
 

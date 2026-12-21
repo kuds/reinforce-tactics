@@ -24,11 +24,8 @@ from reinforcetactics.ui.icons import (
 from reinforcetactics.ui.widgets.text import ellipsize
 from reinforcetactics.utils.file_io import FileIO
 from reinforcetactics.utils.fonts import get_font
-from reinforcetactics.utils.replay_actions import (
-    execute_replay_action,
-    get_schema_version,
-    replay_game_state_kwargs,
-)
+from reinforcetactics.utils.language import get_language
+from reinforcetactics.utils.replay_actions import execute_replay_action, get_schema_version, new_replay_game
 
 # Default border size for replay padding (same as UI)
 REPLAY_BORDER_SIZE = 2
@@ -48,6 +45,9 @@ class ReplayPlayer:
         self.replay_data = replay_data
         self.actions = replay_data.get("actions", [])
         self.game_info = replay_data.get("game_info", {})
+        # Refuse a replay in a schema playback no longer supports (ValueError
+        # with the reason) before anything is built from it.
+        get_schema_version(self.game_info)
 
         # Frame the map for display the way UI games are (minimum size plus a
         # water border); _translate_coords maps the recorded coordinates in.
@@ -60,11 +60,6 @@ class ReplayPlayer:
         self.paused = True
         # True while the progress bar is being dragged (scrubbing)
         self.scrubbing = False
-
-        # v2 replays carry per-action outcome data so we can apply
-        # recorded effects directly instead of re-calling the engine.
-        # v1 (legacy) replays fall through to the recompute path.
-        self.schema_version = get_schema_version(self.game_info)
 
         # Actions record 0-based turn numbers; the in-game HUD shows 1-based
         # ("Turn 1" on the opening move), so the info panel displays 1-based
@@ -89,9 +84,7 @@ class ReplayPlayer:
         self.current_action_description = ""
 
         # Create initial game state with padded map
-        from reinforcetactics.core.game_state import GameState
-
-        self.game_state = GameState(padded_map, **replay_game_state_kwargs(self.game_info))
+        self.game_state = new_replay_game(self.game_info, padded_map, self._translate_coords)
 
         # Create renderer with 100px reserved below the board for the 40px info
         # bar + 60px control bar so bottom map rows are never obscured, and a
@@ -179,20 +172,21 @@ class ReplayPlayer:
         self.progress_bar_rect = pygame.Rect(progress_start, self.control_y + 20, progress_width, 20)
 
         # Hover tooltips for the icon-only controls (label + shortcut)
+        lang = get_language()
         self._control_tooltips = [
-            (self.step_back_button, "Step back (Left)"),
-            (self.play_pause_button, "Play / Pause (Space)"),
-            (self.step_forward_button, "Step forward (Right)"),
-            (self.restart_button, "Restart (R)"),
-            (self.prev_turn_button, "Previous turn (PgUp)"),
-            (self.next_turn_button, "Next turn (PgDn)"),
-            (self.speed_down_button, "Slower (-)"),
-            (self.speed_up_button, "Faster (+)"),
-            (self.save_video_button, "Export MP4 (V)"),
-            (self.exit_button, "Exit (Esc)"),
+            (self.step_back_button, lang.get("replay_player.tip_step_back", "Step back (Left)")),
+            (self.play_pause_button, lang.get("replay_player.tip_play_pause", "Play / Pause (Space)")),
+            (self.step_forward_button, lang.get("replay_player.tip_step_forward", "Step forward (Right)")),
+            (self.restart_button, lang.get("replay_player.tip_restart", "Restart (R)")),
+            (self.prev_turn_button, lang.get("replay_player.tip_prev_turn", "Previous turn (PgUp)")),
+            (self.next_turn_button, lang.get("replay_player.tip_next_turn", "Next turn (PgDn)")),
+            (self.speed_down_button, lang.get("replay_player.tip_slower", "Slower (-)")),
+            (self.speed_up_button, lang.get("replay_player.tip_faster", "Faster (+)")),
+            (self.save_video_button, lang.get("replay_player.tip_export", "Export MP4 (V)")),
+            (self.exit_button, lang.get("replay_player.tip_exit", "Exit (Esc)")),
         ]
         if self.fow_button is not None:
-            self._control_tooltips.append((self.fow_button, "Cycle Fog of War view (F)"))
+            self._control_tooltips.append((self.fow_button, lang.get("replay_player.tip_fow", "Cycle Fog of War view (F)")))
 
     def execute_action(self, action):
         """
@@ -207,7 +201,7 @@ class ReplayPlayer:
         Args:
             action: Action dictionary to execute
         """
-        execute_replay_action(self.game_state, action, self._translate_coords, self.schema_version)
+        execute_replay_action(self.game_state, action, self._translate_coords)
 
     def update(self):
         """Update replay playback."""
@@ -224,7 +218,7 @@ class ReplayPlayer:
 
                 if self.current_action_index >= len(self.actions):
                     self.paused = True
-                    self.show_notification("Replay finished!")
+                    self.show_notification(get_language().get("replay_player.finished", "Replay finished!"))
 
     def restart(self):
         """Restart the replay from the beginning."""
@@ -233,7 +227,7 @@ class ReplayPlayer:
         self.paused = True
         self.current_action_description = ""
 
-        self.show_notification("Replay restarted")
+        self.show_notification(get_language().get("replay_player.restarted", "Replay restarted"))
 
     def _reset_game_state(self):
         """Rebuild the game state at action 0, reusing the live renderer.
@@ -244,9 +238,7 @@ class ReplayPlayer:
         reloads every sprite from disk, which made each backward step,
         turn skip, and seek visibly hitch.
         """
-        from reinforcetactics.core.game_state import GameState
-
-        self.game_state = GameState(self.initial_map_data, **replay_game_state_kwargs(self.game_info))
+        self.game_state = new_replay_game(self.game_info, self.initial_map_data, self._translate_coords)
         self.renderer.game_state = self.game_state
 
     def toggle_pause(self):
@@ -287,7 +279,7 @@ class ReplayPlayer:
             self.current_action_index += 1
             self.paused = True
             if self.current_action_index >= len(self.actions):
-                self.show_notification("Replay finished!")
+                self.show_notification(get_language().get("replay_player.finished", "Replay finished!"))
 
     def step_backward(self):
         """Step backward one action by replaying from start."""
@@ -333,7 +325,7 @@ class ReplayPlayer:
 
         # No next turn found, go to end
         self._replay_to_action(len(self.actions))
-        self.show_notification("Replay finished!")
+        self.show_notification(get_language().get("replay_player.finished", "Replay finished!"))
 
     def skip_to_prev_turn(self):
         """Skip to the start of the current turn, or the previous turn.
@@ -741,8 +733,13 @@ class ReplayPlayer:
         # All on a single row for compact display
 
         # Turn and action info on left
-        turn_text = f"Turn {current_turn + 1}/{total_turns}"
-        action_text = f"Action {self.current_action_index}/{len(self.actions)}"
+        lang = get_language()
+        turn_text = lang.get("replay_player.turn_progress", "Turn {current}/{total}").format(
+            current=current_turn + 1, total=total_turns
+        )
+        action_text = lang.get("replay_player.action_progress", "Action {current}/{total}").format(
+            current=self.current_action_index, total=len(self.actions)
+        )
         combined_left = f"{turn_text}  |  {action_text}"
         left_surface = small_font.render(combined_left, True, theme.TEXT_SECONDARY)
         screen.blit(left_surface, (10, panel_y + (panel_height - left_surface.get_height()) // 2))

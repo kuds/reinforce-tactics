@@ -1,5 +1,6 @@
 """Menu for saving the game."""
 
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,8 @@ from reinforcetactics.ui.menus.base import Menu
 from reinforcetactics.ui.menus.text_prompt import TextPromptView
 from reinforcetactics.ui.widgets import TextInput
 from reinforcetactics.utils.language import get_language
+
+logger = logging.getLogger(__name__)
 
 
 def sanitize_save_name(raw_name: str) -> str | None:
@@ -62,19 +65,38 @@ class SaveGameMenu(Menu):
         return None
 
     def _save_game(self) -> str | None:
-        """Save the game with current filename (after sanitizing)."""
+        """Save the game with current filename (after sanitizing and overwrite confirmation)."""
+        lang = get_language()
         safe_name = sanitize_save_name(self.input_text)
         if safe_name is None:
-            self.prompt.error_message = get_language().get("save_game.invalid_name", "Invalid save name")
+            self.prompt.error_message = lang.get("save_game.invalid_name", "Invalid save name")
             return None
 
         saves_dir = Path("saves")
         saves_dir.mkdir(exist_ok=True)
-        filepath = self.game.save_to_file(str(saves_dir / f"{safe_name}.json"))
-        if not filepath:
-            self.prompt.error_message = get_language().get("error", "Error")
+        target = saves_dir / f"{safe_name}.json"
+        if target.exists():
+            from reinforcetactics.ui.menus.base import drain_events
+            from reinforcetactics.ui.menus.in_game.confirmation_dialog import ConfirmationDialog
+
+            dialog = ConfirmationDialog(
+                self.screen,
+                lang.get("save_game.overwrite_title", "Overwrite Save"),
+                lang.get("save_game.overwrite_msg", "Overwrite existing save '{name}'?").format(name=target.name),
+                confirm_text=lang.get("common.save", "Save"),
+                cancel_text=lang.get("common.cancel", "Cancel"),
+            )
+            confirmed = dialog.run()
+            drain_events()
+            if not confirmed:
+                return None
+
+        try:
+            return self.game.save_to_file(str(target))
+        except OSError as e:
+            logger.error("Could not save the game to %s: %s", target, e)
+            self.prompt.error_message = lang.get("error", "Error")
             return None
-        return filepath
 
     def run(self) -> str | None:
         """

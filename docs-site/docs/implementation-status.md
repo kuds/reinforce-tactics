@@ -12,12 +12,12 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 
 ### Core Game Logic (Headless-Compatible)
 - [x] `reinforcetactics/rules.py` - Game rules: unit stats (8 unit types), terrain types, structures, economy, abilities
-- [x] `reinforcetactics/constants.py` - Compatibility re-export of `rules.py` and the UI's `ui/assets.py`
 - [x] `reinforcetactics/core/tile.py` - Tile class with ownership and HP
 - [x] `reinforcetactics/core/unit.py` - Unit class with all 8 unit types and abilities
 - [x] `reinforcetactics/core/grid.py` - Grid management with numpy conversion
 - [x] `reinforcetactics/core/game_state.py` - Complete game state manager
 - [x] `reinforcetactics/core/engine_config.py` - `EngineConfig`: a game's `engine_overrides`, validated and resolved over `rules.py`
+- [x] `reinforcetactics/core/setup.py` - `GameSetup` and `new_game`: the one way the GUI, the gym env, tournaments, the bot ladder, behaviour cloning and AlphaZero start a game (map loading, `validate_map`, the seat check)
 - [x] `reinforcetactics/core/serialization.py` - Saves and replays (`to_dict`/`from_dict`, save and replay files)
 - [x] `reinforcetactics/core/legal_actions.py` - The legality rules and `enumerate_legal_actions` (what `get_legal_actions` lists and the action methods accept)
 - [x] `reinforcetactics/core/fog.py` - `FogOfWar` (`GameState.fog`): each player's visibility maps, fog-of-war knowledge, attack snapshots, the ambush rule and `cancel_move`'s restore
@@ -26,7 +26,6 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 ### Game Mechanics
 - [x] `reinforcetactics/core/mechanics.py` - Combat, healing, structures, income, all special abilities
 - [x] `reinforcetactics/game/bot.py` - SimpleBot, MediumBot, AdvancedBot, MasterBot, and MixedBot (curriculum bridge) AI for training
-- [x] `reinforcetactics/game/llm_bot.py` - LLM-powered bots (OpenAI GPT, Claude, Gemini)
 - [x] `reinforcetactics/game/model_bot.py` - Trained model bot for tournament play
 - [x] `reinforcetactics/game/alphazero_bot.py` - AlphaZero bot with MCTS
 
@@ -47,7 +46,6 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 - [x] `reinforcetactics/rl/evaluation.py` - RL evaluation utilities
 - [x] `reinforcetactics/rl/imitation.py` - Behavior cloning warm-start for MaskablePPO (uses MediumBot/AdvancedBot as the expert source)
 - [x] `reinforcetactics/rl/bootstrap.py` - End-to-end bootstrap pipeline (BC → PPO fine-tuning) with config-driven training
-- [x] `reinforcetactics/rl/purchase_exploration.py` - Exploration bonus that encourages diverse unit purchases during training
 - [x] `reinforcetactics/rl/viz.py` - Training visualisations (loss curves, scenario stats, evaluation plots)
 
 ### Tournament System
@@ -60,13 +58,14 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 
 ### Utilities
 - [x] `reinforcetactics/utils/file_io.py` - File I/O for maps, saves, replays
-- [x] `reinforcetactics/utils/settings.py` - Settings management with API keys
+- [x] `reinforcetactics/utils/settings.py` - Settings management
 - [x] `reinforcetactics/utils/language.py` - Multi-language support (English, Korean, Spanish, French, Chinese)
 - [x] `reinforcetactics/utils/replay_player.py` - Replay playback system with video export
 - [x] `reinforcetactics/experiments/` - Experiment run summaries, multi-seed tracking, and statistics
 
 ### Training & Documentation
-- [x] `main.py` - Complete CLI entry point with train/evaluate/play modes
+- [x] `main.py` - CLI entry point with play/evaluate/stats modes (training lives in `scripts/train/`)
+- [x] `scripts/train/train_bootstrap.py` - MaskablePPO curriculum training (`configs/ppo/maskable_ppo.yaml` is the one-stage starter)
 - [x] `scripts/train/train_self_play.py` - Self-play training with opponent pool
 - [x] `scripts/train/train_feudal_rl.py` - Feudal RL training
 - [x] `scripts/train/train_alphazero.py` - AlphaZero training
@@ -82,7 +81,7 @@ This page tracks the current implementation status of the Reinforce Tactics proj
 | **Special Abilities** | Paralyze, Heal, Cure, Charge, Flank, Evade, Haste, Attack Buff, Defence Buff | ✅ Complete |
 | **Terrain Types** | 6 (Grass, Water, Ocean, Mountain, Forest, Road) | ✅ Complete |
 | **Structure Types** | 3 (HQ, Building, Tower) | ✅ Complete |
-| **Bot Types** | SimpleBot, MediumBot, AdvancedBot, MasterBot, MixedBot (curriculum), LLM Bots (3 providers), ModelBot | ✅ Complete |
+| **Bot Types** | SimpleBot, MediumBot, AdvancedBot, MasterBot, MixedBot (curriculum), ModelBot, AlphaZeroBot | ✅ Complete |
 | **RL Features** | Gymnasium env, Action masking, Self-play, Feudal HRL, AlphaZero with MCTS, Behavior Cloning warm-start | ✅ Complete |
 | **Tournament** | Round-robin, ELO ratings, Resume, Multi-map | ✅ Complete |
 | **Fog of War** | Full visibility system with explored/visible states | ✅ Complete |
@@ -146,7 +145,8 @@ print("Episode completed successfully!")
 ### Test Training (Quick)
 
 ```bash
-python main.py --mode train --algorithm ppo --timesteps 1000
+# Validate the starter config and print its stage table without training
+python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml --strict --check-only
 ```
 
 ### Test GUI Mode
@@ -168,7 +168,7 @@ By default, the Gymnasium environment uses a six-dimensional `MultiDiscrete` act
 | `to_x` | Target X coordinate | 0 to grid_width-1 |
 | `to_y` | Target Y coordinate | 0 to grid_height-1 |
 
-With `action_space_type="flat_discrete"`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. The CLI uses this format for DQN. [Tournament checkpoint decoding](./tournament-system.md#action-translation).
+With `action_space_type="flat_discrete"`, an action is a single index into the current position's legal-action table, which holds up to `max_flat_actions` entries. Its action mask is exact, so a masked policy never plays an invalid action; the per-dimension `MultiDiscrete` masks still admit combinations the engine refuses. The shipped curriculum and self-play configs train with `flat_discrete`. [Tournament checkpoint decoding](./tournament-system.md#action-translation).
 
 ## 🔮 Future Enhancements
 
@@ -196,7 +196,6 @@ With `action_space_type="flat_discrete"`, an action is a single index into the c
 - **Well-documented** - Comprehensive README and docstrings
 - **Production-ready** - Proper package structure with pip install support
 - **Full-featured** - Complete game with GUI, save/load, replays
-- **LLM integration** - Support for GPT, Claude, and Gemini bots
 - **Docker support** - Easy deployment and development
 - **Tournament system** - ELO-rated competitive play
 

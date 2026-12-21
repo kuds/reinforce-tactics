@@ -1,38 +1,49 @@
-# MaskablePPO baseline training config.
+# MaskablePPO starter: a one-stage curriculum for scripts/train/train_bootstrap.py.
 #
-# Run: python scripts/train/train_feudal_rl.py --config configs/ppo/maskable_ppo.yaml
-algorithm: maskable_ppo
-total_timesteps: 10000000
+#   python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml \
+#       --strict --output-dir runs/maskable_ppo_starter
+#
+# It is the first stage of the production curriculum (bootstrap.yaml) on its
+# own: a cold start against SimpleBot on the 6x6 starter map, at most 500k
+# steps (1M if the stage spends its retry). The run exits 0 when the stage
+# promotes and 3 when it runs out of budget first; either way the policy is
+# <output-dir>/final_model.zip. Continue an interrupted run with --resume.
+#
+# Everything not set here comes from bootstrap.yaml: the flat_discrete action
+# space (an exact legal-action table, so the policy never plays an invalid
+# action), the reward config, the CNN policy, the padded observations and the
+# two-seat evaluation. Because of that the checkpoint is a valid
+# warm_start_path for the stages of bootstrap.yaml.
+extends: bootstrap.yaml
 seed: 0
 
 env:
-  map_file: null          # null -> random maps
-  opponent: bot
-  max_steps: 500
+  # Sized for a 4-core machine (bootstrap.yaml: 8 on 12 vCPUs). One PPO update
+  # is n_envs * ppo.n_steps = 8192 transitions here.
   n_envs: 4
-  use_subprocess: true
-  action_space_type: multi_discrete
-  fog_of_war: false
-
-ppo:
-  learning_rate: 3.0e-4
-  n_steps: 2048
-  batch_size: 64
-  n_epochs: 10
-  gamma: 0.99
-  gae_lambda: 0.95
-  clip_range: 0.2
-  ent_coef: 0.05
-  vf_coef: 0.5
-  max_grad_norm: 0.5
-  use_action_masking: true
-  device: auto
 
 eval:
-  eval_freq: 10000
-  n_eval_episodes: 10
-  checkpoint_freq: 50000
+  n_eval_envs: 4
 
-logging:
-  log_dir: ./logs
-  tensorboard: true
+curriculum:
+  # This file's one stage instead of bootstrap.yaml's list. Replacing the
+  # section drops its gate settings too, so the ones the stage needs are
+  # restated; bootstrap.yaml explains how each is derived.
+  __replace__: true
+  promotion_criterion: wilson
+  promotion_confidence: 0.95
+  max_retries: 1
+  regression_guard_evals: 3
+  regression_guard_drop: 0.25
+  stages:
+    - name: starter_simple
+      map_file: maps/1v1/starter.csv
+      opponent: simple
+      # Wilson lower bound of an 80% win rate over the 120 pooled eval
+      # episodes (60 per seat); it must hold on `patience` consecutive evals.
+      promotion_win_rate: 0.73
+      patience: 2
+      max_timesteps: 500_000
+      anneal_horizon: 300_000
+      min_timesteps_before_promotion: 25_000
+      ent_coef: {start: 0.10, end: 0.05, schedule: linear}

@@ -12,7 +12,16 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
-from reinforcetactics.game.bot_registry import DIFFICULTY_BOTS, build_scripted, is_scripted_name
+from reinforcetactics.game.bot_registry import (
+    DIFFICULTY_BOTS,
+    bot_family,
+    build_model_bot,
+    build_scripted,
+    canonical_name,
+    is_scripted_name,
+    resolve_scripted,
+    validate_scripted_kwargs,
+)
 
 if TYPE_CHECKING:
     from reinforcetactics.core.game_state import GameState
@@ -21,18 +30,45 @@ logger = logging.getLogger(__name__)
 
 
 class BotType(Enum):
-    """Types of bots that can participate in tournaments."""
+    """Types of bots that can participate in tournaments.
+
+    Every scripted bot of the registry (``bot_registry.SCRIPTED_BOTS``) has a
+    member whose value is its registry name, so a tournament can field the
+    same opponents the RL env trains against; then ``model`` and
+    ``alphazero``.
+    """
 
     SIMPLE = "simple"
     MEDIUM = "medium"
     ADVANCED = "advanced"
     MASTER = "master"
+    MIXED = "mixed"
+    RANDOM = "random"
+    BALANCED_RANDOM = "balanced_random"
+    NOOP = "noop"
     DIFFICULTY_BEGINNER = "difficulty_beginner"
     DIFFICULTY_MEDIUM = "difficulty_medium"
     DIFFICULTY_ADVANCED = "difficulty_advanced"
     DIFFICULTY_MASTER = "difficulty_master"
-    LLM = "llm"
     MODEL = "model"
+    ALPHAZERO = "alphazero"
+
+    @classmethod
+    def parse(cls, value: Any) -> Self:
+        """The member any identifier the bot registry knows stands for.
+
+        Besides the members' own values this takes what the GUI and the RL
+        env take: the alias ``bot``, class names (``SimpleBot``,
+        ``ModelBot``) and any letter case.
+
+        Raises:
+            ValueError: If ``value`` names no bot (``Unknown bot type: ...``),
+                such as the removed LLM bots (``llm``, ``ClaudeBot``).
+        """
+        if isinstance(value, cls):
+            return value
+        family = bot_family(value)
+        return cls(canonical_name(value) if family == "scripted" else family)
 
 
 SCRIPTED_TOURNAMENT_TYPES = tuple(member.value for member in BotType if is_scripted_name(member))
@@ -48,33 +84,29 @@ class BotDescriptor:
 
     Attributes:
         name: Display name for the bot
-        bot_type: Type of bot (simple, medium, advanced, llm, model)
-        model: For LLM bots, the model name (e.g., "gpt-4")
-        provider: For LLM bots, the provider (openai, anthropic, google)
-        model_path: For model bots, path to the trained model
-        temperature: For LLM bots, sampling temperature
-        max_tokens: For LLM bots, max tokens in response
-        api_key: Optional API key (if not using environment variables)
-        extra_kwargs: Additional keyword arguments for bot creation
+        bot_type: Type of bot (simple, medium, advanced, model, alphazero, ...)
+        model_path: For model and AlphaZero bots, path to the trained model
+        temperature: For AlphaZero bots, action selection temperature
+        extra_kwargs: Additional keyword arguments for the bot's constructor.
+            For a scripted bot they are checked here, when the descriptor is
+            made (``bot_registry.validate_scripted_kwargs``), e.g.
+            ``{"easy": "simple", "hard": "medium", "p_hard": 0.5}`` for
+            ``mixed`` or ``{"max_actions": 10}`` for ``random``.
     """
 
     name: str
     bot_type: BotType
-    model: str | None = None
-    provider: str | None = None
     model_path: str | None = None
     temperature: float | None = None
-    max_tokens: int = 8000
-    api_key: str | None = None
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
-
-    # Class-level cache for bot classes
-    _bot_classes: dict[str, type] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         """Validate the descriptor after initialization."""
-        if isinstance(self.bot_type, str):
-            self.bot_type = BotType(self.bot_type)
+        if not isinstance(self.bot_type, BotType):
+            self.bot_type = BotType.parse(self.bot_type)
+        if is_scripted_name(self.bot_type):
+            # A kwarg the bot does not take used to be dropped without a word.
+            validate_scripted_kwargs(self.bot_type, self.extra_kwargs)
 
     @classmethod
     def simple_bot(cls, name: str = "SimpleBot") -> Self:
@@ -97,40 +129,6 @@ class BotDescriptor:
         return cls(name=name, bot_type=BotType.MASTER)
 
     @classmethod
-    def llm_bot(
-        cls,
-        name: str,
-        provider: str,
-        model: str,
-        temperature: float | None = None,
-        max_tokens: int = 8000,
-        api_key: str | None = None,
-        **kwargs,
-    ) -> Self:
-        """
-        Create an LLM bot descriptor.
-
-        Args:
-            name: Display name
-            provider: LLM provider (openai, anthropic, google)
-            model: Model name (e.g., "gpt-5-mini-2025-08-07", "claude-sonnet-4-6")
-            temperature: Sampling temperature
-            max_tokens: Max response tokens
-            api_key: Optional API key
-            **kwargs: Additional arguments passed to bot
-        """
-        return cls(
-            name=name,
-            bot_type=BotType.LLM,
-            provider=provider,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            api_key=api_key,
-            extra_kwargs=kwargs,
-        )
-
-    @classmethod
     def model_bot(cls, name: str, model_path: str) -> Self:
         """
         Create a trained model bot descriptor.
@@ -140,6 +138,37 @@ class BotDescriptor:
             model_path: Path to the trained model file
         """
         return cls(name=name, bot_type=BotType.MODEL, model_path=model_path)
+
+    @classmethod
+    def alphazero_bot(
+        cls,
+        name: str,
+        model_path: str,
+        *,
+        num_simulations: int = 100,
+        temperature: float = 0.0,
+        **kwargs,
+    ) -> Self:
+        """
+        Create an AlphaZero bot descriptor.
+
+        Args:
+            name: Display name
+            model_path: Path to the trained AlphaZero ``.pt`` checkpoint
+            num_simulations: MCTS simulations per move
+            temperature: Action selection temperature (0 = greedy)
+            **kwargs: Additional arguments passed to :class:`AlphaZeroBot`
+        """
+        extra = dict(kwargs)
+        if num_simulations != 100:
+            extra["num_simulations"] = num_simulations
+        return cls(
+            name=name,
+            bot_type=BotType.ALPHAZERO,
+            model_path=model_path,
+            temperature=temperature if temperature != 0.0 else None,
+            extra_kwargs=extra,
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -155,13 +184,9 @@ class BotDescriptor:
         bot_type = data.get("type", data.get("bot_type", "simple"))
         return cls(
             name=data["name"],
-            bot_type=BotType(bot_type),
-            model=data.get("model"),
-            provider=data.get("provider"),
+            bot_type=bot_type,
             model_path=data.get("model_path"),
             temperature=data.get("temperature"),
-            max_tokens=data.get("max_tokens", 8000),
-            api_key=data.get("api_key"),
             extra_kwargs=data.get("extra_kwargs", {}),
         )
 
@@ -171,32 +196,24 @@ class BotDescriptor:
             "name": self.name,
             "type": self.bot_type.value,
         }
-        if self.model:
-            result["model"] = self.model
-        if self.provider:
-            result["provider"] = self.provider
         if self.model_path:
             result["model_path"] = self.model_path
         if self.temperature is not None:
             result["temperature"] = self.temperature
-        if self.max_tokens != 8000:
-            result["max_tokens"] = self.max_tokens
         if self.extra_kwargs:
             result["extra_kwargs"] = self.extra_kwargs
         return result
 
     def get_display_info(self) -> str:
         """Get a human-readable description of the bot."""
-        if self.bot_type == BotType.LLM:
-            model_str = f" ({self.model})" if self.model else ""
-            temp_str = f" [temp={self.temperature}]" if self.temperature else ""
-            return f"{self.name}: {self.provider}{model_str}{temp_str}"
+        if self.bot_type == BotType.ALPHAZERO:
+            return f"{self.name}: AlphaZero ({self.model_path})"
         elif self.bot_type == BotType.MODEL:
             return f"{self.name}: Model ({self.model_path})"
         elif self.bot_type.value in DIFFICULTY_BOTS:
             return f"{self.name}: {self.bot_type.value.removeprefix('difficulty_').title()}"
         else:
-            return f"{self.name}: {self.bot_type.value.title()}Bot"
+            return f"{self.name}: {resolve_scripted(self.bot_type).__name__}"
 
     def __repr__(self) -> str:
         return f"BotDescriptor(name={self.name!r}, type={self.bot_type.value!r})"
@@ -206,10 +223,6 @@ def create_bot_instance(
     descriptor: BotDescriptor,
     game_state: "GameState",
     player: int,
-    log_conversations: bool = False,
-    conversation_log_dir: str | None = None,
-    game_session_id: str | None = None,
-    should_reason: bool = False,
     rng: random.Random | None = None,
 ) -> Any:
     """
@@ -219,101 +232,38 @@ def create_bot_instance(
         descriptor: Bot descriptor
         game_state: Game state instance
         player: Player number (1 or 2)
-        log_conversations: Enable conversation logging for LLM bots
-        conversation_log_dir: Directory for conversation logs
-        game_session_id: Unique session ID for logging
-        should_reason: Enable reasoning output for LLM bots
         rng: Optional ``random.Random`` for stochastic tiebreaking on
             scripted bots. ``None`` (default) keeps the bot fully
-            deterministic. LLM/RL bots ignore this argument.
+            deterministic. RL bots ignore this argument.
 
     Returns:
         Bot instance ready to play
 
     Raises:
-        ValueError: If bot type is unknown
+        ValueError: If the descriptor lacks the model path its type needs
         ImportError: If required package is not installed
     """
     bot_type = descriptor.bot_type
 
     if is_scripted_name(bot_type):
-        return build_scripted(bot_type, game_state, player=player, rng=rng)
+        return build_scripted(bot_type, game_state, player=player, rng=rng, **descriptor.extra_kwargs)
 
-    elif bot_type == BotType.LLM:
-        return _create_llm_bot(
-            descriptor,
-            game_state,
-            player,
-            log_conversations,
-            conversation_log_dir,
-            game_session_id,
-            should_reason,
-        )
-
-    elif bot_type == BotType.MODEL:
-        from reinforcetactics.game.model_bot import ModelBot
+    elif bot_type == BotType.ALPHAZERO:
+        from reinforcetactics.game.alphazero_bot import AlphaZeroBot
 
         if not descriptor.model_path:
+            raise ValueError(f"AlphaZero bot {descriptor.name} requires model_path")
+        az_kwargs: dict[str, Any] = dict(descriptor.extra_kwargs)
+        if descriptor.temperature is not None:
+            az_kwargs.setdefault("temperature", descriptor.temperature)
+        return AlphaZeroBot(game_state, player, model_path=descriptor.model_path, **az_kwargs)
+
+    else:
+        # BotType.MODEL: an SB3, Feudal RL or AlphaZero file; the registry
+        # picks the class that plays it.
+        if not descriptor.model_path:
             raise ValueError(f"Model bot {descriptor.name} requires model_path")
-        return ModelBot(game_state, player, model_path=descriptor.model_path)
-
-    else:
-        raise ValueError(f"Unknown bot type: {bot_type}")
-
-
-def _create_llm_bot(
-    descriptor: BotDescriptor,
-    game_state: "GameState",
-    player: int,
-    log_conversations: bool,
-    conversation_log_dir: str | None,
-    game_session_id: str | None,
-    should_reason: bool,
-) -> Any:
-    """Create an LLM bot instance."""
-    provider = descriptor.provider
-
-    if not provider:
-        raise ValueError(f"LLM bot {descriptor.name} requires provider")
-
-    # Build kwargs for bot creation
-    kwargs = {
-        "game_state": game_state,
-        "player": player,
-        "model": descriptor.model,
-        "max_tokens": descriptor.max_tokens,
-        "should_reason": should_reason,
-        "log_conversations": log_conversations,
-        "conversation_log_dir": conversation_log_dir,
-        "game_session_id": game_session_id,
-    }
-
-    if descriptor.temperature is not None:
-        kwargs["temperature"] = descriptor.temperature
-
-    if descriptor.api_key:
-        kwargs["api_key"] = descriptor.api_key
-
-    # Add any extra kwargs
-    kwargs.update(descriptor.extra_kwargs)
-
-    if provider == "openai":
-        from reinforcetactics.game.llm_bot import OpenAIBot
-
-        return OpenAIBot(**kwargs)
-
-    elif provider == "anthropic":
-        from reinforcetactics.game.llm_bot import ClaudeBot
-
-        return ClaudeBot(**kwargs)
-
-    elif provider == "google":
-        from reinforcetactics.game.llm_bot import GeminiBot
-
-        return GeminiBot(**kwargs)
-
-    else:
-        raise ValueError(f"Unknown LLM provider: {provider}")
+        return build_model_bot(game_state, player, descriptor.model_path, **descriptor.extra_kwargs)
 
 
 def discover_builtin_bots(include_difficulty_tiers: bool = False) -> list[BotDescriptor]:
@@ -333,81 +283,16 @@ def discover_builtin_bots(include_difficulty_tiers: bool = False) -> list[BotDes
     return bots
 
 
-def discover_llm_bots(
-    test_keys: bool = True,
-    log_conversations: bool = False,
-    conversation_log_dir: str | None = None,
-) -> list[BotDescriptor]:
-    """
-    Discover available LLM bots based on configured API keys.
-
-    Args:
-        test_keys: If True, test API keys before adding bots
-        log_conversations: Enable conversation logging
-        conversation_log_dir: Directory for logs
-
-    Returns:
-        List of BotDescriptors for available LLM bots
-    """
-    from reinforcetactics.utils.settings import get_settings
-
-    bots = []
-    settings = get_settings()
-
-    # Check OpenAI
-    openai_key = settings.get_api_key("openai")
-    if openai_key:
-        if not test_keys or _test_openai_key(openai_key):
-            bots.append(
-                BotDescriptor.llm_bot(
-                    name="OpenAIBot",
-                    provider="openai",
-                    model="gpt-5-mini-2025-08-07",
-                    api_key=openai_key,
-                )
-            )
-            logger.info("Discovered OpenAIBot")
-
-    # Check Anthropic
-    anthropic_key = settings.get_api_key("anthropic")
-    if anthropic_key:
-        if not test_keys or _test_anthropic_key(anthropic_key):
-            bots.append(
-                BotDescriptor.llm_bot(
-                    name="ClaudeBot",
-                    provider="anthropic",
-                    model="claude-haiku-4-5-20251001",
-                    api_key=anthropic_key,
-                )
-            )
-            logger.info("Discovered ClaudeBot")
-
-    # Check Google
-    google_key = settings.get_api_key("google")
-    if google_key:
-        if not test_keys or _test_google_key(google_key):
-            bots.append(
-                BotDescriptor.llm_bot(
-                    name="GeminiBot",
-                    provider="google",
-                    model="gemini-2.5-flash",
-                    api_key=google_key,
-                )
-            )
-            logger.info("Discovered GeminiBot")
-
-    return bots
-
-
 def discover_model_bots(models_dir: str, test_models: bool = True) -> list[BotDescriptor]:
     """
     Discover trained model bots from a directory.
 
     Args:
-        models_dir: Directory containing model files. Both ``.zip``
-            (Stable-Baselines3 PPO/MaskablePPO/A2C/DQN) and ``.pt``
-            (FeudalRLAgent checkpoints) are picked up — ModelBot's loader
-            branches on extension.
+        models_dir: Directory containing model files. ``.zip`` files
+            (Stable-Baselines3 PPO/MaskablePPO/A2C/DQN) and Feudal RL ``.pt``
+            checkpoints become ``BotType.MODEL`` descriptors, while AlphaZero
+            ``.pt`` checkpoints are detected by payload and returned as
+            ``BotType.ALPHAZERO`` descriptors.
         test_models: If True, test that models can be loaded
 
     Returns:
@@ -423,6 +308,32 @@ def discover_model_bots(models_dir: str, test_models: bool = True) -> list[BotDe
     model_files = sorted(models_path.glob("*.zip")) + sorted(models_path.glob("*.pt"))
 
     for model_file in model_files:
+        if model_file.suffix == ".pt":
+            kind = "unknown"
+            ckpt = None
+            try:
+                from reinforcetactics.rl.saved_policy import inspect_pt_checkpoint
+
+                kind, ckpt = inspect_pt_checkpoint(model_file)
+            except Exception as e:
+                if test_models:
+                    logger.warning(f"Failed to inspect .pt checkpoint {model_file.name}: {e}")
+                    continue
+
+            if kind == "alphazero":
+                if not test_models or _test_alphazero_file(model_file, preloaded_ckpt=ckpt):
+                    bot_name = f"AlphaZero_{model_file.stem}"
+                    bots.append(BotDescriptor.alphazero_bot(bot_name, str(model_file)))
+                    logger.info(f"Discovered AlphaZero bot: {bot_name}")
+            elif kind == "feudal" or not test_models:
+                if not test_models or _test_model_file(model_file, preloaded_ckpt=ckpt):
+                    bot_name = f"Model_{model_file.stem}"
+                    bots.append(BotDescriptor.model_bot(bot_name, str(model_file)))
+                    logger.info(f"Discovered model bot: {bot_name}")
+            else:
+                logger.warning(f"Skipping unrecognized .pt checkpoint {model_file.name}")
+            continue
+
         if not test_models or _test_model_file(model_file):
             bot_name = f"Model_{model_file.stem}"
             bots.append(BotDescriptor.model_bot(bot_name, str(model_file)))
@@ -433,9 +344,7 @@ def discover_model_bots(models_dir: str, test_models: bool = True) -> list[BotDe
 
 def discover_all_bots(
     models_dir: str | None = None,
-    test_keys: bool = True,
     test_models: bool = True,
-    include_llm: bool = True,
     include_models: bool = True,
     include_difficulty_tiers: bool = False,
 ) -> list[BotDescriptor]:
@@ -444,9 +353,7 @@ def discover_all_bots(
 
     Args:
         models_dir: Directory for trained models
-        test_keys: Test API keys before adding LLM bots
         test_models: Test model files before adding model bots
-        include_llm: Include LLM bots in discovery
         include_models: Include model bots in discovery
         include_difficulty_tiers: Include the four GUI difficulty levels
 
@@ -455,9 +362,6 @@ def discover_all_bots(
     """
     bots = discover_builtin_bots(include_difficulty_tiers=include_difficulty_tiers)
 
-    if include_llm:
-        bots.extend(discover_llm_bots(test_keys=test_keys))
-
     if include_models and models_dir:
         bots.extend(discover_model_bots(models_dir, test_models=test_models))
 
@@ -465,46 +369,22 @@ def discover_all_bots(
     return bots
 
 
-def _test_openai_key(api_key: str) -> bool:
-    """Test if OpenAI API key is valid."""
+def _test_alphazero_file(model_path: Path, preloaded_ckpt: dict[str, Any] | None = None) -> bool:
+    """Test if an AlphaZero ``.pt`` checkpoint can be loaded into ``AlphaZeroNet``."""
     try:
-        import openai
+        from reinforcetactics.game.alphazero_bot import AlphaZeroBot
 
-        client = openai.OpenAI(api_key=api_key)
-        client.models.list()
-        return True
+        net, _ = AlphaZeroBot.load_network_from_checkpoint(
+            preloaded_ckpt if preloaded_ckpt is not None else model_path,
+            device="cpu",
+        )
+        return net is not None
     except Exception as e:
-        logger.warning(f"OpenAI API key test failed: {e}")
+        logger.warning(f"Failed to load AlphaZero model {model_path.name}: {e}")
         return False
 
 
-def _test_anthropic_key(api_key: str) -> bool:
-    """Test if Anthropic API key is valid."""
-    try:
-        import anthropic
-
-        anthropic.Anthropic(api_key=api_key)
-        return True
-    except Exception as e:
-        logger.warning(f"Anthropic API key test failed: {e}")
-        return False
-
-
-def _test_google_key(api_key: str) -> bool:
-    """Test if Google API key is valid."""
-    try:
-        from google import genai
-
-        client = genai.Client(api_key=api_key)
-        # Attempt a lightweight API call to verify the key
-        client.models.get(model="gemini-2.5-flash")
-        return True
-    except Exception as e:
-        logger.warning(f"Google API key test failed: {e}")
-        return False
-
-
-def _test_model_file(model_path: Path) -> bool:
+def _test_model_file(model_path: Path, preloaded_ckpt: dict[str, Any] | None = None) -> bool:
     """Test if a model file can be loaded.
 
     Both SB3 ``.zip`` files (set ``bot.model``) and feudal ``.pt`` files
@@ -513,16 +393,18 @@ def _test_model_file(model_path: Path) -> bool:
     will be reported in the warning log.
     """
     try:
-        from reinforcetactics.core.game_state import GameState
+        from reinforcetactics.core.setup import GameSetup, new_game
         from reinforcetactics.game.model_bot import ModelBot
-        from reinforcetactics.utils.file_io import FileIO
 
         # Create a dummy game state for testing. The map file just needs to
-        # exist and be 1v1; ``beginner.csv`` is a 6x6 starter.
-        map_data = FileIO.load_map("maps/1v1/beginner.csv")
-        dummy_state = GameState(map_data, num_players=2)
+        # exist and be 1v1; ``beginner.csv`` is a 6x6 starter, found from
+        # any working directory of a source checkout.
+        dummy_state = new_game(GameSetup(map_file="maps/1v1/beginner.csv"))
 
-        bot = ModelBot(dummy_state, player=2, model_path=str(model_path))
+        kwargs: dict[str, Any] = {"model_path": str(model_path)}
+        if preloaded_ckpt is not None:
+            kwargs["preloaded_feudal_ckpt"] = preloaded_ckpt
+        bot = ModelBot(dummy_state, player=2, **kwargs)
         return bot.model is not None or bot.is_feudal
     except Exception as e:
         logger.warning(f"Failed to load model {model_path.name}: {e}")

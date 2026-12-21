@@ -4,6 +4,7 @@ from typing import Any
 
 import pygame
 
+from reinforcetactics.ui import theme
 from reinforcetactics.ui.menus.base import Menu, drain_events
 from reinforcetactics.utils.language import get_language
 
@@ -25,9 +26,46 @@ class PauseMenu(Menu):
             screen: Pygame surface to draw on (the game screen).
             game: The GameState instance (needed for saving).
         """
+        self._backdrop: pygame.Surface | None = screen.copy() if screen is not None else None
+        self._dim_overlay: pygame.Surface | None = None
         super().__init__(screen, get_language().get("pause.title", "Paused"))
         self.game = game
         self._setup_options()
+
+    def _draw_background(self) -> None:
+        """Draw dimmed live-board backdrop and a framed modal panel behind pause options."""
+        screen_w, screen_h = self.screen.get_size()
+        if self._backdrop is not None:
+            if self._backdrop.get_size() == (screen_w, screen_h):
+                self.screen.blit(self._backdrop, (0, 0))
+            else:
+                self.screen.blit(pygame.transform.smoothscale(self._backdrop, (screen_w, screen_h)), (0, 0))
+            if self._dim_overlay is None or self._dim_overlay.get_size() != (screen_w, screen_h):
+                self._dim_overlay = pygame.Surface((screen_w, screen_h), pygame.SRCALPHA)
+                self._dim_overlay.fill(theme.DIALOG_OVERLAY_COLOR)
+            self.screen.blit(self._dim_overlay, (0, 0))
+        else:
+            self.screen.fill(self.bg_color)
+
+        # Framed modal panel centered behind title and options
+        layout = self._layout_visible_options()
+        option_rects = [rect for _, _, rect in layout]
+        content_w = max((r.width for r in option_rects), default=220)
+        title_w = self.title_font.size(self.title)[0] if self.title else 0
+        panel_w = min(screen_w - 20, max(content_w, title_w) + 56)
+        top_y = max(8, theme.TITLE_MARGIN_Y - 14)
+        bottom_y = (
+            min(screen_h - 32, max(r.bottom for r in option_rects) + 22) if option_rects else min(screen_h - 32, top_y + 220)
+        )
+        panel_rect = pygame.Rect((screen_w - panel_w) // 2, top_y, panel_w, max(120, bottom_y - top_y))
+        pygame.draw.rect(self.screen, theme.PANEL_BG, panel_rect, border_radius=theme.BORDER_RADIUS_DIALOG)
+        pygame.draw.rect(
+            self.screen,
+            theme.BORDER,
+            panel_rect,
+            width=theme.BORDER_WIDTH_HOVER,
+            border_radius=theme.BORDER_RADIUS_DIALOG,
+        )
 
     def _setup_options(self) -> None:
         lang = get_language()

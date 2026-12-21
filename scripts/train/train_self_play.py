@@ -13,10 +13,10 @@ Features:
 
 Usage:
     # Basic self-play training
-    python train_self_play.py --map-file maps/1v1/beginner.csv --action-space flat_discrete
+    python train_self_play.py --map-file maps/1v1/beginner.csv --max-turns 60
 
     # With opponent pool
-    python train_self_play.py --use-opponent-pool --pool-size 10
+    python train_self_play.py --map-file maps/1v1/beginner.csv --max-turns 60 --use-opponent-pool --pool-size 10
 
     # Mixed training (half the workers against SimpleBot, half self-play)
     python train_self_play.py --mode mixed --bot-ratio 0.5
@@ -26,30 +26,72 @@ Usage:
     # error with --strict)
     python train_self_play.py --config configs/self_play/self_play.yaml --strict
 
-    # Resume from checkpoint
-    python train_self_play.py --resume-from logs/self_play_xxx/checkpoints/model_100000.zip
+    # Train a checkpoint for 2,000,000 more timesteps (see below)
+    python train_self_play.py --resume-from logs/self_play_xxx/checkpoints/self_play_100000_steps.zip \\
+        --total-timesteps 2000000
 
 Frequencies (``--opponent-update-freq``, ``--add-to-pool-freq``,
 ``--eval-freq``, ``--checkpoint-freq``) are in environment timesteps; they are
 converted to callback calls (one call = ``n_envs`` timesteps) internally.
+
+``--total-timesteps`` is how many timesteps this run trains. With
+``--resume-from`` they are additional: the checkpoint keeps its step counter
+(so schedules, checkpoint names and TensorBoard continue from it) and the run
+ends at the checkpoint's steps plus the budget. That is what the bootstrap to
+self-play hand-off needs (a bootstrap checkpoint already carries the
+curriculum's steps), and it means that continuing an interrupted run takes
+the steps that run had left, which its stop message and ``run_status.json``
+(``trained_timesteps`` of ``requested_timesteps``) give.
+
+When the checkpoint sits in a run directory that has an ``opponent_pool/``
+(as this script's ``checkpoints/``, ``final_model.zip`` and
+``interrupted_model.zip`` do), ``--use-opponent-pool`` restores the pool from
+it: the newest ``--pool-size`` snapshots saved up to the checkpoint's step,
+copied into the new run's own ``opponent_pool/``. Otherwise the pool starts
+empty, with a warning. ``config.json`` records which under ``resume``.
+
+Each run gets its own directory ``<log-dir>/{self_play,mixed_training}_<UTC>_s<seed>``
+(:mod:`reinforcetactics.experiments.run_context`), holding:
+
+- ``config.json``, written when the run starts: the arguments, the resolved
+  env settings, and under ``provenance`` the commit, library versions and
+  command line;
+- ``run_status.json``, written when it ends: ``completed``, ``interrupted``
+  (by SIGTERM or Ctrl-C) or ``failed`` (with the exception's type), and the
+  timesteps reached. A run that was killed outright has none;
+- ``final_model.zip`` and ``final_stats.json`` after a completed run. On
+  SIGTERM or Ctrl-C the run stops at the next env step, saves
+  ``interrupted_model.zip`` and ``interrupted_stats.json`` and exits with
+  143 or 130; a second signal exits at once. A failed run saves neither
+  (its periodic ``checkpoints/`` remain).
 """
 
 import argparse
 import json
-import logging
 import sys
-from datetime import datetime
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
+from gymnasium import spaces
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
-from stable_baselines3.common.utils import ConstantSchedule, set_random_seed
+from stable_baselines3.common.utils import ConstantSchedule
 from stable_baselines3.common.vec_env import VecMonitor
 
+from reinforcetactics import logsetup
+from reinforcetactics.experiments.artifacts import write_json_atomic
+from reinforcetactics.experiments.run_context import RunContext, checkpoint_run_record, new_run_dir, resume_settings
+from reinforcetactics.experiments.seed_runs import COMPLETED, INTERRUPTED
 from reinforcetactics.game.bot_registry import accepted_names
-from reinforcetactics.rl.callbacks import AtomicCheckpointCallback, PeriodicEvalCallback, save_model_atomically
+from reinforcetactics.rl.callbacks import (
+    AtomicCheckpointCallback,
+    PeriodicEvalCallback,
+    StopTrainingCallback,
+    save_model_atomically,
+)
+from reinforcetactics.rl.cli_config import ResolvedCli, add_config_arguments, resolve_cli_config
+from reinforcetactics.rl.config import TrainingConfig, effective_config
 from reinforcetactics.rl.gym_env import (
     FLAT_ACTION_VERSIONS,
     checkpoint_metadata,
@@ -60,7 +102,8 @@ from reinforcetactics.rl.gym_env import (
     sync_policy_env_settings,
 )
 from reinforcetactics.rl.masking import make_maskable_env
-from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors, resolve_policy_spec
+from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
+from reinforcetactics.rl.runtime import build_ppo, limit_torch_threads, ppo_class, resolve_device, seed_everything
 
 # Local imports
 from reinforcetactics.rl.self_play import (
@@ -70,9 +113,7 @@ from reinforcetactics.rl.self_play import (
     make_self_play_vec_env,
 )
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-logger = logging.getLogger(__name__)
+logger = logsetup.script_logger(__file__)
 
 _PPO_OVERRIDABLE_KEYS: tuple[str, ...] = (
     "learning_rate",
@@ -88,6 +129,33 @@ _PPO_OVERRIDABLE_KEYS: tuple[str, ...] = (
 )
 
 
+# Where this trainer's defaults differ from the config dataclasses', on purpose:
+# a self-play run is longer and wider than the generic default, is scored
+# against SimpleBot (the dataclass value, "random", is train_feudal_rl.py's
+# default for the same field), and uses flat_discrete: its masks are exact,
+# while a multi_discrete opponent wastes most of its turn on rejected actions.
+# They hold with or without --config (a file that names the field wins), and
+# configs/self_play/self_play.yaml states the same values.
+BASE_DEFAULTS: dict[str, Any] = {
+    "total_timesteps": 5_000_000,
+    "env.n_envs": 8,
+    "env.action_space_type": "flat_discrete",
+    "self_play.eval_opponent": "bot",
+}
+
+# Settings a --resume-from run keeps from the config.json of the run it
+# continues unless a flag names them. The pool gate's default changed (0.55 ->
+# 0.0), and a run resumed with the command that started it changed which
+# snapshots enter its pool, unannounced.
+RESUME_KEPT_SETTINGS = ("min_win_rate_for_pool",)
+
+FINAL_MODEL = "final_model.zip"
+FINAL_STATS = "final_stats.json"
+# What a run stopped by SIGTERM / Ctrl-C saves instead: its directory must not look like a finished run's.
+INTERRUPTED_MODEL = "interrupted_model.zip"
+INTERRUPTED_STATS = "interrupted_stats.json"
+
+
 def _enabled_units_list(value: Any) -> Any:
     """``--enabled-units`` (a comma-separated string) as the config's list."""
     if isinstance(value, str):
@@ -95,14 +163,168 @@ def _enabled_units_list(value: Any) -> Any:
     return value
 
 
+def training_config(args: argparse.Namespace) -> TrainingConfig:
+    """The validated ``TrainingConfig`` that ``args`` amount to.
+
+    The config :func:`parse_args` resolved, with every mapped argument
+    written in again, so it also holds for arguments changed after parsing.
+    """
+    return effective_config(
+        getattr(args, "_cfg", None), args, _ARG_TO_CONFIG_PATH, convert={"enabled_units": _enabled_units_list}
+    )
+
+
+POOL_DIR = "opponent_pool"
+
+
+def resume_pool_dir(checkpoint: str | Path) -> Path | None:
+    """The ``opponent_pool/`` of the run directory ``checkpoint`` sits in, if it has one.
+
+    A run keeps its models at its top level (``final_model.zip``,
+    ``interrupted_model.zip``) and one level down (``checkpoints/``,
+    ``best_model/``).
+    """
+    parent = Path(checkpoint).parent
+    for run_dir in (parent, parent.parent):
+        if (run_dir / POOL_DIR).is_dir():
+            return run_dir / POOL_DIR
+    return None
+
+
+def restore_opponent_pool(pool: OpponentPool, checkpoint: str | Path) -> dict[str, Any] | None:
+    """Refill ``pool`` with the members it had when ``checkpoint`` was saved; None when there is nothing to restore.
+
+    The newest ``pool.max_size`` snapshots saved up to the checkpoint's own
+    step, from the ``opponent_pool/`` of the checkpoint's run directory.
+    Returns what ``config.json`` records under ``resume.opponent_pool``.
+    """
+    source = resume_pool_dir(checkpoint)
+    if source is None:
+        return None
+    if not pool.load_from_disk(source, max_timestep=int(checkpoint_metadata(checkpoint)["num_timesteps"])):
+        return None
+    return {"restored_from": str(source), "timesteps": [int(meta["timestep"]) for meta in pool.metadata]}
+
+
+def _check_pool_fits(pool: OpponentPool, model: Any) -> None:
+    """Restored pool weights must be for the resumed policy's architecture (workers would fail on them mid-run)."""
+    expected = {name: tuple(value.shape) for name, value in model.policy.state_dict().items()}
+    for params, meta in zip(pool.models, pool.metadata, strict=True):
+        if {name: tuple(value.shape) for name, value in params.items()} != expected:
+            raise ValueError(
+                f"the restored opponent snapshot of timestep {meta['timestep']} is not for the policy "
+                f"--resume-from loaded ({type(model.policy).__name__}): its parameters differ in name or shape"
+            )
+
+
 def _checkpoint_has_action_descriptors(path: str | Path) -> bool:
     """Return True if an SB3 archive's observation space includes ``action_descriptors``."""
-    from gymnasium import spaces
+    from reinforcetactics.rl.saved_policy import checkpoint_has_action_descriptors
+
+    return checkpoint_has_action_descriptors(path)
+
+
+def checkpoint_action_space(path: str | Path) -> Any:
+    """The action space an SB3 archive records, read from its metadata (no weights are loaded)."""
     from stable_baselines3.common.save_util import json_to_data
 
     meta = checkpoint_metadata(path)
-    obs_space = json_to_data(json.dumps({"observation_space": meta.get("observation_space")})).get("observation_space")
-    return isinstance(obs_space, spaces.Dict) and "action_descriptors" in obs_space.spaces
+    return json_to_data(json.dumps({"action_space": meta.get("action_space")})).get("action_space")
+
+
+def follow_resume_action_space(parser: argparse.ArgumentParser, args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Make the run's action space the ``--resume-from`` checkpoint's; a setting that contradicts it is a usage error.
+
+    A policy only continues on the action space it was trained on:
+    ``Discrete(n)`` is ``flat_discrete`` with ``max_flat_actions`` n,
+    ``MultiDiscrete`` is ``multi_discrete``. Where neither the command line
+    nor the ``--config`` file names ``env.action_space_type`` /
+    ``env.max_flat_actions``, the checkpoint's value replaces the default
+    (a run recorded when the default was ``multi_discrete`` continues with
+    the command that started it). Where one does and differs, SB3 would
+    refuse the checkpoint only after the run directory existed.
+    """
+    try:
+        space = checkpoint_action_space(args.resume_from)
+    except ValueError as exc:
+        parser.error(f"--resume-from: {exc}")
+    if isinstance(space, spaces.Discrete):
+        kind = "flat_discrete"
+    elif isinstance(space, spaces.MultiDiscrete):
+        kind = "multi_discrete"
+    else:
+        parser.error(
+            f"--resume-from: checkpoint '{args.resume_from}' records the action space {space!r}; this script "
+            "continues Discrete (flat_discrete) and MultiDiscrete (multi_discrete) policies"
+        )
+    if not resolved.given("action_space_type"):
+        args.action_space_type = kind
+    elif args.action_space_type != kind:
+        parser.error(
+            f"--resume-from: checkpoint '{args.resume_from}' was trained on {kind} ({space!r}), not on "
+            f"{args.action_space_type}. Leave out --action-space (with --config: env.action_space_type) to "
+            "continue on the checkpoint's action space"
+        )
+    if kind == "flat_discrete":
+        if not resolved.given("max_flat_actions"):
+            args.max_flat_actions = int(space.n)
+        elif int(args.max_flat_actions) != int(space.n):
+            parser.error(
+                f"--resume-from: checkpoint '{args.resume_from}' has {int(space.n)} flat actions, not "
+                f"{args.max_flat_actions}. Leave out --max-flat-actions (with --config: env.max_flat_actions) "
+                "to continue with the checkpoint's"
+            )
+    try:
+        # The other settings must hold for the action space the run now has.
+        training_config(args)
+    except (TypeError, ValueError) as exc:
+        parser.error(f"--resume-from: with the checkpoint's action space ({kind}): {exc}")
+
+
+def follow_resume_recorded_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume-from`` with the :data:`RESUME_KEPT_SETTINGS` its run recorded, unless a flag names one.
+
+    Read from the ``config.json`` of the checkpoint's run directory; a
+    checkpoint without one (a bootstrap stage's, say) keeps the values in
+    effect. Only with the opponent pool, the one reader of the gate. A flag
+    on the command line wins, with a warning when it differs; a default or a
+    ``--config`` value gives way to the recorded one
+    (:func:`reinforcetactics.experiments.run_context.resume_settings`). Sets
+    ``args``, ``args._resume_recorded_settings`` (what ``config.json``
+    records under ``resume``) and ``args._resume_notes`` (what the run logs
+    once its log is open).
+    """
+    args._resume_recorded_settings = None
+    args._resume_notes = []
+    found = checkpoint_run_record(args.resume_from) if args.use_opponent_pool else None
+    if found is None:
+        return
+    record, path = found
+    recorded = {
+        key: record[key]
+        for key in RESUME_KEPT_SETTINGS
+        if isinstance(record.get(key), (int, float)) and not isinstance(record.get(key), bool)
+    }
+    if not recorded:
+        return
+    kept, args._resume_notes = resume_settings(
+        recorded,
+        {key: getattr(args, key) for key in recorded},
+        on_command_line=resolved.explicit,
+        options={key: "--" + key.replace("_", "-") for key in recorded},
+        source=f"recorded in {path}",
+        in_config_file=[key for key in recorded if resolved.given(key) and key not in resolved.explicit],
+    )
+    for key, value in kept.items():
+        setattr(args, key, value)
+    args._resume_recorded_settings = {"source": str(path), **recorded}
+
+
+def checkpoint_map_seed(path: str | Path) -> int | None:
+    """The seed of the generated map an SB3 archive's policy trained on, when its env recorded one."""
+    settings = getattr(checkpoint_action_space(path), "policy_env_settings", None) or {}
+    seed = settings.get("map_seed")
+    return None if seed is None else int(seed)
 
 
 def _apply_ppo_resume_overrides(model: Any, args: argparse.Namespace, explicit_keys: set[str]) -> None:
@@ -147,67 +369,78 @@ def _apply_ppo_resume_overrides(model: Any, args: argparse.Namespace, explicit_k
 def build_env_kwargs(args) -> dict[str, Any]:
     """StrategyGameEnv parameters shared by the training and evaluation envs.
 
-    Every EnvConfig field self-play honours. ``engine_overrides``, the
-    observation scales and ``fog_of_war`` used to be dropped between the
-    config and the env, so a config's balance overlay or fog of war trained
-    the default game without a word. ``flat_action_version`` is resolved
-    here: an explicit value wins, else a ``--resume-from`` flat_discrete
-    checkpoint keeps the table it was trained on, else the latest.
+    Every EnvConfig field (``EnvConfig.to_env_kwargs``) except the opponent,
+    which the self-play workers, the bot workers and the eval env each set
+    themselves. Three settings follow a ``--resume-from`` checkpoint unless
+    given explicitly: the discount (potential-based shaping is only
+    policy-invariant for the trainer's own), the action descriptors its
+    observation space has, and its ``flat_action_version`` (an explicit
+    value wins, else the checkpoint's table, else the latest).
+    (:func:`follow_resume_action_space` has set the action space itself.)
+
+    Without a map file, ``map_seed`` names the one generated map every env
+    of the run plays, the eval env included: the run seed, or on a resume
+    the map the checkpoint's policy trained on when its env recorded one.
+    With a map file there is no ``map_seed`` (the keys stay the config's).
     """
-    enabled_units = _enabled_units_list(args.enabled_units)
-    pad_to_size = tuple(args.pad_to_size) if args.pad_to_size else None
+    cfg = training_config(args)
     explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
     resume_from = getattr(args, "resume_from", None)
-    gamma = float(checkpoint_metadata(resume_from)["gamma"]) if (resume_from and "gamma" not in explicit_ppo) else args.gamma
+    gamma = (
+        float(checkpoint_metadata(resume_from)["gamma"]) if (resume_from and "gamma" not in explicit_ppo) else cfg.ppo.gamma
+    )
     include_descriptors = bool(
-        getattr(args, "include_action_descriptors", False)
-        or policy_requires_action_descriptors(getattr(args, "policy", "MultiInputPolicy"))
+        cfg.env.include_action_descriptors
+        or policy_requires_action_descriptors(cfg.ppo.policy)
         or (resume_from and _checkpoint_has_action_descriptors(resume_from))
     )
-    return {
-        "map_file": args.map_file,
-        "max_steps": args.max_steps,
-        "max_turns": args.max_turns,
-        "reward_config": args.reward_config,
-        "enabled_units": enabled_units or None,
-        "action_space_type": args.action_space_type,
-        "max_flat_actions": args.max_flat_actions,
-        "max_actions_per_turn": args.max_actions_per_turn,
-        # Potential-based shaping is only policy-invariant for the
-        # trainer's own discount.
-        "gamma": gamma,
-        "pad_to_size": pad_to_size,
-        "fog_of_war": args.fog_of_war,
-        "engine_overrides": args.engine_overrides,
-        "gold_scale": args.gold_scale,
-        "turn_scale": args.turn_scale,
-        "unit_count_scale": args.unit_count_scale,
-        # The bot workers' and the eval env's seat (self-play workers follow
-        # --swap-players).
-        "agent_seat": args.agent_seat,
-        "per_turn_potential": bool(getattr(args, "per_turn_potential", False)),
-        "include_action_descriptors": include_descriptors,
-        "flat_action_version": resolve_flat_action_version(
-            args.flat_action_version,
-            action_space_type=args.action_space_type,
+    generated_map: dict[str, Any] = {}
+    if cfg.env.map_file is None:
+        recorded = checkpoint_map_seed(resume_from) if resume_from else None
+        generated_map["map_seed"] = cfg.seed if recorded is None else recorded
+    return cfg.env.to_env_kwargs(
+        gamma=gamma,
+        exclude=("opponent", "opponent_kwargs"),
+        enabled_units=cfg.env.enabled_units or None,
+        pad_to_size=tuple(cfg.env.pad_to_size) if cfg.env.pad_to_size else None,
+        include_action_descriptors=include_descriptors,
+        flat_action_version=resolve_flat_action_version(
+            cfg.env.flat_action_version,
+            action_space_type=cfg.env.action_space_type,
             checkpoint_path=resume_from,
         ),
-    }
+        **generated_map,
+    )
 
 
-def run_record(args, env_kwargs: dict[str, Any], model=None) -> dict[str, Any]:
+def run_record(args, env_kwargs: dict[str, Any], model=None, *, restored_pool: dict[str, Any] | None = None) -> dict[str, Any]:
     """What ``config.json`` records: the arguments, with the env settings as resolved.
 
     ``env_kwargs`` is what :func:`build_env_kwargs` resolved, which is what
     every env was built with. ``vars(args)`` alone recorded
     ``flat_action_version: null`` whether a resume kept a version-1 table or
-    a cold start used the latest policy encoding.
+    a cold start used the latest policy encoding. With the resumed ``model``,
+    the PPO settings are the ones the archive carries, and ``resume`` says
+    where the run started: the checkpoint, its step count, and whether the
+    opponent pool was restored (``restored_pool``, from
+    :func:`restore_opponent_pool`) or starts ``"fresh"``.
     """
     record = {k: v for k, v in vars(args).items() if not k.startswith("_")}
     record["flat_action_version"] = env_kwargs["flat_action_version"]
     record["include_action_descriptors"] = env_kwargs["include_action_descriptors"]
     record["env_kwargs"] = dict(env_kwargs)
+    # The --config fields this run does not read (parse_args warned about them).
+    record["ignored_config_fields"] = list(getattr(args, "_ignored_config_fields", ()))
     if args.resume_from and model is not None:
+        record["resume"] = {
+            "from": str(args.resume_from),
+            "start_num_timesteps": int(model.num_timesteps),
+            "opponent_pool": (restored_pool or "fresh") if args.use_opponent_pool else None,
+        }
+        recorded = getattr(args, "_resume_recorded_settings", None)
+        if recorded:
+            # What the resumed run recorded (parse_args kept these unless a flag differs).
+            record["resume"]["recorded_settings"] = recorded
         # A continuation inherits PPO settings from the archive unless explicitly
         # overridden via CLI/config. Retain the requested values separately.
         keys = (
@@ -231,6 +464,23 @@ def run_record(args, env_kwargs: dict[str, Any], model=None) -> dict[str, Any]:
             record[key] = value
         record["ppo_schedule_progress_remaining_at_resume"] = model._current_progress_remaining
     return record
+
+
+def setting_warnings(args) -> list[str]:
+    """Settings a run accepts but that are known to train badly (configs/self_play/self_play.yaml says why)."""
+    warnings = []
+    if not args.map_file:
+        warnings.append(
+            "No --map-file: every env plays one generated 20x20 map, chosen by --seed (on a --resume-from, by the "
+            "seed its checkpoint recorded), not a curated map. Pass a map with --map-file "
+            "(configs/self_play/self_play.yaml uses maps/1v1/skirmish.csv)"
+        )
+    if args.max_turns is None:
+        warnings.append(
+            f"No --max-turns: a game ends only by a win or at --max-steps ({args.max_steps} agent steps), where it "
+            "is truncated without a result. Truncated games count as no win, for the win rate and for the pool gate"
+        )
+    return warnings
 
 
 def _per_call(freq: int, n_envs: int) -> int:
@@ -279,30 +529,57 @@ class SelfPlayEvalCallback(PeriodicEvalCallback):
 
 
 def train_self_play(args) -> Path:
+    """Self-play (or mixed) training; returns the run directory. See :func:`run_self_play`."""
+    return run_self_play(args).run_dir
+
+
+def run_self_play(args, *, argv: Sequence[str] | None = None) -> RunContext:
     """
-    Self-play (or mixed) training.
+    Self-play (or mixed) training in a run directory of its own.
 
     Args:
-        args: Parsed command-line arguments
+        args: Parsed command-line arguments (:func:`parse_args`)
+        argv: The command line to record (default: ``sys.argv``)
 
     Returns:
-        Path to the log directory
+        The run's context, closed: ``run_dir``, ``status`` (completed, or
+        interrupted by a stop signal) and ``exit_code``. A failure raises,
+        after ``run_status.json`` has recorded it.
     """
     mixed = args.mode == "mixed"
-    bot_ratio = args.bot_ratio if mixed else 0.0
 
-    logger.info("\n" + "=" * 60)
+    logger.info("\n%s", "=" * 60)
     logger.info("Mixed Training (Self-Play + Bots)" if mixed else "Self-Play Training")
-    logger.info("=" * 60 + "\n")
+    logger.info("%s\n", "=" * 60)
 
     # Resolved before any output exists: it reads a --resume-from
     # checkpoint's flat table, which can fail.
+    cfg = training_config(args)
     env_kwargs = build_env_kwargs(args)
 
-    # Create output directories
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_dir = Path(args.log_dir) / f"{'mixed_training' if mixed else 'self_play'}_{timestamp}"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    run = RunContext(
+        new_run_dir(args.log_dir, "mixed_training" if mixed else "self_play", seed=args.seed),
+        trainer="train_self_play.py",
+        seed=args.seed,
+        argv=argv,
+    )
+    with run:
+        # Before any env or model exists, so a run that dies building them still says what it was.
+        config_path = run.write_config(run_record(args, env_kwargs))
+        logger.info("Saved config to %s", config_path)
+        for level, message in getattr(args, "_resume_notes", ()):
+            logger.log(level, "%s", message)
+        for warning in setting_warnings(args):
+            logger.warning("%s", warning)
+        _train(args, cfg, env_kwargs, run)
+    return run
+
+
+def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContext) -> None:
+    """Build the envs and the model, train ``args.total_timesteps`` steps (or to a stop signal), save."""
+    mixed = args.mode == "mixed"
+    bot_ratio = args.bot_ratio if mixed else 0.0
+    log_dir = run.run_dir
 
     checkpoint_dir = log_dir / "checkpoints"
     checkpoint_dir.mkdir(exist_ok=True)
@@ -310,13 +587,17 @@ def train_self_play(args) -> Path:
     pool_dir = log_dir / "opponent_pool" if args.use_opponent_pool else None
 
     # Set random seed
-    set_random_seed(args.seed)
+    seed_everything(args.seed)
 
     # Create opponent pool if enabled
     opponent_pool = None
+    restored_pool = None
     if args.use_opponent_pool:
         opponent_pool = OpponentPool(max_size=args.pool_size, selection_strategy=args.pool_strategy, save_dir=str(pool_dir))
         logger.info("Created opponent pool (max size: %d, strategy: %s)", args.pool_size, args.pool_strategy)
+        if args.resume_from:
+            # Before the envs exist: each SubprocVecEnv worker gets a copy of the pool as it is now.
+            restored_pool = restore_opponent_pool(opponent_pool, args.resume_from)
 
     logger.info("Env: %s", env_kwargs)
 
@@ -341,25 +622,15 @@ def train_self_play(args) -> Path:
     vec_env = VecMonitor(vec_env)
 
     # Evaluate against a fixed scripted bot: a self-play eval opponent moves
-    # with the learner, so its win rate says nothing about progress.
+    # with the learner, so its win rate says nothing about progress. On the
+    # training envs' map: env_kwargs carries the map file or the map seed.
     eval_env = make_maskable_env(opponent=args.eval_opponent, seed=args.seed + 10_000, **env_kwargs)
 
+    model = None
+    start_steps: int | None = None
     try:
-        # Import MaskablePPO / TurnDiscountedMaskablePPO
-        algo_cls: Any
-        try:
-            if getattr(args, "turn_discounting", False):
-                from reinforcetactics.rl.ppo_extensions import TurnDiscountedMaskablePPO
-
-                algo_cls = TurnDiscountedMaskablePPO
-                logger.info("Using TurnDiscountedMaskablePPO")
-            else:
-                from sb3_contrib import MaskablePPO
-
-                algo_cls = MaskablePPO
-                logger.info("Using MaskablePPO from sb3-contrib")
-        except ImportError:
-            raise ImportError("sb3-contrib is required for self-play training. Install with: pip install sb3-contrib")
+        algo_cls: Any = ppo_class(cfg.ppo)
+        logger.info("Using %s", algo_cls.__name__)
 
         # Create or load model
         if args.resume_from:
@@ -385,30 +656,36 @@ def train_self_play(args) -> Path:
                     env_version,
                 )
                 stamp_flat_action_version(model, env_version)
+            if opponent_pool is not None and restored_pool:
+                _check_pool_fits(opponent_pool, model)
+                logger.info(
+                    "Restored %d pool opponents (timesteps %s) from %s; their win rates restart at 0.5",
+                    opponent_pool.size,
+                    restored_pool["timesteps"],
+                    restored_pool["restored_from"],
+                )
+            elif opponent_pool is not None:
+                logger.warning(
+                    "No opponent pool to restore: the checkpoint's run directory has no %s/ with snapshots up to its "
+                    "step. The pool starts empty and fills from this run's snapshots",
+                    POOL_DIR,
+                )
+            # The record again, now with the PPO settings the archive carries.
+            run.write_config(run_record(args, env_kwargs, model, restored_pool=restored_pool))
         else:
-            from reinforcetactics.rl.bootstrap import _resolve_policy_kwargs
-
-            policy = resolve_policy_spec(getattr(args, "policy", "MultiInputPolicy"))
-            model = algo_cls(
-                policy,
-                vec_env,
-                learning_rate=args.learning_rate,
-                n_steps=args.n_steps,
-                batch_size=args.batch_size,
-                n_epochs=args.n_epochs,
-                gamma=args.gamma,
-                gae_lambda=args.gae_lambda,
-                clip_range=args.clip_range,
-                ent_coef=args.ent_coef,
-                vf_coef=args.vf_coef,
-                max_grad_norm=args.max_grad_norm,
-                verbose=1,
-                tensorboard_log=str(log_dir / "tensorboard"),
-                device=args.device,
-                # ppo.policy_kwargs (net_arch, features extractor); dotted class
-                # names resolved the way the curriculum runner resolves them.
-                policy_kwargs=_resolve_policy_kwargs(args.policy_kwargs),
+            # ppo.policy and ppo.policy_kwargs (net_arch, features extractor;
+            # dotted class names resolved) as the curriculum runner builds
+            # them. Unseeded, as this trainer's model always was: the global
+            # RNGs above and the envs' seeds make a run repeatable.
+            model = build_ppo(
+                cfg.ppo, vec_env, seed=None, tensorboard_log=str(log_dir / "tensorboard"), device=args.device, verbose=1
             )
+
+        # --total-timesteps is this run's own budget. A resumed model keeps
+        # its step counter, and the run trains the budget on top of it.
+        start_steps = int(model.num_timesteps) if args.resume_from else 0
+        budget = int(args.total_timesteps)
+        run.record(start_num_timesteps=start_steps, requested_timesteps=budget)
 
         # Create callbacks
         callbacks: list[BaseCallback] = []
@@ -438,20 +715,19 @@ def train_self_play(args) -> Path:
 
         callbacks.append(SelfPlayEvalCallback(eval_env, log_dir, args, start_step=model.num_timesteps))
 
-        # Save training config
-        config = run_record(args, env_kwargs, model)
-        config_path = log_dir / "config.json"
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(
-                config,
-                f,
-                indent=2,
-                default=lambda obj: f"{obj.__module__}.{obj.__qualname__}" if isinstance(obj, type) else str(obj),
-            )
-        logger.info("Saved config to %s", config_path)
+        # Ends learn() at the next env step after SIGTERM / Ctrl-C.
+        callbacks.append(StopTrainingCallback(lambda: run.stop_requested))
 
         # Train
-        logger.info("Starting training for %s timesteps...", f"{args.total_timesteps:,}")
+        if args.resume_from:
+            logger.info(
+                "Resuming at %s timesteps: training %s more, to %s",
+                f"{start_steps:,}",
+                f"{budget:,}",
+                f"{start_steps + budget:,}",
+            )
+        else:
+            logger.info("Starting training for %s timesteps...", f"{budget:,}")
         logger.info("Opponent update frequency: %d timesteps", args.opponent_update_freq)
         if mixed:
             logger.info("Bot ratio: %.2f%% (opponent: %s)", bot_ratio * 100, args.bot_opponent)
@@ -460,35 +736,74 @@ def train_self_play(args) -> Path:
             logger.info("Min win rate for pool: %.2f%%", args.min_win_rate_for_pool * 100)
 
         self_play_callback.prime_opponents(model)
-        model.learn(
-            total_timesteps=args.total_timesteps,
-            callback=CallbackList(callbacks),
-            progress_bar=args.progress_bar,
-            # Continue the step counter (and schedules) of a resumed run.
-            reset_num_timesteps=not args.resume_from,
-        )
+        try:
+            model.learn(
+                total_timesteps=budget,
+                callback=CallbackList(callbacks),
+                progress_bar=args.progress_bar,
+                # A resumed model continues its step counter (and schedules);
+                # SB3 then trains ``budget`` steps on top of it.
+                reset_num_timesteps=not args.resume_from,
+            )
+        except Exception:
+            # A terminal's Ctrl-C reaches the env workers too, so after a
+            # stop request the next env step can fail on a dead worker.
+            # That is the stop, not a crash: the model is intact, save it.
+            if not run.stop_requested:
+                raise
+            logger.warning("Training ended with an error after the stop signal; saving the model", exc_info=True)
 
-        # Save final model
-        final_path = log_dir / "final_model.zip"
-        save_model_atomically(model, final_path)
-        logger.info("Training complete! Model saved to %s", final_path)
+        # One read: what is saved and what is recorded must agree, whatever arrives later.
+        stopped = run.stop_requested
+        model_path = log_dir / (INTERRUPTED_MODEL if stopped else FINAL_MODEL)
+        save_model_atomically(model, model_path)
 
-        # Save final statistics
+        try:
+            final_win_rate = self_play_callback._get_average_win_rate()
+        except Exception:
+            if not stopped:
+                raise
+            # The game counts live in the env workers, which a Ctrl-C stops too.
+            logger.warning("Could not read the final win rate from the env workers", exc_info=True)
+            final_win_rate = None
+        trained = int(model.num_timesteps) - start_steps
         stats = {
-            "total_timesteps": args.total_timesteps,
-            "final_win_rate": self_play_callback._get_average_win_rate(),
+            "status": INTERRUPTED if stopped else COMPLETED,
+            # The model's step counter (a resumed checkpoint's own steps included),
+            # the part of it this run trained, and the budget this run was given.
+            "total_timesteps": int(model.num_timesteps),
+            "start_num_timesteps": start_steps,
+            "trained_timesteps": trained,
+            "requested_timesteps": budget,
+            "final_win_rate": final_win_rate,
             "win_rate_history": self_play_callback.win_rate_history,
             "pool_additions": self_play_callback.pool_additions,
             "pool_size": opponent_pool.size if opponent_pool else 0,
         }
-        stats_path = log_dir / "final_stats.json"
-        with open(stats_path, "w", encoding="utf-8") as f:
-            json.dump(stats, f, indent=2)
-    finally:
-        vec_env.close()
-        eval_env.close()
+        write_json_atomic(log_dir / (INTERRUPTED_STATS if stopped else FINAL_STATS), stats)
 
-    return log_dir
+        if stopped:
+            run.record(model=model_path.name)
+            left = budget - trained
+            logger.warning(
+                "Training stopped by a signal after %s of this run's %s timesteps. Model saved to %s%s",
+                f"{trained:,}",
+                f"{budget:,}",
+                model_path,
+                f"; to train the rest: --resume-from {model_path} --total-timesteps {left}" if left > 0 else "",
+            )
+        else:
+            run.finish(model=model_path.name)
+            logger.info("Training complete! Model saved to %s", model_path)
+    finally:
+        if model is not None:
+            run.record(total_timesteps=int(model.num_timesteps))
+            if start_steps is not None:
+                run.record(trained_timesteps=int(model.num_timesteps) - start_steps)
+        # Through the run: after a second signal the workers are ended, not
+        # asked to close (their pipes may be mid-step, and close() would wait).
+        run.close(vec_env, "the training envs")
+        run.close(eval_env, "the eval env")
 
 
 _ARG_TO_CONFIG_PATH = {
@@ -594,9 +909,7 @@ IGNORED_FIELD_HINTS: dict[str, str] = {
     "algorithm": "this script trains MaskablePPO by self-play; 'mixed' needs --mode mixed (or self_play.mixed_training: true)",
     "warm_start_path": "use --resume-from to continue a checkpoint",
     "curriculum.*": "read only by train_bootstrap.py",
-    "ppo.use_action_masking": "self-play always trains MaskablePPO with masks",
     "ppo.lr_schedule": "not implemented for the SB3 trainers; the learning rate is constant",
-    "ppo.purchase_explore_eps": "only the curriculum runner installs the purchase-exploration hook",
     "self_play.snapshot_freq": "read only by train_feudal_rl.py",
     "env.opponent": "the bot workers' opponent, read only in mixed mode (--mode mixed)",
     "env.opponent_kwargs": "the bot workers' opponent kwargs, read only in mixed mode (--mode mixed)",
@@ -609,31 +922,24 @@ IGNORED_FIELD_HINTS: dict[str, str] = {
     "eval.seed_offset": "read only by train_bootstrap.py",
     "eval.resample_eval_seeds": "read only by train_bootstrap.py",
     "eval.best_eligible_after": "read only by train_bootstrap.py",
-    "logging.tensorboard": "TensorBoard logs always go to <log-dir>/tensorboard",
     "feudal.*": "read only by train_feudal_rl.py",
     "alphazero.*": "read only by train_alphazero.py",
 }
 
 
-def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.ArgumentParser:
-    """Build the argument parser, with defaults taken from the config if given.
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser.
 
-    ``cfg`` (an already-loaded :class:`TrainingConfig`) takes precedence
-    over ``config_path``.
+    The options in ``_ARG_TO_CONFIG_PATH`` declare no default here: theirs
+    is the config's value (the dataclass defaults with :data:`BASE_DEFAULTS`
+    over them, then ``--config``), which :func:`parse_args` sets before
+    parsing. ``--help`` shows the values in effect.
     """
-    pre_parser = argparse.ArgumentParser(add_help=False)
-    pre_parser.add_argument("--config", type=str, default=None, help="Path to YAML/JSON training config")
-    pre_parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Make config fields this script does not read an error (default: a warning)",
-    )
-
     parser = argparse.ArgumentParser(
         description="Train RL agents with self-play",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        parents=[pre_parser],
     )
+    add_config_arguments(parser)
 
     # Training mode
     parser.add_argument(
@@ -649,235 +955,199 @@ def build_parser(config_path: str | None = None, *, cfg=None) -> argparse.Argume
     parser.add_argument(
         "--swap-players",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="Draw the agent's seat (player 1 or 2) per episode",
     )
-    parser.add_argument(
-        "--opponent-update-freq", type=int, default=10000, help="How often to update opponent model (timesteps)"
-    )
+    parser.add_argument("--opponent-update-freq", type=int, help="How often to update opponent model (timesteps)")
 
     # Opponent pool settings
-    parser.add_argument("--use-opponent-pool", action="store_true", help="Use pool of historical opponents")
-    parser.add_argument("--pool-size", type=int, default=10, help="Maximum size of opponent pool")
+    parser.add_argument(
+        "--use-opponent-pool",
+        action=argparse.BooleanOptionalAction,
+        help="Use pool of historical opponents (--no-use-opponent-pool turns off a config's pool)",
+    )
+    parser.add_argument("--pool-size", type=int, help="Maximum size of opponent pool")
     parser.add_argument(
         "--pool-strategy",
         type=str,
-        default="uniform",
         choices=["uniform", "recent", "prioritized", "pfsp"],
         help="Opponent selection strategy",
     )
-    parser.add_argument("--add-to-pool-freq", type=int, default=50000, help="How often to add model to pool (timesteps)")
+    parser.add_argument("--add-to-pool-freq", type=int, help="How often to add model to pool (timesteps)")
     parser.add_argument(
         "--min-win-rate-for-pool",
         type=float,
-        default=0.55,
-        help="Minimum win rate (over the games since the previous pool check) to add the model to the pool",
+        help="Minimum win rate (over the games since the previous pool check) to add the model to the pool "
+        "(with --resume-from: the resumed run's, unless given here)",
     )
     parser.add_argument(
         "--latest-opponent-prob",
         type=float,
-        default=0.0,
         help="Once the pool has entries, the per-episode probability of playing the latest snapshot instead of "
-        "a pool sample. 0.0 (default) plays a pool sample every episode, as before",
+        "a pool sample. 0.0 plays a pool sample every episode",
     )
 
     # Mixed training settings
-    parser.add_argument("--bot-ratio", type=float, default=0.3, help="Fraction of workers playing a bot (mixed mode)")
+    parser.add_argument("--bot-ratio", type=float, help="Fraction of workers playing a bot (mixed mode)")
     parser.add_argument(
         "--bot-opponent",
         type=str,
-        default="bot",
         choices=accepted_names(),
         help="Scripted opponent of the bot workers (mixed mode)",
     )
     parser.add_argument(
         "--bot-opponent-kwargs",
         type=json.loads,
-        default=None,
         help="Constructor kwargs for --bot-opponent as a JSON object (e.g. '{\"max_actions\": 10}')",
     )
 
     # Environment settings
-    parser.add_argument("--map-file", type=str, default=None, help="Map CSV (default: random 20x20 map)")
+    parser.add_argument("--map-file", type=str, help="Map CSV (none: random 20x20 map)")
     parser.add_argument(
         "--action-space",
         dest="action_space_type",
         type=str,
-        default="multi_discrete",
         choices=["multi_discrete", "flat_discrete"],
-        help="Action space type",
+        help="Action space type (with --resume-from: the checkpoint's, whatever the default)",
     )
-    parser.add_argument("--max-flat-actions", type=int, default=512, help="Action-space size for flat_discrete")
+    parser.add_argument(
+        "--max-flat-actions",
+        type=int,
+        help="Action-space size for flat_discrete (with --resume-from: the checkpoint's, whatever the default)",
+    )
     parser.add_argument(
         "--flat-action-version",
         type=int,
-        default=None,
         choices=FLAT_ACTION_VERSIONS,
-        help="Flat policy encoding for actions and unit readiness (default: resume the saved version, else the latest)",
+        help="Flat policy encoding for actions and unit readiness (none: resume the saved version, else the latest)",
     )
-    parser.add_argument("--max-turns", type=int, default=None, help="Game-turn limit before a draw (default: none)")
-    parser.add_argument(
-        "--max-actions-per-turn", type=int, default=None, help="Per-turn action budget for both seats (default: none)"
-    )
-    parser.add_argument(
-        "--reward-config", type=json.loads, default=None, help="Reward weights as a JSON object (overrides env defaults)"
-    )
+    parser.add_argument("--max-turns", type=int, help="Game-turn limit before a draw (none: no limit)")
+    parser.add_argument("--max-actions-per-turn", type=int, help="Per-turn action budget for both seats (none: no budget)")
+    parser.add_argument("--reward-config", type=json.loads, help="Reward weights as a JSON object (overrides env defaults)")
     parser.add_argument(
         "--pad-to-size",
         type=int,
         nargs=2,
-        default=None,
         metavar=("PAD_H", "PAD_W"),
         help="Zero-pad observations to this size (flat_discrete only)",
     )
-    parser.add_argument("--n-envs", type=int, default=8, help="Number of parallel environments")
-    parser.add_argument("--max-steps", type=int, default=200, help="Maximum steps per episode")
+    parser.add_argument("--n-envs", type=int, help="Number of parallel environments")
+    parser.add_argument("--max-steps", type=int, help="Maximum steps per episode")
     parser.add_argument(
         "--subprocess",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="Run envs in worker processes (SubprocVecEnv); --no-subprocess uses DummyVecEnv",
     )
-    parser.add_argument("--enabled-units", type=str, default=None, help="Comma-separated list of enabled unit types")
-    parser.add_argument(
-        "--fog-of-war", action=argparse.BooleanOptionalAction, default=False, help="Partial observability for both seats"
-    )
+    parser.add_argument("--enabled-units", type=str, help="Comma-separated list of enabled unit types")
+    parser.add_argument("--fog-of-war", action=argparse.BooleanOptionalAction, help="Partial observability for both seats")
     parser.add_argument(
         "--agent-seat",
         type=parse_agent_seat,
-        default=1,
         help="Seat of the bot workers (mixed mode) and the eval env: 1, 2 or random (drawn per episode). "
         "Self-play workers follow --swap-players.",
     )
     parser.add_argument(
         "--per-turn-potential",
         action=argparse.BooleanOptionalAction,
-        default=False,
         help="Apply potential-based shaping only at game-turn boundaries",
     )
     parser.add_argument(
         "--include-action-descriptors",
         action=argparse.BooleanOptionalAction,
-        default=False,
         help="Include action_descriptors in flat_discrete observations (auto-enabled for SpatialPointerPolicy)",
     )
     parser.add_argument(
         "--engine-overrides",
         type=json.loads,
-        default=None,
         help="Sparse overlay over the engine constants as a JSON object (see EnvConfig.engine_overrides)",
     )
-    parser.add_argument("--gold-scale", type=float, default=None, help="Observation tanh divisor for gold (default: env's)")
-    parser.add_argument(
-        "--turn-scale", type=float, default=None, help="Observation tanh divisor for the turn (default: env's)"
-    )
-    parser.add_argument(
-        "--unit-count-scale", type=float, default=None, help="Observation tanh divisor for unit counts (default: env's)"
-    )
+    parser.add_argument("--gold-scale", type=float, help="Observation tanh divisor for gold")
+    parser.add_argument("--turn-scale", type=float, help="Observation tanh divisor for the turn")
+    parser.add_argument("--unit-count-scale", type=float, help="Observation tanh divisor for unit counts")
 
     # Training settings
-    parser.add_argument("--total-timesteps", type=int, default=5000000, help="Total training timesteps")
-    parser.add_argument("--seed", type=int, default=0, help="Random seed")
-    parser.add_argument("--device", type=str, default="auto", help="Device: cpu, cuda, or auto")
+    parser.add_argument(
+        "--total-timesteps",
+        type=int,
+        help="Timesteps this run trains. With --resume-from they are ADDITIONAL steps, on top of the "
+        "checkpoint's own (a bootstrap checkpoint keeps the curriculum's count)",
+    )
+    parser.add_argument("--seed", type=int, help="Random seed")
+    parser.add_argument("--device", type=str, help="Device: cpu, cuda, or auto")
+    parser.add_argument(
+        "--torch-threads", type=int, default=None, help="Cap torch's intra-op threads (default: torch's own choice)"
+    )
     parser.add_argument("--progress-bar", action=argparse.BooleanOptionalAction, default=True, help="Show SB3's progress bar")
 
     # PPO hyperparameters
     parser.add_argument(
         "--policy",
         type=str,
-        default="MultiInputPolicy",
         help="Policy class: 'MultiInputPolicy', 'SpatialPointerPolicy', or a dotted 'pkg.module.Class' path",
     )
     parser.add_argument(
         "--turn-discounting",
         action=argparse.BooleanOptionalAction,
-        default=False,
         help="Discount PPO returns and GAE only at game-turn boundaries (TurnDiscountedMaskablePPO)",
     )
-    parser.add_argument("--learning-rate", type=float, default=3e-4, help="Learning rate")
-    parser.add_argument("--n-steps", type=int, default=2048, help="Number of steps per update")
-    parser.add_argument("--batch-size", type=int, default=64, help="Batch size")
-    parser.add_argument("--n-epochs", type=int, default=10, help="Number of epochs per update")
+    parser.add_argument("--learning-rate", type=float, help="Learning rate")
+    parser.add_argument("--n-steps", type=int, help="Number of steps per update")
+    parser.add_argument("--batch-size", type=int, help="Batch size")
+    parser.add_argument("--n-epochs", type=int, help="Number of epochs per update")
     parser.add_argument(
-        "--gamma", type=float, default=0.99, help="Discount for PPO and shaping (a resume inherits the checkpoint's discount)"
+        "--gamma", type=float, help="Discount for PPO and shaping (a resume inherits the checkpoint's discount)"
     )
-    parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
-    parser.add_argument("--clip-range", type=float, default=0.2, help="PPO clip range")
-    parser.add_argument("--ent-coef", type=float, default=0.05, help="Entropy coefficient")
-    parser.add_argument("--vf-coef", type=float, default=0.5, help="Value function coefficient")
-    parser.add_argument("--max-grad-norm", type=float, default=0.5, help="Max gradient norm")
+    parser.add_argument("--gae-lambda", type=float, help="GAE lambda")
+    parser.add_argument("--clip-range", type=float, help="PPO clip range")
+    parser.add_argument("--ent-coef", type=float, help="Entropy coefficient")
+    parser.add_argument("--vf-coef", type=float, help="Value function coefficient")
+    parser.add_argument("--max-grad-norm", type=float, help="Max gradient norm")
     parser.add_argument(
         "--policy-kwargs",
         type=json.loads,
-        default=None,
         help="MaskablePPO policy_kwargs as a JSON object (ignored with --resume-from, which keeps the checkpoint's)",
     )
 
     # Evaluation settings
-    parser.add_argument("--eval-freq", type=int, default=10000, help="Evaluation frequency (timesteps)")
-    parser.add_argument(
-        "--n-eval-episodes", type=int, default=10, help="Evaluation episodes per seat (the same seeds in both seats)"
-    )
+    parser.add_argument("--eval-freq", type=int, help="Evaluation frequency (timesteps)")
+    parser.add_argument("--n-eval-episodes", type=int, help="Evaluation episodes per seat (the same seeds in both seats)")
     parser.add_argument(
         "--eval-opponent",
         type=str,
-        default="bot",
         choices=accepted_names(),
         help="Fixed scripted opponent the model is evaluated against (with --config: self_play.eval_opponent)",
     )
-    parser.add_argument("--checkpoint-freq", type=int, default=50000, help="Checkpoint save frequency (timesteps)")
+    parser.add_argument("--checkpoint-freq", type=int, help="Checkpoint save frequency (timesteps)")
 
     # Logging settings
-    parser.add_argument("--log-dir", type=str, default="./logs", help="Logging directory")
-    parser.add_argument("--resume-from", type=str, default=None, help="Path to checkpoint to resume from")
-
-    if cfg is None and config_path:
-        from reinforcetactics.rl.config import load_config
-
-        cfg = load_config(config_path)
-    if cfg is not None:
-        from reinforcetactics.rl.config import config_to_argparse_defaults
-
-        defaults = config_to_argparse_defaults(cfg, _ARG_TO_CONFIG_PATH)
-        # ``self_play.mixed_training: true`` selects mixed mode unless
-        # --mode is given on the command line.
-        if cfg.self_play.mixed_training:
-            defaults["mode"] = "mixed"
-        parser.set_defaults(**defaults)
+    parser.add_argument("--log-dir", type=str, help="Directory the run's own directory is created in")
+    parser.add_argument(
+        "--resume-from",
+        type=str,
+        default=None,
+        help="Checkpoint to continue: its weights, PPO settings and step counter. The run trains "
+        "--total-timesteps more steps in a new run directory, and with --use-opponent-pool restores the "
+        "opponent_pool/ of the checkpoint's run directory when it has one",
+    )
+    logsetup.add_log_level_argument(parser)
 
     return parser
 
 
-def _detect_explicit_ppo_overrides(
-    parser: argparse.ArgumentParser,
-    argv: list[str] | None,
-    raw_config: dict[str, Any] | None,
-) -> set[str]:
-    """Identify which PPO hyperparameters were explicitly specified via ``--config`` or CLI."""
-    explicit: set[str] = set()
-    if raw_config and isinstance(raw_config.get("ppo"), dict):
-        for key in _PPO_OVERRIDABLE_KEYS:
-            if key in raw_config["ppo"]:
-                explicit.add(key)
+def _explicit_ppo_overrides(resolved: ResolvedCli) -> set[str]:
+    """The PPO hyperparameters the user chose, on the command line or in the ``--config`` file's ``ppo`` section.
 
-    opt_to_dest: dict[str, str] = {}
-    for action in parser._actions:
-        if action.dest in _PPO_OVERRIDABLE_KEYS:
-            for opt in action.option_strings:
-                opt_to_dest[opt] = action.dest
-
-    tokens = sys.argv[1:] if argv is None else list(argv)
-    for tok in tokens:
-        if not tok.startswith("-"):
-            continue
-        flag = tok.split("=", 1)[0]
-        if flag in opt_to_dest:
-            explicit.add(opt_to_dest[flag])
-    return explicit
+    A ``--resume-from`` run keeps the checkpoint's value for every other one.
+    """
+    return {key for key in _PPO_OVERRIDABLE_KEYS if resolved.given(key)}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line and validate the settings the run will use.
+
+    One path for every setting (:func:`reinforcetactics.rl.cli_config.resolve_cli_config`):
+    the config dataclass defaults with :data:`BASE_DEFAULTS` over them, then
+    ``--config``, then the flags. So ``parse_args([])`` and ``--config`` with
+    an empty file give the same settings.
 
     With ``--config``, the fields this run's mode does not read are
     reported: a warning, or an ``IgnoredConfigFieldError`` with ``--strict``.
@@ -887,40 +1157,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     is a usage error. The run then uses the validated values: the returned
     arguments carry them as coerced (``--reward-config '{"win": "1e3"}'``
     becomes 1000.0, bot kwargs ``{"max_actions": 10.0}`` become 10), not as
-    typed. Validation used to coerce a copy that was then thrown away, so
-    such values passed here and the envs rejected them raw.
+    typed. The validated config rides along as ``args._cfg``.
 
     The vec-env builder's own worker checks run here too
     (:func:`reinforcetactics.rl.self_play.check_worker_split`): in mixed
     mode ``env.opponent: self`` passes config validation (and argparse does
     not check config-seeded defaults against ``--bot-opponent``'s choices),
     but leaves the bot workers without a scripted opponent. So does a
-    ``--resume-from`` checkpoint that does not exist. Each used to fail only
-    once the run had created its log directory.
-    """
-    from reinforcetactics.rl.config import check_ignored_config_fields, effective_config, load_config, read_config_tree
+    ``--resume-from`` checkpoint that does not exist. Each would otherwise
+    fail only once the run had created its directory.
 
-    pre_parser = argparse.ArgumentParser(add_help=False)
-    pre_parser.add_argument("--config", type=str, default=None)
-    pre_args, _ = pre_parser.parse_known_args(argv)
-    raw_cfg = read_config_tree(pre_args.config) if pre_args.config else None
-    cfg = load_config(pre_args.config) if pre_args.config else None
-    parser = build_parser(cfg=cfg)
-    args = parser.parse_args(argv)
-    args._explicit_ppo_overrides = _detect_explicit_ppo_overrides(parser, argv, raw_cfg)
-    if cfg is not None:
-        check_ignored_config_fields(
-            cfg,
-            consumed_config_fields(args.mode, args.use_opponent_pool),
-            entry_point=f"train_self_play.py --mode {args.mode}",
-            strict=args.strict,
-            algorithms=consumed_algorithms(args.mode),
-            hints=IGNORED_FIELD_HINTS,
-        )
-    try:
-        effective_config(cfg, args, _ARG_TO_CONFIG_PATH, convert={"enabled_units": _enabled_units_list}, write_back=True)
-    except (TypeError, ValueError) as exc:
-        parser.error(str(exc))
+    With ``--resume-from`` the action space is the checkpoint's
+    (:func:`follow_resume_action_space`): it replaces the default, and a
+    different one given on the command line or in the file is a usage error.
+    The pool gate is the resumed run's (:func:`follow_resume_recorded_settings`)
+    unless ``--min-win-rate-for-pool`` is given.
+    """
+    parser = build_parser()
+    resolved = resolve_cli_config(
+        parser,
+        argv,
+        arg_to_config=_ARG_TO_CONFIG_PATH,
+        base_defaults=BASE_DEFAULTS,
+        entry_point=lambda a: f"train_self_play.py --mode {a.mode}",
+        consumed=lambda a: consumed_config_fields(a.mode, a.use_opponent_pool),
+        algorithms=lambda a: consumed_algorithms(a.mode),
+        hints=IGNORED_FIELD_HINTS,
+        convert={"enabled_units": _enabled_units_list},
+        # ``self_play.mixed_training: true`` selects mixed mode unless
+        # --mode is given on the command line.
+        extra_defaults=lambda cfg: {"mode": "mixed"} if cfg.self_play.mixed_training else {},
+    )
+    args = resolved.args
+    args._cfg = resolved.config
+    args._ignored_config_fields = resolved.ignored
+    args._explicit_ppo_overrides = _explicit_ppo_overrides(resolved)
+    if args.torch_threads is not None and args.torch_threads < 1:
+        parser.error("--torch-threads must be >= 1")
     try:
         check_worker_split(
             args.n_envs,
@@ -938,29 +1211,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # MaskablePPO.load, like the flat-table version read, also tries the
         # path with ".zip" appended.
         parser.error(f"--resume-from: checkpoint '{args.resume_from}' does not exist")
+    if args.resume_from:
+        follow_resume_action_space(parser, args, resolved)
+        follow_resume_recorded_settings(args, resolved)
     return args
 
 
-def main(argv: list[str] | None = None):
-    """Main entry point."""
+def main(argv: list[str] | None = None) -> int:
+    """Main entry point. Returns the exit code: 0, or ``128 + signal`` for a run a signal stopped."""
     args = parse_args(argv)
+    logsetup.configure_logging(args.log_level, default="INFO")
 
     # Set device
-    if args.device == "auto":
-        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    args.device = resolve_device(args.device)
+    torch_threads = limit_torch_threads(args.torch_threads)
 
     # Print settings
     logger.info("Starting training on %s", args.device)
+    logger.info("Torch threads: %d", torch_threads)
     logger.info("Mode: %s", args.mode)
     logger.info("Total timesteps: %s", f"{args.total_timesteps:,}")
     logger.info("Parallel envs: %d", args.n_envs)
     logger.info("Opponent pool: %s", "enabled" if args.use_opponent_pool else "disabled")
 
     # Train
-    log_dir = train_self_play(args)
+    run = run_self_play(args, argv=sys.argv if argv is None else [Path(__file__).name, *argv])
 
-    logger.info("Training complete! Logs saved to: %s", log_dir)
+    if run.status == COMPLETED:
+        logger.info("Training complete! Logs saved to: %s", run.run_dir)
+    else:
+        logger.warning("Training %s (exit code %d). Logs saved to: %s", run.status, run.exit_code, run.run_dir)
+    return run.exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

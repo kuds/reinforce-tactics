@@ -84,10 +84,11 @@ env:
   # Discrete head and makes 512-head checkpoints unusable as warm starts.
   #
   # engine_overrides: optional sparse overlay over the non-YAML engine
-  # constants (constants.py). Unset here: the run plays the deployed engine,
-  # the one the scripted-bot ladder was measured on. v50-v52a's
-  # damage_model: hp_scaled and unit_data W cost 300 are deliberately not
-  # back-ported (docs/validation_run_config.md). Example of the syntax:
+  # constants (reinforcetactics/rules.py). Unset here: the run plays the
+  # deployed engine, the one the scripted-bot ladder was measured on.
+  # v50-v52a's damage_model: hp_scaled and unit_data W cost 300 are
+  # deliberately not back-ported (docs/validation_run_config.md). Example
+  # of the syntax:
   #
   # engine_overrides:
   #   starting_gold: 250
