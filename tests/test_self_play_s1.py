@@ -864,11 +864,16 @@ class TestTrainSelfPlayRun:
                 return super()._on_step()
 
         monkeypatch.setattr(train_script, "StopTrainingCallback", TermAtStep40)
+        config = tmp_path / "run.yaml"
+        config.write_text("algorithm: self_play\n", encoding="utf-8")
+        logs = tmp_path / "logs"
         with caplog.at_level("WARNING"):
-            code = train_script.main([*TINY_RUN, "--total-timesteps", "100000", "--log-dir", str(tmp_path)])
+            code = train_script.main(
+                ["--config", str(config), *TINY_RUN, "--total-timesteps", "100000", "--log-dir", str(logs)]
+            )
 
         assert code == 143
-        (run_dir,) = tmp_path.iterdir()
+        (run_dir,) = logs.iterdir()
         status = _json(run_dir / "run_status.json")
         assert (status["status"], status["exit_code"]) == ("interrupted", 143)
         assert status["signal"] == {"number": 15, "name": "SIGTERM"} and status["forced"] is False
@@ -876,8 +881,9 @@ class TestTrainSelfPlayRun:
         assert (status["trained_timesteps"], status["requested_timesteps"]) == (40, 100000)
         assert MaskablePPO.load(run_dir / "interrupted_model.zip", device="cpu").num_timesteps == 40
         assert _json(run_dir / "interrupted_stats.json")["status"] == "interrupted"
-        # The budget is this run's own, so the message gives the steps it had left.
-        assert f"--resume-from {run_dir / 'interrupted_model.zip'} --total-timesteps 99960" in caplog.text
+        # The budget is this run's own, so the message gives the steps it had left. Its settings are not the
+        # checkpoint's, so the message names the config too.
+        assert f"--config {config} --resume-from {run_dir / 'interrupted_model.zip'} --total-timesteps 99960" in caplog.text
         # Nothing that says "finished".
         assert not (run_dir / "final_model.zip").exists() and not (run_dir / "final_stats.json").exists()
 

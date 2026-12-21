@@ -17,6 +17,7 @@
 import importlib.util
 import json
 import logging
+import shlex
 from pathlib import Path
 
 import numpy as np
@@ -745,6 +746,18 @@ class TestSelfPlayDefaults:
     def test_the_shipped_config_has_nothing_to_warn_about(self, train_script):
         args = train_script.parse_args(["--config", str(REPO_ROOT / "configs/self_play/self_play.yaml"), "--strict"])
         assert train_script.setting_warnings(args) == []
+
+    def test_the_usage_examples_start_from_the_shipped_config(self, train_script):
+        """The first three passed none: games cut off at 200 steps, +/-1000 rewards and no pool."""
+        usage = train_script.__doc__.partition("Usage")[2].partition("Frequencies")[0].replace("\\\n", " ")
+        prefix = "python scripts/train/train_self_play.py "
+        commands = [line.strip().removeprefix(prefix) for line in usage.splitlines() if line.strip().startswith(prefix)]
+        assert len(commands) == 4 and sum("--resume-from" in command for command in commands) == 1
+        for command in commands:
+            assert "--config configs/self_play/self_play.yaml" in command
+            if "--resume-from" not in command:  # its checkpoint is a placeholder
+                args = train_script.parse_args(shlex.split(command))
+                assert (args.max_steps, args.use_opponent_pool) == (7400, True)
 
     def test_a_run_logs_them(self, train_script, tmp_path, caplog):
         args = train_script.parse_args([*TINY_RUN, "--total-timesteps", "32", "--log-dir", str(tmp_path)])

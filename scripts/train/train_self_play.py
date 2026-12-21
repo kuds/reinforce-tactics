@@ -11,24 +11,31 @@ Features:
 - Win rate tracking and model selection
 - Evaluation against a fixed scripted bot
 
-Usage:
-    # Basic self-play training
-    python train_self_play.py --map-file maps/1v1/beginner.csv --max-turns 60
+Usage (from the repository root):
+    # Self-play with an opponent pool on the shipped settings
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml --strict
 
-    # With opponent pool
-    python train_self_play.py --map-file maps/1v1/beginner.csv --max-turns 60 --use-opponent-pool --pool-size 10
+    # The same on another map
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml --map-file maps/1v1/beginner.csv
 
     # Mixed training (half the workers against SimpleBot, half self-play)
-    python train_self_play.py --mode mixed --bot-ratio 0.5
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml --mode mixed --bot-ratio 0.5
 
-    # From a config file (env / ppo / self_play / eval / logging sections are
-    # honoured; fields this script does not read are reported, and are an
-    # error with --strict)
-    python train_self_play.py --config configs/self_play/self_play.yaml --strict
+    # Train a checkpoint for 2,000,000 more timesteps (see below), with the config its run was started with
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml \\
+        --resume-from logs/self_play_xxx/checkpoints/self_play_100000_steps.zip --total-timesteps 2000000
 
-    # Train a checkpoint for 2,000,000 more timesteps (see below)
-    python train_self_play.py --resume-from logs/self_play_xxx/checkpoints/self_play_100000_steps.zip \\
-        --total-timesteps 2000000
+Start from a config file. Without one the script uses its bare defaults,
+which are not the shipped settings: a game is cut off at 200 agent steps even
+with ``--max-turns``, a win or a loss pays +/-1000 instead of 50 to 80, and
+there is no opponent pool. The env, ppo, self_play, eval and logging sections
+are honoured; fields this script does not read are reported, and are an error
+with ``--strict``.
+
+``--resume-from`` takes the weights, the policy and the step counter from the
+checkpoint. The map, the padding, the limits, the rewards and the opponent
+pool's options are the command's, so repeat the ``--config`` file and the
+flags the run was started with.
 
 Frequencies (``--opponent-update-freq``, ``--add-to-pool-freq``,
 ``--eval-freq``, ``--checkpoint-freq``) are in environment timesteps; they are
@@ -821,12 +828,16 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
         if stopped:
             run.record(model=model_path.name)
             left = budget - trained
+            config = f"--config {args.config} " if args.config else ""
             logger.warning(
                 "Training stopped by a signal after %s of this run's %s timesteps. Model saved to %s%s",
                 f"{trained:,}",
                 f"{budget:,}",
                 model_path,
-                f"; to train the rest: --resume-from {model_path} --total-timesteps {left}" if left > 0 else "",
+                f"; to train the rest, repeat this run's other flags with: "
+                f"{config}--resume-from {model_path} --total-timesteps {left}"
+                if left > 0
+                else "",
             )
         else:
             run.finish(model=model_path.name)
