@@ -16,10 +16,21 @@ Why:
     economic and HQ capture decisions nearly invisible to early actions.
 
     Turn-level discounting stretches the effective GAE credit-assignment window
-    from <1 game turn to 20-100 game turns without increasing micro-action
-    variance, and pairs with ``per_turn_potential=True`` in
+    from <1 game turn to 20-100 game turns, and pairs with
+    ``per_turn_potential=True`` in
     :class:`~reinforcetactics.rl.gym_env.StrategyGameEnv` to preserve exact
     Ng et al. (1999) potential-based shaping invariance.
+
+Cost:
+    The advantages spread more widely, because GAE then sums every TD error of
+    a turn undamped. With equal, independent TD errors and 20-turn games, this
+    buffer gives 2.2, 3.1 and 3.9 times the per-step standard deviation at 8,
+    16 and 26 steps per turn with ``gae_lambda=0.95``, and 1.4, 1.9 and 2.4
+    times with ``gae_lambda=0.8``. In the same simulation the longer window
+    credits effects three or more turns later that the critic misses clearly
+    better, and effects the critic already sees less well. ``gae_lambda`` acts
+    per game turn here, so a value chosen for per-step discounting covers a
+    much longer window; choose it for this mode.
 """
 
 from __future__ import annotations
