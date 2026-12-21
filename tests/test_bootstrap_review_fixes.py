@@ -327,6 +327,14 @@ class TestPreflight:
                 {"ppo": {"policy_kwargs": {"features_extractor_class": "reinforcetactics.rl.bootstrap.Nope"}}},
                 "ppo.policy_kwargs.features_extractor_class cannot be imported",
             ),
+            (
+                {"ppo": {"policy_kwargs": {"activation_fn": "torch.nn.Nope"}}},
+                "ppo.policy_kwargs.activation_fn cannot be imported",
+            ),
+            (
+                {"ppo": {"policy_kwargs": {"optimizer_class": "AdamW"}}},
+                "ppo.policy_kwargs.optimizer_class string 'AdamW' is not dotted",
+            ),
             ({"seed": 2**32}, "seed must be at most 2\\*\\*32 - 1"),
         ],
     )

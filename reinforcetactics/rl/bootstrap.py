@@ -497,7 +497,8 @@ def preflight_config(cfg: TrainingConfig) -> None:
         ValueError: no curriculum stages; a seed numpy cannot take; a
             ``ppo.device`` torch cannot parse; a ``ppo.policy`` that cannot
             be imported or cannot read the game's dict observations; a
-            ``policy_kwargs.features_extractor_class`` that cannot be imported.
+            ``policy_kwargs`` class (:func:`resolve_policy_kwargs`) that
+            cannot be imported.
     """
     if not cfg.curriculum.stages:
         raise ValueError("cfg.curriculum.stages is empty; nothing to run")
@@ -519,7 +520,7 @@ def preflight_config(cfg: TrainingConfig) -> None:
     try:
         resolve_policy_kwargs(cfg.ppo.policy_kwargs)
     except (ImportError, AttributeError, ValueError) as exc:
-        raise ValueError(f"ppo.policy_kwargs.features_extractor_class cannot be imported: {exc}") from None
+        raise ValueError(f"ppo.policy_kwargs.{exc}") from None
 
 
 def check_turn_shaping_as_trained(cfg: TrainingConfig, run_dir: ConfigPath | None = None) -> str | None:

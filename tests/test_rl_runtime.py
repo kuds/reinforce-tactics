@@ -210,6 +210,31 @@ class TestResolvePolicyKwargs:
         with pytest.raises(AttributeError):
             resolve_policy_kwargs({"features_extractor_class": "reinforcetactics.rl.extractors.NoSuchClass"})
 
+    def test_activation_and_optimizer_strings_become_classes(self):
+        """They passed through as strings, and the model build failed with "'str' object is not callable"."""
+        given = {"activation_fn": "torch.nn.Tanh", "optimizer_class": "torch.optim.AdamW", "net_arch": [8]}
+        assert resolve_policy_kwargs(given) == {
+            "activation_fn": torch.nn.Tanh,
+            "optimizer_class": torch.optim.AdamW,
+            "net_arch": [8],
+        }
+        policy = build_ppo(_ppo(policy_kwargs=given), _vec_env(), seed=0).policy
+        assert isinstance(policy.optimizer, torch.optim.AdamW)
+        assert isinstance(policy.mlp_extractor.policy_net[1], torch.nn.Tanh)
+
+    @pytest.mark.parametrize(
+        ("key", "value", "error", "message"),
+        [
+            ("activation_fn", "Tanh", ValueError, "activation_fn string 'Tanh' is not dotted"),
+            ("activation_fn", "torch.nn.NoSuch", AttributeError, "activation_fn cannot be imported"),
+            ("activation_fn", "torch.nn.functional.relu", ValueError, "activation_fn must name a class"),
+            ("optimizer_class", "no_such_module.Adam", ImportError, "optimizer_class cannot be imported"),
+        ],
+    )
+    def test_a_bad_reference_names_its_key(self, key, value, error, message):
+        with pytest.raises(error, match=message):
+            resolve_policy_kwargs({key: value})
+
 
 class TestPPOClass:
     def test_class_per_config(self):
