@@ -477,6 +477,14 @@ python3 scripts/eval/evaluate_checkpoint.py \
     --episodes 60 --mode both --seed 100000 --output "$RUN/retention-$MILESTONE.json"
 ```
 
+Add `--mirrored-maps` to score every selected stage on a left-right mirrored
+copy of its map as well (`mirrored:<stage>` in the report). Every curriculum map
+puts player 1 at the top left, so the gates cannot tell a policy that plays well
+from one that learned positions. A behaviour-cloned pointer policy that won 235
+of 240 sampled games on Beginner, Intermediate and Skirmish won 119 of 240 on
+their mirrored copies. No PPO policy that finished the curriculum has been
+checked yet.
+
 Compare the same earlier stages across successive checkpoints using the same
 evaluation seeds. Inspect wins, draws and losses in each seat and mode,
 wins by HQ capture and elimination, captures by structure type, and how

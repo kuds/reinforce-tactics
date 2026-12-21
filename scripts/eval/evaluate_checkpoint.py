@@ -36,6 +36,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--transfer-map", type=Path, help="Also evaluate this unseen map using the milestone opponent and clock"
     )
+    parser.add_argument(
+        "--mirrored-maps",
+        action="store_true",
+        help="Also evaluate every selected stage on a left-right mirrored copy of its map: a large drop means the "
+        "policy learned the training maps' positions",
+    )
     parser.add_argument("--episodes", type=int, default=60, help="Episode count per seat and policy mode (default 60)")
     parser.add_argument("--seed", type=int, default=100_000, help="First held-out episode seed (default 100000)")
     parser.add_argument("--mode", choices=("greedy", "stochastic", "both"), default="both")
@@ -54,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             args.stage or [],
             through_stage=args.through_stage,
             transfer_map=args.transfer_map,
+            mirrored_maps=args.mirrored_maps,
             config_source="supplied_yaml" if args.config else "run_resolved_config",
             n_episodes=args.episodes,
             seed=args.seed,

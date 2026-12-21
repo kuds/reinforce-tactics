@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -228,6 +229,28 @@ def write_eval_report(path: str | Path, record: Mapping[str, Any]) -> Path:
     return path
 
 
+def _mirrored_stages(panel: Sequence[CurriculumStage], directory: Path) -> list[CurriculumStage]:
+    """The same stages on left-right mirrored copies of their maps, written to ``directory``.
+
+    Every curriculum map puts player 1's headquarters at the top left, so a
+    policy can pass its gates by learning positions. A mirrored map is the
+    same game in positions it has not seen. A map that is its own mirror
+    image is left out.
+    """
+    mirrored = []
+    for index, stage in enumerate(panel):
+        board = FileIO.load_map(stage.map_file)
+        if board is None:
+            raise ValueError(f"Cannot load map {stage.map_file}")
+        flipped = board.iloc[:, ::-1]
+        if (flipped.to_numpy() == board.to_numpy()).all():
+            continue
+        path = directory / f"{index}_{Path(stage.map_file).stem}_mirrored.csv"
+        flipped.to_csv(path, index=False, header=False)
+        mirrored.append(replace(stage, name=f"mirrored:{stage.name}", map_file=str(path)))
+    return mirrored
+
+
 def _retention_stages(cfg: TrainingConfig, through_stage: str, transfer_map: Path | None) -> list[CurriculumStage]:
     """Last stage reached on each map up to the milestone, then an optional unseen map."""
     visited: dict[Path, CurriculumStage] = {}
@@ -262,8 +285,13 @@ def evaluate_checkpoint(
     device: str = "cpu",
     through_stage: str | None = None,
     transfer_map: Path | None = None,
+    mirrored_maps: bool = False,
 ) -> dict[str, Any]:
-    """Score the same bytes on each requested stage using its recorded environment."""
+    """Score the same bytes on each requested stage using its recorded environment.
+
+    With ``mirrored_maps`` every stage is also scored on a mirrored copy of its
+    map (:func:`_mirrored_stages`), as ``mirrored:<stage>``.
+    """
     raw = read_config_tree(config_path)
     cfg = recorded_config_from_dict(raw)
     by_name = {s.name: s for s in cfg.curriculum.stages}
@@ -316,13 +344,17 @@ def evaluate_checkpoint(
     cfg = resolve_config(cfg)
     modes = ("stochastic", "greedy") if mode == "both" else (mode,)
     rows = []
-    for stage in targets:
-        eval_stage = stage.for_evaluation()
-        with closing(make_stage_env(eval_stage, cfg.env, seed=seed, gamma=cfg.ppo.gamma)) as env:
-            scores = {
-                m: score_checkpoint(model, env, n_episodes=n_episodes, seed=seed, deterministic=m == "greedy") for m in modes
-            }
-        rows.append(_stage_entry(cfg, stage, scores))
+    with tempfile.TemporaryDirectory(prefix="mirrored_maps_") as map_dir:
+        if mirrored_maps:
+            targets = [*targets, *_mirrored_stages(targets, Path(map_dir))]
+        for stage in targets:
+            eval_stage = stage.for_evaluation()
+            with closing(make_stage_env(eval_stage, cfg.env, seed=seed, gamma=cfg.ppo.gamma)) as env:
+                scores = {
+                    m: score_checkpoint(model, env, n_episodes=n_episodes, seed=seed, deterministic=m == "greedy")
+                    for m in modes
+                }
+            rows.append(_stage_entry(cfg, stage, scores))
     return {
         "schema_version": 1,
         "kind": "held_out",
