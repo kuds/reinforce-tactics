@@ -517,6 +517,63 @@ class TestEvaluate:
         assert 0.0 <= result["win_rate"] <= 1.0
 
 
+class TestBestModelSelection:
+    """best_feudal.pt was picked on the greedy policy from one seat, which can be stuck at 0 wins while the
+    policy PPO trains wins every game."""
+
+    @staticmethod
+    def _evals(monkeypatch, sampled: list[float], greedy: list[float]) -> list[tuple[bool, list[int], int]]:
+        """``evaluate`` returns these win rates in turn; the calls' (deterministic, seats, episodes per seat)."""
+        calls, scores = [], {False: iter(sampled), True: iter(greedy)}
+
+        def evaluate(agent, env, n_episodes=10, should_stop=None, *, deterministic=True, seats=None):
+            calls.append((deterministic, seats, n_episodes))
+            rate = next(scores[deterministic])
+            seat = {"wins": 0, "losses": 0, "draws": 0, "win_rate": rate, "draw_rate": 0.0, "loss_rate": 1 - rate}
+            result = dict.fromkeys(("mean_reward", "std_reward", "mean_length", "invalid_action_rate"), 0.0)
+            return {**result, "win_rate": rate, "by_seat": {str(s): seat for s in seats}}
+
+        monkeypatch.setattr(FeudalRLAgent, "evaluate", evaluate)
+        return calls
+
+    @staticmethod
+    def _best(run) -> dict:
+        saved = torch.load(run.run_dir / "best_model" / "best_feudal.pt", map_location="cpu", weights_only=True)
+        return saved["training_state"]
+
+    def test_the_sampled_policy_selects_and_the_greedy_one_is_reported(self, script, tmp_path, monkeypatch, capsys):
+        config = tmp_path / "seats.yaml"
+        config.write_text("env:\n  agent_seat: random\n")
+        calls = self._evals(monkeypatch, sampled=[0.5, 0.25], greedy=[0.0, 1.0])
+        args = _args(script, tmp_path, "--config", str(config), "--eval-freq", "16")
+        run = script.run_feudal_rl(args, argv=["t"])
+        assert calls == [(False, [1, 2], 1), (True, [1, 2], 1)] * 2
+        best = self._best(run)
+        assert (best["total_timesteps"], best["best_eval_win_rate"]) == (16, 0.5)
+        out = capsys.readouterr().out
+        assert "sampled reward=0.0 win_rate=0.50 (seat1=0W/0D/0L seat2=0W/0D/0L)" in out
+        assert "greedy  reward=0.0 win_rate=1.00" in out
+
+    def test_the_eval_settings_of_a_config_are_followed(self, script, tmp_path, monkeypatch):
+        config = tmp_path / "greedy.yaml"
+        config.write_text("eval:\n  eval_deterministic: true\n  eval_both_modes: false\n  eval_seats: [2]\n")
+        calls = self._evals(monkeypatch, sampled=[], greedy=[0.5])
+        script.run_feudal_rl(_args(script, tmp_path, "--strict", "--config", str(config)), argv=["t"])
+        assert calls == [(True, [2], 1)]
+
+    def test_a_resume_against_another_opponent_starts_the_best_score_over(self, script, tmp_path, monkeypatch):
+        """A run that won every game against noop never saved a best model against the opponent that followed."""
+        self._evals(monkeypatch, sampled=[1.0, 0.25, 0.25], greedy=[0.0] * 3)
+        first = script.run_feudal_rl(_args(script, tmp_path, "--opponent", "noop"), argv=["t"])
+        resume = ["--resume", str(first.run_dir / "final_model.pt"), "--total-timesteps", "48"]
+
+        same = script.run_feudal_rl(_args(script, tmp_path, *resume, "--opponent", "noop"), argv=["t"])
+        assert not (same.run_dir / "best_model" / "best_feudal.pt").exists()
+        other = script.run_feudal_rl(_args(script, tmp_path, *resume, "--opponent", "random"), argv=["t"])
+        best = self._best(other)
+        assert (best["best_eval_win_rate"], best["best_eval_on"]["opponent"]) == (0.25, "random")
+
+
 # --------------------------------------------------------------------------
 # Checkpoints carry the env settings an opponent must play under
 # --------------------------------------------------------------------------

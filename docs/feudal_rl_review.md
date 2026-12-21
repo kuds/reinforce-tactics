@@ -123,6 +123,15 @@ old form (`level`), and `--resume` continues it there unless
 horizon, and records them in the new run's `config.json`. A flag that names
 one takes effect; loading the checkpoint used to undo it without a word.
 
+An eval plays `n_eval_episodes` from each seat the run trains, with the
+sampled policy and then with the greedy one, and prints wins, draws and
+losses per seat for both. `best_model/best_feudal.pt` is picked on the
+sampled policy, the one PPO trains; it was picked on the greedy one, which
+lost every eval game of a run whose training episodes all ended in wins.
+`eval.eval_deterministic`, `eval.eval_both_modes` and `eval.eval_seats` are
+read as in the curriculum. A `--resume` against another opponent, map or
+seat list starts the best score over.
+
 ---
 
 ## Still open

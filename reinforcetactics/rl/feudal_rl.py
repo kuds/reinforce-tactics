@@ -5,7 +5,7 @@ Manager-Worker hierarchy for strategy games
 
 import numbers
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from reinforcetactics.rl.config import FeudalConfig
+from reinforcetactics.rl.evaluation import _outcome_summary
 from reinforcetactics.rl.extractors import SpatialFeatureExtractor
 from reinforcetactics.rl.gym_env import StructuredActionMasks
 from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE_TYPE_ORDER
@@ -1784,9 +1785,22 @@ class FeudalRLAgent:
         modules = (self.feature_extractor, self.manager, self.worker)
         return all(bool(torch.isfinite(p).all()) for module in modules for p in module.parameters())
 
-    def evaluate(self, env, n_episodes: int = 10, should_stop: Callable[[], bool] | None = None) -> dict[str, float]:
+    def evaluate(
+        self,
+        env,
+        n_episodes: int = 10,
+        should_stop: Callable[[], bool] | None = None,
+        *,
+        deterministic: bool = True,
+        seats: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
         """
-        Evaluate the agent over n_episodes, greedily (the manager's and the worker's argmax).
+        Evaluate the agent over ``n_episodes``, or over that many from each of ``seats``.
+
+        ``deterministic`` takes the manager's and the worker's argmax; False
+        samples both, which is the policy PPO trains. ``seats`` sets the
+        env's seat before each episode (``set_agent_seat``) and puts it back
+        afterwards; without it the env's own seat is played.
 
         The env must provide ``structured_action_masks()`` (``TypeError``
         otherwise) and be multi_discrete (``ValueError`` otherwise). Returns ``mean_reward``, ``std_reward`` and ``win_rate``
@@ -1794,10 +1808,14 @@ class FeudalRLAgent:
         ``mean_length`` in steps and ``invalid_action_rate``: the fraction of
         steps the env rejected. A policy stuck on one rejected action shows
         there as a rate near 1 with every episode ``max_steps`` long.
+        ``wins``, ``losses`` and ``draws`` (a game without a winner) are
+        counts, and ``by_seat`` holds them for each seat played (``"1"``,
+        ``"2"``) with their rates.
 
         The agent's own goal state (the goal and horizon counter of the
-        rollout :meth:`collect_rollout` is in the middle of) and each
-        network's train/eval mode are put back afterwards.
+        rollout :meth:`collect_rollout` is in the middle of), each
+        network's train/eval mode and torch's random state are put back
+        afterwards.
 
         ``should_stop`` is asked before every step; once it returns True the
         evaluation ends and the result covers the finished episodes only
@@ -1810,14 +1828,19 @@ class FeudalRLAgent:
         for module in modules:
             module.eval()
 
-        rewards = []
-        lengths = []
-        wins = 0
+        records: list[dict[str, Any]] = []
         invalid = 0
         stopped = False
+        previous_seat = getattr(env, "agent_seat", None)
+
+        # Sampling must not change what a training run draws next.
+        on_gpu = torch.device(self.device).type == "cuda"
+        rng_state = torch.cuda.get_rng_state(self.device) if on_gpu else torch.get_rng_state()
 
         try:
-            for _ in range(n_episodes):
+            for seat_to_play in [seat for seat in seats or (None,) for _ in range(n_episodes)]:
+                if seat_to_play is not None:
+                    env.set_agent_seat(seat_to_play)
                 obs, _ = env.reset()
                 self.reset_goal()
                 ep_reward = 0.0
@@ -1833,7 +1856,9 @@ class FeudalRLAgent:
                     if should_stop is not None and should_stop():
                         stopped = True
                         break
-                    action, _ = self.select_action(obs, deterministic=True, structured_masks=env.structured_action_masks())
+                    action, _ = self.select_action(
+                        obs, deterministic=deterministic, structured_masks=env.structured_action_masks()
+                    )
                     obs, reward, terminated, truncated, info = env.step(action)
                     ep_reward += reward
                     ep_length += 1
@@ -1842,29 +1867,39 @@ class FeudalRLAgent:
                 if stopped:
                     break
 
-                rewards.append(ep_reward)
-                lengths.append(ep_length)
                 invalid += ep_invalid
                 # The env's seat for this episode: with agent_seat="random" it is
                 # drawn per reset, so the agent's construction-time seat is not
                 # necessarily the one it just played.
                 seat = getattr(getattr(env, "unwrapped", env), "agent_player", self.agent_player)
-                if info.get("winner") == seat:
-                    wins += 1
+                winner = info.get("winner")
+                outcome = "draws" if winner is None else "wins" if winner == seat else "losses"
+                records.append({"seat": int(seat), "outcome": outcome, "reward": ep_reward, "length": ep_length})
         finally:
+            if on_gpu:
+                torch.cuda.set_rng_state(rng_state, self.device)
+            else:
+                torch.set_rng_state(rng_state)
+            if seats is not None and previous_seat is not None:
+                env.set_agent_seat(previous_seat)
             self.current_goal, self.goal_step_counter = rollout_goal, rollout_goal_counter
             for module, training in zip(modules, was_training):
                 module.train(training)
 
-        episodes = len(rewards)
-        rewards_arr = np.array(rewards) if rewards else np.zeros(1)
+        summary = _outcome_summary(records)
+        steps = sum(record["length"] for record in records)
         return {
-            "mean_reward": float(rewards_arr.mean()),
-            "std_reward": float(rewards_arr.std()),
-            "win_rate": wins / max(episodes, 1),
-            "episodes": float(episodes),
-            "mean_length": float(np.mean(lengths)) if lengths else 0.0,
-            "invalid_action_rate": invalid / max(sum(lengths), 1),
+            "mean_reward": summary["avg_reward"],
+            "std_reward": float(np.std([record["reward"] for record in records])) if records else 0.0,
+            "win_rate": summary["win_rate"],
+            "episodes": float(len(records)),
+            "mean_length": steps / max(len(records), 1),
+            "invalid_action_rate": invalid / max(steps, 1),
+            **{outcome: summary[outcome] for outcome in ("wins", "losses", "draws")},
+            "by_seat": {
+                str(seat): _outcome_summary([record for record in records if record["seat"] == seat])
+                for seat in sorted({record["seat"] for record in records})
+            },
         }
 
 

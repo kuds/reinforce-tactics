@@ -195,6 +195,7 @@ def _make_training_state(
     last_snapshot_step=0,
     reward_settings: dict[str, float] | None = None,
     map_seed: int | None = None,
+    best_eval_on: dict[str, Any] | None = None,
 ):
     """Pack the resumeable counters/best-metric state into a checkpoint dict.
 
@@ -202,7 +203,8 @@ def _make_training_state(
     snapshot cadence picks up where it left off rather than firing
     immediately on the first post-resume update. ``reward_settings`` (the
     run's :data:`REWARD_SCALES`; the agent itself saves the form) and ``map_seed`` (its generated map's,
-    None on a map file) are what a ``--resume`` keeps.
+    None on a map file) are what a ``--resume`` keeps. ``best_eval_on``
+    (:func:`evaluation_setup`) says what the best eval scores were measured on.
     """
     state: dict[str, Any] = {
         "total_timesteps": int(total_timesteps),
@@ -216,7 +218,27 @@ def _make_training_state(
         state["reward_settings"] = {key: float(value) for key, value in reward_settings.items()}
     if map_seed is not None:
         state["map_seed"] = int(map_seed)
+    if best_eval_on is not None:
+        state["best_eval_on"] = best_eval_on
     return state
+
+
+def evaluation_setup(args, env_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """What this run's eval scores are measured on: the opponent, the map, the seats and the sampled or greedy policy.
+
+    A resumed run keeps its checkpoint's best eval score only while this
+    stays the same: a score against another opponent is not one to beat.
+    """
+    cfg = args._cfg
+    self_play = args.opponent == "self"
+    return {
+        "opponent": args.eval_opponent if self_play else args.opponent,
+        "opponent_kwargs": None if self_play else cfg.env.opponent_kwargs,
+        "map_file": env_kwargs.get("map_file"),
+        "map_seed": env_kwargs.get("map_seed"),
+        "seats": cfg.eval.resolve_eval_seats(cfg.env),
+        "deterministic": cfg.eval.eval_deterministic,
+    }
 
 
 def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], str] | None:
@@ -732,8 +754,20 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
     for group, base_lr in zip(_param_groups(), base_lrs):
         group["initial_lr"] = group["lr"] = base_lr
 
-    best_eval_reward = float(resume_state.get("best_eval_reward", float("-inf")))
-    best_eval_win_rate = float(resume_state.get("best_eval_win_rate", -1.0))
+    eval_on = evaluation_setup(args, env_kwargs)
+    best_eval_reward, best_eval_win_rate = float("-inf"), -1.0
+    if resume_state.get("best_eval_on") == eval_on:
+        best_eval_reward = float(resume_state.get("best_eval_reward", best_eval_reward))
+        best_eval_win_rate = float(resume_state.get("best_eval_win_rate", best_eval_win_rate))
+    elif "best_eval_win_rate" in resume_state:
+        logger.info(
+            "--resume: the checkpoint's best eval score was measured on %s and this run evaluates on %s: "
+            "best_model starts over",
+            resume_state.get("best_eval_on", "the greedy policy (a run from before this was recorded)"),
+            eval_on,
+        )
+    # The mode that selects the best model comes first; the other is only reported.
+    eval_modes = [eval_on["deterministic"]] + ([not eval_on["deterministic"]] if args._cfg.eval.eval_both_modes else [])
     last_eval_step = int(resume_state.get("last_eval_step", total_timesteps))
     last_ckpt_step = int(resume_state.get("last_ckpt_step", total_timesteps))
     if args.n_envs < 1 or args.n_steps < 1:
@@ -765,6 +799,7 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             last_snapshot_step,
             reward_settings={key: getattr(args, key) for key in REWARD_SCALES},
             map_seed=env_kwargs.get("map_seed"),
+            best_eval_on=eval_on,
         )
 
     def stop_requested() -> bool:
@@ -901,7 +936,17 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             # of modular arithmetic so the trigger is robust when n_steps doesn't
             # divide eval_freq cleanly (and won't repeat-fire if eval_freq < n_steps).
             if total_timesteps - last_eval_step >= args.eval_freq or update_idx == num_updates - 1:
-                eval_results = agent.evaluate(eval_env, n_episodes=args.n_eval_episodes, should_stop=stop_requested)
+                evals = [
+                    agent.evaluate(
+                        eval_env,
+                        n_episodes=args.n_eval_episodes,
+                        should_stop=stop_requested,
+                        deterministic=deterministic,
+                        seats=eval_on["seats"],
+                    )
+                    for deterministic in eval_modes
+                ]
+                eval_results = evals[0]
                 if run.stop_requested:
                     # Cut short: scores over a part of the episodes select nothing.
                     break
@@ -913,17 +958,34 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
                         "eval/win_rate": eval_results["win_rate"],
                         "eval/mean_length": eval_results["mean_length"],
                         "eval/invalid_action_rate": eval_results["invalid_action_rate"],
+                        **{
+                            f"eval/{rate}_seat{seat}": outcomes[rate]
+                            for seat, outcomes in eval_results["by_seat"].items()
+                            for rate in ("win_rate", "draw_rate", "loss_rate")
+                        },
+                        **{
+                            f"eval/win_rate_{'greedy' if deterministic else 'stochastic'}": result["win_rate"]
+                            for deterministic, result in zip(eval_modes, evals)
+                        },
                     },
                     total_timesteps,
                 )
-                print(
-                    f"  EVAL [{total_timesteps:,}] reward={eval_results['mean_reward']:.1f} "
-                    f"win_rate={eval_results['win_rate']:.2f} "
-                    f"length={eval_results['mean_length']:.0f} "
-                    f"invalid={eval_results['invalid_action_rate']:.1%}"
-                )
+                for deterministic, result in zip(eval_modes, evals):
+                    seats = " ".join(
+                        f"seat{seat}={outcomes['wins']}W/{outcomes['draws']}D/{outcomes['losses']}L"
+                        for seat, outcomes in result["by_seat"].items()
+                    )
+                    print(
+                        f"  EVAL [{total_timesteps:,}] {'greedy ' if deterministic else 'sampled'} "
+                        f"reward={result['mean_reward']:.1f} "
+                        f"win_rate={result['win_rate']:.2f} ({seats}) "
+                        f"length={result['mean_length']:.0f} "
+                        f"invalid={result['invalid_action_rate']:.1%}"
+                    )
 
-                # Best-model selection: prefer higher win_rate, break ties on
+                # Best-model selection, on the first of ``eval_modes`` (the
+                # sampled policy, which PPO trains, unless eval.eval_deterministic
+                # is set): prefer higher win_rate, break ties on
                 # mean_reward. For win/loss-dominant envs win_rate is the more
                 # meaningful score; reward fluctuates with shaping noise.
                 wr = eval_results["win_rate"]
@@ -1010,7 +1072,10 @@ _ENV_FIELDS_FROM_CFG = frozenset(f"env.{name}" for name in EnvConfig().to_env_kw
 # opponent they used to count as read, so --strict passed a config whose
 # self_play section did nothing.
 _SELF_PLAY_FIELDS = frozenset({"self_play.snapshot_freq", "self_play.pool_size", "self_play.eval_opponent"})
-_COMMON_FIELDS = (frozenset(_ARG_TO_CONFIG_PATH.values()) - _SELF_PLAY_FIELDS) | _ENV_FIELDS_FROM_CFG | {"feudal.*"}
+_EVAL_FIELDS = frozenset({"eval.eval_deterministic", "eval.eval_both_modes", "eval.eval_seats"})
+_COMMON_FIELDS = (
+    (frozenset(_ARG_TO_CONFIG_PATH.values()) - _SELF_PLAY_FIELDS) | _ENV_FIELDS_FROM_CFG | _EVAL_FIELDS | {"feudal.*"}
+)
 
 
 def consumed_config_fields(opponent: str | None = None) -> frozenset[str]:
@@ -1169,7 +1234,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Evaluation args
     parser.add_argument("--eval-freq", type=int, help="Evaluation frequency")
-    parser.add_argument("--n-eval-episodes", type=int, help="Number of evaluation episodes")
+    parser.add_argument("--n-eval-episodes", type=int, help="Evaluation episodes per seat and mode (sampled, then greedy)")
     parser.add_argument("--checkpoint-freq", type=int, help="Checkpoint save frequency")
 
     # Logging args

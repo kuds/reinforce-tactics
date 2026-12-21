@@ -539,6 +539,58 @@ class TestFeudalRLAgentEvaluate:
         # After evaluate the agent should be back in train mode
         assert agent.feature_extractor.training
 
+    def test_evaluate_plays_each_seat_and_counts_draws_apart_from_losses(self):
+        """It played the env's own seat only, and a draw and a loss both showed as "not a win"."""
+
+        class SeatedEnv(MockEnv):
+            agent_seat = "random"
+            agent_player = 1
+            winners = [1, 1, None]
+
+            def __init__(self):
+                super().__init__(episode_length=4)
+                self.seats_played = []
+
+            def set_agent_seat(self, seat):
+                self.agent_seat = seat
+
+            def reset(self, **kwargs):
+                self.agent_player = self.agent_seat
+                self.seats_played.append(self.agent_seat)
+                return super().reset(**kwargs)
+
+            def step(self, action):
+                obs, reward, terminated, truncated, info = super().step(action)
+                if terminated:
+                    info["winner"] = self.winners[(len(self.seats_played) - 1) % 3]
+                return obs, reward, terminated, truncated, info
+
+        env = SeatedEnv()
+        agent = FeudalRLAgent(_make_obs_space(), grid_width=GRID_W, grid_height=GRID_H, device="cpu")
+        results = agent.evaluate(env, n_episodes=3, seats=[1, 2])
+        assert env.seats_played == [1, 1, 1, 2, 2, 2]
+        assert env.agent_seat == "random"  # put back
+        assert (results["wins"], results["losses"], results["draws"], results["episodes"]) == (2, 2, 2, 6)
+        assert results["win_rate"] == pytest.approx(2 / 6)
+        outcomes = {seat: (r["wins"], r["losses"], r["draws"]) for seat, r in results["by_seat"].items()}
+        assert outcomes == {"1": (2, 0, 1), "2": (0, 2, 1)}
+
+    def test_evaluate_can_sample_and_leaves_the_random_stream_alone(self, monkeypatch):
+        agent = FeudalRLAgent(_make_obs_space(), grid_width=GRID_W, grid_height=GRID_H, device="cpu")
+        modes, select_action = [], agent.select_action
+
+        def spy(obs, deterministic=False, **kwargs):
+            modes.append(deterministic)
+            return select_action(obs, deterministic=deterministic, **kwargs)
+
+        monkeypatch.setattr(agent, "select_action", spy)
+        for deterministic in (True, False):
+            state = torch.get_rng_state()
+            agent.evaluate(MockEnv(episode_length=5), n_episodes=1, deterministic=deterministic)
+            assert modes == [deterministic] * 5
+            assert torch.equal(torch.get_rng_state(), state)
+            modes.clear()
+
 
 # ---------------------------------------------------------------------------
 # FeudalRolloutBuffer: edge cases
