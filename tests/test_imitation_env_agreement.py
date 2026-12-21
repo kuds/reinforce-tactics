@@ -40,6 +40,7 @@ from reinforcetactics.core.game_state import GameState, derive_seed
 from reinforcetactics.experiments import run_state
 from reinforcetactics.rl import bootstrap, gym_env, imitation
 from reinforcetactics.rl.config import config_from_dict, load_config
+from reinforcetactics.rl.evaluation import FirstActionPolicy
 from reinforcetactics.rl.imitation import (
     DemonstrationScenario,
     _check_dataset_matches_env,
@@ -702,6 +703,28 @@ def test_the_sanity_eval_plays_the_seats_the_curriculum_evaluates(monkeypatch, e
     monkeypatch.setattr(evaluation, "evaluate_model", evaluate_model)
     results = evaluate_bc_against_bot_ladder(object(), cfg, n_episodes=1, opponents=("simple", "medium"))
     assert calls == [expected, expected] and sorted(results) == ["medium", "simple"]
+
+
+def test_the_sanity_eval_scores_the_first_legal_action_rule_beside_the_clone(tmp_path, capsys):
+    """A clone's win rate is printed and saved next to the rule's over the same games."""
+    sb3_contrib = pytest.importorskip("sb3_contrib")
+    cfg = config_from_dict({**_config(), "eval": {"eval_seats": [1, 2]}})
+    env = _stage_env(cfg)
+    try:
+        model = sb3_contrib.MaskablePPO("MultiInputPolicy", env, n_steps=8, batch_size=8, seed=0, device="cpu")
+    finally:
+        env.close()
+    results = imitation.run_bc_sanity_eval(model, cfg, n_episodes=1, opponents=("noop",), charts_dir=tmp_path)
+    rule = evaluate_bc_against_bot_ladder(FirstActionPolicy(), cfg, n_episodes=1, opponents=("noop",))
+    assert set(results) == {"greedy", "sampling", "first_action"}
+    assert results["first_action"]["noop"]["outcomes"] == rule["noop"]["outcomes"]
+    assert results["first_action"]["noop"]["lengths"] == rule["noop"]["lengths"]
+    printed = capsys.readouterr().out
+    assert printed.count(f"(first-legal-action baseline {rule['noop']['win_rate']:.1%})") == 2  # greedy and sampling
+    for name in ("bc_sanity_eval.json", "bc_sanity_eval_sampling.json"):
+        saved = json.loads((tmp_path / "bc" / name).read_text(encoding="utf-8"))
+        assert saved["first_action_baseline"]["noop"]["win_rate"] == rule["noop"]["win_rate"]
+        assert set(saved["first_action_baseline"]) == set(saved["results"])
 
 
 # ----------------------------------------------------------------------------- one marker name (arch-12)

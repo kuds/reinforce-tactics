@@ -211,6 +211,11 @@ def gate_label(
     return measured
 
 
+# A stall report says so when the last eval's greedy policy chose the first
+# legal action at more than this share of its decisions.
+FIRST_ACTION_RATE_FLAG = 0.95
+
+
 def stall_verdict(
     achieved_win_rate: float | None,
     threshold: float,
@@ -226,6 +231,9 @@ def stall_verdict(
     compared something else. When the gate took the weaker of several
     seats (``seat_aggregate: min``) that is said, and the peak pooled
     ``win_rate`` -- the eval rows' ``win_rate`` column -- is added too.
+    So is a last eval whose greedy policy was the fixed rule "play the first
+    legal action" (``greedy_first_action_rate`` above
+    ``FIRST_ACTION_RATE_FLAG``).
     """
     held = f"patience={patience}" if patience is not None else "the patience window"
     record = gate_record or {}
@@ -239,8 +247,19 @@ def stall_verdict(
             )
         return f"peak win_rate {achieved_win_rate:.1%} did not reach threshold {threshold:.1%}"
 
+    first_rate = record.get("greedy_first_action_rate")
+    first_action = ""
+    if first_rate is not None and float(first_rate) > FIRST_ACTION_RATE_FLAG:
+        first_action = (
+            f"; at the last eval the policy's most likely action was the first legal one at {float(first_rate):.1%} of "
+            "its decisions with a choice, so its greedy play is mostly that fixed rule and not evidence of learning"
+        )
+
     if record.get("confirmations_failed"):
-        return f"the primary gate nominated a checkpoint {record['confirmations_failed']} time(s); fresh confirmation missed threshold {threshold:.1%} each time"
+        return (
+            f"the primary gate nominated a checkpoint {record['confirmations_failed']} time(s); fresh confirmation "
+            f"missed threshold {threshold:.1%} each time{first_action}"
+        )
 
     criterion = str(record.get("criterion", "point"))
     score = str(record.get("score", "win_rate"))
@@ -289,7 +308,7 @@ def stall_verdict(
             f"; {prewindow_passes} eval(s) inside the first {steps:,} stage steps (min_timesteps_before_promotion) "
             "passed but do not count"
         )
-    return verdict
+    return verdict + first_action
 
 
 # ---------------------------------------------------------------------------
@@ -3433,6 +3452,12 @@ def run_final_sanity_eval(
     also carries ``gate_score`` and ``below_threshold`` (None for a rolling
     gate, which one block cannot decide).
 
+    For a flat_discrete policy,
+    :class:`~reinforcetactics.rl.evaluation.FirstActionPolicy` plays the same
+    episodes first. Its win rate is printed with each mode's and returned as
+    ``first_action_win_rate``: a greedy win rate that is no better than this
+    rule's does not show learned play.
+
     With ``output_dir`` (the run directory) the eval is also written to
     ``<output_dir>/sanity_eval.json`` in the held-out report's shape
     (:func:`reinforcetactics.rl.checkpoint_eval.sanity_eval_record`), so the
@@ -3441,7 +3466,7 @@ def run_final_sanity_eval(
     if episodes <= 0 or not result.get("final_model_path") or not result.get("history"):
         return []
     from reinforcetactics.rl.callbacks import gate_statistic
-    from reinforcetactics.rl.evaluation import evaluate_model, z_for_confidence
+    from reinforcetactics.rl.evaluation import FirstActionPolicy, evaluate_model, z_for_confidence
     from reinforcetactics.rl.saved_policy import load_saved_policy
 
     last_stage_name = result["history"][-1]["stage"]
@@ -3460,6 +3485,17 @@ def run_final_sanity_eval(
     gate_record: dict[str, Any] = dict(gate)
     try:
         model = load_saved_policy(result["final_model_path"], device=cfg.ppo.device)
+        baseline: dict[str, Any] | None = None
+        if cfg.env.action_space_type == "flat_discrete":
+            baseline = evaluate_model(
+                FirstActionPolicy(),
+                env,
+                n_episodes=episodes,
+                seed=seed,
+                deterministic=True,
+                seats=seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
+            )
         for deterministic in modes:
             metrics = evaluate_model(
                 model,
@@ -3475,11 +3511,15 @@ def run_final_sanity_eval(
             per_seat = ""
             if len(metrics.get("by_seat") or {}) > 1:
                 per_seat = "  " + " ".join(f"P{s}={v['win_rate']:.1%}" for s, v in metrics["by_seat"].items())
+            first_action = ""
+            if baseline is not None:
+                output["first_action_win_rate"] = baseline["win_rate"]
+                first_action = f"  (first-legal-action baseline WR={baseline['win_rate']:.1%})"
             print(
                 f"Sanity eval ({stage.name} vs {eval_stage.opponent}, "
                 f"{'greedy' if deterministic else 'stochastic'}, n={metrics['episodes']}): "
                 f"pooled WR={metrics['win_rate']:.1%} reward={metrics['avg_reward']:+.1f} "
-                f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}"
+                f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}{first_action}"
             )
             if deterministic == cfg.eval.eval_deterministic:
                 score = gate_statistic(
@@ -3510,23 +3550,30 @@ def run_final_sanity_eval(
                         f"{gate['threshold']:.1%} ({gate['criterion']}, {gate['score']}, seat aggregate={aggregate})."
                     )
         if output_dir is not None:
-            from reinforcetactics.rl.checkpoint_eval import SANITY_EVAL_NAME, sanity_eval_record, write_eval_report
-
-            report = write_eval_report(
-                Path(output_dir) / SANITY_EVAL_NAME,
-                sanity_eval_record(
-                    cfg,
-                    stage,
-                    result["final_model_path"],
-                    model,
-                    {o["deterministic"]: o["metrics"] for o in outputs},
-                    n_episodes=episodes,
-                    seed=seed,
-                    seats=seats,
-                    pair_seat_seeds=cfg.eval.pair_seat_seeds,
-                    gate=gate_record,
-                ),
+            from reinforcetactics.rl.checkpoint_eval import (
+                SANITY_EVAL_NAME,
+                sanity_eval_record,
+                score_from_result,
+                write_eval_report,
             )
+
+            record = sanity_eval_record(
+                cfg,
+                stage,
+                result["final_model_path"],
+                model,
+                {o["deterministic"]: o["metrics"] for o in outputs},
+                n_episodes=episodes,
+                seed=seed,
+                seats=seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
+                gate=gate_record,
+            )
+            if baseline is not None:
+                record["stages"][0]["first_action_baseline"] = score_from_result(
+                    baseline, n_episodes=episodes, seed=seed, pair_seat_seeds=cfg.eval.pair_seat_seeds
+                )
+            report = write_eval_report(Path(output_dir) / SANITY_EVAL_NAME, record)
             logger.info("Sanity eval written to %s", report)
     finally:
         env.close()

@@ -1174,9 +1174,12 @@ def test_final_sanity_matches_gate_score_both_seat_rules_and_rolling_window(
     train_bootstrap._final_sanity_eval({"final_model_path": "model.zip", "history": [{"stage": stage.name}]}, cfg, 10)
     out = capsys.readouterr().out
     assert factory.call_args.args[0].opponent == "difficulty_advanced"
-    assert [c.kwargs["deterministic"] for c in evaluate.call_args_list] == [False, True]
+    # The first-legal-action baseline of a flat_discrete run, then the checkpoint in both modes.
+    assert [c.kwargs["deterministic"] for c in evaluate.call_args_list] == [True, False, True]
+    assert [isinstance(c.args[0], evaluation.FirstActionPolicy) for c in evaluate.call_args_list] == [True, False, False]
+    assert len({c.kwargs["seed"] for c in evaluate.call_args_list}) == 1
     assert all(c.kwargs["seats"] == [1, 2] and c.kwargs["pair_seat_seeds"] is False for c in evaluate.call_args_list)
-    assert out.count("pooled WR=60.0%") == 2
+    assert out.count("pooled WR=60.0%") == out.count("(first-legal-action baseline WR=60.0%)") == 2
     if expected:
         assert out.count(expected) == 1
     if expected is None or criterion == "rolling":

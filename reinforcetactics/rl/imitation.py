@@ -3166,9 +3166,18 @@ def run_bc_sanity_eval(
     charts_dir: str | Any | None = None,
     bc_config: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, dict[str, Any]]]:
-    """Run greedy + sampling BC sanity evaluation vs the bot ladder and optionally save JSONs."""
+    """Run greedy + sampling BC sanity evaluation vs the bot ladder and optionally save JSONs.
+
+    Under flat_discrete, :class:`~reinforcetactics.rl.evaluation.FirstActionPolicy`
+    plays the same games: its win rate is printed with each of the clone's,
+    returned under ``"first_action"`` and written to both files as
+    ``first_action_baseline``. A greedy win rate that is no better than this
+    rule's does not show that the clone learned anything.
+    """
     import json
     from pathlib import Path
+
+    from reinforcetactics.rl.evaluation import FirstActionPolicy
 
     first_stage = cfg.curriculum.stages[0]
     print(
@@ -3205,11 +3214,18 @@ def run_bc_sanity_eval(
                 if len(by_seat) > 1
                 else ""
             )
+            first_action = f" (first-legal-action baseline {baseline[opp]['win_rate']:.1%})" if baseline else ""
             print(
-                f"    BC vs {opp:10s}  WR={m['win_rate']:5.1%}{seat_summary}  reward={m['avg_reward']:+8.1f}  "
+                f"    BC vs {opp:10s}  WR={m['win_rate']:5.1%}{first_action}{seat_summary}  reward={m['avg_reward']:+8.1f}  "
                 f"len={m['avg_length']:5.0f}  turns={m['avg_turns']:5.1f}  "
                 f"W/L/D={m['wins']}/{m['losses']}/{m['draws']}  end={end_reason_summary}"
             )
+
+    baseline: dict[str, dict[str, Any]] = {}
+    if cfg.env.action_space_type == "flat_discrete":
+        baseline = evaluate_bc_against_bot_ladder(
+            FirstActionPolicy(), cfg, n_episodes=n_episodes, opponents=opponents, deterministic=True
+        )
 
     print("  --- greedy (deterministic=True) ---")
     greedy_metrics = evaluate_bc_against_bot_ladder(
@@ -3245,6 +3261,8 @@ def run_bc_sanity_eval(
             "n_episodes_per_opponent": n_episodes,
             "seats": cfg.eval.resolve_eval_seats(cfg.env),
         }
+        if baseline:
+            common["first_action_baseline"] = _distil(baseline)
         (bc_charts_dir / "bc_sanity_eval.json").write_text(
             json.dumps({**common, "deterministic": True, "results": _distil(greedy_metrics)}, indent=2),
             encoding="utf-8",
@@ -3254,4 +3272,7 @@ def run_bc_sanity_eval(
             encoding="utf-8",
         )
 
-    return {"greedy": greedy_metrics, "sampling": sampling_metrics}
+    results = {"greedy": greedy_metrics, "sampling": sampling_metrics}
+    if baseline:
+        results["first_action"] = baseline
+    return results

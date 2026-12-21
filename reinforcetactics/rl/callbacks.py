@@ -932,6 +932,7 @@ class PeriodicEvalCallback(BaseCallback):
                     "mean_top1_prob",
                     "mean_top1_margin",
                     "greedy_disagreement_rate",
+                    "greedy_first_action_rate",
                     "value_mae",
                     "value_bias",
                 ):
@@ -952,6 +953,10 @@ class PeriodicEvalCallback(BaseCallback):
             seats = ""
             if len(m.get("win_rate_by_seat") or {}) > 1:
                 seats = "  seats=" + "/".join(f"P{s}:{wr * 100:.0f}%" for s, wr in m["win_rate_by_seat"].items())
+            # Near 100%, the greedy policy is the fixed rule "play the first
+            # legal action" (evaluation.FirstActionPolicy).
+            first_rate = (m.get("policy_health") or {}).get("greedy_first_action_rate")
+            first_action = f"  greedy_first_action={first_rate * 100:.0f}%" if first_rate is not None else ""
             print(
                 f"  [eval @ {m['timesteps']:>9,}]  "
                 f"WR({mode})={m['win_rate'] * 100:5.1f}%{other}{seats}  "
@@ -964,6 +969,7 @@ class PeriodicEvalCallback(BaseCallback):
                 f"army(pk/mn)={m.get('peak_own_units', 0)}/{m.get('mean_own_units', 0.0):.1f}  "
                 f"gold(pk/mn)={m.get('peak_gold_banked', 0.0):.0f}/{m.get('mean_gold_banked', 0.0):.0f}  "
                 f"heal$(own/opp)={combat.get('own_heal_gold', 0.0) / eval_eps:.0f}/{combat.get('opp_heal_gold', 0.0) / eval_eps:.0f}"
+                f"{first_action}"
             )
 
 
@@ -1089,7 +1095,10 @@ class PromotionCallback(BaseCallback):
     passes, the same for the evals before ``min_timesteps``, which do not
     count, and the peak pooled ``win_rate`` (``peak_pooled_win_rate``: with
     ``seat_aggregate='min'`` over several seats, :attr:`weaker_seat`, the
-    gate compares the weaker seat's rate instead). Every row also gets
+    gate compares the weaker seat's rate instead). It also carries the last
+    eval's ``greedy_first_action_rate`` (flat_discrete, when the eval
+    tracked policy health), which a stall report mentions when it is near
+    1. Every row also gets
     ``gate_value`` / ``gate_passed`` (what the gate compared on it and
     whether it passed; ``None`` / False before
     ``min_timesteps`` and while a rolling window is still filling, when the
@@ -1181,6 +1190,8 @@ class PromotionCallback(BaseCallback):
         # The peak pooled ``win_rate`` over every eval (pre-window ones too),
         # which a weaker-seat gate's stall report names next to its own peak.
         self.peak_pooled_win_rate: float | None = None
+        # The last eval's share of greedy choices that were the first legal action.
+        self.greedy_first_action_rate: float | None = None
         carried = dict(record or {})
         if initial_state is not None:
             self._streak = int(initial_state.get("streak", 0))
@@ -1207,9 +1218,10 @@ class PromotionCallback(BaseCallback):
         "prewindow_passes",
         "prewindow_peak",
         "peak_pooled_win_rate",
+        "greedy_first_action_rate",
     )
 
-    _FLOAT_RECORD_KEYS = frozenset({"peak_gate_value", "prewindow_peak", "peak_pooled_win_rate"})
+    _FLOAT_RECORD_KEYS = frozenset({"peak_gate_value", "prewindow_peak", "peak_pooled_win_rate", "greedy_first_action_rate"})
 
     def _load_record(self, record: Mapping[str, Any]) -> None:
         for key in self._RECORD_KEYS:
@@ -1336,10 +1348,13 @@ class PromotionCallback(BaseCallback):
         if self._fixed_start_step is None:
             self._stage_start_step = int(self.num_timesteps)
 
-    def _note_pooled(self, row: Mapping[str, Any]) -> None:
+    def _note_row(self, row: Mapping[str, Any]) -> None:
         pooled = row.get("win_rate")
         if pooled is not None and (self.peak_pooled_win_rate is None or float(pooled) > self.peak_pooled_win_rate):
             self.peak_pooled_win_rate = float(pooled)
+        first_action = (row.get("policy_health") or {}).get("greedy_first_action_rate")
+        if first_action is not None:
+            self.greedy_first_action_rate = float(first_action)
 
     def _row_statistic(self, row: Mapping[str, Any]) -> float:
         if row.get("gate_criterion") == self.criterion and "gate_statistic" in row:
@@ -1361,7 +1376,7 @@ class PromotionCallback(BaseCallback):
             row_ts = int(row.get("timesteps", self.num_timesteps))
             if self._in_prewindow(row_ts):
                 value = self._row_statistic(row)
-                self._note_pooled(row)
+                self._note_row(row)
                 self._consumed += 1
                 self.prewindow_evals += 1
                 self.prewindow_passes += int(value >= self.threshold)
@@ -1371,7 +1386,7 @@ class PromotionCallback(BaseCallback):
                 self._window.clear()
                 continue
             value = self._row_statistic(row)
-            self._note_pooled(row)
+            self._note_row(row)
             self.last_statistic = value
             gate_value, passed, compared, window = self._judge(value, list(self._window))
             if row.get("screened_out"):
