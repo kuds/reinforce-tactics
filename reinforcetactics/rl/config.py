@@ -257,6 +257,11 @@ class PPOConfig:
     # runner anneals per stage, from ``learning_rate`` to 0 over the stage's
     # budget (or ``anneal_horizon``), via ``LRScheduleCallback`` (a stage's
     # own ``learning_rate`` override wins). train_self_play.py ignores it.
+    # At 0 the policy stops learning, so with an ``anneal_horizon`` below
+    # ``max_timesteps`` a stage spends the rest of its budget without
+    # training (``bootstrap.feasibility_warnings`` names each such stage).
+    # A stage's ``learning_rate: {start, end, schedule: linear}`` with an
+    # ``end`` above 0 anneals without that.
     lr_schedule: str = "constant"
     # Forwarded to MaskablePPO/PPO as ``policy_kwargs``. Use to set
     # ``net_arch`` (e.g. ``{"net_arch": {"pi": [256, 256], "vf": [256, 256]}}``)

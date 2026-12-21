@@ -613,9 +613,10 @@ def curriculum_feasibility(cfg: TrainingConfig) -> list[dict[str, Any]]:
 def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
     """One sentence per way a stage's budget cannot do its work.
 
-    A budget that may not, or cannot, reach the evals the gate needs; and a
-    critic-only phase (``warm_start_critic_steps``) as long as the first
-    stage's budget.
+    A budget that may not, or cannot, reach the evals the gate needs; a
+    learning rate that anneals to 0 before the budget ends (the rest of the
+    stage then trains nothing); and a critic-only phase
+    (``warm_start_critic_steps``) as long as the first stage's budget.
     """
     out = []
     for row in curriculum_feasibility(cfg):
@@ -636,6 +637,15 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
                 f"stage '{row['stage']}' may not be able to promote: as few as {row['gate_evals_min']} eval(s) fall "
                 f"inside its budget after min_timesteps_before_promotion (up to {row['gate_evals_aligned']} when it "
                 f"starts on an eval boundary), and {need}; check {knobs}."
+            )
+    for stage in cfg.curriculum.stages:
+        lr = stage.resolve_learning_rate_schedule(cfg.ppo)
+        budget = int(stage.max_timesteps)
+        if lr is not None and lr["schedule"] != "constant" and lr["end"] == 0 and lr["horizon"] < budget:
+            out.append(
+                f"stage '{stage.name}' stops learning at step {lr['horizon']:,} of its {budget:,}: its learning rate "
+                f"reaches 0 there, so the last {budget - lr['horizon']:,} steps leave the policy as it is. Give the stage "
+                "a learning_rate: {start, end, schedule: linear} with an end above 0, or a horizon as long as its budget."
             )
     if cfg.curriculum.stages and cfg.warm_start_critic_steps >= cfg.curriculum.stages[0].max_timesteps:
         first = cfg.curriculum.stages[0]

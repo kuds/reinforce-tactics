@@ -295,6 +295,24 @@ class TestCurriculumFeasibility:
         assert "stage 'a' may not be able to promote: as few as 1 eval(s)" in message and "up to 2" in message
         assert bootstrap.feasibility_warnings(_cfg(_stage("a", max_timesteps=2048), eval={"eval_freq": 1024})) == []
 
+    def test_a_learning_rate_that_reaches_zero_early_is_named(self):
+        """curr-3: ``ppo.lr_schedule: linear`` froze a stage from its anneal_horizon on, and nothing said so."""
+        cfg = _cfg(
+            _stage("early", max_timesteps=4096, anneal_horizon=1024),
+            _stage("whole", max_timesteps=4096),
+            _stage("floor", max_timesteps=4096, learning_rate={"start": 3e-4, "end": 3e-5, "horizon": 1024}),
+            _stage("own", max_timesteps=4096, learning_rate={"start": 3e-4, "end": 0.0, "horizon": 1000}),
+            _stage("fixed", max_timesteps=4096, anneal_horizon=1024, learning_rate=1e-4),
+            eval={"eval_freq": 1024},
+        )
+        assert [w.split(":")[0] for w in bootstrap.feasibility_warnings(cfg)] == [
+            "stage 'own' stops learning at step 1,000 of its 4,096"
+        ]
+        cfg.ppo.lr_schedule = "linear"
+        early, own = bootstrap.feasibility_warnings(cfg)
+        assert early.startswith("stage 'early' stops learning at step 1,024 of its 4,096") and "last 3,072 steps" in early
+        assert own.startswith("stage 'own' stops learning")
+
     def test_a_critic_phase_as_long_as_the_first_stage_is_named(self):
         cfg = _cfg(_stage("a", max_timesteps=4096), eval={"eval_freq": 1024})
         cfg.warm_start_critic_steps = 4095
