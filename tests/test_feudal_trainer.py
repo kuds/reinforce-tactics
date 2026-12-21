@@ -301,6 +301,31 @@ class TestRewardScales:
         # No first update to compare against yet: nothing to say.
         assert script.health_warnings({"worker_entropy": 0.0}, {}, 0.0) == {}
 
+    def test_a_gradient_norm_that_stays_far_above_the_clip_is_reported(self, script):
+        """A worker that unlearned at 40 to 65 times the clip raised nothing."""
+
+        def found(before, now, key="worker_grad_norm"):
+            return script.health_warnings({key: now}, {}, 0.0, previous={key: before}, max_grad_norm=0.5)
+
+        assert list(found(23.4, 30.6)) == ["worker_grad_norm"]
+        assert list(found(23.4, 30.6, "manager_grad_norm")) == ["manager_grad_norm"]
+        assert "23.4 and 30.6" in found(23.4, 30.6)["worker_grad_norm"]
+        # One spike, or the ordinary clipping of a run that learns.
+        assert found(0.6, 30.6) == found(30.6, 0.6) == found(0.9, 0.9) == {}
+        assert script.health_warnings({"worker_grad_norm": 30.6}, {}, 0.0, max_grad_norm=0.5) == {}
+
+    def test_the_gradient_warning_separates_the_default_scales_from_the_old_ones(self, script):
+        for scales, expected in (({}, set()), ({"reward_scale": 1.0, "intrinsic_reward_scale": 1.0}, {"worker_grad_norm"})):
+            losses, _ = self._train(2, **scales)
+            found = script.health_warnings(losses[1], {}, 0.0, previous=losses[0], max_grad_norm=UPDATE["max_grad_norm"])
+            assert expected <= found.keys() and (expected or not found)
+
+    def test_a_run_records_the_gradient_warning(self, script, tmp_path):
+        flags = ["--reward-scale", "1", "--intrinsic-reward-scale", "1", "--intrinsic-reward-form", "level"]
+        run = script.run_feudal_rl(_args(script, tmp_path, *flags), argv=["t"])
+        (warning,) = [text for text in _status(run.run_dir)["health_warnings"] if "worker_grad_norm" in text]
+        assert warning.startswith("at 32 timesteps: worker_grad_norm was ")
+
 
 # --------------------------------------------------------------------------
 # The goal reward: progress towards the manager's goal, not the state itself

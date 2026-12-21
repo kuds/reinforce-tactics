@@ -103,7 +103,8 @@ update against about 1 at the defaults. The worker's reward is the sum
 `intrinsic_reward_scale * intrinsic + worker_reward_alpha * reward_scale * extrinsic`:
 `worker_reward_alpha` weighs the env reward only and is not a mix. The
 trainer logs `train/invalid_action_rate`, warns once when an entropy falls
-below a tenth of its first update's, and stops with an error on non-finite
+below a tenth of its first update's or a gradient norm stays above 20 times
+the clip for two updates in a row, and stops with an error on non-finite
 weights. On SIGTERM or Ctrl-C it saves `interrupted_model.pt` and exits 143
 or 130; `final_model.pt` is written only by a run that reached its total.
 

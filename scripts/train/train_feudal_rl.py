@@ -123,6 +123,10 @@ TRAINING_SETTINGS = ("learning_rate", "worker_lr_scale", "manager_lr_scale", "ma
 # or the env rejecting most of a rollout's actions.
 ENTROPY_COLLAPSE_FRACTION = 0.1
 INVALID_RATE_LIMIT = 0.5
+# A pre-clip gradient norm this many times ppo.max_grad_norm, two updates in a
+# row. On the 6x6 starter map, runs that learned stayed at about 2 times the clip
+# or below; with the "level" goal reward the worker was at 40 to 65 times and unlearned.
+GRAD_NORM_LIMIT = 20.0
 
 
 def build_env_kwargs(args) -> dict[str, Any]:
@@ -552,14 +556,23 @@ class SnapshotPool:
         return self._finished_turn_errors + sum(int(bot.turn_errors) for bot in self._live.values())
 
 
-def health_warnings(losses: dict[str, float], first: dict[str, float], invalid_rate: float) -> dict[str, str]:
-    """Signs in one update's metrics that the policy has collapsed, by kind.
+def health_warnings(
+    losses: dict[str, float],
+    first: dict[str, float],
+    invalid_rate: float,
+    *,
+    previous: dict[str, float] | None = None,
+    max_grad_norm: float = 0.0,
+) -> dict[str, str]:
+    """Signs in one update's metrics that the policy has collapsed or is about to, by kind.
 
     ``first`` holds the first update's entropies. An entropy below
     :data:`ENTROPY_COLLAPSE_FRACTION` of it means the policy has settled on
     (nearly) one action; the measure is relative because the worker's and
     the manager's entropies start at different levels. ``invalid_rate`` is
-    the fraction of the rollout's actions the env rejected.
+    the fraction of the rollout's actions the env rejected. ``previous``
+    holds the metrics of the update before: a gradient norm above
+    :data:`GRAD_NORM_LIMIT` times ``max_grad_norm`` in both is reported.
     """
     found = {}
     for key in ("worker_entropy", "manager_entropy"):
@@ -572,6 +585,14 @@ def health_warnings(losses: dict[str, float], first: dict[str, float], invalid_r
             )
     if invalid_rate > INVALID_RATE_LIMIT:
         found["invalid_action_rate"] = f"the env rejected {invalid_rate:.0%} of the rollout's actions"
+    for key in ("worker_grad_norm", "manager_grad_norm"):
+        before, now = (previous or {}).get(key, 0.0), losses.get(key, 0.0)
+        if max_grad_norm > 0 and min(before, now) > GRAD_NORM_LIMIT * max_grad_norm:
+            found[key] = (
+                f"{key} was {before:.1f} and {now:.1f} in the last two updates, more than {GRAD_NORM_LIMIT:.0f} times "
+                f"the clip (ppo.max_grad_norm {max_grad_norm}). Check feudal.reward_scale, feudal.intrinsic_reward_scale "
+                "and feudal.intrinsic_reward_form (train/*_value_loss, train/worker_intrinsic_mean)"
+            )
     return found
 
 
@@ -806,6 +827,7 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
         return run.stop_requested
 
     first_entropy: dict[str, float] = {}
+    previous_losses: dict[str, float] = {}
     health: dict[str, str] = {}
 
     try:
@@ -909,11 +931,15 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
                 metrics[key] = metrics.get(key, 0.0) + 1.0
             _log(metrics, total_timesteps)
 
-            # A collapsed policy keeps training and keeps saving checkpoints;
+            # An unhealthy policy keeps training and keeps saving checkpoints;
             # say so once per kind, in the log and in run_status.json.
             if not first_entropy:
                 first_entropy = {k: float(losses.get(k, 0.0)) for k in ("worker_entropy", "manager_entropy")}
-            for kind, message in health_warnings(losses, first_entropy, invalid_rate).items():
+            found = health_warnings(
+                losses, first_entropy, invalid_rate, previous=previous_losses, max_grad_norm=args.max_grad_norm
+            )
+            previous_losses = losses
+            for kind, message in found.items():
                 if kind not in health:
                     health[kind] = f"at {total_timesteps:,} timesteps: {message}"
                     logger.warning("Policy health, %s", health[kind])
