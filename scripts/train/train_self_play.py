@@ -1117,7 +1117,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, help="Random seed")
     parser.add_argument("--device", type=str, help="Device: cpu, cuda, or auto")
     parser.add_argument(
-        "--torch-threads", type=int, default=None, help="Cap torch's intra-op threads (default: torch's own choice)"
+        "--torch-threads",
+        type=int,
+        default=None,
+        help="Cap the trainer process's torch intra-op threads (default: torch's own choice). A self-play worker "
+        "process always uses one",
     )
     parser.add_argument("--progress-bar", action=argparse.BooleanOptionalAction, default=True, help="Show SB3's progress bar")
 

@@ -547,6 +547,33 @@ class TestVecEnvWiring:
         finally:
             vec_env.close()
 
+    @pytest.mark.parametrize("use_subprocess", [True, False])
+    def test_only_self_play_worker_processes_get_one_torch_thread(self, monkeypatch, use_subprocess):
+        """--torch-threads limits the trainer only: each worker ran the opponent's policy on a thread per core.
+
+        The workers' constructors are called here one by one, after setting
+        two threads, instead of in worker processes: how many threads torch
+        starts with there depends on the machine and on OMP_NUM_THREADS.
+        """
+        from reinforcetactics.rl import masking
+
+        built: dict[str, Any] = {}
+        monkeypatch.setattr(masking, "build_vec_env", lambda fns, **kwargs: built.update(fns=list(fns), **kwargs))
+        make_self_play_vec_env(n_envs=3, bot_ratio=0.34, bot_opponent="noop", map_file=MAP, use_subprocess=use_subprocess)
+        assert built["use_subprocess"] is use_subprocess
+
+        before = torch.get_num_threads()
+        threads = []
+        try:
+            for env_fn in built["fns"]:
+                torch.set_num_threads(2)
+                env_fn().close()
+                threads.append(torch.get_num_threads())
+        finally:
+            torch.set_num_threads(before)
+        # Two self-play workers, then the bot worker. In-process, the trainer's own count is left alone.
+        assert threads == ([1, 1, 2] if use_subprocess else [2, 2, 2])
+
     def test_callback_raises_without_self_play_envs(self):
         bot_vec_env = make_maskable_vec_env(n_envs=1, map_file=MAP, opponent="noop", use_subprocess=False)
         model = _tiny_model(bot_vec_env)
