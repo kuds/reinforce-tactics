@@ -76,10 +76,10 @@ tracked here:
 - Training script: `scripts/train/train_alphazero.py`: a directory per run, `--resume` with
   the checkpoint's settings and replay buffer, SIGTERM saves a resumable checkpoint, `--seed`
   reproduces a run
-- Not shown yet: that it learns. A new network's self-play games are cut at
-  `max_game_steps` and are worth 0 to both players unless
-  `alphazero.truncation_value: material` is set; the arena's default (`gate_mode: promote`)
-  no longer throws training away when every arena game is a draw
+- Not shown yet: that it learns. A new network's self-play games are mostly cut at
+  `max_game_steps`; they are worth each side's material balance by default
+  (`alphazero.truncation_value: material`), or 0 to both players with `zero`. The arena's
+  default (`gate_mode: promote`) no longer throws training away when every arena game is a draw
 
 ### Feudal RL (Hierarchical) Implementation ✅
 - Manager-Worker PPO with variable-step GAE and intrinsic rewards

@@ -98,8 +98,8 @@ python main.py --mode evaluate --model runs/maskable_ppo_starter/final_model.zip
 ### Advanced Training
 
 ```bash
-# AlphaZero with MCTS
-python scripts/train/train_alphazero.py
+# AlphaZero with MCTS, at a size that finishes on a CPU (configs/alphazero/alphazero.yaml is the GPU-sized run)
+python scripts/train/train_alphazero.py --config configs/alphazero/alphazero_small.yaml
 
 # Feudal RL (hierarchical manager-worker)
 python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml

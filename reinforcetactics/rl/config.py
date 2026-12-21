@@ -354,10 +354,10 @@ class AlphaZeroConfig:
     # Single actions, not turns: a self-play game cut here is a draw.
     max_game_steps: int = 400
     temperature_threshold: int = 30
-    # The value target of a game cut at ``max_game_steps``: ``zero`` (a draw),
-    # or ``material`` (a bounded material difference in (-0.5, 0.5), so an
-    # untrained net whose games all hit the cap still gets a value signal).
-    truncation_value: str = "zero"
+    # The value target of a game cut at ``max_game_steps``: ``material`` (a
+    # bounded material difference in (-0.5, 0.5), so an untrained net whose
+    # games all hit the cap still gets a value signal), or ``zero`` (a draw).
+    truncation_value: str = "material"
     # Arena against the best network so far: every ``eval_interval`` iterations, ``eval_games`` games (0: no arena).
     eval_games: int = 20
     eval_interval: int = 5

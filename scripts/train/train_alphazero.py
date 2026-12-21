@@ -27,7 +27,10 @@ it does not read; a ``--resume`` the checkpoint cannot honour); 130 / 143
 stopped by Ctrl-C / SIGTERM.
 
 Usage:
-    # Basic training with defaults
+    # A small run on the 6x6 starter map, which finishes on a CPU
+    python scripts/train/train_alphazero.py --config configs/alphazero/alphazero_small.yaml
+
+    # The defaults: random 20x20 maps and a 6x128 network, months of work for a CPU
     python scripts/train/train_alphazero.py
 
     # Train on a specific map with more simulations
@@ -39,12 +42,12 @@ Usage:
     # Train further than the run was started for
     python scripts/train/train_alphazero.py --resume checkpoints/alphazero/<run>/alphazero_final.pt --iterations 200
 
-    # Train with a GPU when there is one
-    python scripts/train/train_alphazero.py --device auto
+    # Stay on the CPU (the default takes a GPU when there is one)
+    python scripts/train/train_alphazero.py --device cpu
 
-    # Quick test run (an arena every iteration, a material value for games cut at the action cap)
+    # Quick test run (an arena every iteration)
     python scripts/train/train_alphazero.py --iterations 2 --games-per-iter 2 --num-simulations 10 \\
-        --set alphazero.eval_interval=1 --set alphazero.truncation_value=material
+        --set alphazero.eval_interval=1
 """
 
 import argparse
@@ -231,9 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device",
         type=str,
-        default="cpu",
+        default="auto",
         choices=["auto", "cpu", "cuda", "mps"],
-        help="Torch device; auto is cuda when available, else cpu (default: cpu)",
+        help="Torch device; auto is cuda when available, else cpu (default: auto)",
     )
     parser.add_argument("--torch-threads", type=int, default=None, help="Limit torch's CPU threads (default: torch's own)")
     parser.add_argument(
@@ -464,7 +467,7 @@ def build_trainer(args: argparse.Namespace, run_dir: str | Path) -> AlphaZeroTra
         logger.info("Resuming from checkpoint: %s", args.resume)
         return AlphaZeroTrainer.load_checkpoint(
             args.resume,
-            device=args.device,
+            device=resolve_device(args.device),
             checkpoint_dir=str(run_dir),
             **args._resume_overrides,
         )
@@ -476,7 +479,7 @@ def build_trainer(args: argparse.Namespace, run_dir: str | Path) -> AlphaZeroTra
         fog_of_war=cfg.env.fog_of_war,
         seed=args.seed,
         checkpoint_dir=str(run_dir),
-        device=args.device,
+        device=resolve_device(args.device),
     )
 
 

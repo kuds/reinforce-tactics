@@ -389,7 +389,7 @@ def self_play_game(
     enabled_units: list | None = None,
     seed: int | None = None,
     fog_of_war: bool | None = None,
-    truncation_value: str = "zero",
+    truncation_value: str = "material",
     should_stop: Callable[[], bool] | None = None,
 ) -> tuple[list[tuple], int | None]:
     """
@@ -550,7 +550,7 @@ class AlphaZeroTrainer:
         eval_interval: int = 5,
         checkpoint_interval: int = 10,
         gate_mode: str = "promote",
-        truncation_value: str = "zero",
+        truncation_value: str = "material",
         start_iteration: int = 0,
     ):
         if gate_mode not in ALPHAZERO_GATE_MODES:
@@ -901,6 +901,7 @@ class AlphaZeroTrainer:
         """Generate self-play training data."""
         all_examples = []
         stats = {"p1_wins": 0, "p2_wins": 0, "draws": 0}
+        phase_start = time.monotonic()
 
         for game_idx in range(self.games_per_iteration):
             self._check_stop()
@@ -940,8 +941,18 @@ class AlphaZeroTrainer:
             else:
                 stats["draws"] += 1
 
-            if (game_idx + 1) % 5 == 0:
-                logger.debug("Self-play game %d/%d complete", game_idx + 1, self.games_per_iteration)
+            # At INFO: on a large map one game takes minutes, and the iteration's own line comes after the last.
+            done = game_idx + 1
+            elapsed = time.monotonic() - phase_start
+            logger.info(
+                "Self-play game %d/%d: %s after %d actions (%.0fs so far, about %.0fs left in this phase)",
+                done,
+                self.games_per_iteration,
+                "cut" if winner is None else f"P{winner} won",
+                len(examples),
+                elapsed,
+                elapsed / done * (self.games_per_iteration - done),
+            )
 
         return all_examples, stats
 
@@ -959,7 +970,8 @@ class AlphaZeroTrainer:
             None if self.seed is None else random.Random(derive_seed(self.seed, "replay", len(self.history["iteration"])))
         )
 
-        for _epoch in range(self.epochs_per_iteration):
+        phase_start = time.monotonic()
+        for epoch in range(1, self.epochs_per_iteration + 1):
             epoch_batches = 0
             for batch in self.replay_buffer.iter_epoch_batches(self.batch_size, shuffle=True, drop_last=True, rng=shuffle_rng):
                 self._check_stop()
@@ -1009,6 +1021,16 @@ class AlphaZeroTrainer:
 
                 if self.max_batches_per_epoch is not None and epoch_batches >= self.max_batches_per_epoch:
                     break
+
+            elapsed = time.monotonic() - phase_start
+            logger.info(
+                "Training pass %d/%d: %d batches (%.0fs so far, about %.0fs left in this phase)",
+                epoch,
+                self.epochs_per_iteration,
+                epoch_batches,
+                elapsed,
+                elapsed / epoch * (self.epochs_per_iteration - epoch),
+            )
 
         avg_policy = total_policy_loss / max(num_batches, 1)
         avg_value = total_value_loss / max(num_batches, 1)
@@ -1240,6 +1262,8 @@ class AlphaZeroTrainer:
         if changed:
             raise ValueError(f"A resumed run keeps the checkpoint's network; cannot change {', '.join(changed)}")
         not_recorded = [name for name in _RECORDED_ARGS if name not in recorded and name not in kwargs]
+        # A run from before this setting gave a cut game 0; the default has since become "material".
+        recorded.setdefault("truncation_value", "zero")
 
         config = {**recorded, **kwargs}
         config["device"] = device

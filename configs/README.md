@@ -16,7 +16,8 @@ Configs are grouped by algorithm:
 | [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |
 | `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
-| `alphazero/alphazero.yaml` | AlphaZero | MCTS + policy/value network |
+| `alphazero/alphazero_small.yaml` | AlphaZero | Small run on the 6x6 starter map; start here |
+| `alphazero/alphazero.yaml` | AlphaZero | MCTS + policy/value network on random 20x20 maps; sized for a GPU |
 | `imitation/bc_beginner_warmstart.yaml` | Behavior cloning | Demonstration scenarios on the 6x6 maps; the default of `train_bootstrap.py --build-bc` |
 | `imitation/bc_skirmish_warmstart.yaml` | Behavior cloning | Demonstration scenarios on Skirmish (8x8), for `ppo/skirmish_bc_selfplay.yaml` |
 | `imitation/bc_scenarios.yaml` | Behavior cloning | Ability-focused scenarios on Crossroads (15x15) with restricted rosters; multi_discrete configs only |

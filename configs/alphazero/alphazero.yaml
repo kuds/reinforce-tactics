@@ -1,4 +1,7 @@
 # AlphaZero training config (experimental: see docs/ROADMAP.md).
+# This is a GPU-sized run. On one CPU thread it was estimated from timed searches
+# and training steps at about 96 days for the 100 iterations, if games reach the
+# action cap; start with alphazero_small.yaml.
 # Every key of the alphazero section is an AlphaZeroTrainer argument; the ones
 # without a flag of their own are set here or with --set alphazero.<key>=<value>.
 algorithm: alphazero
@@ -38,11 +41,11 @@ alphazero:
   max_game_steps: 400       # actions (not turns) before a game is cut
   temperature_threshold: 30
   # What a game cut at max_game_steps is worth to each player:
-  #   zero:     0 for both, like a draw. With a new network nearly every game
-  #             is cut, so the value head then has nothing to learn from.
   #   material: +-0.5 * tanh(material balance / 4): who is ahead, at half the
   #             weight of a win.
-  truncation_value: zero
+  #   zero:     0 for both, like a draw. With a new network nearly every game
+  #             is cut, so the value head then has nothing to learn from.
+  truncation_value: material
 
   # Arena against the best network so far
   eval_games: 20            # 0: no arena

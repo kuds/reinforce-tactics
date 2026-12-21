@@ -1,0 +1,23 @@
+# A small AlphaZero run on the 6x6 starter map: use it to see the pipeline run
+# end to end before starting alphazero.yaml, whose 20x20 maps and 6x128 network
+# take months of CPU time for 100 iterations.
+#
+#   python scripts/train/train_alphazero.py --config configs/alphazero/alphazero_small.yaml
+#
+# It is chosen to finish, not known to produce a strong agent. In short trials
+# at a similar size (8 iterations), a search with no network at all still beat
+# every trained network on this map.
+extends: alphazero.yaml
+
+env:
+  map_file: maps/1v1/starter.csv
+
+alphazero:
+  res_blocks: 2
+  channels: 32
+  num_simulations: 32
+  iterations: 20
+  games_per_iter: 10
+  buffer_size: 20000
+  # Every iteration: an unattended run that dies loses minutes, not hours.
+  checkpoint_interval: 1
