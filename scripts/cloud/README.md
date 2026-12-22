@@ -6,6 +6,7 @@ they survive the ephemeral job.
 
 | File | Purpose |
 |---|---|
+| `setup_claude_access.sh` | One-time: create a dedicated project, service account and key so a Claude cloud session can build images, create VMs and submit jobs. Run it in Cloud Shell; its header lists the variables. |
 | `build_image.sh` | Build the training image and push it to Artifact Registry (via Cloud Build). |
 | `submit_vertex_job.sh` | Submit a Vertex AI custom job running a training command. |
 | `vertex_train.py` | Container entrypoint: restores any `GCS_RESTORE_DIRS` from GCS, runs the training command and syncs `models/`, `checkpoints/`, `tensorboard/`, `logs/` and the `benchmarks/bootstrap/` runs (plus any `GCS_SYNC_DIRS`) to GCS (periodic + on exit). |
