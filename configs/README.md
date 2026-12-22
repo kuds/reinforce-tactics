@@ -15,7 +15,8 @@ Configs are grouped by algorithm:
 | [`ppo/bootstrap_advanced_bridge.yaml`](ppo/bootstrap_advanced_bridge.yaml) | MaskablePPO | Full curriculum with a 25% public Advanced bridge on Beginner and a pure-Advanced promotion gate |
 | [`ppo/advanced_bridge_handoff.yaml`](ppo/advanced_bridge_handoff.yaml) | MaskablePPO | Start at the bridge from a confirmed Beginner checkpoint and train the remaining 15 stages with their full budgets |
 | [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |
-| `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy |
+| `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy: the first phase, on the 6x6 starter map against the passive `noop` bot |
+| `feudal/feudal_rl_20x20.yaml` | Feudal RL | One generated 20x20 map against SimpleBot from the first step; an untrained agent won none of 85 games on three such maps |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
 | `self_play/self_play_phase_b.yaml` | Self-play | For a checkpoint of `ppo/bootstrap_phase_b.yaml`: the same policy, discounting and rewards |
 | `alphazero/alphazero_small.yaml` | AlphaZero | Small run on the 6x6 starter map; start here |
@@ -47,6 +48,10 @@ python scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml \
 
 python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
     --total-timesteps 50000 --seed 42
+# The next phase continues that run against a RandomBot that takes 2 actions a turn, up to 400000 steps in all
+python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
+    --resume logs/feudal_rl_<run>/final_model.pt \
+    --opponent random --opponent-kwargs '{"max_actions": 2}' --total-timesteps 400000
 ```
 
 MaskablePPO is trained by `train_bootstrap.py` (a curriculum of one or more

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +55,28 @@ def test_setup_uses_checkout_and_assets(notebook, start, tmp_path, monkeypatch):
         assert Path("maps/1v1/starter.csv").is_file()
         assert calls[-1][:4] == [sys.executable, "-m", "pip", "install"]
     assert sum(c[0] == "git" for c in calls) == (start == "fresh")
+
+
+@pytest.mark.parametrize("notebook", ["ppo_bootstrap", "ppo_training", "feudal_rl_training"])
+def test_setup_reports_the_gpu(notebook, tmp_path, monkeypatch, capsys):
+    """The feudal notebook asked for ``total_mem``, which torch's device properties do not have."""
+    import torch
+
+    (tmp_path / "maps/1v1").mkdir(parents=True)
+    (tmp_path / "maps/1v1/starter.csv").touch()
+    (tmp_path / "pyproject.toml").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "path", sys.path[:])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=0: "Test GPU")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=0: SimpleNamespace(total_memory=16e9))
+
+    setup: dict = {}
+    exec(_cell(notebook, 'cwd / "reinforce-tactics"'), setup)
+    if notebook == "feudal_rl_training":
+        assert setup["DEVICE"] == "cuda"
+        assert "Test GPU" in (out := capsys.readouterr().out) and "16.0 GB" in out
 
 
 @pytest.mark.parametrize("use_prior_config", [False, True])

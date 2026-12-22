@@ -103,9 +103,87 @@ update against about 1 at the defaults. The worker's reward is the sum
 `intrinsic_reward_scale * intrinsic + worker_reward_alpha * reward_scale * extrinsic`:
 `worker_reward_alpha` weighs the env reward only and is not a mix. The
 trainer logs `train/invalid_action_rate`, warns once when an entropy falls
-below a tenth of its first update's, and stops with an error on non-finite
+below a tenth of its first update's or a gradient norm stays above 20 times
+the clip for two updates in a row, and stops with an error on non-finite
 weights. On SIGTERM or Ctrl-C it saves `interrupted_model.pt` and exits 143
 or 130; `final_model.pt` is written only by a run that reached its total.
+
+The goal reward used to be paid in full on every step a unit stood on the
+goal cell. At the default scales, with the goal fixed on the enemy HQ of
+`maps/1v1/starter.csv`, a scripted unit collected a discounted worker return
+of 85.7 for standing on it for the rest of a 500-step episode and 7.3 for
+capturing it. The default is now `feudal.intrinsic_reward_form: potential`
+(`--intrinsic-reward-form`): each step pays `gamma * phi(s') - phi(s)` under
+the goal the step was taken for, a capture or a kill at the goal pays once,
+and phi is 0 when the game ends. The same two behaviours then return 0.1 and
+1.2. A checkpoint records its form. One that names none was trained on the
+old form (`level`), and `--resume` continues it there unless
+`--intrinsic-reward-form` says otherwise.
+
+HQ captures per update of 8,192 steps, on `maps/1v1/starter.csv` against
+`noop` from seat 1 (`--n-envs 4`, 24,576 steps, everything else at the
+defaults); every capture is a win for the agent:
+
+| Seed | Goal reward | Update 1 | Update 2 | Update 3 | Worker gradient norm (clip 0.5) |
+|---|---|---|---|---|---|
+| 5 | `level` | 77 | 65 | 54 | 22 to 32 |
+| 5 | `potential` | 77 | 92 | 108 | 0.4 to 1.0 |
+| 6 | `level` | 75 | 75 | 56 | 23 to 31 |
+| 6 | `potential` | 75 | 78 | 83 | 0.5 to 0.9 |
+| 5 | none (`--intrinsic-reward-scale 0`) | 77 | 115 | 182 | 0.4 to 0.9 |
+
+Captures fell with the old form and rise with the new one, by little for
+seed 6. The one run without any goal reward learned faster than either, so
+nothing here shows that the goal reward helps on this map. The greedy policy
+of all four runs with a goal reward won neither of its two eval games.
+
+`configs/feudal/feudal_rl.yaml` used to start on a generated 20x20 map against
+SimpleBot (now `feudal_rl_20x20.yaml`), where an untrained agent won none of
+85 games. It now starts on the starter map against `noop`, from both seats. In
+one run of 65,536 steps (seed 5) captures per update went 61, 79, 89, 91, 93,
+96, 106, 90, and at the end the sampled and the greedy policy each won all 10
+eval games. At 32,768 steps the sampled policy won all 10 and the greedy one
+none.
+
+That is not enough to play a bot that fights back. The table has the sampled
+policy's wins, draws and losses on the starter map with a 60-turn cap, half
+of the games from each seat:
+
+| Opponent | Untrained | After the 65,536 steps against `noop` |
+|---|---|---|
+| `random`, `max_actions: 1` | 37 / 3 / 0 | 38 / 2 / 0 |
+| `random`, `max_actions: 2` | 16 / 24 / 0 | 27 / 13 / 0 |
+| `random`, `max_actions: 4` | 4 / 26 / 10 | 7 / 26 / 7 |
+| `random` (20 actions) | 0 / 0 / 60 | 0 / 0 / 60 |
+| `simple` | 0 / 21 / 39 | 0 / 19 / 41 |
+
+So the documented next phase plays `random` with 2 actions a turn. The run was
+continued there for 32,768 steps with two seeds. The agent won 60%, 85%, 78%
+and 75% of the training games of the four updates with seed 5, and 79%, 71%,
+71% and 58% with seed 6. The sampled policy won 11 and 16 of the 20 final eval
+games, against 27 of 40 before (the table above), so these runs do not show
+that the phase improves it. Continued against 4 actions a turn it mostly drew,
+and against `simple` it lost nearly every decided game, with no rise in wins in
+the 32,768 and 24,576 steps tried.
+
+`--resume` also keeps the checkpoint's learning rate, LR scales and manager
+horizon, and records them in the new run's `config.json`. A flag that names
+one takes effect; loading the checkpoint used to undo it without a word.
+
+An eval plays `n_eval_episodes` from each seat the run trains, with the
+sampled policy and then with the greedy one, and prints wins, draws and
+losses per seat for both. `best_model/best_feudal.pt` is picked on the
+sampled policy, the one PPO trains; it was picked on the greedy one, which
+won no eval game in runs whose training episodes ended in wins.
+`eval.eval_deterministic`, `eval.eval_both_modes` and `eval.eval_seats` are
+read as in the curriculum. A `--resume` against another opponent, map or
+seat list starts the best score over.
+
+`train_feudal_rl.py` draws the agent's seat per episode, with or without a
+`--config` file; it used to train seat 1 only. A run from before that,
+continued with its old flags, trains both seats unless `--agent-seat 1` is
+given. A run started from the old `feudal_rl.yaml` continues with
+`feudal_rl_20x20.yaml`, which keeps seat 1.
 
 ---
 
@@ -135,6 +213,10 @@ gaps from the prior pass are closed.
 4. **No curriculum on `manager_horizon`.** Fixed throughout training;
    shorter early, longer later is plausible.
 5. **No early stopping on plateau.** Would save compute on long runs.
+6. **Show that the goal reward helps at all.** On the starter map one run
+   without it learned faster than the runs with it (table above). Sweep
+   `--intrinsic-reward-scale`, 0 included, over several seeds and on a map
+   where the manager's goals should matter.
 
 ### Quality-of-life
 
