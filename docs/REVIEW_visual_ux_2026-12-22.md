@@ -1,7 +1,8 @@
 # Visual and usability review of the pygame client
 
 **Date:** 2026-12-22, at `2549c7b`
-**Scope:** playing a match, watching replays (and exported video), the pygame window and event handling, the eight unit types, and the menus. It looks for bugs a player can see and for quality-of-life and UI improvements. No game code was changed.
+**Scope:** playing a match, watching replays (and exported video), the pygame window and event handling, the eight unit types, and the menus. It looks for bugs a player can see and for quality-of-life and UI improvements.
+**Status:** the [eight small fixes](#eight-small-fixes-done) were made on 2026-12-22, straight after this review, each with tests. Everything else is open. The text and pictures below describe the game as it was at `2549c7b`.
 **Previous review:** [REVIEW_visual_style_2026-09-27.md](REVIEW_visual_style_2026-09-27.md) compared the look with classic handheld tactics games. Most of it has shipped: pixel art by default, walk animation, camera and zoom, the side panel, damage numbers, the combat forecast and the turn banner. This review starts from there.
 
 ## Summary
@@ -21,7 +22,7 @@ Yes, there is a lot of room for improvement, and the biggest gains are cheap. Th
 | Medium | 38 | Slows or misleads the player, with a way round it |
 | Low | 13 | Polish |
 
-**Start with the [eight small fixes](#eight-small-fixes-already-tried).** They cover seven of the 13 high-priority issues. All eight were tried together in a scratch copy. They worked, and only two existing UI tests need updating.
+**The [eight small fixes](#eight-small-fixes-done) came first and are done.** They cover seven of the 13 high-priority issues.
 
 ## Before and after
 
@@ -39,22 +40,24 @@ The right-hand pictures are throwaway prototypes drawn on top of the real client
 
 ![Replay now and with the prototype changes](images/visual_review_2026-12/replay_before_after.png)
 
-## Eight small fixes, already tried
+## Eight small fixes, done
 
-Each was applied to a scratch copy of the repo and checked in the running client. The 18 UI, replay and save test files went from 475 passing to 473. The two failures, both in `tests/test_gui_action_legality.py`, assert that a single-target attack happens immediately, so they change with `play-2`.
-
-| Issue | Change that was tried | Where |
+| Issue | What changed | Where |
 |---|---|---|
-| `play-1` Enemies drawn grey | Grey a unit only when `unit.player == self.game_state.current_player`, in the sprite and letter paths | `ui/renderer.py:1298`, `:1348` |
-| `unit-1` Units walk backwards | Rename the `move_left` frames to `move_right` and mirror the other way | `ui/assets.py:221`, `:253` |
-| `play-2` No forecast for a single target | Remove the `len(targets) == 1` shortcut, so target selection always opens | `app/action_executor.py:98` |
-| `play-3` Can't walk onto your own building | If the selected unit can legally reach the tile, move it; otherwise open the shop | `app/input_handler.py:585` |
-| `app-1` Fullscreen crash | Don't call `set_mode` from `handle_resize` when fullscreen | `ui/renderer.py:481` |
-| `menu-1` Editor refuses to save | Apply the 20×20 minimum to new maps only | `ui/menus/map_editor/map_editor.py:535` |
-| `replay-3` Evaluation replays missing | Drop the filename test; files that are not replays are already rejected by content | `ui/menus/save_load/replay_selection_menu.py:74` |
-| `play-7` "Flank +25%" is wrong | Build the label from `rules.FLANK_BONUS` | `ui/renderer.py:2043` |
+| `play-1` Enemies drawn grey | Only units of the player to move can look "already acted", as sprites or letters, and none once the game is over. | `ui/renderer.py` |
+| `unit-1` Units walk backwards | The sideways frames are mapped to `move_right` and mirrored for `move_left`. | `ui/assets.py` |
+| `play-2` No forecast for a single target | Every targeted action is aimed first. With one target, the forecast card shows without hovering, clear of both units, and names the keys: Enter (or a click on the target) confirms, Esc goes back. Space does not end the turn while that target is waiting, and a double click on the action only starts the aiming. | `app/action_executor.py`, `app/input_handler.py`, `app/game_loop.py`, `ui/renderer.py` |
+| `play-3` Can't walk onto your own building | If the selected unit can legally reach the tile it walks there; otherwise the shop opens. | `app/input_handler.py` |
+| `app-1` Fullscreen crash | A resize in fullscreen keeps the surface SDL made instead of calling `set_mode`. | `ui/renderer.py` |
+| `menu-1` Editor refuses to save | The 20×20 minimum applies to new maps only. | `ui/menus/map_editor/map_editor.py` |
+| `replay-3` Evaluation replays missing | Replays are recognised by content as well as by name. | `ui/menus/save_load/replay_selection_menu.py` |
+| `play-7` "Flank +25%" is wrong | The charge and flank labels come from the rules. The fixed income and unit names in `play-7` are still open. | `ui/renderer.py` |
 
-`play-2` costs one more click or key press per attack. Focusing the only target automatically, so that Enter confirms, would keep it quick.
+Three things to know about them:
+
+- `play-2` costs one more key press or click per action with a single target. That applies to heals and buffs as well as attacks.
+- After `play-3`, clicking a building that the selected unit can reach moves the unit. To shop there instead, take the move back with Escape and click again. A plain way to deselect (`play-9`) would remove that detour.
+- `menu-1` also affected players' own maps: saving strips the ocean border, so a new 20×20 map could be smaller than 20×20 when reopened.
 
 ## High-priority issues
 
@@ -62,11 +65,11 @@ Paths below are relative to `reinforcetactics/`. Effort: **S** is a change to a 
 
 ### Playing
 
-**`play-1` Every enemy unit is grey on your turn (S).** In five bot games, 6,014 of 6,014 units belonging to the player not on turn were drawn in the "already acted" style. Only a 2 px stripe under the unit still shows its team, at about 1.4:1 contrast on grass, and your own finished units look the same as enemies. Replays and exported videos have the same fault for 40-95% of waiting units. In a two-human game, units the opponent didn't use stay coloured.
+**`play-1` Every enemy unit is grey on your turn (S, done).** In five bot games, 6,014 of 6,014 units belonging to the player not on turn were drawn in the "already acted" style. Only a 2 px stripe under the unit still shows its team, at about 1.4:1 contrast on grass, and your own finished units look the same as enemies. Replays and exported videos have the same fault for 40-95% of waiting units. In a two-human game, units the opponent didn't use stay coloured.
 
-**`play-2` A single-target attack skips the forecast (S).** With two targets you get the forecast card. With one, choosing Attack commits immediately. In bot games 65-72% of attacks had exactly one legal target, so the card is missing most of the time, including when the counter-attack is lethal.
+**`play-2` A single-target attack skips the forecast (S, done).** With two targets you get the forecast card. With one, choosing Attack commits immediately. In bot games 65-72% of attacks had exactly one legal target, so the card is missing most of the time, including when the counter-attack is lethal.
 
-**`play-3` You can't move a unit onto your own empty building (S).** The tile is highlighted as reachable, but clicking it opens the shop and the unit stays put. That makes it hard to block or defend a building. It was listed in September as `pygame-7` and is still open.
+**`play-3` You can't move a unit onto your own empty building (S, done).** The tile is highlighted as reachable, but clicking it opens the shop and the unit stays put. That makes it hard to block or defend a building. It was listed in September as `pygame-7` and is still open.
 
 **`play-4` Enemy attacks get no screen time (M).** Only walks make the game wait. An attack's damage number appears just as the next unit starts walking, a killed unit vanishes in the same frame, and two hits on one tile print over each other. In one sample, 75 of 192 enemy attacks, captures and spells shared a frame with another. Purchases have no cue at all. Fix: add an action listener beside `GameState.move_listeners`, called from `record_action`, hold about 300-500 ms per visible action, and add an enemy speed setting.
 
@@ -78,7 +81,7 @@ Paths below are relative to `reinforcetactics/`. Effort: **S** is a change to a 
 
 ### Units
 
-**`unit-1` All eight units walk backwards (S).** The frames mapped to `move_left` face right on every sheet, and `move_right` is their mirror image. Up and down are correct. Each frame also lasts as long as crossing a whole tile, so no walk completes its eight frames and units seem to slide. About 0.03 s per frame would fix that; this second part was not tried.
+**`unit-1` All eight units walk backwards (S, done).** The frames mapped to `move_left` face right on every sheet, and `move_right` is their mirror image. Up and down are correct. Each frame also lasts as long as crossing a whole tile, so no walk completes its eight frames and units seem to slide. About 0.03 s per frame would fix that; this second part was not tried.
 
 ![Walk frames by direction](images/visual_review_2026-12/walk_directions.png)
 
@@ -92,15 +95,15 @@ Paths below are relative to `reinforcetactics/`. Effort: **S** is a change to a 
 
 ![Replay viewer on a 1366×768 display](images/visual_review_2026-12/replay_1366x768.png)
 
-**`replay-3` Evaluation replays never appear in Watch Replay (S).** They are saved to `replays/` as `evaluation_*.json` or `episode_*.json`, and the list only accepts names containing `replay` or `game_`. There is also no command-line option to open a replay by path. A `--replay PATH` option and support for run folders would help anyone studying a trained agent.
+**`replay-3` Evaluation replays never appear in Watch Replay (S, done).** They are saved to `replays/` as `evaluation_*.json` or `episode_*.json`, and the list only accepts names containing `replay` or `game_`. There is also no command-line option to open a replay by path. A `--replay PATH` option and support for run folders would help anyone studying a trained agent.
 
 ### Window and app
 
-**`app-1` Turning on Fullscreen crashes every game (S).** On Linux/X11 the game returns to the main menu before drawing a frame, with an `OverflowError` from `Renderer.handle_resize`, and the saved setting makes it repeat. The bad flag value is in shared code. Whether Windows or macOS sends the resize event that triggers it was not tested.
+**`app-1` Turning on Fullscreen crashes every game (S, done).** On Linux/X11 the game returns to the main menu before drawing a frame, with an `OverflowError` from `Renderer.handle_resize`, and the saved setting makes it repeat. The bad flag value is in shared code. Whether Windows or macOS sends the resize event that triggers it was not tested.
 
 ### Menus
 
-**`menu-1` The map editor won't save most bundled maps (S).** It opens all 25, but 17 are smaller than 20×20 and are refused by both Save and Save As, so the edits are lost. With the size rule limited to new maps, 24 of 25 pass. Tower Rush would still be refused, because it ships with more than one headquarters per player and the editor insists on exactly one. `docs/MAP_EDITOR.md` states the 20×20 rule and needs the same edit.
+**`menu-1` The map editor won't save most bundled maps (S, done).** It opens all 25, but 17 are smaller than 20×20 and are refused by both Save and Save As, so the edits are lost. With the size rule limited to new maps, 24 of 25 pass. Tower Rush would still be refused, because it ships with more than one headquarters per player and the editor insists on exactly one. `docs/MAP_EDITOR.md` states the 20×20 rule and needs the same edit.
 
 ![Editor refusing to save Crossroads](images/visual_review_2026-12/editor_refuses_save.png)
 
@@ -115,7 +118,7 @@ Paths below are relative to `reinforcetactics/`. Effort: **S** is a change to a 
 | Issue | What happens | Suggested change | Effort |
 |---|---|---|---|
 | `play-6` | The paralysis badge reads "P2", the same label used for Player 2, and its frame hides the team stripe. The forecast says 2 turns while the badge then says 3. | Use an icon plus turns still to be lost, from one shared helper. | S |
-| `play-7` | The forecast says "Flank +25%" but the rule is +50%. Income and unit names are also fixed text, so they are wrong in games with custom rules. | Read all of them from the rules and the game state. | S |
+| `play-7` (label done) | The forecast says "Flank +25%" but the rule is +50%. Income and unit names are also fixed text, so they are wrong in games with custom rules. | Read all of them from the rules and the game state. | S |
 | `play-8` | One press of Space ends the turn, even while choosing a target. A confirmation exists but is off by default. | Turn `game.confirm_end_turn` on by default and ignore Space during targeting. | S |
 | `play-9` | A selected unit can't simply be deselected: Esc opens Pause, and clicking elsewhere does nothing. | Let Esc and right-click on empty ground step back first. A code comment says right-click was changed on purpose, so check that first. | S |
 | `play-10` | Tab selects a unit, then the keyboard has nothing to offer: no key opens its menu or steps through targets. | Enter opens the menu; Tab or arrows choose the target; Enter confirms. | M |
@@ -159,7 +162,7 @@ Paths below are relative to `reinforcetactics/`. Effort: **S** is a change to a 
 
 | Issue | What happens | Suggested change | Effort |
 |---|---|---|---|
-| `replay-4` | The list calls every scripted bot "Bot" and every trained agent "Rl". After a 336-game tournament every row looked alike. The names are in the files. | Return the stored name in `get_player_display_name` (`ui/menus/save_load/utils.py`). Existing replays are fixed too. | S |
+| `replay-4` | The list calls every scripted bot "Bot" and every trained agent "Rl". After a 336-game tournament every row looked alike. The names are in the files. Evaluation replays, listed since `replay-3`, all read "Player 1 vs Player 2" on "Random Map", whatever map was played: those files don't record the players or the map. | Return the stored name in `get_player_display_name` (`ui/menus/save_load/utils.py`). Existing replays are fixed too. For evaluation replays, `StrategyGameEnv` (`rl/gym_env.py`) should pass `map_file` to both `GameSetup` calls and record who played; that helps new files only. | S |
 | `replay-5` | The action line says "P1 attacks" or "P1 creates W", without the unit, target or damage. With 3-4 players it is cut off. | Use the recorded fields and give the line its own row. | S |
 | `replay-6` | The winner's name is green from the first frame. The end says only "Replay finished!", and Play does nothing there. | Use team colours, show a result card, and let Play restart. | S |
 | `replay-7` | The replay viewer has no zoom or pan. | Open at the zoom that fits and connect the existing wheel and drag controls. | S |
@@ -221,7 +224,7 @@ Paths below are relative to `reinforcetactics/`. Effort: **S** is a change to a 
 
 ## Suggested order
 
-1. **The eight small fixes** above, with a test for each.
+1. **The eight small fixes** above. Done.
 2. **Make a turn readable:** ranges (`play-5`), side panel (`play-12`), full health bars and ownership (`play-13`), opening zoom (`play-11`), unit rules (`unit-3`), a controls screen (`menu-3`) and the ending (`menu-2`).
 3. **Show what happened:** one action listener with a pause per action (`play-4`), then the same effects in replays (`replay-1`, `replay-5`). Sound (`app-7`) can use the same hook.
 4. **Make replays useful for studying agents:** window size (`replay-2`), names (`replay-4`), scrub bar (`replay-8`) and player comparison (`replay-9`).

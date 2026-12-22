@@ -32,7 +32,7 @@ older ones.
 
 | File | Audience | Purpose |
 |---|---|---|
-| [`REVIEW_visual_ux_2026-12-22.md`](REVIEW_visual_ux_2026-12-22.md) | Contributors | Visual and usability review of the pygame client (Dec 2026): gameplay, replays, units, window handling and menus; 64 prioritised issues, before/after pictures and eight small fixes already tried |
+| [`REVIEW_visual_ux_2026-12-22.md`](REVIEW_visual_ux_2026-12-22.md) | Contributors | Visual and usability review of the pygame client (Dec 2026): gameplay, replays, units, window handling and menus; 64 prioritised issues, before/after pictures, and the eight small fixes made from it |
 | [`REVIEW_rl_pipeline_2026-12-21.md`](REVIEW_rl_pipeline_2026-12-21.md) | Contributors | The RL training pipeline end to end: what makes training hard, silent wrong results, cleanup candidates, and what was changed; 118 checked ids with their status |
 | [`REVIEW_full_2026-12-19.md`](REVIEW_full_2026-12-19.md) | Contributors | Full review of the game and training pipeline (Dec 2026), the changes made from it, how they were checked, and what is left open |
 | [`REVIEW_rl_observability_2026-12-18.md`](REVIEW_rl_observability_2026-12-18.md) | Contributors | RL pipeline review (Dec 2026): logging and diagnostics gaps for troubleshooting runs after the fact, and which reporting code to consolidate |
