@@ -1,0 +1,39 @@
+# The canonical curriculum (bootstrap.yaml) with a policy that reads the
+# actions it chooses from. Three settings differ from bootstrap.yaml, and
+# tests/test_shipped_configs.py checks that nothing else does:
+#
+#   * ppo.policy: SpatialPointerPolicy scores every legal action from its
+#     descriptor (action type, unit, source and target tile). bootstrap.yaml's
+#     flat head has one output per index of the legal-action table, and the
+#     table is rebuilt every step, so an index names another action in another
+#     state.
+#   * ppo.policy_kwargs: the pointer policy's network, as in
+#     bootstrap_phase_b.yaml.
+#   * env.include_action_descriptors: puts the descriptors in the observation.
+#
+# bootstrap_phase_b.yaml uses the same policy but also changes the discounting,
+# the reward shaping, the evaluation screening and the entropy schedules. Use
+# this file to compare the policies alone.
+#
+# No curriculum run has been measured with this file. Its checkpoints and
+# bootstrap.yaml's do not load into each other. A behaviour-cloned warm start
+# for it comes from configs/imitation/bc_master_warmstart.yaml.
+#
+# Run with:
+#   python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_pointer.yaml --strict
+extends: bootstrap.yaml
+
+env:
+  include_action_descriptors: true
+
+ppo:
+  policy: SpatialPointerPolicy
+  policy_kwargs:
+    __replace__: true
+    channels: 64
+    num_res_blocks: 4
+    global_hidden_dim: 128
+    action_hidden_dim: 64
+    coord_conv: true
+    net_arch:
+      vf: [128, 128]

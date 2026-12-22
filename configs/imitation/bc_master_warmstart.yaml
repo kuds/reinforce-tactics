@@ -1,0 +1,206 @@
+# Behaviour-cloning warm start from the strongest scripted bot, for the
+# curriculum whose policy reads its actions (configs/ppo/bootstrap_pointer.yaml).
+#
+# difficulty_master demonstrates on the curriculum's five maps against medium,
+# advanced, difficulty_advanced and random. Each map is played to the turn limit
+# of its curriculum stages. 320 games, a tenth of each scenario's held out.
+#
+# Build it, then train from it:
+#   python scripts/build_bc_warmstart.py \
+#       --curriculum-config configs/ppo/bootstrap_pointer.yaml \
+#       --scenarios configs/imitation/bc_master_warmstart.yaml \
+#       --end-turn-weight 1 --epochs 6
+#   python scripts/train/train_bootstrap.py --config configs/ppo/bootstrap_pointer.yaml \
+#       --strict --set warm_start_path=benchmarks/bc/<timestamp>/bc_warmstart.zip
+#
+# What was measured. Each line is one clone with one build seed (42), built with
+# the command above and scored on five stages of the curriculum
+# (starter_medium, beginner_advanced, intermediate_medium, skirmish_advanced,
+# corner_points_medium) in both seats, on seeds the demonstrations did not use:
+#   * SpatialPointerPolicy, actions sampled: 199 of 200 games won. An earlier
+#     clone from similar demonstrations won 197 of 200.
+#   * The same clone against stronger opponents on those stages' maps, sampled:
+#     53 of 100 against difficulty_advanced and 11 of 100 against
+#     difficulty_master, its demonstrator.
+#   * The flat head of configs/ppo/bootstrap.yaml (--curriculum-config
+#     configs/ppo/bootstrap.yaml, nothing else changed): 5 of 200 sampled and 0
+#     of 100 greedy. Do not build this file for that config: the builder warns
+#     about it.
+# The build took about half an hour on one CPU thread. The held-out loss was
+# lowest after epoch 3 (1.42, against 1.50 after epoch 6), so the default of 60
+# epochs is not worth its time here.
+#
+# What was not measured: play on maps that are not demonstrated here, PPO
+# training from this warm start, and the default --end-turn-weight of 30.
+#
+# Left to the curriculum config, as in bc_beginner_warmstart.yaml:
+#   * enabled_units: the config's roster.
+#   * demonstrator_player: the seats env.agent_seat trains, which is both,
+#     alternating episode by episode, for bootstrap_pointer.yaml.
+# stochastic_tiebreak is on everywhere: without it two deterministic bots replay
+# the same game every episode. All 320 games of the measured build were unique.
+scenarios:
+  # starter
+  - name: master_vs_medium_starter
+    map_file: maps/1v1/starter.csv
+    demonstrator: difficulty_master
+    opponent: medium
+    n_episodes: 16
+    max_turns: 20
+    stochastic_tiebreak: true
+
+  - name: master_vs_advanced_starter
+    map_file: maps/1v1/starter.csv
+    demonstrator: difficulty_master
+    opponent: advanced
+    n_episodes: 16
+    max_turns: 20
+    stochastic_tiebreak: true
+
+  - name: master_vs_difficulty_advanced_starter
+    map_file: maps/1v1/starter.csv
+    demonstrator: difficulty_master
+    opponent: difficulty_advanced
+    n_episodes: 16
+    max_turns: 20
+    stochastic_tiebreak: true
+
+  - name: master_vs_random_starter
+    map_file: maps/1v1/starter.csv
+    demonstrator: difficulty_master
+    opponent: random
+    n_episodes: 16
+    max_turns: 20
+    stochastic_tiebreak: true
+
+  # beginner
+  - name: master_vs_medium_beginner
+    map_file: maps/1v1/beginner.csv
+    demonstrator: difficulty_master
+    opponent: medium
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  - name: master_vs_advanced_beginner
+    map_file: maps/1v1/beginner.csv
+    demonstrator: difficulty_master
+    opponent: advanced
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  - name: master_vs_difficulty_advanced_beginner
+    map_file: maps/1v1/beginner.csv
+    demonstrator: difficulty_master
+    opponent: difficulty_advanced
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  - name: master_vs_random_beginner
+    map_file: maps/1v1/beginner.csv
+    demonstrator: difficulty_master
+    opponent: random
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  # intermediate
+  - name: master_vs_medium_intermediate
+    map_file: maps/1v1/intermediate.csv
+    demonstrator: difficulty_master
+    opponent: medium
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  - name: master_vs_advanced_intermediate
+    map_file: maps/1v1/intermediate.csv
+    demonstrator: difficulty_master
+    opponent: advanced
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  - name: master_vs_difficulty_advanced_intermediate
+    map_file: maps/1v1/intermediate.csv
+    demonstrator: difficulty_master
+    opponent: difficulty_advanced
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  - name: master_vs_random_intermediate
+    map_file: maps/1v1/intermediate.csv
+    demonstrator: difficulty_master
+    opponent: random
+    n_episodes: 16
+    max_turns: 75
+    stochastic_tiebreak: true
+
+  # skirmish
+  - name: master_vs_medium_skirmish
+    map_file: maps/1v1/skirmish.csv
+    demonstrator: difficulty_master
+    opponent: medium
+    n_episodes: 16
+    max_turns: 120
+    stochastic_tiebreak: true
+
+  - name: master_vs_advanced_skirmish
+    map_file: maps/1v1/skirmish.csv
+    demonstrator: difficulty_master
+    opponent: advanced
+    n_episodes: 16
+    max_turns: 120
+    stochastic_tiebreak: true
+
+  - name: master_vs_difficulty_advanced_skirmish
+    map_file: maps/1v1/skirmish.csv
+    demonstrator: difficulty_master
+    opponent: difficulty_advanced
+    n_episodes: 16
+    max_turns: 120
+    stochastic_tiebreak: true
+
+  - name: master_vs_random_skirmish
+    map_file: maps/1v1/skirmish.csv
+    demonstrator: difficulty_master
+    opponent: random
+    n_episodes: 16
+    max_turns: 120
+    stochastic_tiebreak: true
+
+  # corner_points
+  - name: master_vs_medium_corner_points
+    map_file: maps/1v1/corner_points.csv
+    demonstrator: difficulty_master
+    opponent: medium
+    n_episodes: 16
+    max_turns: 200
+    stochastic_tiebreak: true
+
+  - name: master_vs_advanced_corner_points
+    map_file: maps/1v1/corner_points.csv
+    demonstrator: difficulty_master
+    opponent: advanced
+    n_episodes: 16
+    max_turns: 200
+    stochastic_tiebreak: true
+
+  - name: master_vs_difficulty_advanced_corner_points
+    map_file: maps/1v1/corner_points.csv
+    demonstrator: difficulty_master
+    opponent: difficulty_advanced
+    n_episodes: 16
+    max_turns: 200
+    stochastic_tiebreak: true
+
+  - name: master_vs_random_corner_points
+    map_file: maps/1v1/corner_points.csv
+    demonstrator: difficulty_master
+    opponent: random
+    n_episodes: 16
+    max_turns: 200
+    stochastic_tiebreak: true
