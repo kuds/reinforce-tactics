@@ -4,6 +4,7 @@
 #
 #   python scripts/train/train_alphazero.py --config configs/alphazero/alphazero_small.yaml
 #
+# Its first three iterations took 2 to 5 minutes each on one thread of a busy CPU.
 # It is chosen to finish, not known to produce a strong agent. In short trials
 # at a similar size (8 iterations), a search with no network at all still beat
 # every trained network on this map.
