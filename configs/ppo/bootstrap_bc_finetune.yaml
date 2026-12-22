@@ -7,8 +7,9 @@
 # skirmish and corner_points). Either let train_bootstrap.py build it
 # (--build-bc with --bc-scenarios naming that file), or build it with
 # scripts/build_bc_warmstart.py and set warm_start_path to the result. The
-# clone must have this file's policy settings. The one measured below was
-# built with an end_turn weight of 1 instead of the default 30.
+# clone must have this file's policy settings. The one measured below is an
+# earlier build, from difficulty_master demonstrations on the same five maps,
+# with an end_turn weight of 1 instead of the default 30.
 #
 # Why not bootstrap_phase_b.yaml itself: a clone of difficulty_master, sampled
 # and without any PPO, won 197 of 200 games over five of its later stages and
