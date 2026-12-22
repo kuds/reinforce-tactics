@@ -108,7 +108,7 @@ _CLASS_KEYS: tuple[str, ...] = ("features_extractor_class", "activation_fn", "op
 
 def _resolve_dotted(path: str, key: str) -> Any:
     """Import ``"pkg.module.Attr"``, the value of ``policy_kwargs[key]``, and return the attribute."""
-    if "." not in path:
+    if "." not in path or not all(path.split(".")):
         raise ValueError(f"{key} string {path!r} is not dotted; expected 'pkg.module.Attr'")
     module_path, attr = path.rsplit(".", 1)
     try:
@@ -129,9 +129,9 @@ def resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, Any
     ``None`` / an empty dict, pass through.
 
     Raises:
-        ValueError: a path without a dot, or an ``activation_fn`` /
-            ``optimizer_class`` that names something other than a class (the
-            function ``torch.nn.functional.relu``, say).
+        ValueError: a path without a dot or with an empty part, or an
+            ``activation_fn`` / ``optimizer_class`` that names something other
+            than a class (the function ``torch.nn.functional.relu``, say).
         AttributeError, ImportError: a path that names nothing.
     """
     if not policy_kwargs:

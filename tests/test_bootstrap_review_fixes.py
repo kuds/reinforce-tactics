@@ -361,6 +361,10 @@ class TestPreflight:
                 {"ppo": {"policy_kwargs": {"optimizer_class": "AdamW"}}},
                 "ppo.policy_kwargs.optimizer_class string 'AdamW' is not dotted",
             ),
+            (
+                {"ppo": {"policy_kwargs": {"activation_fn": ".Tanh"}}},
+                "ppo.policy_kwargs.activation_fn string '.Tanh' is not dotted",
+            ),
             ({"seed": 2**32}, "seed must be at most 2\\*\\*32 - 1"),
         ],
     )

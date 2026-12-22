@@ -226,6 +226,7 @@ class TestResolvePolicyKwargs:
         ("key", "value", "error", "message"),
         [
             ("activation_fn", "Tanh", ValueError, "activation_fn string 'Tanh' is not dotted"),
+            ("activation_fn", "..torch.nn.Tanh", ValueError, "activation_fn string '..torch.nn.Tanh' is not dotted"),
             ("activation_fn", "torch.nn.NoSuch", AttributeError, "activation_fn cannot be imported"),
             ("activation_fn", "torch.nn.functional.relu", ValueError, "activation_fn must name a class"),
             ("optimizer_class", "no_such_module.Adam", ImportError, "optimizer_class cannot be imported"),
