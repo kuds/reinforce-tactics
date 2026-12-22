@@ -15,6 +15,7 @@ Configs are grouped by algorithm:
 | [`ppo/bootstrap_advanced_bridge.yaml`](ppo/bootstrap_advanced_bridge.yaml) | MaskablePPO | Full curriculum with a 25% public Advanced bridge on Beginner and a pure-Advanced promotion gate |
 | [`ppo/advanced_bridge_handoff.yaml`](ppo/advanced_bridge_handoff.yaml) | MaskablePPO | Start at the bridge from a confirmed Beginner checkpoint and train the remaining 15 stages with their full budgets |
 | [`ppo/advanced_bridge_pilot.yaml`](ppo/advanced_bridge_pilot.yaml) | MaskablePPO | One-stage, 65,536-step bridge experiment for a compatible incoming policy ([protocol and results](../benchmarks/ppo_advanced_bridge/README.md)) |
+| [`ppo/bootstrap_bc_finetune.yaml`](ppo/bootstrap_bc_finetune.yaml) | MaskablePPO | Six stages from a behaviour-cloned warm start, against `difficulty_advanced` from the start ([below](#continuing-from-a-cloned-warm-start)); needs a clone, and its stage list has not been run |
 | `feudal/feudal_rl.yaml` | Feudal RL | Manager-Worker hierarchy: the first phase, on the 6x6 starter map against the passive `noop` bot |
 | `feudal/feudal_rl_20x20.yaml` | Feudal RL | One generated 20x20 map against SimpleBot from the first step; an untrained agent won none of 85 games on three such maps |
 | `self_play/self_play.yaml` | Self-play | With opponent pool |
@@ -180,6 +181,36 @@ For a new `flat_discrete` bootstrap or self-play run, `env.flat_action_version: 
 | Neither | 1 |
 
 Opponent units and empty tiles have a zero in this channel. Resuming with the default setting and evaluating a saved model use its checkpoint version. Versions 1 through 3 retain their original binary exhaustion signal. Set `flat_action_version: 3` for a new-run comparison using the earlier observation and the same action ordering.
+
+### PPO stability settings
+
+`ppo.target_kl`, `ppo.clip_range_vf` and `ppo.normalize_advantage` are Stable-Baselines3's own settings with its defaults (`null`, `null`, `true`), so a config that leaves them out trains as before, and a resume applies them like the other `ppo` values. `train_bootstrap.py` reads them; `train_self_play.py` and `train_feudal_rl.py` do not, and report them as ignored. `clip_range_vf` is a distance in reward units: a value of the size used for returns near 1 all but stops the critic when returns are near 50, as with the shipped reward configs.
+
+Inside `ppo.policy_kwargs`, `features_extractor_class`, `activation_fn` and `optimizer_class` are dotted paths (`torch.nn.Tanh`, `torch.optim.AdamW`). `train_bootstrap.py` refuses a path that does not name a class when it checks the config, also under `--check-only`; `train_self_play.py` finds it when it builds the model.
+
+`train_bootstrap.py` warns about a stage whose learning rate reaches 0 before its budget ends, because the rest of the stage then trains nothing. `ppo.lr_schedule: linear` does that to every stage with an `anneal_horizon` below its `max_timesteps`; a stage's own `learning_rate: {start: 3.0e-4, end: 3.0e-5, schedule: linear}` does not.
+
+TensorBoard shows `train/grad_norm`, the mean gradient norm of an update's minibatches before clipping, and `train/grad_clipped_fraction`, the share of them above `ppo.max_grad_norm`. `train_metrics.csv` does not have them.
+
+### Continuing from a cloned warm start
+
+Behaviour cloning trains the encoder and the actor and leaves the critic untrained. When PPO starts from such a clone, the gradient of the first value losses, which are large, goes through the shared encoder and overwrites it. Two settings protect the clone, both off by default:
+
+- `ppo.target_kl` ends an update once the policy has moved about that far from the one that collected the rollout. An early stop ends the critic's epochs too.
+- `warm_start_critic_steps: N` trains only the value head for the first N env steps of a run that loaded a warm start (`warm_start_path` or `--build-bc`), then trains the whole policy. The phase covers whole rollouts, counts toward the first stage's budget, ends with that stage at the latest, and continues after an interrupt and `--resume`. A run without a warm start skips it with a warning.
+
+Both were measured on one clone of `difficulty_master`, with the pointer policy of `ppo/bootstrap_phase_b.yaml` padded to 6x6, training against SimpleBot on the 6x6 starter map. The table has its sampled win rate against MediumBot (40 games per point, both seats) before PPO and after each of the first three updates, for two seeds. Rollouts were 4,096 steps, a quarter of the shipped length, and the critic phase was four rollouts (16,384 steps) before the first of the three updates, so those runs also had more training steps.
+
+| Settings | Seed 7 | Seed 42 |
+| --- | --- | --- |
+| Shipped (`ent_coef` 0.10) | 1.00, .65, .38, .43 | 1.00, .80, .70, .58 |
+| `target_kl` 0.03 | 1.00, .98, 1.00, .80 | 1.00, .98, .93, .85 |
+| `target_kl` 0.03 and critic phase | 1.00, 1.00, .98, .98 | 1.00, 1.00, 1.00, 1.00 |
+| The same with `ent_coef` 0.01 | 1.00, 1.00, .98, .95 | 1.00, 1.00, 1.00, 1.00 |
+
+With `target_kl` alone the critic hardly learned: its value loss stayed above 2,000, against 70 to 290 in the updates after a critic phase. The smaller entropy coefficient made no visible difference within three updates. Even with both settings the policy still moves away from the clone (a KL divergence of 0.15 to 0.36 from it after three updates, against 1.17 to 1.23 with the shipped settings). Nothing longer than three updates was measured, nor any run against an opponent the clone does not already beat.
+
+`ppo/bootstrap_bc_finetune.yaml` uses both settings. Its thresholds follow the rule in `ppo/bootstrap.yaml`, but its stage list, thresholds and budgets are untested. The measured clone was built with an `end_turn` weight of 1 (`--bc-end-turn-weight 1`, or `--end-turn-weight 1` for `build_bc_warmstart.py`); the default is 30.
 
 ### Inheritance and stage addressing
 

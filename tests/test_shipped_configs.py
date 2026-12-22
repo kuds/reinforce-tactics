@@ -11,7 +11,7 @@ walks every shipped YAML/JSON file:
 * each training config is checked against the fields its entry point
   declares it reads: none sets a field its entry point ignores, so every one
   runs under ``--strict``;
-* the config whose ``warm_start_path`` is a placeholder loads, and fails the
+* a config whose ``warm_start_path`` is a placeholder loads, and fails the
   pre-run file check.
 """
 
@@ -20,6 +20,7 @@ import functools
 import importlib.util
 import itertools
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -41,7 +42,7 @@ CONFIG_FILES = sorted(p for p in CONFIGS.rglob("*") if p.suffix.lower() in {".ya
 
 # Shipped configs whose warm_start_path must be supplied before a run: a
 # placeholder for the BC checkpoint scripts/build_bc_warmstart.py builds.
-NEEDS_WARM_START_FILE = {"ppo/skirmish_bc_selfplay.yaml"}
+NEEDS_WARM_START_FILE = {"ppo/skirmish_bc_selfplay.yaml", "ppo/bootstrap_bc_finetune.yaml"}
 
 
 def _rel(path: Path) -> str:
@@ -192,6 +193,7 @@ def test_master_warm_start_scenarios_cover_the_pointer_curriculum():
 BOOTSTRAP = CONFIGS / "ppo" / "bootstrap.yaml"
 BOOTSTRAP_SLICE = CONFIGS / "ppo" / "bootstrap_validation.yaml"
 BOOTSTRAP_PHASE_B = CONFIGS / "ppo" / "bootstrap_phase_b.yaml"
+BC_FINETUNE = CONFIGS / "ppo" / "bootstrap_bc_finetune.yaml"
 SELF_PLAY = CONFIGS / "self_play" / "self_play.yaml"
 SELF_PLAY_PHASE_B = CONFIGS / "self_play" / "self_play_phase_b.yaml"
 
@@ -205,7 +207,7 @@ def _max_steps_floor(max_turns: int, max_actions_per_turn: int) -> int:
     return max_turns * (max_actions_per_turn + 1) + max_actions_per_turn
 
 
-@pytest.mark.parametrize("path", [BOOTSTRAP, BOOTSTRAP_SLICE], ids=_rel)
+@pytest.mark.parametrize("path", [BOOTSTRAP, BOOTSTRAP_SLICE, BC_FINETUNE], ids=_rel)
 def test_curriculum_max_steps_never_truncates_before_the_clock(path):
     """Truncation pays 0 plus the bootstrapped value: it must not be a cheaper exit than a max-turns draw."""
     cfg = load_config(path)
@@ -274,6 +276,38 @@ def test_public_advanced_bridge_replaces_only_the_two_beginner_stages():
             expected[start], max_timesteps=4 * rollout, min_timesteps_before_promotion=4 * rollout, max_retries=0
         )
     ]
+
+
+def test_bc_finetune_is_phase_b_with_the_clone_protected():
+    """bootstrap_bc_finetune.yaml changes the stages, the entropy and the settings that protect the clone only."""
+    base, tune = load_config(CONFIGS / "ppo" / "bootstrap_phase_b.yaml"), load_config(BC_FINETUNE)
+    before, after = config_field_values(base), config_field_values(tune)
+    assert {path for path, value in after.items() if value != before[path]} == {
+        "warm_start_path",
+        "warm_start_critic_steps",
+        "ppo.target_kl",
+        "ppo.ent_coef",
+        "curriculum.stages",
+    }
+    # The phase covers whole rollouts, and is short next to the first stage.
+    assert tune.warm_start_critic_steps % (tune.env.n_envs * tune.ppo.n_steps) == 0
+    assert 0 < tune.warm_start_critic_steps < 0.1 * tune.curriculum.stages[0].max_timesteps
+    # Thresholds by the rule bootstrap.yaml documents: intended win rate t to T, for the 120 pooled episodes.
+    games = tune.eval.n_eval_episodes * len(tune.eval.eval_seats)
+    assert games == 120
+    intended = [0.70, 0.50, 0.50, 0.50, 0.60, 0.50]
+    for stage, t in zip(tune.curriculum.stages, intended, strict=True):
+        bound = wilson_lower_bound(math.ceil(round(games * t, 6)), games, z_for_confidence(0.95))
+        assert stage.promotion_win_rate == round(bound, 2), stage.name
+
+
+def test_only_the_bc_finetune_config_sets_the_protective_settings():
+    """target_kl and the critic-only phase are opt-in: no config a recorded run used has them switched on."""
+    for path in CONFIG_FILES:
+        if "scenarios" in _raw(path) or path == BC_FINETUNE:
+            continue
+        cfg = load_config(path)
+        assert (cfg.ppo.target_kl, cfg.warm_start_critic_steps) == (None, 0), _rel(path)
 
 
 def test_validation_slice_mirrors_the_canonical_curriculum():

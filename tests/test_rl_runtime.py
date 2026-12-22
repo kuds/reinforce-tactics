@@ -8,6 +8,7 @@ gave different initial weights on every run.
 from __future__ import annotations
 
 import builtins
+import inspect
 import random
 import sys
 
@@ -209,6 +210,32 @@ class TestResolvePolicyKwargs:
         with pytest.raises(AttributeError):
             resolve_policy_kwargs({"features_extractor_class": "reinforcetactics.rl.extractors.NoSuchClass"})
 
+    def test_activation_and_optimizer_strings_become_classes(self):
+        """They passed through as strings, and the model build failed with "'str' object is not callable"."""
+        given = {"activation_fn": "torch.nn.Tanh", "optimizer_class": "torch.optim.AdamW", "net_arch": [8]}
+        assert resolve_policy_kwargs(given) == {
+            "activation_fn": torch.nn.Tanh,
+            "optimizer_class": torch.optim.AdamW,
+            "net_arch": [8],
+        }
+        policy = build_ppo(_ppo(policy_kwargs=given), _vec_env(), seed=0).policy
+        assert isinstance(policy.optimizer, torch.optim.AdamW)
+        assert isinstance(policy.mlp_extractor.policy_net[1], torch.nn.Tanh)
+
+    @pytest.mark.parametrize(
+        ("key", "value", "error", "message"),
+        [
+            ("activation_fn", "Tanh", ValueError, "activation_fn string 'Tanh' is not dotted"),
+            ("activation_fn", "..torch.nn.Tanh", ValueError, "activation_fn string '..torch.nn.Tanh' is not dotted"),
+            ("activation_fn", "torch.nn.NoSuch", AttributeError, "activation_fn cannot be imported"),
+            ("activation_fn", "torch.nn.functional.relu", ValueError, "activation_fn must name a class"),
+            ("optimizer_class", "no_such_module.Adam", ImportError, "optimizer_class cannot be imported"),
+        ],
+    )
+    def test_a_bad_reference_names_its_key(self, key, value, error, message):
+        with pytest.raises(error, match=message):
+            resolve_policy_kwargs({key: value})
+
 
 class TestPPOClass:
     def test_class_per_config(self):
@@ -271,6 +298,15 @@ class TestBuildPPO:
         assert (model.ent_coef, model.learning_rate, model.clip_range(1.0)) == (0.05, 1e-3, 0.1)
         assert model.policy_kwargs == {"net_arch": [8]}
         assert model.seed is None and model.tensorboard_log is None
+
+    def test_stability_settings_reach_the_model_and_default_to_sb3s_own(self):
+        """ppo.target_kl, clip_range_vf and normalize_advantage could not be configured."""
+        model = build_ppo(_ppo(target_kl=0.03, clip_range_vf=5.0, normalize_advantage=False), _vec_env(), seed=0)
+        assert (model.target_kl, model.clip_range_vf(1.0), model.normalize_advantage) == (0.03, 5.0, False)
+
+        signature = inspect.signature(MaskablePPO.__init__).parameters
+        for name in ("target_kl", "clip_range_vf", "normalize_advantage"):
+            assert getattr(PPOConfig(), name) == signature[name].default, name
 
     def test_policy_class_and_turn_discounting(self):
         from reinforcetactics.rl.pointer_policy import SpatialPointerPolicy

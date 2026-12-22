@@ -516,7 +516,8 @@ def preflight_config(cfg: TrainingConfig) -> None:
         ValueError: no curriculum stages; a seed numpy cannot take; a
             ``ppo.device`` torch cannot parse; a ``ppo.policy`` that cannot
             be imported or cannot read the game's dict observations; a
-            ``policy_kwargs.features_extractor_class`` that cannot be imported.
+            ``policy_kwargs`` class (:func:`resolve_policy_kwargs`) that
+            cannot be imported.
     """
     if not cfg.curriculum.stages:
         raise ValueError("cfg.curriculum.stages is empty; nothing to run")
@@ -538,7 +539,7 @@ def preflight_config(cfg: TrainingConfig) -> None:
     try:
         resolve_policy_kwargs(cfg.ppo.policy_kwargs)
     except (ImportError, AttributeError, ValueError) as exc:
-        raise ValueError(f"ppo.policy_kwargs.features_extractor_class cannot be imported: {exc}") from None
+        raise ValueError(f"ppo.policy_kwargs.{exc}") from None
 
 
 def check_turn_shaping_as_trained(cfg: TrainingConfig, run_dir: ConfigPath | None = None) -> str | None:
@@ -629,7 +630,13 @@ def curriculum_feasibility(cfg: TrainingConfig) -> list[dict[str, Any]]:
 
 
 def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
-    """One sentence per stage whose budget may not, or cannot, reach the evals its gate needs."""
+    """One sentence per way a stage's budget cannot do its work.
+
+    A budget that may not, or cannot, reach the evals the gate needs; a
+    learning rate that anneals to 0 before the budget ends (the rest of the
+    stage then trains nothing); and a critic-only phase
+    (``warm_start_critic_steps``) that takes every rollout of the first stage.
+    """
     out = []
     for row in curriculum_feasibility(cfg):
         if row["gate_evals_min"] >= row["needed"]:
@@ -649,6 +656,26 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
                 f"stage '{row['stage']}' may not be able to promote: as few as {row['gate_evals_min']} eval(s) fall "
                 f"inside its budget after min_timesteps_before_promotion (up to {row['gate_evals_aligned']} when it "
                 f"starts on an eval boundary), and {need}; check {knobs}."
+            )
+    for stage in cfg.curriculum.stages:
+        lr = stage.resolve_learning_rate_schedule(cfg.ppo)
+        budget = int(stage.max_timesteps)
+        if lr is not None and lr["schedule"] != "constant" and lr["end"] == 0 and lr["horizon"] < budget:
+            out.append(
+                f"stage '{stage.name}' stops learning at step {lr['horizon']:,} of its {budget:,}: its learning rate "
+                f"reaches 0 there, so the last {budget - lr['horizon']:,} steps leave the policy as it is. Give the stage "
+                "a learning_rate: {start, end, schedule: linear} with an end above 0, or a horizon as long as its budget."
+            )
+    if cfg.curriculum.stages and cfg.warm_start_critic_steps:
+        first = cfg.curriculum.stages[0]
+        # The phase covers whole rollouts, and a rollout begins only while budget is left.
+        rollout = cfg.env.n_envs * cfg.ppo.n_steps
+        covered = -(-cfg.warm_start_critic_steps // rollout) * rollout
+        if covered >= first.max_timesteps:
+            out.append(
+                f"stage '{first.name}' does not train the policy after a warm start: warm_start_critic_steps "
+                f"({cfg.warm_start_critic_steps:,}) covers every rollout ({rollout:,} steps each) that begins inside "
+                f"its budget ({first.max_timesteps:,})."
             )
     return out
 
@@ -677,6 +704,9 @@ RESUME_APPLIED_PPO_FIELDS: tuple[str, ...] = (
     "clip_range",
     "vf_coef",
     "max_grad_norm",
+    "target_kl",
+    "clip_range_vf",
+    "normalize_advantage",
 )
 # - Applied by other means: ``learning_rate`` / ``lr_schedule`` / ``ent_coef``
 #   are set at the start of every attempt, ``device`` is ``load``'s own
@@ -2210,6 +2240,7 @@ def _run_curriculum_body(
         set_learning_rate,
     )
     from reinforcetactics.rl.gym_env import sync_policy_env_settings
+    from reinforcetactics.rl.ppo_extensions import CriticWarmupCallback
 
     # check_files: a missing warm_start_path fails here, before any env or
     # model is built, rather than after the first stage's envs are up. Not on
@@ -2418,6 +2449,11 @@ def _run_curriculum_body(
                         "sha256": warm_sha,
                     }
             manifest.data["warm_start"] = warm_start_info
+            if cfg.warm_start_critic_steps and not warm_start_info["used"]:
+                logger.warning(
+                    "warm_start_critic_steps is %d, but this run loaded no warm start: every step trains the whole policy",
+                    cfg.warm_start_critic_steps,
+                )
             _print_policy_summary(model, output_dir, failures)
         else:
             # Reusing the model across stages requires matching spaces. SB3's
@@ -2639,6 +2675,13 @@ def _run_curriculum_body(
                     else None,
                 )
                 callbacks.append(guard_cb)
+            # Counted from the run's first step, so a resumed run finishes the
+            # phase, and only in the stage the warm start was loaded for. The
+            # callback itself knows when the phase is over.
+            critic_cb = None
+            if stage_index == 0 and warm_start_info["used"] and cfg.warm_start_critic_steps:
+                critic_cb = CriticWarmupCallback(cfg.warm_start_critic_steps)
+                callbacks.append(critic_cb)
 
             def _on_checkpoint(
                 timesteps: int,
@@ -2771,6 +2814,9 @@ def _run_curriculum_body(
                     # makes) reaches the resumed run only through the manifest.
                     manifest.flush_failures()
                 raise
+            finally:
+                if critic_cb is not None:
+                    critic_cb.restore()
             resume_pending = False
             if guard_cb is not None:
                 guard_restores.extend(guard_cb.restores)

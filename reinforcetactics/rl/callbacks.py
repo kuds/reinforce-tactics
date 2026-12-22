@@ -173,6 +173,12 @@ class TrainingMetricsCallback(BaseCallback):
     continuous file across stages. ``context`` (when set by the caller,
     e.g. the curriculum runner setting the stage name before each
     ``learn()``) is stamped onto each record as ``stage``.
+
+    It also sends two series to the logger (TensorBoard) that SB3 computes
+    and discards: ``train/grad_norm``, the mean over an update's minibatches
+    of the gradient norm before clipping, and ``train/grad_clipped_fraction``,
+    the share of minibatches whose norm exceeded ``max_grad_norm``. They are
+    not in ``records`` or the CSV.
     """
 
     TRAIN_KEYS = (
@@ -207,6 +213,10 @@ class TrainingMetricsCallback(BaseCallback):
         # fails; the curriculum runner counts these (review rltrain-21).
         # Unset, the failure is logged with its traceback.
         self.on_write_failure: Callable[[str], None] | None = None
+        # Pre-clip gradient norms of the update in progress, filled by a hook
+        # that is installed only while ``train()`` runs.
+        self._grad_norms: list[Any] = []
+        self._grad_hook: Any = None
 
     def truncate_after(self, timestep: int) -> None:
         """Drop rows with ``timesteps > timestep`` so resume keeps ``train_metrics.csv`` monotonic."""
@@ -259,6 +269,43 @@ class TrainingMetricsCallback(BaseCallback):
             if rec_fn is not None:
                 rec_fn("train/ent_coef", float(ent_coef))
         self._pending = snapshot
+        # ``train()`` runs between this hook and the next rollout's start.
+        self._watch_gradients()
+
+    def _watch_gradients(self) -> None:
+        """Record the norm of every ``backward()``'s gradients until :meth:`_log_gradients`."""
+        import torch
+
+        if self._grad_hook is not None:  # left by an update that raised
+            self._grad_hook.remove()
+            self._grad_hook = None
+        self._grad_norms = []
+        policy = getattr(self.model, "policy", None)
+        if not isinstance(policy, torch.nn.Module):
+            return
+        trainable = [p for p in policy.parameters() if p.requires_grad]
+
+        def record(grads: Sequence[Any]) -> None:
+            # The norm clip_grad_norm_ is about to compute; kept on the device until the update is over.
+            norms = [torch.linalg.vector_norm(g.detach()) for g in grads if g is not None]
+            self._grad_norms.append(torch.linalg.vector_norm(torch.stack(norms)))
+
+        if trainable:
+            self._grad_hook = torch.autograd.graph.register_multi_grad_hook(trainable, record)
+
+    def _log_gradients(self) -> None:
+        """Remove the hook and log the finished update's norms (nothing when it took no optimizer step)."""
+        if self._grad_hook is not None:
+            self._grad_hook.remove()
+            self._grad_hook = None
+        if not self._grad_norms:
+            return
+        norms = [float(norm) for norm in self._grad_norms]
+        self._grad_norms = []
+        self.logger.record("train/grad_norm", float(safe_mean(norms)))
+        limit = getattr(self.model, "max_grad_norm", None)
+        if limit is not None:
+            self.logger.record("train/grad_clipped_fraction", sum(norm > limit for norm in norms) / len(norms))
 
     def _commit_pending(self) -> None:
         if self._pending is None:
@@ -297,9 +344,11 @@ class TrainingMetricsCallback(BaseCallback):
         # train() of the previous iteration has run by this hook, so
         # train/* values are now populated in the logger.
         self._commit_pending()
+        self._log_gradients()
 
     def _on_training_end(self) -> None:
         self._commit_pending()
+        self._log_gradients()
 
 
 def _policy_fingerprint(model: Any) -> str:

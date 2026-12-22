@@ -303,7 +303,9 @@ def plot_eval_curves(
         # head catches up to the return scale. A monotonically growing
         # curve while explained_variance stays near zero means the
         # value targets are too large for the head's capacity / lr;
-        # consider scaling rewards down or adding clip_range_vf.
+        # consider scaling rewards down. ppo.clip_range_vf bounds how far
+        # one update moves a prediction, in reward units, so a value far
+        # below the return scale slows the fit further.
         # Plot on log scale because value_loss can span 4-5 orders of
         # magnitude across a run (huge at init, small once converged).
         ax = axes[5]

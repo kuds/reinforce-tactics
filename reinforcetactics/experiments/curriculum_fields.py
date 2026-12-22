@@ -31,6 +31,7 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
     {
         "seed",
         "warm_start_path",
+        "warm_start_critic_steps",
         # Every EnvConfig field _stage_env_kwargs forwards (map_file, opponent
         # and opponent_kwargs come from each stage instead), plus the
         # vec-env knobs of the default train-env factory.
@@ -64,6 +65,9 @@ CONSUMED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "ppo.ent_coef",
         "ppo.vf_coef",
         "ppo.max_grad_norm",
+        "ppo.target_kl",
+        "ppo.clip_range_vf",
+        "ppo.normalize_advantage",
         "ppo.device",
         "ppo.policy",
         "ppo.policy_kwargs",
