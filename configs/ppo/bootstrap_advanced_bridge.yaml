@@ -1,4 +1,6 @@
 # Train on both opponents. Select and confirm the bridge checkpoint on public Advanced.
+# Every other stage is bootstrap.yaml's, including the 0.05 -> 0.01 ent_coef
+# anneal on starter stages 2-3 (docs/validation_run_config.md §6.1).
 extends: bootstrap.yaml
 curriculum:
   drop_stages: [beginner_mixed_med_adv_50, beginner_advanced]

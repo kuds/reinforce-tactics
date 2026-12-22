@@ -12,7 +12,7 @@ is the runbook, [`validation_run.md`](validation_run.md).
 
 | File | What changed |
 |---|---|
-| [`configs/ppo/bootstrap.yaml`](../configs/ppo/bootstrap.yaml) | Reward and env back-port (§2); 24 stages, re-ordered by the scripted-bot ladder, instead of 33 (§3); Wilson gate on the stochastic policy in both seats (§4); eval cost settings and budgets (§5) |
+| [`configs/ppo/bootstrap.yaml`](../configs/ppo/bootstrap.yaml) | Reward and env back-port (§2); 24 stages, re-ordered by the scripted-bot ladder, instead of 33 (§3); Wilson gate on the stochastic policy in both seats (§4); eval cost settings and budgets (§5); `ent_coef` 0.05→0.01 on starter stages 2–3 (§6.1) |
 | [`configs/ppo/bootstrap_validation.yaml`](../configs/ppo/bootstrap_validation.yaml) | Now the first 8 stages of `bootstrap.yaml` with about half the budgets (§6) |
 | [`configs/self_play/self_play.yaml`](../configs/self_play/self_play.yaml) | Trains the bootstrap MDP; `latest_opponent_prob` 0.5 and a pool that actually fills (§7) |
 
@@ -236,8 +236,8 @@ env steps; the anneal is where the entropy schedule ends.
 | # | Stage | Opponent | t → T | Budget / anneal | ent_coef |
 |---|---|---|---|---|---|
 | 1 | starter_simple | simple | 0.80 → 0.73 | 500k / 300k | 0.10→0.05 |
-| 2 | starter_mixed_random_simple | mix(random/simple, 0.5) | 0.75 → 0.68 | 500k / 300k | 0.05 |
-| 3 | starter_random | random (20) | 0.75 → 0.68 | 750k / 400k | 0.05 |
+| 2 | starter_mixed_random_simple | mix(random/simple, 0.5) | 0.75 → 0.68 | 500k / 300k | 0.05→0.01 (§6.1) |
+| 3 | starter_random | random (20) | 0.75 → 0.68 | 750k / 400k | 0.05→0.01 (§6.1) |
 | 4 | starter_mixed_random_medium | mix(random/medium, 0.5) | 0.60 → 0.53 | 1M / 500k | 0.05 |
 | 5 | starter_medium | medium | 0.50 → 0.43 | 1.5M / 750k | 0.05 |
 | 6 | beginner_balanced_random | balanced_random | 0.85 → 0.79 | 1M / 300k | 0.10→0.03 |
@@ -524,6 +524,11 @@ At 60 turns its steps were 0.68, 0.74, 0.71 and 0.70.
     to about 42 h per seed.
   - Get the greedy comparison from a post-run eval of each `best_model.zip`
     (§1).
+  - t is a rate for the temperature-1 sampled policy, so a stage's `ent_coef`
+    sets a sampling tax on it that the scripted-bot rates t was calibrated
+    on never paid: on starter stage 2, checkpoints trained at a constant 0.05
+    won 0.64–0.715 of fresh games sampled (0.725 for the stage-1 checkpoint
+    they started from) and 1.00 greedy (§6.1).
 - **Recovery.**
   - `max_retries: 1`: a stalled stage gets one more budget, restarted from
     its best checkpoint. The capstone gets 0.
@@ -635,6 +640,13 @@ to look at:
   hard half; at t 0.60 and 0.50 a strong seat 1 carries most of the gate);
 - `avg_turns` climbing toward `max_turns` (the draw attractor);
 - `flat_truncated_rate`;
+- `policy_health.mean_norm_entropy` and `policy_health.greedy_disagreement_rate`
+  in each eval row. On stages 2–3 entropy should fall as `ent_coef` does. A
+  stage can promote before it falls far (seed 1042's stage 2 promoted at
+  0.816; seed 42's at 0.754); the old failure is a stall with entropy at
+  0.83–0.89 and rising, as in both constant-0.05 runs. On stage 4, still at a
+  constant 0.05, watch for entropy climbing back toward 0.87 with seat-1
+  draws (§6.1);
 - whether `beginner_random_15` trends up.
 
 `tests/test_shipped_configs.py` fails if the slice drifts from the
@@ -644,6 +656,226 @@ difference such as the padding fails it too. The command that runs
 it is in the runbook ([`validation_run.md`](validation_run.md) §3.1). The
 slice restates the canonical file in full; §10.12 notes the `extends:` form
 it could take instead.
+
+### 6.1 `ent_coef` on starter stages 2–3 (2026-12-21)
+
+`starter_mixed_random_simple` and `starter_random` now anneal `ent_coef`
+linearly from 0.05 to 0.01 over each stage's `anneal_horizon`: 300k and 400k
+in `bootstrap.yaml`, 200k and 250k in the slice. Both held a constant 0.05
+before. Stages 1 and 4–24 are unchanged. The evidence is one stalled slice,
+a two-arm experiment on stage 2 and the confirmation runs at the end of this
+section; §10.13 records the judgment call. Run
+ids below are local run dirs under `benchmarks/bootstrap/`.
+
+**The stall.** The first slice, `20261221_154444_slice_s42` (seed 42, commit
+`d8918b8`), ran on a 4-vCPU CPU box, not the L4. It stalled at stage 2
+(exit 3) after 611k steps in 1.6 h.
+
+- Stage 1 promoted. Gate wins were 22/28/44/74/92/108/96 of 120 at stage
+  steps 0/50k/…/300k, and the 250k checkpoint's confirmation went 97/5/18
+  (W/L/D).
+- Stage 2 needs 91 of 120 (T 0.68). Gate wins were 93 at the stage-entry
+  eval, which does not count, then 92/79/78/75/90/91 at 50k–300k. It passed
+  at 50k and 300k, never twice in a row.
+- Normalized entropy (`policy_health.mean_norm_entropy`) stayed at
+  0.832–0.886, and the sampled action differed from the greedy one on
+  58–67% of decisions (`greedy_disagreement_rate`).
+- Diagnosis: no code defect. The gate values, streaks, the entry-eval rule,
+  the handoff and exit 3 all reproduce from the recorded data. The greedy
+  policy won 200/200 fresh games and 120/120 of the gate's own games;
+  sampled, it stayed at about 0.70–0.75. Most of the gap is seat-1 draws at
+  the 20-turn clock.
+
+**The stage-2 experiment.** Stage 2 alone, warm-started from stage 1's
+`best_model.zip` (sha256 `a1712a91…`), seed 42, the slice's stage-2 budget
+(300k, anneal 200k, eval every 50k) and `eval_both_modes: true`. The two
+arms ran in parallel on the same box: `20261221_192653_s2exp_anneal`
+(0.05→0.01) and `20261221_192653_s2exp_control` (constant 0.05). Their
+resolved configs differ only in `ent_coef`, and their first PPO updates saw
+the same rollout (`ep_rew_mean` 24.238, explained variance 0.8298).
+
+| Stage steps | Anneal: `ent_coef` | Anneal: wins of 120 | Anneal: entropy / disagreement | Control: wins of 120 | Control: entropy / disagreement |
+|---|---|---|---|---|---|
+| 0 (entry) | 0.05 | 93 | 0.832 / 0.580 | 93 | 0.832 / 0.580 |
+| 50k | 0.04 | 89 | 0.828 / 0.578 | 87 | 0.870 / 0.645 |
+| 100k | 0.03 | 96 | 0.815 / 0.564 | 81 | 0.864 / 0.632 |
+| 150k | 0.02 | 113 | 0.754 / 0.495 | 64 | 0.885 / 0.663 |
+| 200k | — | — | — | 84 | 0.884 / 0.648 |
+| 250k | — | — | — | 84 | 0.886 / 0.647 |
+| 300k | — | — | — | 75 | 0.866 / 0.612 |
+
+- Anneal: passed at 100k and 150k; confirmation 111/1/8 (Wilson lower bound
+  0.875); promoted at 150k with `ent_coef` about 0.02, in 1147 s.
+- Control: none of its 6 counted evals passed (peak gate value 0.654, at
+  50k); exit 3 after 311k steps, in 2120 s.
+- Greedy play won 120/120 at every eval in both arms.
+- The sanity eval of each final model (seed 10041, 100 games per seat):
+  anneal 180/5/15 sampled, control 131/11/58; greedy 200/0/0 for both.
+
+So a constant 0.05 has stalled stage 2 in 2 of 2 runs, and in both the
+entropy rose; under the anneal it fell.
+
+**Paired fresh-seed games.** Each checkpoint played the same 100 games per
+seat against each opponent: the same env seed and the same sampling seed per
+game, so the outcomes pair. W/L/D of 200, sampled unless marked greedy.
+"Entry" is the stage-1 `best_model.zip` both arms started from; "anneal" is
+the anneal arm's `best_model.zip` (its final model plays identical games);
+control_best and control_final are the control arm's `best_model.zip` (50k)
+and final model (311k).
+
+| Opponent (stage, seed) | Bar of 120 | entry | anneal | control_best | control_final |
+|---|---|---|---|---|---|
+| mix(random/simple) (2, 880000) | 91 | 145/8/47 | 180/1/19 | 138/13/49 | 128/9/63 |
+| … greedy | | 200/0/0 | 200/0/0 | 200/0/0 | 200/0/0 |
+| random (3, 990000) | 91 | 135/7/58 | 159/1/40 | 109/6/85 | 115/7/78 |
+| mix(random/medium) (4, 770000) | 73 | 139/21/40 | 167/5/28 | not run | 124/25/51 |
+| medium (5, 660000) | 61 | 133/38/29 | 173/8/19 | not run | 122/43/35 |
+| … greedy, stages 4 and 5 | | 200/0/0 | 200/0/0 | not run | 200/0/0 |
+
+- Exact sign tests on paired wins, anneal against entry: p 5e-6 (stage 2),
+  4e-3 (stage 3), 4e-4 (stage 4), 5e-8 (stage 5). Against control_final:
+  p 9e-12 (stage 2), 1e-7 (stage 3).
+- Most of the gain is in seat 1, where draws became wins: on stage 2, 84
+  against entry's 58 of 100. Seat 2 against RandomBot did not change
+  significantly (90 against 87, p 0.65).
+- The slice's own stage-2 checkpoints scored 143/7/50 (best) and 133/18/49
+  (final) on the stage-2 seeds, neither different from entry (p 0.88 and
+  0.13).
+- The fixed screening panel (`eval_seed` 1000042 at every gate eval) flatters
+  a selected checkpoint by 2–9 points: the anneal checkpoint went from 94.2%
+  on the panel to 92.5% at confirmation and 90.0% on fresh seeds.
+
+**Temperature sweep: the gain is sharpening, not new skill.** The same
+stage-2 games (seed 880000), sampling from softmax(logits / τ):
+
+| Checkpoint | τ | Entropy | W/L/D of 200 |
+|---|---|---|---|
+| entry | 1.0 | 0.828 | 145/8/47 |
+| entry | 0.8 | 0.760 | 175/0/25 |
+| entry | 0.6 | 0.628 | 195/0/5 |
+| anneal | 1.0 | 0.746 | 180/1/19 |
+| anneal | 0.8 | 0.639 | 195/0/5 |
+| control_final | 0.8 | 0.803 | 175/3/22 |
+| control_final | 0.6 | 0.690 | 195/0/5 |
+
+The anneal checkpoint at τ 1.0 does not differ from the untouched entry
+checkpoint at τ 0.8 (180 against 175, paired p 0.50). Training under the
+anneal lowered the policy's temperature, the control's decline comes back
+with temperature alone, and greedy play did not change: the greedy turn
+histograms on stages 4 and 5 are identical across the three checkpoints. The
+stall came from scoring a flat temperature-1 policy against t 0.75 on a
+20-turn map (§4, "Stochastic only").
+
+**Stage-3 probe.** `starter_random` alone, from the anneal arm's
+`best_model.zip`, at the old constant 0.05 (40 games per seat per eval, the
+same eval seed each time), stopped after three PPO updates of 16,384 steps:
+
+| PPO updates | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| Entropy | 0.691 | 0.735 | 0.766 | 0.786 |
+| Greedy disagreement | 0.427 | 0.477 | 0.516 | 0.525 |
+| Wins of 80 | 71 | 65 | 61 | 55 |
+| Draws of 80 | 8 | 11 | 15 | 22 |
+
+A constant 0.05 undoes stage 2's sharpening within 49k steps, and the three
+checkpoints at the 0.05 equilibrium win 0.545–0.675 of fresh games against
+RandomBot (above), short of stage 3's 91 of 120. So stage 3 gets the same
+schedule. At 40 games per seat the win counts are noisier than the entropy
+trend.
+
+**Measured, modelled, unmeasured.**
+
+- Measured:
+  - a constant 0.05 stalled stage 2 in 2 of 2 runs (the slice and the
+    control), with entropy at 0.83–0.89;
+  - the anneal promoted stage 2 in 2 of 2 training seeds (seed 42 at 150k,
+    seed 1042 at 100k, of 300k), and stage 3 in 2 of 2 runs, from each of
+    those stage-2 checkpoints, both at 250k of 400k with `ent_coef` at 0.01
+    (confirmation runs, below);
+  - the sampled gain on fresh games against the stage 2–5 opponents, with
+    greedy play unchanged;
+  - the same gain from sampling the entry checkpoint at τ 0.8;
+  - a constant 0.05 re-flattens the stage-2 output on stage 3.
+- Modelled (each eval as 120 independent games; consecutive evals share the
+  fixed panel, so treat these as rough):
+  - stage 4 at its worst measured rate at 0.05 (124/200) passes one eval
+    64% of the time and promotes with probability 0.85 in the slice (no
+    retry) and 0.98 in the canonical file; stage 5 promotes with probability
+    at least 0.99. Stages 4–5 therefore stay at 0.05;
+  - at the canonical 100k cadence stage 2 is evaluated at `ent_coef` about
+    0.037/0.023/0.010 (100k/200k/300k stage steps), and stage 3 at about
+    0.040/0.030/0.020/0.010 (100k–400k). If the win rate tracks the
+    coefficient, stage 2 promotes at about 200–300k of 500k and stage 3 at
+    about 300–400k of 750k.
+- Unmeasured:
+  - the sharpening on more than one stage-2 seed: seed 1042 promoted at
+    100k, with `ent_coef` about 0.03 and entropy 0.816, before it had
+    sharpened much;
+  - the end value 0.01 on stage 2, where promotion came at about 0.02–0.03
+    (stage 3 reached it);
+  - the canonical 300k / 400k horizons and the 100k eval cadence;
+  - the exploration cost later in the curriculum. Entry, anneal and
+    control_final won 100% of `beginner_balanced_random` games sampled and
+    greedy, and of `beginner_random_10` games greedy (only the anneal's
+    sampled run finished there, also at 100%), so those stages could not
+    tell them apart; v20's lower entropy collapsed `beginner_random_10`
+    after the map change
+    ([`bootstrap_lessons_learned.md`](bootstrap_lessons_learned.md), the
+    v15–v23 sweep).
+- `summarize_seeds.py --compare` matches stages on map, opponent,
+  `max_turns`, threshold, patience and seat rule (`COMPARABLE_FIELDS` in
+  `reinforcetactics/experiments/run_summary.py`), not on `ent_coef`, so it
+  reports a slice from before this change and one after it as comparable.
+
+**What to watch in the next slice and the launch.**
+
+- The stage-2 and stage-3 promotion step against the modelled ranges above,
+  and whether retries get used.
+- Over-commitment at 0.01: `greedy_disagreement_rate` falling below about
+  0.3, `units_built` or `captures_by_type` narrowing, or gaps between a
+  screening pass and its confirmation. Judge a pass by the confirmation, not
+  the screening row.
+- Stage 4 stalling with entropy back at 0.86–0.89 and seat-1 draws (§10.13).
+
+**Confirmation runs (2026-12-21)**
+
+Each run is one stage alone with the new schedule, on the same box, at the
+slice's budget, with `eval_both_modes: true`. Fresh games are the paired
+seeds above (880000 for stage 2, 990000 for stage 3).
+
+- **Stage 2, seed 1042** (`20261221_204521_confirm_s2_seed1042`), from the
+  same stage-1 `best_model.zip`. Its eval panel is `eval_seed` 1001042, so its
+  gate rows do not pair with seed 42's. Gate wins 91 (entry, not counted),
+  then 91 and 93 at 50k and 100k: promoted at 100k with `ent_coef` about 0.03
+  and entropy 0.837/0.826/0.816. Confirmation 99/1/20 (Wilson lower bound
+  0.761); 912 s. Fresh games: 158/5/37 sampled (seat 1 64/3/33, seat 2
+  94/2/4), 200/0/0 greedy. That is above entry's 145 (p 0.06) and
+  control_final's 128 (p 7e-5) and below seed 42's 180 (p 0.0013): the gate
+  passed a policy at about t before the schedule had sharpened it, as it is
+  built to.
+- **Stage 3 from the seed-42 stage-2 checkpoint**
+  (`20261221_204521_confirm_s3_anneal`, seed 42, 400k / anneal 250k). Gate
+  wins 105 (entry), 88/85/90 at 50k–150k while `ent_coef` was 0.042–0.026
+  and entropy rose from 0.702 to 0.76–0.78, then 104 and 106 at 200k and
+  250k as entropy fell to 0.747 and 0.640: promoted at 250k, `ent_coef`
+  about 0.01. Confirmation 113/2/5 (seat 1 53/2/5); 1958 s. Fresh games:
+  187/0/13 sampled (seat 1 88/0/12, seat 2 99/0/1), 199/0/1 greedy, against
+  135 for entry (p 9e-12) and 159 for the stage-2 checkpoint it started from
+  (p 3e-5).
+- **Stage 3 from the seed-1042 stage-2 checkpoint**
+  (`20261221_204521_confirm_s3_from1042`, seed 1042): the handoff of a stage 2
+  that promoted before it sharpened. Gate wins 82 (entry; seat 1 30/2/28),
+  then 92/79/89 at 50k–150k with entropy 0.83–0.77, then 100 and 102 at 200k
+  and 250k as entropy fell to 0.716 and 0.663: promoted at 250k, `ent_coef`
+  about 0.01. Confirmation 105/1/14 (Wilson lower bound 0.817); 2584 s.
+  Fresh games: 179/3/18 sampled (seat 1 80/3/17, seat 2 99/0/1), 199/0/1
+  greedy, against 135 for entry (p 5e-9) and not different from the seed-42
+  stage-3 run's 187 (p 0.15).
+
+Both stage-3 runs re-flattened first, while `ent_coef` was still near 0.05,
+and promoted only once it fell to about 0.02–0.01. Stage 3's entry rate was
+82–105 of 120 on each run's eval panel, so most of its gain is the schedule
+sharpening the policy again, as on stage 2.
 
 ---
 
@@ -902,3 +1134,40 @@ these config changes):
       min_timesteps_before_promotion: 25_000}` would drop 48 repeated lines.
       The per-map `max_turns` / `max_steps` pairs cannot move there: a
       default applies to every stage.
+13. **`ent_coef` on stages 2–3.** `starter_mixed_random_simple` and
+    `starter_random` anneal 0.05→0.01 over their `anneal_horizon`; every
+    other stage keeps its old schedule (§6.1). It is measured on stage 2 for
+    two training seeds and on stage 3 from both resulting checkpoints (§6.1,
+    confirmation runs), on the slice's budgets only. It removes a sampling tax
+    rather than adding skill: the gate still samples at temperature 1 and
+    the thresholds are unchanged, but the sampled rate it scores moves
+    toward the greedy one.
+    - Not taken:
+      - **Extending it to stages 4–5.** Their bars (73 and 61 of 120) are
+        within reach at a constant 0.05 (modelled promotion at least 0.85 on
+        stage 4 and 0.99 on stage 5). Keeping 0.05 there also hands stage 6,
+        the map change where v20's lower entropy collapsed
+        `beginner_random_10`, the same entropy as before.
+      - **Stage 1.** It already promotes under 0.10→0.05.
+      - **Lowering the eval temperature.** The entry checkpoint at τ 0.8
+        matches the anneal (175 against 180 of 200, p 0.50), but t would no
+        longer be a rate for the policy PPO trains, and the gate would move
+        toward the greedy gate `rltrain-4` rejected as brittle.
+      - **A lower constant `ent_coef`.** Untested in training; the schedule
+        is the one arm that was run.
+    - Revisit if:
+      - stage 4 stalls with entropy back near 0.86–0.89, seat-1 draws and
+        greedy play still winning: extend the schedule to stage 4 as a
+        separate, recorded change and re-run the slice;
+      - stage 2 or 3 stalls with entropy below about 0.80 and greedy play
+        still winning: entropy is not the whole story; look at seat-1 draws
+        and the 20-turn clock;
+      - stage 2 or 3 stalls with entropy still near 0.87: check
+        `train/ent_coef` in `train_metrics.csv` (the schedule did not take
+        effect);
+      - `greedy_disagreement_rate` on stages 2–3 falls below about 0.3, or
+        stage 6 or 7 regresses: over-commitment at 0.01, which stage 3
+        reached only at its promotion and stage 2 never did;
+      - stage 3 stalls after a stage 2 that promoted early with entropy still
+        above about 0.80 (seed 1042's stage 2 is that case; its stage 3
+        promoted at 250k in the slice, but the canonical horizon is slower).
