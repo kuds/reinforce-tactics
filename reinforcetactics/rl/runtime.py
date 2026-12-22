@@ -102,28 +102,48 @@ def seed_everything(seed: int | None) -> None:
     torch.manual_seed(seed)
 
 
-def _resolve_dotted(path: str) -> Any:
-    """Import ``"pkg.module.Attr"`` and return the attribute."""
-    if "." not in path:
-        raise ValueError(f"features_extractor_class string {path!r} is not dotted; expected 'pkg.module.Attr'")
+# The ``policy_kwargs`` entries SB3 needs a class for.
+_CLASS_KEYS: tuple[str, ...] = ("features_extractor_class", "activation_fn", "optimizer_class")
+
+
+def _resolve_dotted(path: str, key: str) -> Any:
+    """Import ``"pkg.module.Attr"``, the value of ``policy_kwargs[key]``, and return the attribute."""
+    if "." not in path or not all(path.split(".")):
+        raise ValueError(f"{key} string {path!r} is not dotted; expected 'pkg.module.Attr'")
     module_path, attr = path.rsplit(".", 1)
-    return getattr(importlib.import_module(module_path), attr)
+    try:
+        return getattr(importlib.import_module(module_path), attr)
+    except (AttributeError, ImportError) as exc:
+        kind = AttributeError if isinstance(exc, AttributeError) else ImportError
+        raise kind(f"{key} cannot be imported: {exc}") from exc
 
 
 def resolve_policy_kwargs(policy_kwargs: dict[str, Any] | None) -> dict[str, Any] | None:
     """Resolve the class references a config spells as strings inside ``policy_kwargs``.
 
-    YAML cannot carry a class object, so ``features_extractor_class`` (the
-    only key SB3 needs a class for) is written as a dotted path and imported
-    here; a bad path raises at model construction. Other entries, and
+    YAML cannot carry a class object, so ``features_extractor_class``,
+    ``activation_fn`` (``torch.nn.Tanh``) and ``optimizer_class``
+    (``torch.optim.AdamW``) are written as dotted paths and imported here.
+    ``bootstrap.preflight_config`` calls this too, so a curriculum run
+    reports a bad path when its config is checked. Other entries, and
     ``None`` / an empty dict, pass through.
+
+    Raises:
+        ValueError: a path without a dot or with an empty part, or an
+            ``activation_fn`` / ``optimizer_class`` that names something other
+            than a class (the function ``torch.nn.functional.relu``, say).
+        AttributeError, ImportError: a path that names nothing.
     """
     if not policy_kwargs:
         return policy_kwargs
     resolved = dict(policy_kwargs)
-    extractor = resolved.get("features_extractor_class")
-    if isinstance(extractor, str):
-        resolved["features_extractor_class"] = _resolve_dotted(extractor)
+    for key in _CLASS_KEYS:
+        value = resolved.get(key)
+        if not isinstance(value, str):
+            continue
+        resolved[key] = _resolve_dotted(value, key)
+        if key != "features_extractor_class" and not isinstance(resolved[key], type):
+            raise ValueError(f"{key} must name a class, and {value!r} is not one")
     return resolved
 
 

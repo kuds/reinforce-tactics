@@ -234,6 +234,19 @@ class PPOConfig:
     ent_coef: float = 0.05
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
+    # Stop the epochs of an update once a minibatch's approximate KL from the
+    # policy that collected the rollout exceeds 1.5 times this value (SB3's
+    # rule). It limits how far one update moves the policy, which matters most
+    # after a warm start. The value head trains in the same epochs, so an
+    # early stop ends its training too. ``None`` runs every epoch.
+    target_kl: float | None = None
+    # Clip each value prediction to within this distance of the prediction
+    # made when the rollout was collected. The distance is in reward units: a
+    # value that suits returns near 1 all but stops the critic when returns
+    # are near 50, as with the shipped reward configs. ``None`` does not clip.
+    clip_range_vf: float | None = None
+    # Standardize the advantages of each minibatch.
+    normalize_advantage: bool = True
     device: str = "auto"
     # Policy class or SB3 name: ``"MultiInputPolicy"`` (default),
     # ``"SpatialPointerPolicy"`` (action-conditioned spatial pointer head), or
@@ -244,6 +257,11 @@ class PPOConfig:
     # runner anneals per stage, from ``learning_rate`` to 0 over the stage's
     # budget (or ``anneal_horizon``), via ``LRScheduleCallback`` (a stage's
     # own ``learning_rate`` override wins). train_self_play.py ignores it.
+    # At 0 the policy stops learning, so with an ``anneal_horizon`` below
+    # ``max_timesteps`` a stage spends the rest of its budget without
+    # training (``bootstrap.feasibility_warnings`` names each such stage).
+    # A stage's ``learning_rate: {start, end, schedule: linear}`` with an
+    # ``end`` above 0 anneals without that.
     lr_schedule: str = "constant"
     # Forwarded to MaskablePPO/PPO as ``policy_kwargs``. Use to set
     # ``net_arch`` (e.g. ``{"net_arch": {"pi": [256, 256], "vf": [256, 256]}}``)
@@ -281,9 +299,19 @@ class FeudalConfig:
     # 0.001 puts a win or loss at +/-1.
     reward_scale: float = 0.001
     # Multiplier on the worker's goal (intrinsic) reward inside
-    # collect_rollout, which is paid every step and runs from -10 to about
-    # +15 unscaled. 0.1 keeps it the same order as the scaled env reward.
+    # collect_rollout. Unscaled, reaching the goal cell pays about +5 once.
+    # 0.1 keeps it the same order as the scaled env reward.
     intrinsic_reward_scale: float = 0.1
+    # How the goal reward is paid. "potential" pays the change
+    # gamma * phi(s', goal) - phi(s, goal), and a capture or a kill once.
+    # "level" pays the state itself on every step, so standing on the goal
+    # earned more than achieving it: it is the only formula there was before
+    # this field, kept so that a checkpoint trained on it can continue on it
+    # (train_feudal_rl.py --resume does so unless a flag names the other).
+    intrinsic_reward_form: str = "potential"
+
+
+FEUDAL_INTRINSIC_REWARD_FORMS: tuple[str, ...] = ("potential", "level")
 
 
 @dataclass
@@ -354,10 +382,10 @@ class AlphaZeroConfig:
     # Single actions, not turns: a self-play game cut here is a draw.
     max_game_steps: int = 400
     temperature_threshold: int = 30
-    # The value target of a game cut at ``max_game_steps``: ``zero`` (a draw),
-    # or ``material`` (a bounded material difference in (-0.5, 0.5), so an
-    # untrained net whose games all hit the cap still gets a value signal).
-    truncation_value: str = "zero"
+    # The value target of a game cut at ``max_game_steps``: ``material`` (a
+    # bounded material difference in (-0.5, 0.5), so an untrained net whose
+    # games all hit the cap still gets a value signal), or ``zero`` (a draw).
+    truncation_value: str = "material"
     # Arena against the best network so far: every ``eval_interval`` iterations, ``eval_games`` games (0: no arena).
     eval_games: int = 20
     eval_interval: int = 5
@@ -1224,6 +1252,14 @@ class TrainingConfig:
     # spaces (same pad_to_size, same enabled_units, same
     # action_space_type). None = cold start from random init.
     warm_start_path: str | None = None
+    # For the first N env steps of a curriculum run that loaded a warm start
+    # (warm_start_path, or --build-bc's), train only the value head and leave
+    # the encoder and the actor as loaded. Behaviour cloning does not train
+    # the critic, and the gradient of its first value losses otherwise
+    # overwrites the cloned encoder. The steps count toward the first stage's
+    # budget, the phase ends with that stage at the latest, and it covers
+    # every rollout that begins before step N. 0 turns it off.
+    warm_start_critic_steps: int = 0
     env: EnvConfig = field(default_factory=EnvConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     feudal: FeudalConfig = field(default_factory=FeudalConfig)
@@ -1269,6 +1305,10 @@ class TrainingConfig:
         )
         _require(self.total_timesteps > 0, "total_timesteps must be positive")
         _require(self.seed >= 0, f"seed must be >= 0, got {self.seed}")
+        _require(
+            self.warm_start_critic_steps >= 0,
+            f"warm_start_critic_steps must be >= 0 (0 turns the phase off), got {self.warm_start_critic_steps}",
+        )
         if check_files and self.warm_start_path and not Path(self.warm_start_path).is_file():
             raise FileNotFoundError(
                 f"warm_start_path '{self.warm_start_path}' does not exist. "
@@ -1354,6 +1394,9 @@ class TrainingConfig:
         _require(ppo.ent_coef >= 0, f"ppo.ent_coef must be >= 0, got {ppo.ent_coef}")
         _require(ppo.vf_coef >= 0, f"ppo.vf_coef must be >= 0, got {ppo.vf_coef}")
         _require(ppo.max_grad_norm > 0, f"ppo.max_grad_norm must be > 0, got {ppo.max_grad_norm}")
+        for name in ("target_kl", "clip_range_vf"):
+            value = getattr(ppo, name)
+            _require(value is None or value > 0, f"ppo.{name} must be > 0 (or null to turn it off), got {value}")
         _require(
             bool(ppo.policy)
             and (ppo.policy in ("MultiInputPolicy", "MlpPolicy", "CnnPolicy", "SpatialPointerPolicy") or "." in ppo.policy),
@@ -1420,6 +1463,10 @@ class TrainingConfig:
         _require(
             fd.intrinsic_reward_scale >= 0.0,
             f"feudal.intrinsic_reward_scale must be >= 0, got {fd.intrinsic_reward_scale}",
+        )
+        _require(
+            fd.intrinsic_reward_form in FEUDAL_INTRINSIC_REWARD_FORMS,
+            f"feudal.intrinsic_reward_form must be one of {FEUDAL_INTRINSIC_REWARD_FORMS}, got {fd.intrinsic_reward_form!r}",
         )
 
         # -- alphazero ------------------------------------------------------
@@ -1542,7 +1589,8 @@ class TrainingConfig:
         """Serialize to a plain dict (suitable for JSON/YAML dumping).
 
         Tuples (``env.pad_to_size``) become lists, so the dict dumps as
-        plain YAML and loads back to the same config.
+        plain YAML and loads back to the same config. The fields of
+        ``_OMITTED_AT_DEFAULT`` are written only when set away from it.
         """
         data = _plain(asdict(self))
         # Preserve the serialized identity used by archived curriculum and seed-group resumes.
@@ -1550,8 +1598,25 @@ class TrainingConfig:
             for key in ("eval_opponent", "eval_opponent_kwargs", "eval_seat_aggregate"):
                 if stage.get(key) is None:
                     stage.pop(key, None)
+        for section, key, default in _OMITTED_AT_DEFAULT:
+            holder = data[section] if section else data
+            if holder[key] == default:
+                del holder[key]
         return data
 
+
+# ``(section, field, default)`` of the fields the curriculum runner reads that
+# were added after seed groups began recording a digest of the config
+# (``seed_runs.config_digest``). :meth:`TrainingConfig.to_dict` leaves one out
+# while it holds this value, so a config that does not use it has the digest
+# and the record it had before the field existed. A record without the key
+# means this value, which must therefore stay the field's default.
+_OMITTED_AT_DEFAULT: tuple[tuple[str, str, Any], ...] = (
+    ("ppo", "target_kl", None),
+    ("ppo", "clip_range_vf", None),
+    ("ppo", "normalize_advantage", True),
+    ("", "warm_start_critic_steps", 0),
+)
 
 _SECTION_TYPES = {
     "env": EnvConfig,
@@ -1667,7 +1732,7 @@ def config_from_dict(data: Mapping[str, Any]) -> TrainingConfig:
         data = {**data, "curriculum": curriculum}
 
     data = drop_retired(TOP_LEVEL_SCOPE, data, where="config")
-    top_level_scalars = {"algorithm", "total_timesteps", "seed", "warm_start_path"}
+    top_level_scalars = {"algorithm", "total_timesteps", "seed", "warm_start_path", "warm_start_critic_steps"}
     valid_keys = top_level_scalars | set(_SECTION_TYPES)
     unknown = set(data.keys()) - valid_keys
     if unknown:
@@ -2178,7 +2243,7 @@ def effective_config(
 # and as an error under the entry points' ``--strict`` flag.
 # ---------------------------------------------------------------------------
 
-_TOP_LEVEL_FIELDS = ("algorithm", "total_timesteps", "seed", "warm_start_path")
+_TOP_LEVEL_FIELDS = ("algorithm", "total_timesteps", "seed", "warm_start_path", "warm_start_critic_steps")
 
 
 class IgnoredConfigFieldWarning(UserWarning):

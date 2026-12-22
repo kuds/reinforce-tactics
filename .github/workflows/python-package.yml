@@ -76,8 +76,14 @@ jobs:
       # dependency with a security floor, is audited too. (A range given only
       # by its last affected version misses that exact version's +cpu build,
       # which sorts after it; ranges with a fixed version catch it.)
+      #
+      # One exception, GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, 2026-12-22): a
+      # crash in Pillow's ImageMath integer division, which nothing here uses.
+      # It covers every release up to 13.0.0, the newest one, so there is no
+      # version to require instead. Once a fixed Pillow is out, remove the flag
+      # and raise the Pillow floor in pyproject.toml and requirements.txt.
       run: |
-        pip-audit -s osv --skip-editable --progress-spinner off --desc on
+        pip-audit -s osv --skip-editable --progress-spinner off --desc on --ignore-vuln GHSA-rr9w-vmjp-9cg9
     - name: Lint with ruff
       run: |
         ruff check .

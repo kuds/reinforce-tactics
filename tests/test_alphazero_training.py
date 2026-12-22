@@ -184,8 +184,16 @@ class TestTruncationValue:
         assert winner is None and len(examples) == 12
         return examples
 
-    def test_zero_is_the_default_and_gives_every_cut_game_a_zero_target(self):
+    def test_zero_gives_every_cut_game_a_zero_target(self):
         assert {example[5] for example in self._cut_game("zero")} == {0.0}
+
+    def test_the_trainer_values_a_cut_game_by_material_by_default(self, tmp_path, monkeypatch):
+        """The default was "zero": a new network's games are nearly all cut, so every value target was 0."""
+        monkeypatch.setattr(alphazero_trainer, "material_value", lambda game_state, player: 0.25 if player == 1 else -0.25)
+        trainer = _trainer(tmp_path)
+        assert trainer.train()["self_play_draws"] == [1, 1]
+        assert trainer.replay_buffer.buffer[0][5] == 0.25
+        assert {example[5] for example in trainer.replay_buffer.buffer} <= {0.25, -0.25}
 
     def test_material_gives_each_player_of_a_cut_game_its_side_of_the_final_position(self, monkeypatch):
         monkeypatch.setattr(alphazero_trainer, "material_value", lambda game_state, player: 0.25 if player == 1 else -0.25)
@@ -374,14 +382,14 @@ class TestSettings:
             eval_threshold=0.6,
             eval_interval=2,
             gate_mode="revert",
-            truncation_value="material",
+            truncation_value="zero",
             max_batches_per_epoch=5,
         )
         trainer = AlphaZeroTrainer.from_config(section, map_file=BEGINNER_MAP, checkpoint_dir=str(tmp_path), seed=1)
         assert (trainer.num_res_blocks, trainer.channels, trainer.num_iterations) == (1, 8, 3)
         assert (trainer.games_per_iteration, trainer.epochs_per_iteration, trainer.replay_buffer_size) == (2, 4, 77)
         assert (trainer.eval_win_threshold, trainer.eval_interval, trainer.gate_mode) == (0.6, 2, "revert")
-        assert (trainer.truncation_value, trainer.max_batches_per_epoch) == ("material", 5)
+        assert (trainer.truncation_value, trainer.max_batches_per_epoch) == ("zero", 5)
         assert trainer.replay_buffer.capacity == 77
 
     def test_trainer_kwargs_can_name_a_subset(self):
@@ -389,6 +397,43 @@ class TestSettings:
             "num_iterations": 9,
             "lr": 0.5,
         }
+
+    def test_long_phases_report_progress_at_info(self, tmp_path, caplog):
+        """Nothing was logged between "Iteration n" and the end of a phase, which on 20x20 maps is hours."""
+        trainer = _trainer(tmp_path, num_iterations=1, games_per_iteration=2, epochs_per_iteration=2)
+        with caplog.at_level(logging.INFO, logger="reinforcetactics.rl.alphazero_trainer"):
+            trainer.train()
+        assert "Self-play game 1/2: cut after 6 actions" in caplog.text and "Self-play game 2/2" in caplog.text
+        assert "Training pass 1/2: 3 batches" in caplog.text and "Training pass 2/2" in caplog.text
+
+    def test_training_moves_the_network_towards_its_targets(self, tmp_path):
+        """No test failed when the sign of the policy loss was flipped."""
+        trainer = _trainer(tmp_path, num_iterations=1, epochs_per_iteration=20, lr=1e-2)
+        trainer.train()
+        grid, units, features, mask, _policy, _value = trainer.replay_buffer.buffer[0]
+        legal = np.flatnonzero(mask)
+        assert len(legal) > 1
+
+        def outputs() -> tuple[np.ndarray, float]:
+            trainer.network.eval()
+            with torch.no_grad():
+                logits, value = trainer.network(
+                    *(torch.as_tensor(x[None], dtype=torch.float32) for x in (grid, units, features))
+                )
+            return torch.softmax(logits[0, legal], dim=0).numpy(), float(value)
+
+        before, value_before = outputs()
+        target = np.zeros_like(mask, dtype=np.float32)
+        target[legal[before.argmin()]] = 1.0  # the action it likes least
+        value_target = -1.0 if value_before > 0 else 1.0
+        trainer.replay_buffer.clear()
+        trainer.replay_buffer.push([(grid, units, features, mask, target, value_target)] * trainer.batch_size)
+        trainer.network.train()
+        trainer._training_phase()
+
+        after, value_after = outputs()
+        assert after[before.argmin()] > before.min() + 0.2
+        assert abs(value_after - value_target) < abs(value_before - value_target)
 
     def test_periodic_checkpoints_follow_checkpoint_interval(self, tmp_path):
         """It was a hard-coded ``iteration % 10``."""
@@ -512,6 +557,7 @@ class TestResume:
 
         assert "does not record" in caplog.text and "games_per_iteration=25" in caplog.text
         assert "num_iterations" not in caplog.text.split("does not record")[1].split("; using")[0]  # it was given
+        assert resumed.truncation_value == "zero"  # what those runs did, not the later default
         assert resumed.history["eval_score"] == [None] and resumed.history["accepted"] == [None]
         assert resumed.checkpoint_dir == old_dir and resumed.replay_buffer_restored is False
         resumed.games_per_iteration = 1

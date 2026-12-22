@@ -120,6 +120,10 @@ class TestBehaviorClone:
             batch_size=64,
             learning_rate=1e-3,
             seed=0,
+            # Unweighted: the accuracy bound below rests on the demonstrator's
+            # share of moves, and the automatic balance counts them down to
+            # the share of the end_turn rows.
+            end_turn_weight=1.0,
         )
         assert len(stats) == 2
         # Loss should drop within two epochs on a single-episode dataset; if
@@ -128,7 +132,7 @@ class TestBehaviorClone:
         assert stats[1].loss < stats[0].loss + 1e-6
         # Action-type accuracy should reach at least chance + a margin (chance
         # over 10 classes is 0.1; demonstrator move-fraction alone makes
-        # ~0.7 trivially achievable). Keep the bound loose to avoid flakes.
+        # ~0.55 trivially achievable). Keep the bound loose to avoid flakes.
         assert stats[1].accuracy_action_type > 0.4
 
     def test_bc_then_ppo_learn_runs(self, small_dataset):

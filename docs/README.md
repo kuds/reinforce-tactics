@@ -32,6 +32,7 @@ older ones.
 
 | File | Audience | Purpose |
 |---|---|---|
+| [`REVIEW_rl_pipeline_2026-12-21.md`](REVIEW_rl_pipeline_2026-12-21.md) | Contributors | The RL training pipeline end to end: what makes training hard, silent wrong results, cleanup candidates, and what was changed; 118 checked ids with their status |
 | [`REVIEW_full_2026-12-19.md`](REVIEW_full_2026-12-19.md) | Contributors | Full review of the game and training pipeline (Dec 2026), the changes made from it, how they were checked, and what is left open |
 | [`REVIEW_rl_observability_2026-12-18.md`](REVIEW_rl_observability_2026-12-18.md) | Contributors | RL pipeline review (Dec 2026): logging and diagnostics gaps for troubleshooting runs after the fact, and which reporting code to consolidate |
 | [`REVIEW_logging_design_2026-12-18.md`](REVIEW_logging_design_2026-12-18.md) | Contributors | Repo-wide logging design (Dec 2026): one setup module for every area, conventions, enforcement and the revised first PRs |

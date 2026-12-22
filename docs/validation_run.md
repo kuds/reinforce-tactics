@@ -125,6 +125,8 @@ serial eval to compare the ×2.5 against. Also read the per-seat win rates on
 `starter_mixed_random_medium` and `starter_medium`, `avg_turns` against
 `max_turns`, `flat_truncated_rate`, and each eval row's
 `policy_health.mean_norm_entropy` and `policy_health.greedy_disagreement_rate`.
+A `policy_health.greedy_first_action_rate` near 1 means the greedy policy is the
+"first legal action" rule, whatever its win rate.
 On stages 2–3 entropy should fall as `ent_coef` does (a stage can promote
 before it falls far); a stall with entropy at 0.83–0.89 and rising is the
 old failure. On stage 4 it should not climb back toward 0.87 with seat-1
@@ -486,6 +488,14 @@ python3 scripts/eval/evaluate_checkpoint.py \
     --transfer-map maps/1v1/difficult_terrain.csv \
     --episodes 60 --mode both --seed 100000 --output "$RUN/retention-$MILESTONE.json"
 ```
+
+Add `--mirrored-maps` to score every selected stage on a left-right mirrored
+copy of its map as well (`mirrored:<stage>` in the report). Every curriculum map
+puts player 1 at the top left, so the gates cannot tell a policy that plays well
+from one that learned positions. A behaviour-cloned pointer policy that won 235
+of 240 sampled games on Beginner, Intermediate and Skirmish won 119 of 240 on
+their mirrored copies. No PPO policy that finished the curriculum has been
+checked yet.
 
 Compare the same earlier stages across successive checkpoints using the same
 evaluation seeds. Inspect wins, draws and losses in each seat and mode,

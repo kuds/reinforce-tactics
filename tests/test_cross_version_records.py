@@ -47,7 +47,14 @@ from reinforcetactics.experiments import seed_runs as sr
 from reinforcetactics.experiments.artifacts import diff_paths
 from reinforcetactics.experiments.retired_config import strip_retired
 from reinforcetactics.rl import bootstrap
-from reinforcetactics.rl.config import TrainingConfig, apply_overrides, config_field_values, load_config, select_config_fields
+from reinforcetactics.rl.config import (
+    TrainingConfig,
+    apply_overrides,
+    config_field_values,
+    config_from_dict,
+    load_config,
+    select_config_fields,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = REPO_ROOT / "tests" / "data" / "base_8d9b90e_group"
@@ -116,6 +123,8 @@ class TestConsumedConfig:
         paths |= {name for name, body in view.items() if not isinstance(body, dict)}
         consumed = bootstrap.CONSUMED_CONFIG_FIELDS
         expected = {path for path in config_field_values(cfg) if path in consumed or f"{path.split('.', 1)[0]}.*" in consumed}
+        # Fields added since are left out of a dump at their default (TestFieldsAddedLater).
+        expected -= ADDED_LATER.keys()
         assert paths == expected
         assert {"seed", "env.reward_config", "ppo.gamma", "curriculum.stages", "eval.eval_freq"} <= paths
         assert not paths & {"algorithm", "total_timesteps", "env.map_file", "env.opponent"}
@@ -128,6 +137,39 @@ class TestConsumedConfig:
         assert select_config_fields(data, ["seed", "env.n_envs"]) == {"seed": 1, "env": {"n_envs": 2}}
         assert select_config_fields(data, ["feudal.*", "algorithm"]) == {"algorithm": "ppo", "feudal": {"reward_scale": 1.0}}
         assert select_config_fields(data, []) == {}
+
+
+# Fields the curriculum runner reads that were added after the config digest of a seed group (scheme 2)
+# was introduced, with a value away from each one's default.
+ADDED_LATER = {
+    "ppo.target_kl": 0.03,
+    "ppo.clip_range_vf": 5.0,
+    "ppo.normalize_advantage": False,
+    "warm_start_critic_steps": 4096,
+}
+
+
+class TestFieldsAddedLater:
+    """A field the runner reads must not make a group or a run recorded before it differ from its own config."""
+
+    def test_the_default_leaves_the_dump_and_the_digest_as_they_were(self):
+        values = config_field_values(load_config(SOURCE))
+        stated = apply_overrides(load_config(SOURCE), {path: values[path] for path in ADDED_LATER})
+        ppo = stated.to_dict()["ppo"]
+        assert not {"target_kl", "clip_range_vf", "normalize_advantage"} & set(ppo) and "clip_range" in ppo
+        assert "warm_start_critic_steps" not in stated.to_dict()
+        assert sr.config_digest(bootstrap.consumed_config(stated)) == sr.config_digest(
+            bootstrap.consumed_config(load_config(SOURCE))
+        )
+
+    @pytest.mark.parametrize(("path", "value"), ADDED_LATER.items())
+    def test_a_set_value_is_recorded_and_compared(self, tmp_path, path, value):
+        cfg = apply_overrides(_launched_config(), {path: value})
+        assert config_field_values(config_from_dict(cfg.to_dict()))[path] == value
+        assert bootstrap.resume_config_differences(cfg, _base_run(tmp_path)) == [path]
+        assert sr.config_digest(bootstrap.consumed_config(cfg)) != sr.config_digest(
+            bootstrap.consumed_config(_launched_config())
+        )
 
 
 class TestTheOneDefinition:

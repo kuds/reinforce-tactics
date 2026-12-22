@@ -28,8 +28,16 @@ import yaml
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.model_bot import ModelBot
 from reinforcetactics.rl.config import FeudalConfig, IgnoredConfigFieldWarning, TrainingConfig
-from reinforcetactics.rl.feudal_rl import ENV_SETTING_KEYS, FeudalRLAgent, env_settings_of
+from reinforcetactics.rl.feudal_rl import (
+    ENV_SETTING_KEYS,
+    FeudalRLAgent,
+    env_settings_of,
+    goal_event_bonus,
+    goal_potential,
+    goal_progress_reward,
+)
 from reinforcetactics.rl.gym_env import StrategyGameEnv
+from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES
 from reinforcetactics.rl.saved_policy import recorded_env_kwargs
 from reinforcetactics.utils.file_io import FileIO
 
@@ -166,6 +174,34 @@ class TestDefaults:
         assert (args.total_timesteps, args.max_steps) == (777, 33)
         assert script.parse_args(["--config", str(config), "--max-steps", "44"]).max_steps == 44
 
+    def test_an_untrained_agent_wins_under_the_shipped_config(self, script):
+        """It began on a 20x20 map against SimpleBot, where an untrained agent only ever loses."""
+        args = script.parse_args(["--config", str(REPO_ROOT / "configs" / "feudal" / "feudal_rl.yaml"), "--strict"])
+        env = _env(**script.build_env_kwargs(args))
+        buf = _agent(env).collect_rollout(env, n_steps=512, **ROLLOUT)
+        assert buf.reward_breakdown["terminal"] > 0
+        assert args.max_turns is not None
+
+    def test_both_seats_are_trained_and_evaluated_unless_told_otherwise(self, script):
+        """Every env played seat 1, so a self-play snapshot played a seat its weights had never trained."""
+
+        def seats(*argv):
+            args = script.parse_args(["--map-file", MAP, *argv])
+            kwargs = script.build_env_kwargs(args)
+            return kwargs["agent_seat"], script.evaluation_setup(args, kwargs)["seats"]
+
+        assert seats() == seats("--opponent", "self") == ("random", [1, 2])
+        assert seats("--agent-seat", "2") == (2, [2])
+
+    def test_the_opponents_kwargs_have_a_flag(self, script, capsys):
+        """The shipped config starts against noop; the documented next phase plays a RandomBot with fewer actions."""
+        argv = ["--map-file", MAP, "--opponent", "random", "--opponent-kwargs"]
+        args = script.parse_args([*argv, '{"max_actions": 4}'])
+        assert script._make_strategy_env(args, seed=0).opponent.max_actions == 4
+        with pytest.raises(SystemExit) as stop:
+            script.parse_args([*argv, '{"actions": 4}'])
+        assert stop.value.code == 2 and "unknown kwargs ['actions']" in capsys.readouterr().err
+
     def test_help_states_the_worker_reward_as_it_is_computed(self, script):
         """--worker-reward-alpha was documented as a mix (0 = intrinsic only, 1 = extrinsic only); it is a sum."""
         text = " ".join(script.build_parser().format_help().split())
@@ -293,6 +329,183 @@ class TestRewardScales:
         # No first update to compare against yet: nothing to say.
         assert script.health_warnings({"worker_entropy": 0.0}, {}, 0.0) == {}
 
+    def test_a_gradient_norm_that_stays_far_above_the_clip_is_reported(self, script):
+        """A worker that unlearned at 40 to 65 times the clip raised nothing."""
+
+        def found(before, now, key="worker_grad_norm"):
+            return script.health_warnings({key: now}, {}, 0.0, previous={key: before}, max_grad_norm=0.5)
+
+        assert list(found(23.4, 30.6)) == ["worker_grad_norm"]
+        assert list(found(23.4, 30.6, "manager_grad_norm")) == ["manager_grad_norm"]
+        assert "23.4 and 30.6" in found(23.4, 30.6)["worker_grad_norm"]
+        # One spike, or the ordinary clipping of a run that learns.
+        assert found(0.6, 30.6) == found(30.6, 0.6) == found(0.9, 0.9) == {}
+        assert script.health_warnings({"worker_grad_norm": 30.6}, {}, 0.0, max_grad_norm=0.5) == {}
+
+    def test_the_gradient_warning_separates_the_default_scales_from_the_old_ones(self, script):
+        for scales, expected in (({}, set()), ({"reward_scale": 1.0, "intrinsic_reward_scale": 1.0}, {"worker_grad_norm"})):
+            losses, _ = self._train(2, **scales)
+            found = script.health_warnings(losses[1], {}, 0.0, previous=losses[0], max_grad_norm=UPDATE["max_grad_norm"])
+            assert expected <= found.keys() and (expected or not found)
+
+    def test_a_run_records_the_gradient_warning(self, script, tmp_path):
+        flags = ["--reward-scale", "1", "--intrinsic-reward-scale", "1", "--intrinsic-reward-form", "level"]
+        run = script.run_feudal_rl(_args(script, tmp_path, *flags), argv=["t"])
+        (warning,) = [text for text in _status(run.run_dir)["health_warnings"] if "worker_grad_norm" in text]
+        assert warning.startswith("at 32 timesteps: worker_grad_norm was ")
+
+
+# --------------------------------------------------------------------------
+# The goal reward: progress towards the manager's goal, not the state itself
+# --------------------------------------------------------------------------
+
+STARTER = "maps/1v1/starter.csv"  # 6x6: the HQs are at (1, 1) and (4, 4)
+
+
+def _scripted(agent, env, goal, *, seize: bool) -> None:
+    """The manager always picks ``goal``; the worker walks a Warrior to the enemy HQ and seizes it, or stands on it."""
+    (hq,) = [(t.x, t.y) for row in env.game_state.grid.tiles for t in row if t.type == "h" and t.player == 2]
+    sample_goal, sample_action = agent.manager.sample_goal, agent.worker.sample_action_with_provider
+
+    def distance(x, y):
+        return abs(x - hq[0]) + abs(y - hq[1])
+
+    def scripted_goal(features):
+        _, log_prob, value = sample_goal(features)
+        return torch.tensor([goal], dtype=torch.float32), log_prob, value
+
+    def scripted_action(features, current_goal, provider):
+        _, log_prob, value, masks = sample_action(features, current_goal, provider)
+        legal = env.game_state.get_legal_actions(player=1)
+        unit = next((u for u in env.game_state.units if u.player == 1), None)
+        action = [5, 0, 0, 0, 0, 0]
+        if unit is None:
+            spawn = next((a for a in legal["create_unit"] if a["unit_type"] == "W"), None)
+            if spawn:
+                action = [0, 0, spawn["x"], spawn["y"], spawn["x"], spawn["y"]]
+        elif distance(unit.x, unit.y) == 0:
+            if seize and legal["seize"]:
+                action = [3, 0, unit.x, unit.y, unit.x, unit.y]
+        elif legal["move"]:
+            to = min(legal["move"], key=lambda move: distance(move["to_x"], move["to_y"]))
+            if distance(to["to_x"], to["to_y"]) < distance(unit.x, unit.y):
+                action = [1, 0, unit.x, unit.y, to["to_x"], to["to_y"]]
+        return torch.tensor([action]), log_prob, value, masks
+
+    agent.manager.sample_goal, agent.worker.sample_action_with_provider = scripted_goal, scripted_action
+
+
+class TestGoalReward:
+    @staticmethod
+    def _worker_return(form: str | None, goal, *, seize: bool) -> float:
+        """The discounted worker return of one episode (at most 100 steps of it) at the default scales."""
+        env = _env(map_file=STARTER, opponent="noop", max_steps=500, max_turns=None)
+        agent = _agent(env)
+        if form is not None:
+            agent.intrinsic_reward_form = form
+        _scripted(agent, env, goal, seize=seize)
+        buf = agent.collect_rollout(env, n_steps=20 if seize else 100, **ROLLOUT)
+        assert bool(buf.w_dones.any()) == seize
+        assert getattr(buf, "end_reasons", None) == (["hq_capture"] if seize else [])
+        assert buf.w_reached_goal.any()
+        steps = int(buf.w_dones.argmax()) + 1 if seize else 100
+        return float((buf.w_rewards[:steps] * ROLLOUT["gamma"] ** np.arange(steps)).sum())
+
+    @pytest.mark.parametrize("goal_type", range(4))
+    def test_capturing_the_goal_pays_more_than_standing_on_it(self, goal_type):
+        """It paid less: the goal reward was paid in full on every step a unit stood on the goal, and a win ended it."""
+        goal = (4, 4, goal_type)
+        assert self._worker_return(None, goal, seize=True) > self._worker_return(None, goal, seize=False)
+
+    def test_the_level_form_still_pays_what_old_checkpoints_were_trained_on(self):
+        goal = (4, 4, 2)
+        assert self._worker_return("level", goal, seize=False) > 5 * self._worker_return("level", goal, seize=True)
+
+    def test_a_rollout_pays_the_change_of_the_potential_under_the_goal_of_the_step(self):
+        """Also across a goal change (the next step uses the new goal on both sides) and an episode's end."""
+        env = _env(map_file=STARTER, opponent="noop", max_steps=500, max_turns=None)
+        agent = _agent(env)
+        agent.manager_horizon = 3
+        buf = agent.collect_rollout(env, n_steps=256, **ROLLOUT)
+        obs = [{"grid": buf.w_obs_grid[t], "units": buf.w_obs_units[t]} for t in range(256)]
+        assert buf.w_dones.any() and set(buf.end_reasons) == {"hq_capture"}
+        for t in range(255):
+            goal = buf.w_goals[t].astype(int)
+            if buf.w_dones[t]:
+                paid = buf.w_intrinsic[t] + 0.1 * goal_potential(obs[t], goal)
+                # The final state's potential is 0; only a capture or a kill can have paid on top.
+                assert any(paid == pytest.approx(0.1 * bonus, abs=1e-5) for bonus in (0.0, 6.0))
+            else:
+                expected = goal_progress_reward(obs[t], obs[t + 1], goal, 0.99, terminated=False)
+                assert buf.w_intrinsic[t] == pytest.approx(0.1 * expected, abs=1e-5)
+
+    @pytest.mark.parametrize(("seize", "paid"), [(True, 6.0 - 5.0), (False, 0.99 * 5.0 - 5.0)])
+    def test_the_last_step_of_an_episode(self, seize, paid):
+        """A capture pays its bonus and ends the potential; the step limit ends neither the game nor the potential."""
+        env = _env(map_file=STARTER, opponent="noop", max_steps=500 if seize else 16, max_turns=None)
+        agent = _agent(env)
+        _scripted(agent, env, (4, 4, 2), seize=seize)
+        buf = agent.collect_rollout(env, n_steps=20, **ROLLOUT)
+        assert buf.end_reasons[0] == ("hq_capture" if seize else "max_steps_truncate")
+        assert buf.w_intrinsic[int(buf.w_dones.argmax())] == pytest.approx(0.1 * paid, abs=1e-5)
+
+    def test_staying_put_earns_nothing_and_events_pay_once(self):
+        env = _env(map_file=STARTER, opponent="noop")
+        empty, _ = env.reset(seed=0)
+
+        def state(*, own=(), enemies=(), owned=()):
+            units, grid = np.zeros_like(empty["units"]), np.zeros_like(empty["grid"])
+            for x, y in own:
+                units[y, x, NUM_UNIT_TYPES + 0] = 1.0
+            for x, y in enemies:
+                units[y, x, NUM_UNIT_TYPES + 1] = 1.0
+            for x, y in owned:
+                grid[y, x, NUM_TILE_TYPES + 0] = 1.0
+            return {"units": units, "grid": grid}
+
+        capture, attack, defend = np.array([4, 4, 2]), np.array([4, 4, 0]), np.array([4, 4, 1])
+        there, away = state(own=[(4, 4)]), state(own=[(4, 2)])
+        for goal in (capture, attack, defend, np.array([4, 4, 3])):
+            assert goal_progress_reward(there, there, goal, 1.0, terminated=False) == 0.0
+            assert goal_progress_reward(away, there, goal, 1.0, terminated=False) > 5.0
+            # Leaving pays back what arriving earned.
+            assert goal_progress_reward(there, away, goal, 1.0, terminated=False) == -goal_progress_reward(
+                away, there, goal, 1.0, terminated=False
+            )
+            assert goal_progress_reward(there, there, goal, 1.0, terminated=True) == -goal_potential(there, goal)
+        # Losing the last unit is no gain, however far away it was.
+        assert goal_progress_reward(state(own=[(0, 0)]), state(), capture, 1.0, terminated=False) < 0
+
+        captured = state(own=[(4, 4)], owned=[(4, 4)])
+        assert goal_event_bonus(there, captured, capture) == 6.0
+        assert goal_event_bonus(captured, captured, capture) == goal_event_bonus(there, captured, attack) == 0.0
+
+        two, one = state(own=[(4, 4)], enemies=[(4, 3), (5, 4)]), state(own=[(4, 4)], enemies=[(4, 3)])
+        assert goal_event_bonus(two, one, attack) == 3.0
+        assert goal_event_bonus(one, two, attack) == goal_event_bonus(two, one, capture) == 0.0
+        # An enemy that walked out of the goal's radius was not killed.
+        assert goal_event_bonus(one, state(own=[(4, 4)], enemies=[(0, 0)]), attack) == 0.0
+
+    def test_an_enemy_that_drops_out_of_sight_is_not_a_kill(self):
+        """Under fog of war every step back from an enemy paid the kill bonus, with the enemy untouched."""
+        env = _env(map_file="maps/1v1/center_mountains.csv", opponent="noop", fog_of_war=True)
+        env.game_state.place_unit("W", 7, 1, 1)
+        enemy = env.game_state.place_unit("W", 11, 1, 2)
+        env.game_state.update_visibility()
+        attack, enemies = np.array([11, 1, 0]), NUM_UNIT_TYPES + 1
+
+        near = env.step(np.array([1, 0, 7, 1, 8, 1]))[0]
+        env.step(np.array([5, 0, 0, 0, 0, 0]))
+        back = env.step(np.array([1, 0, 8, 1, 7, 1]))[0]
+        assert near["units"][1, 11, enemies] == 1.0 and not back["units"][..., enemies].any()
+        assert enemy in env.game_state.units
+        assert goal_event_bonus(near, back, attack) == 0.0
+
+        # Gone from a cell that is still in sight: killed.
+        killed = {**near, "units": near["units"].copy()}
+        killed["units"][1, 11] = 0.0
+        assert goal_event_bonus(near, killed, attack) == 3.0
+
 
 # --------------------------------------------------------------------------
 # Stopping: rollouts, updates and evaluations end early when asked
@@ -386,6 +599,63 @@ class TestEvaluate:
         # Every stage of the worker's action is drawn under its mask.
         assert result["invalid_action_rate"] == 0.0
         assert 0.0 <= result["win_rate"] <= 1.0
+
+
+class TestBestModelSelection:
+    """best_feudal.pt was picked on the greedy policy from one seat, which can be stuck at 0 wins while the
+    policy PPO trains wins every game."""
+
+    @staticmethod
+    def _evals(monkeypatch, sampled: list[float], greedy: list[float]) -> list[tuple[bool, list[int], int]]:
+        """``evaluate`` returns these win rates in turn; the calls' (deterministic, seats, episodes per seat)."""
+        calls, scores = [], {False: iter(sampled), True: iter(greedy)}
+
+        def evaluate(agent, env, n_episodes=10, should_stop=None, *, deterministic=True, seats=None):
+            calls.append((deterministic, seats, n_episodes))
+            rate = next(scores[deterministic])
+            seat = {"wins": 0, "losses": 0, "draws": 0, "win_rate": rate, "draw_rate": 0.0, "loss_rate": 1 - rate}
+            result = dict.fromkeys(("mean_reward", "std_reward", "mean_length", "invalid_action_rate"), 0.0)
+            return {**result, "win_rate": rate, "by_seat": {str(s): seat for s in seats}}
+
+        monkeypatch.setattr(FeudalRLAgent, "evaluate", evaluate)
+        return calls
+
+    @staticmethod
+    def _best(run) -> dict:
+        saved = torch.load(run.run_dir / "best_model" / "best_feudal.pt", map_location="cpu", weights_only=True)
+        return saved["training_state"]
+
+    def test_the_sampled_policy_selects_and_the_greedy_one_is_reported(self, script, tmp_path, monkeypatch, capsys):
+        config = tmp_path / "seats.yaml"
+        config.write_text("env:\n  agent_seat: random\n")
+        calls = self._evals(monkeypatch, sampled=[0.5, 0.25], greedy=[0.0, 1.0])
+        args = _args(script, tmp_path, "--config", str(config), "--eval-freq", "16")
+        run = script.run_feudal_rl(args, argv=["t"])
+        assert calls == [(False, [1, 2], 1), (True, [1, 2], 1)] * 2
+        best = self._best(run)
+        assert (best["total_timesteps"], best["best_eval_win_rate"]) == (16, 0.5)
+        out = capsys.readouterr().out
+        assert "sampled reward=0.0 win_rate=0.50 (seat1=0W/0D/0L seat2=0W/0D/0L)" in out
+        assert "greedy  reward=0.0 win_rate=1.00" in out
+
+    def test_the_eval_settings_of_a_config_are_followed(self, script, tmp_path, monkeypatch):
+        config = tmp_path / "greedy.yaml"
+        config.write_text("eval:\n  eval_deterministic: true\n  eval_both_modes: false\n  eval_seats: [2]\n")
+        calls = self._evals(monkeypatch, sampled=[], greedy=[0.5])
+        script.run_feudal_rl(_args(script, tmp_path, "--strict", "--config", str(config)), argv=["t"])
+        assert calls == [(True, [2], 1)]
+
+    def test_a_resume_against_another_opponent_starts_the_best_score_over(self, script, tmp_path, monkeypatch):
+        """A run that won every game against noop never saved a best model against the opponent that followed."""
+        self._evals(monkeypatch, sampled=[1.0, 0.25, 0.25], greedy=[0.0] * 3)
+        first = script.run_feudal_rl(_args(script, tmp_path, "--opponent", "noop"), argv=["t"])
+        resume = ["--resume", str(first.run_dir / "final_model.pt"), "--total-timesteps", "48"]
+
+        same = script.run_feudal_rl(_args(script, tmp_path, *resume, "--opponent", "noop"), argv=["t"])
+        assert not (same.run_dir / "best_model" / "best_feudal.pt").exists()
+        other = script.run_feudal_rl(_args(script, tmp_path, *resume, "--opponent", "random"), argv=["t"])
+        best = self._best(other)
+        assert (best["best_eval_win_rate"], best["best_eval_on"]["opponent"]) == (0.25, "random")
 
 
 # --------------------------------------------------------------------------
@@ -658,7 +928,7 @@ def old_scale_run(script, tmp_path_factory):
     finally:
         torch.set_num_threads(threads)
     state = torch.load(final, map_location="cpu", weights_only=True)
-    del state["training_state"]["reward_settings"]
+    del state["training_state"]["reward_settings"], state["hyperparams"]["intrinsic_reward_form"]
     run_dir = base / "old" / "feudal_rl_20261219_080605"
     (run_dir / "checkpoints").mkdir(parents=True)
     torch.save(state, run_dir / "checkpoints" / "feudal_32.pt")
@@ -668,7 +938,7 @@ def old_scale_run(script, tmp_path_factory):
 
 def _notes(args) -> dict[str, tuple[int, str]]:
     """``args._resume_notes`` by the setting each is about (named as a field or as a flag)."""
-    names = ("intrinsic_reward_scale", "worker_reward_alpha", "reward_scale")  # the last is part of the first
+    names = ("intrinsic_reward_form", "intrinsic_reward_scale", "worker_reward_alpha", "reward_scale")
 
     def about(message: str) -> str:
         return next(name for name in names if name in message or "--" + name.replace("_", "-") in message)
@@ -686,7 +956,7 @@ class TestResumeKeepsTheRewardSettings:
         assert (args.reward_scale, args.intrinsic_reward_scale, args.worker_reward_alpha) == (1.0, 1.0, 0.5)
         assert (args._cfg.feudal.reward_scale, args._cfg.feudal.intrinsic_reward_scale) == (1.0, 1.0)
         notes = _notes(args)
-        assert notes.keys() == {"reward_scale", "intrinsic_reward_scale"}
+        assert notes.keys() == {"reward_scale", "intrinsic_reward_scale", "intrinsic_reward_form"}
         assert notes["reward_scale"][0] == logging.INFO
         assert f"1.0 (recorded in {old.parent.parent / 'config.json'}), not the default 0.001" in notes["reward_scale"][1]
 
@@ -701,6 +971,7 @@ class TestResumeKeepsTheRewardSettings:
             "worker_reward_alpha": 0.5,
             "reward_scale": 1.0,
             "intrinsic_reward_scale": 1.0,
+            "intrinsic_reward_form": "level",
         }
         final = torch.load(run.run_dir / "final_model.pt", map_location="cpu", weights_only=True)
         # Recorded in the checkpoint from now on: it no longer depends on its run directory.
@@ -743,9 +1014,95 @@ class TestResumeKeepsTheRewardSettings:
         loose.write_bytes(old.read_bytes())
         args = _args(script, tmp_path, "--resume", str(loose))
         assert (args.reward_scale, args.intrinsic_reward_scale) == (0.001, 0.1)
-        ((level, message),) = args._resume_notes
-        assert level == logging.WARNING and "does not record the reward settings it was trained with" in message
+        _, (level, message) = args._resume_notes  # the first is about the goal reward's form
+        assert level == logging.WARNING and "does not record the reward scales it was trained with" in message
         assert "reward_scale=0.001" in message and "intrinsic_reward_scale=0.1" in message
+
+    def test_a_checkpoint_continues_on_the_goal_reward_it_was_trained_with(self, script, old_scale_run, tmp_path):
+        """One that names no form is from before there was a choice: "level", also away from its run directory."""
+        final, old = old_scale_run
+        loose = tmp_path / "loose.pt"
+        loose.write_bytes(old.read_bytes())
+        for path in (old, loose):
+            args = _args(script, tmp_path, "--resume", str(path), "--total-timesteps", "48")
+            assert (args.intrinsic_reward_form, args._cfg.feudal.intrinsic_reward_form) == ("level", "level")
+            assert _notes(args)["intrinsic_reward_form"][0] == logging.INFO
+        run_dir = script.run_feudal_rl(args, argv=["train_feudal_rl.py"]).run_dir
+        assert json.loads((run_dir / "config.json").read_text())["intrinsic_reward_form"] == "level"
+        # Named from now on, and still kept.
+        resumed = run_dir / "final_model.pt"
+        assert script.recorded_reward_form(resumed) == "level"
+        assert _args(script, tmp_path, "--resume", str(resumed)).intrinsic_reward_form == "level"
+
+        args = _args(
+            script, tmp_path, "--resume", str(resumed), "--intrinsic-reward-form", "potential", "--total-timesteps", "64"
+        )
+        assert _notes(args)["intrinsic_reward_form"][0] == logging.WARNING
+        switched = script.run_feudal_rl(args, argv=["train_feudal_rl.py"]).run_dir / "final_model.pt"
+        assert script.recorded_reward_form(switched) == "potential"
+
+        assert _args(script, tmp_path, "--resume", str(final)).intrinsic_reward_form == "potential"
+
+    @staticmethod
+    def _spy_updates(monkeypatch) -> list[tuple[list[float], int]]:
+        """Every update's (LR per param group, manager horizon)."""
+        seen = []
+        update = FeudalRLAgent.update
+
+        def spy(agent, *args, **kwargs):
+            groups = [*agent.worker_optimizer.param_groups, *agent.manager_optimizer.param_groups]
+            seen.append(([group["lr"] for group in groups], agent.manager_horizon))
+            return update(agent, *args, **kwargs)
+
+        monkeypatch.setattr(FeudalRLAgent, "update", spy)
+        return seen
+
+    def test_the_learning_rates_and_the_horizon_are_the_flags_or_the_checkpoints(self, script, tmp_path, monkeypatch):
+        """Loading the checkpoint put its own values back over the flags, and config.json recorded the flags."""
+        seen = self._spy_updates(monkeypatch)
+        first = ["--learning-rate", "1e-4", "--worker-lr-scale", "0.3", "--manager-lr-scale", "2", "--manager-horizon", "4"]
+        final = script.run_feudal_rl(_args(script, tmp_path, *first), argv=["t"]).run_dir / "final_model.pt"
+        trained = ([1e-4, 1e-4 * 0.3, 2e-4], 4)
+        assert seen == [trained] * 2
+        seen.clear()
+
+        def resume(*flags):
+            args = _args(script, tmp_path, "--resume", str(final), "--total-timesteps", "48", *flags)
+            return json.loads((script.run_feudal_rl(args, argv=["t"]).run_dir / "config.json").read_text()), args
+
+        # No flag: the checkpoint's, and config.json says so.
+        record, args = resume()
+        assert seen.pop() == trained
+        kept = {"learning_rate": 1e-4, "worker_lr_scale": 0.3, "manager_lr_scale": 2.0, "manager_horizon": 4}
+        assert {key: record[key] for key in kept} == record["resume"]["recorded_training_settings"] == kept
+        assert (record["config"]["ppo"]["learning_rate"], record["config"]["feudal"]["manager_horizon"]) == (1e-4, 4)
+        assert all(level == logging.INFO for level, _ in args._resume_notes)
+
+        # A flag: that one, the rest the checkpoint's.
+        record, args = resume("--learning-rate", "5e-5", "--manager-horizon", "6")
+        assert seen.pop() == ([5e-5, 5e-5 * 0.3, 1e-4], 6)
+        assert (record["learning_rate"], record["worker_lr_scale"], record["manager_horizon"]) == (5e-5, 0.3, 6)
+        assert [level for level, _ in args._resume_notes].count(logging.WARNING) == 2
+        assert resume("--worker-lr-scale", "1", "--manager-lr-scale", "0.5")[0]["worker_lr_scale"] == 1.0
+        assert seen.pop() == ([1e-4, 1e-4, 5e-5], 4)
+
+    def test_a_scheduled_learning_rate_resumes_from_its_base(self, script, tmp_path, monkeypatch):
+        """The checkpoint of an annealed run holds the LR of its last update beside the base it was scaled from."""
+        flags = ["--learning-rate", "1e-3", "--lr-schedule", "linear"]
+        final = script.run_feudal_rl(_args(script, tmp_path, *flags), argv=["t"]).run_dir / "final_model.pt"
+        assert script.recorded_training_settings(final)["learning_rate"] == 1e-3
+        saved = torch.load(final, map_location="cpu", weights_only=True)
+        assert saved["worker_optimizer"]["param_groups"][0]["lr"] == pytest.approx(5e-4)
+        # A checkpoint without optimizer state or hyperparams names none of them.
+        torch.save({**_NO_WEIGHTS}, tmp_path / "bare.pt")
+        assert script.recorded_training_settings(tmp_path / "bare.pt") == {}
+
+    def test_the_agents_own_load_restores_the_form(self, old_scale_run):
+        final, old = old_scale_run
+        for path, form in ((final, "potential"), (old, "level")):
+            agent = _agent(_env())
+            agent.load_checkpoint(str(path))
+            assert agent.intrinsic_reward_form == form
 
     def test_a_file_that_is_not_a_feudal_checkpoint_is_a_usage_error(self, script, tmp_path, capsys):
         """It used to create the run directory, record a failed run and exit 1 with an UnpicklingError traceback."""
@@ -908,6 +1265,13 @@ class TestRunDirectory:
                 "worker_reward_alpha": 0.5,
                 "reward_scale": 0.001,
                 "intrinsic_reward_scale": 0.1,
+                "intrinsic_reward_form": "potential",
+            },
+            "recorded_training_settings": {
+                "learning_rate": 3e-4,
+                "worker_lr_scale": 1.0,
+                "manager_lr_scale": 1.0,
+                "manager_horizon": 10,
             },
         }
         final = torch.load(resumed.run_dir / "final_model.pt", map_location="cpu", weights_only=True)

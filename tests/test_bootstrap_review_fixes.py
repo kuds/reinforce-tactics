@@ -295,6 +295,33 @@ class TestCurriculumFeasibility:
         assert "stage 'a' may not be able to promote: as few as 1 eval(s)" in message and "up to 2" in message
         assert bootstrap.feasibility_warnings(_cfg(_stage("a", max_timesteps=2048), eval={"eval_freq": 1024})) == []
 
+    def test_a_learning_rate_that_reaches_zero_early_is_named(self):
+        """curr-3: ``ppo.lr_schedule: linear`` froze a stage from its anneal_horizon on, and nothing said so."""
+        cfg = _cfg(
+            _stage("early", max_timesteps=4096, anneal_horizon=1024),
+            _stage("whole", max_timesteps=4096),
+            _stage("floor", max_timesteps=4096, learning_rate={"start": 3e-4, "end": 3e-5, "horizon": 1024}),
+            _stage("own", max_timesteps=4096, learning_rate={"start": 3e-4, "end": 0.0, "horizon": 1000}),
+            _stage("fixed", max_timesteps=4096, anneal_horizon=1024, learning_rate=1e-4),
+            eval={"eval_freq": 1024},
+        )
+        assert [w.split(":")[0] for w in bootstrap.feasibility_warnings(cfg)] == [
+            "stage 'own' stops learning at step 1,000 of its 4,096"
+        ]
+        cfg.ppo.lr_schedule = "linear"
+        early, own = bootstrap.feasibility_warnings(cfg)
+        assert early.startswith("stage 'early' stops learning at step 1,024 of its 4,096") and "last 3,072 steps" in early
+        assert own.startswith("stage 'own' stops learning")
+
+    @pytest.mark.parametrize(("critic_steps", "budget", "named"), [(0, 100, False), (3072, 4096, False), (3073, 4096, True)])
+    def test_a_critic_phase_that_takes_every_rollout_of_the_first_stage_is_named(self, critic_steps, budget, named):
+        """The phase covers whole rollouts, 1,024 steps each here: 3,073 steps take the fourth and last one too."""
+        cfg = _cfg(_stage("a", max_timesteps=budget), eval={"eval_freq": 1}, env={"n_envs": 2}, ppo={"n_steps": 512})
+        cfg.warm_start_critic_steps = critic_steps
+        messages = bootstrap.feasibility_warnings(cfg)
+        assert len(messages) == named
+        assert all("stage 'a' does not train the policy after a warm start" in message for message in messages)
+
     def test_shipped_configs(self):
         """Only the pilot, unpromotable on purpose, is flagged; the finding's --set is caught."""
         for name in ("bootstrap", "bootstrap_validation", "bootstrap_phase_b", "advanced_bridge_handoff"):
@@ -326,6 +353,18 @@ class TestPreflight:
             (
                 {"ppo": {"policy_kwargs": {"features_extractor_class": "reinforcetactics.rl.bootstrap.Nope"}}},
                 "ppo.policy_kwargs.features_extractor_class cannot be imported",
+            ),
+            (
+                {"ppo": {"policy_kwargs": {"activation_fn": "torch.nn.Nope"}}},
+                "ppo.policy_kwargs.activation_fn cannot be imported",
+            ),
+            (
+                {"ppo": {"policy_kwargs": {"optimizer_class": "AdamW"}}},
+                "ppo.policy_kwargs.optimizer_class string 'AdamW' is not dotted",
+            ),
+            (
+                {"ppo": {"policy_kwargs": {"activation_fn": ".Tanh"}}},
+                "ppo.policy_kwargs.activation_fn string '.Tanh' is not dotted",
             ),
             ({"seed": 2**32}, "seed must be at most 2\\*\\*32 - 1"),
         ],
@@ -515,6 +554,9 @@ class TestRealResume:
             "clip_range": 0.1,
             "vf_coef": 0.25,
             "max_grad_norm": 2.0,
+            "target_kl": 0.5,
+            "clip_range_vf": 7.0,
+            "normalize_advantage": False,
             "learning_rate": 1e-4,
             "ent_coef": 0.01,
         }
@@ -522,7 +564,8 @@ class TestRealResume:
         cfg.seed = 11
         model = run_curriculum(cfg, run, resume=True, force=True)["model"]
         for name in bootstrap.RESUME_APPLIED_PPO_FIELDS:
-            value = model.clip_range(1.0) if name == "clip_range" else getattr(model, name)
+            value = getattr(model, name)
+            value = value(1.0) if name.startswith("clip_range") else value
             assert value == pytest.approx(edited[name]), name
         buffer = model.rollout_buffer
         assert (buffer.gamma, buffer.gae_lambda, buffer.buffer_size) == (0.9, 0.8, 16)

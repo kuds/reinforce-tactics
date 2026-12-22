@@ -127,7 +127,7 @@ class TestSettings:
         assert (args.checkpoint_dir, args.seed, args.device, args.torch_threads) == (
             "checkpoints/alphazero",
             None,
-            "cpu",
+            "auto",
             None,
         )
 
@@ -158,13 +158,11 @@ class TestSettings:
             "  fog_of_war: true\n",
             encoding="utf-8",
         )
-        args = script.parse_args(
-            ["--config", str(cfg), "--strict", "--set", "alphazero.truncation_value=material", "--seed", "4"]
-        )
+        args = script.parse_args(["--config", str(cfg), "--strict", "--set", "alphazero.truncation_value=zero", "--seed", "4"])
         trainer = script.build_trainer(args, tmp_path / "run")
 
         assert (trainer.eval_interval, trainer.checkpoint_interval, trainer.gate_mode) == (3, 7, "revert")
-        assert (trainer.dirichlet_epsilon, trainer.reuse_tree, trainer.truncation_value) == (0.1, False, "material")
+        assert (trainer.dirichlet_epsilon, trainer.reuse_tree, trainer.truncation_value) == (0.1, False, "zero")
         assert (trainer.fog_of_war, trainer.seed, trainer.map_file) == (True, 4, BEGINNER_MAP)
         assert trainer.checkpoint_dir == tmp_path / "run"
 
@@ -201,7 +199,7 @@ class TestSettings:
     def test_device_auto_resolves_to_a_real_device(self, script, finished_run):
         _, run_dir = finished_run
         record = _json(run_dir / "config.json")
-        assert record["device_requested"] == "cpu" and record["settings"]["device"] == "cpu"
+        assert record["device_requested"] == "auto" and record["settings"]["device"] == script.resolve_device("auto")
         assert script.resolve_device("auto") in ("cpu", "cuda")
 
 

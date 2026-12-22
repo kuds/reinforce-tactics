@@ -85,6 +85,31 @@ def _model_accepts_action_masks(model: Any) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+class FirstActionPolicy:
+    """The baseline that always plays the first legal action of a flat_discrete env, whatever the state.
+
+    It has no network and no parameters, and :func:`evaluate_model` plays it
+    like a model. Entry 0 of the legal-action table is always legal, and
+    playing it won 315 of 320 games on the first 16 stages of
+    ``configs/ppo/bootstrap.yaml`` (table version 4). A greedy policy whose
+    logits barely depend on the state can settle on the same entry, so its win
+    rate says something about learning only next to this one's.
+    """
+
+    def predict(
+        self,
+        observation: Any,
+        state: Any = None,
+        episode_start: Any = None,
+        deterministic: bool = True,
+        action_masks: np.ndarray | None = None,
+    ) -> tuple[Any, None]:
+        """The lowest legal index of ``action_masks`` (one per row of a batch); every other argument is ignored."""
+        if action_masks is None:
+            raise ValueError("FirstActionPolicy needs the env's action masks")
+        return np.argmax(np.asarray(action_masks, dtype=np.bool_), axis=-1), None
+
+
 # Action types are emitted as integers in info["action_type"]; this list maps
 # them to human-readable names. Matches the encoding in
 # StrategyGameEnv._encode_action (gym_env.py).
@@ -459,16 +484,20 @@ def _predict_step(
                             top2 = torch.topk(row_p, k=min(2, n_choices)).values
                             top1_p: float | None = float(top2[0].item())
                             top1_m: float | None = float((top2[0] - top2[1]).item()) if top2.numel() >= 2 else 1.0
+                            # flat_discrete: whether the argmax is the table's first entry (FirstActionPolicy).
+                            first_action: bool | None = int(greedy_idx[k].item()) == 0
                         else:
                             norm_h = None
                             top1_p = None
                             top1_m = None
+                            first_action = None
                         diags.append(
                             {
                                 "norm_entropy": norm_h,
                                 "top1_prob": top1_p,
                                 "top1_margin": top1_m,
                                 "greedy_disagreed": bool(int(chosen_idx[k].item()) != int(greedy_idx[k].item())),
+                                "greedy_first_action": first_action,
                                 "value_pred": float(values_np[k]) if values_np is not None else None,
                             }
                         )
@@ -523,6 +552,7 @@ def _predict_step(
                             "top1_prob": top1_p,
                             "top1_margin": top1_m,
                             "greedy_disagreed": bool(not np.array_equal(chosen_mat[k], greedy_mat[k])),
+                            "greedy_first_action": None,  # no table of actions to be first in
                             "value_pred": float(values_np[k]) if values_np is not None else None,
                         }
                     )
@@ -589,6 +619,9 @@ class _EpisodeTracker:
         self.top1_margin_sum = 0.0
         self.multi_legal_steps = 0
         self.greedy_disagreements = 0
+        # Decisions with a choice at which the argmax was entry 0 of the flat
+        # action table; None outside flat_discrete.
+        self.greedy_first_actions: int | None = None
         self.diag_steps = 0
         self.value_pred_sum = 0.0
         self.value_pred_steps = 0
@@ -625,6 +658,8 @@ class _EpisodeTracker:
                     self.top1_prob_sum += float(diag["top1_prob"])
                 if diag.get("top1_margin") is not None:
                     self.top1_margin_sum += float(diag["top1_margin"])
+                if diag.get("greedy_first_action") is not None:
+                    self.greedy_first_actions = (self.greedy_first_actions or 0) + int(diag["greedy_first_action"])
             val_pred = diag.get("value_pred")
             if val_pred is not None:
                 v = float(val_pred)
@@ -716,6 +751,7 @@ class _EpisodeTracker:
                 "top1_margin_sum": self.top1_margin_sum,
                 "multi_legal_steps": self.multi_legal_steps,
                 "greedy_disagreements": self.greedy_disagreements,
+                "greedy_first_actions": self.greedy_first_actions,
                 "diag_steps": self.diag_steps,
                 "value_pred_sum": self.value_pred_sum,
                 "value_pred_steps": self.value_pred_steps,
@@ -861,6 +897,7 @@ def _aggregate(
     ph_top1_margin_sum = 0.0
     ph_multi_steps = 0
     ph_disagree = 0
+    ph_first_actions: int | None = None
     ph_diag_steps = 0
     ph_val_sum = 0.0
     ph_val_steps = 0
@@ -955,6 +992,8 @@ def _aggregate(
             ph_top1_margin_sum += float(ph.get("top1_margin_sum", 0.0))
             ph_multi_steps += int(ph.get("multi_legal_steps", 0))
             ph_disagree += int(ph.get("greedy_disagreements", 0))
+            if ph.get("greedy_first_actions") is not None:
+                ph_first_actions = (ph_first_actions or 0) + int(ph["greedy_first_actions"])
             ph_diag_steps += int(ph.get("diag_steps", 0))
             ph_val_sum += float(ph.get("value_pred_sum", 0.0))
             ph_val_steps += int(ph.get("value_pred_steps", 0))
@@ -1052,6 +1091,7 @@ def _aggregate(
             "mean_top1_prob": (ph_top1_prob_sum / ph_multi_steps) if ph_multi_steps > 0 else None,
             "mean_top1_margin": (ph_top1_margin_sum / ph_multi_steps) if ph_multi_steps > 0 else None,
             "greedy_disagreement_rate": (ph_disagree / ph_diag_steps) if ph_diag_steps > 0 else 0.0,
+            "greedy_first_action_rate": ph_first_actions / ph_multi_steps if ph_first_actions is not None else None,
             "mean_value_pred": (ph_val_sum / ph_val_steps) if ph_val_steps > 0 else None,
             "mean_initial_value_pred": float(np.mean(ph_init_vals)) if n_val_eps > 0 else None,
             "value_mae": float(np.mean(ph_init_abs_err)) if n_val_eps > 0 else None,
@@ -1321,6 +1361,12 @@ def merge_eval_results(first: Mapping[str, Any], second: Mapping[str, Any]) -> d
             "mean_top1_prob": _wavg("mean_top1_prob", ms1, ms2, ms),
             "mean_top1_margin": _wavg("mean_top1_margin", ms1, ms2, ms),
             "greedy_disagreement_rate": _wavg("greedy_disagreement_rate", st1, st2, st) or 0.0,
+            # None (multi_discrete, or no decision with a choice) unless a block measured it.
+            "greedy_first_action_rate": (
+                _wavg("greedy_first_action_rate", ms1, ms2, ms)
+                if any(p.get("greedy_first_action_rate") is not None for p in (p1, p2))
+                else None
+            ),
             "mean_value_pred": _wavg("mean_value_pred", vs1, vs2, vs),
             "mean_initial_value_pred": _wavg("mean_initial_value_pred", ve1, ve2, ve),
             "value_mae": _wavg("value_mae", ve1, ve2, ve),
@@ -1412,7 +1458,13 @@ def evaluate_model(
         max_replays: Optional cap on the number of replays written per eval.
         track_policy_health: When True, collect normalized entropy, top-1
             probability/margin, greedy disagreement, and value calibration
-            diagnostics under ``result["policy_health"]``. ``value_mae`` /
+            diagnostics under ``result["policy_health"]``. For flat_discrete,
+            ``greedy_first_action_rate`` is the share of the decisions with
+            more than one legal action at which the policy's most likely
+            action was entry 0 of the legal-action table (None for
+            multi_discrete): near 1, a greedy win rate is
+            :class:`FirstActionPolicy`'s, not evidence of learned play.
+            ``value_mae`` /
             ``value_bias`` compare V(s0) with the episode's return discounted
             the way the critic's target is (``model.gamma`` per step, or per
             turn end for a turn-discounted model; a truncated episode's

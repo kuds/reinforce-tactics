@@ -173,6 +173,12 @@ class TrainingMetricsCallback(BaseCallback):
     continuous file across stages. ``context`` (when set by the caller,
     e.g. the curriculum runner setting the stage name before each
     ``learn()``) is stamped onto each record as ``stage``.
+
+    It also sends two series to the logger (TensorBoard) that SB3 computes
+    and discards: ``train/grad_norm``, the mean over an update's minibatches
+    of the gradient norm before clipping, and ``train/grad_clipped_fraction``,
+    the share of minibatches whose norm exceeded ``max_grad_norm``. They are
+    not in ``records`` or the CSV.
     """
 
     TRAIN_KEYS = (
@@ -207,6 +213,10 @@ class TrainingMetricsCallback(BaseCallback):
         # fails; the curriculum runner counts these (review rltrain-21).
         # Unset, the failure is logged with its traceback.
         self.on_write_failure: Callable[[str], None] | None = None
+        # Pre-clip gradient norms of the update in progress, filled by a hook
+        # that is installed only while ``train()`` runs.
+        self._grad_norms: list[Any] = []
+        self._grad_hook: Any = None
 
     def truncate_after(self, timestep: int) -> None:
         """Drop rows with ``timesteps > timestep`` so resume keeps ``train_metrics.csv`` monotonic."""
@@ -259,6 +269,43 @@ class TrainingMetricsCallback(BaseCallback):
             if rec_fn is not None:
                 rec_fn("train/ent_coef", float(ent_coef))
         self._pending = snapshot
+        # ``train()`` runs between this hook and the next rollout's start.
+        self._watch_gradients()
+
+    def _watch_gradients(self) -> None:
+        """Record the norm of every ``backward()``'s gradients until :meth:`_log_gradients`."""
+        import torch
+
+        if self._grad_hook is not None:  # left by an update that raised
+            self._grad_hook.remove()
+            self._grad_hook = None
+        self._grad_norms = []
+        policy = getattr(self.model, "policy", None)
+        if not isinstance(policy, torch.nn.Module):
+            return
+        trainable = [p for p in policy.parameters() if p.requires_grad]
+
+        def record(grads: Sequence[Any]) -> None:
+            # The norm clip_grad_norm_ is about to compute; kept on the device until the update is over.
+            norms = [torch.linalg.vector_norm(g.detach()) for g in grads if g is not None]
+            self._grad_norms.append(torch.linalg.vector_norm(torch.stack(norms)))
+
+        if trainable:
+            self._grad_hook = torch.autograd.graph.register_multi_grad_hook(trainable, record)
+
+    def _log_gradients(self) -> None:
+        """Remove the hook and log the finished update's norms (nothing when it took no optimizer step)."""
+        if self._grad_hook is not None:
+            self._grad_hook.remove()
+            self._grad_hook = None
+        if not self._grad_norms:
+            return
+        norms = [float(norm) for norm in self._grad_norms]
+        self._grad_norms = []
+        self.logger.record("train/grad_norm", float(safe_mean(norms)))
+        limit = getattr(self.model, "max_grad_norm", None)
+        if limit is not None:
+            self.logger.record("train/grad_clipped_fraction", sum(norm > limit for norm in norms) / len(norms))
 
     def _commit_pending(self) -> None:
         if self._pending is None:
@@ -297,9 +344,11 @@ class TrainingMetricsCallback(BaseCallback):
         # train() of the previous iteration has run by this hook, so
         # train/* values are now populated in the logger.
         self._commit_pending()
+        self._log_gradients()
 
     def _on_training_end(self) -> None:
         self._commit_pending()
+        self._log_gradients()
 
 
 def _policy_fingerprint(model: Any) -> str:
@@ -932,6 +981,7 @@ class PeriodicEvalCallback(BaseCallback):
                     "mean_top1_prob",
                     "mean_top1_margin",
                     "greedy_disagreement_rate",
+                    "greedy_first_action_rate",
                     "value_mae",
                     "value_bias",
                 ):
@@ -952,6 +1002,10 @@ class PeriodicEvalCallback(BaseCallback):
             seats = ""
             if len(m.get("win_rate_by_seat") or {}) > 1:
                 seats = "  seats=" + "/".join(f"P{s}:{wr * 100:.0f}%" for s, wr in m["win_rate_by_seat"].items())
+            # Near 100%, the greedy policy is the fixed rule "play the first
+            # legal action" (evaluation.FirstActionPolicy).
+            first_rate = (m.get("policy_health") or {}).get("greedy_first_action_rate")
+            first_action = f"  greedy_first_action={first_rate * 100:.0f}%" if first_rate is not None else ""
             print(
                 f"  [eval @ {m['timesteps']:>9,}]  "
                 f"WR({mode})={m['win_rate'] * 100:5.1f}%{other}{seats}  "
@@ -964,6 +1018,7 @@ class PeriodicEvalCallback(BaseCallback):
                 f"army(pk/mn)={m.get('peak_own_units', 0)}/{m.get('mean_own_units', 0.0):.1f}  "
                 f"gold(pk/mn)={m.get('peak_gold_banked', 0.0):.0f}/{m.get('mean_gold_banked', 0.0):.0f}  "
                 f"heal$(own/opp)={combat.get('own_heal_gold', 0.0) / eval_eps:.0f}/{combat.get('opp_heal_gold', 0.0) / eval_eps:.0f}"
+                f"{first_action}"
             )
 
 
@@ -1089,7 +1144,10 @@ class PromotionCallback(BaseCallback):
     passes, the same for the evals before ``min_timesteps``, which do not
     count, and the peak pooled ``win_rate`` (``peak_pooled_win_rate``: with
     ``seat_aggregate='min'`` over several seats, :attr:`weaker_seat`, the
-    gate compares the weaker seat's rate instead). Every row also gets
+    gate compares the weaker seat's rate instead). It also carries the last
+    eval's ``greedy_first_action_rate`` (flat_discrete, when the eval
+    tracked policy health), which a stall report mentions when it is near
+    1. Every row also gets
     ``gate_value`` / ``gate_passed`` (what the gate compared on it and
     whether it passed; ``None`` / False before
     ``min_timesteps`` and while a rolling window is still filling, when the
@@ -1181,6 +1239,8 @@ class PromotionCallback(BaseCallback):
         # The peak pooled ``win_rate`` over every eval (pre-window ones too),
         # which a weaker-seat gate's stall report names next to its own peak.
         self.peak_pooled_win_rate: float | None = None
+        # The last eval's share of greedy choices that were the first legal action.
+        self.greedy_first_action_rate: float | None = None
         carried = dict(record or {})
         if initial_state is not None:
             self._streak = int(initial_state.get("streak", 0))
@@ -1207,9 +1267,10 @@ class PromotionCallback(BaseCallback):
         "prewindow_passes",
         "prewindow_peak",
         "peak_pooled_win_rate",
+        "greedy_first_action_rate",
     )
 
-    _FLOAT_RECORD_KEYS = frozenset({"peak_gate_value", "prewindow_peak", "peak_pooled_win_rate"})
+    _FLOAT_RECORD_KEYS = frozenset({"peak_gate_value", "prewindow_peak", "peak_pooled_win_rate", "greedy_first_action_rate"})
 
     def _load_record(self, record: Mapping[str, Any]) -> None:
         for key in self._RECORD_KEYS:
@@ -1336,10 +1397,13 @@ class PromotionCallback(BaseCallback):
         if self._fixed_start_step is None:
             self._stage_start_step = int(self.num_timesteps)
 
-    def _note_pooled(self, row: Mapping[str, Any]) -> None:
+    def _note_row(self, row: Mapping[str, Any]) -> None:
         pooled = row.get("win_rate")
         if pooled is not None and (self.peak_pooled_win_rate is None or float(pooled) > self.peak_pooled_win_rate):
             self.peak_pooled_win_rate = float(pooled)
+        first_action = (row.get("policy_health") or {}).get("greedy_first_action_rate")
+        if first_action is not None:
+            self.greedy_first_action_rate = float(first_action)
 
     def _row_statistic(self, row: Mapping[str, Any]) -> float:
         if row.get("gate_criterion") == self.criterion and "gate_statistic" in row:
@@ -1361,7 +1425,7 @@ class PromotionCallback(BaseCallback):
             row_ts = int(row.get("timesteps", self.num_timesteps))
             if self._in_prewindow(row_ts):
                 value = self._row_statistic(row)
-                self._note_pooled(row)
+                self._note_row(row)
                 self._consumed += 1
                 self.prewindow_evals += 1
                 self.prewindow_passes += int(value >= self.threshold)
@@ -1371,7 +1435,7 @@ class PromotionCallback(BaseCallback):
                 self._window.clear()
                 continue
             value = self._row_statistic(row)
-            self._note_pooled(row)
+            self._note_row(row)
             self.last_statistic = value
             gate_value, passed, compared, window = self._judge(value, list(self._window))
             if row.get("screened_out"):

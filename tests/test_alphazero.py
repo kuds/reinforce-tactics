@@ -474,10 +474,18 @@ class TestSelfPlay:
             assert len(ex) == 6
             grid, units, gf, mask, policy, value = ex
             assert isinstance(value, float)
-            assert value in (-1.0, 0.0, 1.0)
 
         # Winner should be valid
         assert winner in (1, 2, None)
+
+        # A decided game is worth +-1. This one is nearly always cut at max_steps
+        # first: then it is worth the material balance, the same size for both sides.
+        targets = {ex[5] for ex in examples}
+        if winner is None:
+            assert max(abs(value) for value in targets) < 0.5
+            assert len({abs(value) for value in targets}) == 1
+        else:
+            assert targets <= {-1.0, 1.0}
 
     def test_self_play_value_targets_consistent(self, small_map_data):
         """Value targets match the game outcome for both players."""

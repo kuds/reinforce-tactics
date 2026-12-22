@@ -163,8 +163,9 @@ DEFAULT_REWARD_CONFIG: dict[str, float] = {
     "unit_lost": 0.0,
     "seize_progress": 5.0,
     # Potential-based alternative to flat ``seize_progress``: adds
-    # ``weight * sum((max_hp - hp) / max_hp)`` over damaged non-owned
-    # capturable structures into Phi(s). Unlike flat ``seize_progress``,
+    # ``weight * sum((max_hp - hp) / max_hp)`` into Phi(s) over the structures
+    # the agent's units are seizing, minus the same sum over those the
+    # opponent's units are seizing. Unlike flat ``seize_progress``,
     # abandoning a partially seized tile and re-seizing after regeneration
     # cancels out and cannot farm reward. Default 0.0 preserves legacy configs.
     "seize_progress_potential": 0.0,

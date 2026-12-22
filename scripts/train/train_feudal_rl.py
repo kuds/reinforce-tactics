@@ -2,11 +2,13 @@
 Train the feudal (manager-worker) agent.
 
 Usage:
-    # The shipped config
+    # The shipped config: the 6x6 starter map against an opponent that never moves
     python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml
 
-    # Flags only, against the scripted bot on one map
-    python scripts/train/train_feudal_rl.py --map-file maps/1v1/beginner.csv --total-timesteps 1000000
+    # The next phase: the same run against a RandomBot that takes 2 actions a turn
+    python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
+        --resume logs/feudal_rl_<run>/final_model.pt \
+        --opponent random --opponent-kwargs '{"max_actions": 2}' --total-timesteps 400000
 
     # Self-play against snapshots of the agent, then continue the run
     python scripts/train/train_feudal_rl.py --opponent self --map-file maps/1v1/beginner.csv
@@ -22,8 +24,9 @@ checkpoint brings its own count, so resuming trains the steps that are left
 reward settings it was trained with (:data:`REWARD_SETTINGS`, from its
 ``training_state`` or its run's ``config.json``): they replace the defaults
 and the ``--config`` file's values, and only a flag on the command line
-changes them. Without a map file it also brings the generated map it
-trained on (:func:`follow_resume_map_seed`), whatever ``--seed`` is.
+changes them. So do its learning rate, LR scales and manager horizon
+(:func:`recorded_training_settings`). Without a map file it also brings the
+generated map it trained on (:func:`follow_resume_map_seed`), whatever ``--seed`` is.
 
 Each run gets its own directory ``<log-dir>/feudal_rl_<UTC>_s<seed>``
 (:mod:`reinforcetactics.experiments.run_context`), holding:
@@ -50,6 +53,7 @@ this run does not read); 130 / 143 stopped by Ctrl-C / SIGTERM.
 """
 
 import argparse
+import json
 import logging
 import random
 import sys
@@ -70,8 +74,8 @@ from reinforcetactics.rl.cli_config import (
     resolve_cli_config,
     usage_error,
 )
-from reinforcetactics.rl.config import EnvConfig, apply_overrides
-from reinforcetactics.rl.gym_env import accepted_opponents
+from reinforcetactics.rl.config import FEUDAL_INTRINSIC_REWARD_FORMS, EnvConfig, apply_overrides
+from reinforcetactics.rl.gym_env import accepted_opponents, parse_agent_seat
 from reinforcetactics.rl.masking import build_env
 from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device, seed_everything
 
@@ -86,13 +90,16 @@ _FLAT_PPO_POINTER = (
 # purpose: a feudal run is long (the dataclass budget is 1M steps), an episode
 # gets 500 agent steps (at the dataclass's 200 most games are cut off before
 # they are decided), and the self-play pool keeps 5 snapshots (each is a whole
-# agent held in memory). The worker emits 6-vector actions, so the action
+# agent held in memory). Each episode draws the agent's seat (the dataclass
+# trains seat 1): a self-play snapshot plays the other seat, which the agent
+# otherwise never trained. The worker emits 6-vector actions, so the action
 # space is multi_discrete (the library default is flat_discrete). They hold
 # with or without --config (a file that names the field wins), and
 # configs/feudal/feudal_rl.yaml states all but the pool size.
 BASE_DEFAULTS: dict[str, Any] = {
     "total_timesteps": 10_000_000,
     "env.max_steps": 500,
+    "env.agent_seat": "random",
     "env.action_space_type": "multi_discrete",
     "self_play.pool_size": 5,
 }
@@ -107,16 +114,25 @@ INTERRUPTED_MODEL = "interrupted_model.pt"
 _ENV_FIELDS_NOT_FORWARDED = ("per_turn_potential", "include_action_descriptors", "max_flat_actions", "flat_action_version")
 
 # The settings that define the rewards the agent's value heads learn. A
-# --resume keeps the checkpoint's unless a flag names one: two of their
+# --resume keeps the checkpoint's unless a flag names one: three of their
 # defaults changed (reward_scale 1.0 -> 0.001, intrinsic_reward_scale 1.0 ->
-# 0.1), and a run resumed with the command that started it went on against
-# value targets 1000x smaller than the ones its heads had learned, unannounced.
-REWARD_SETTINGS = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
+# 0.1, and the goal reward's form from "level" to "potential"), and a run
+# resumed with the command that started it went on against value targets
+# 1000x smaller than the ones its heads had learned, unannounced.
+REWARD_SCALES = ("worker_reward_alpha", "reward_scale", "intrinsic_reward_scale")
+REWARD_SETTINGS = (*REWARD_SCALES, "intrinsic_reward_form")
+# What else a --resume keeps unless a flag names it: loading the checkpoint
+# used to put its values back over any flag, while config.json recorded the flag.
+TRAINING_SETTINGS = ("learning_rate", "worker_lr_scale", "manager_lr_scale", "manager_horizon")
 
 # A collapsed policy: its entropy at a small fraction of the first update's,
 # or the env rejecting most of a rollout's actions.
 ENTROPY_COLLAPSE_FRACTION = 0.1
 INVALID_RATE_LIMIT = 0.5
+# A pre-clip gradient norm this many times ppo.max_grad_norm, two updates in a
+# row. On the 6x6 starter map, runs that learned stayed below 4 times the clip;
+# with the "level" goal reward the worker was at 40 to 65 times and unlearned.
+GRAD_NORM_LIMIT = 20.0
 
 
 def build_env_kwargs(args) -> dict[str, Any]:
@@ -189,14 +205,16 @@ def _make_training_state(
     last_snapshot_step=0,
     reward_settings: dict[str, float] | None = None,
     map_seed: int | None = None,
+    best_eval_on: dict[str, Any] | None = None,
 ):
     """Pack the resumeable counters/best-metric state into a checkpoint dict.
 
     Including ``last_snapshot_step`` lets self-play resume cleanly: the
     snapshot cadence picks up where it left off rather than firing
     immediately on the first post-resume update. ``reward_settings`` (the
-    run's :data:`REWARD_SETTINGS`) and ``map_seed`` (its generated map's,
-    None on a map file) are what a ``--resume`` keeps.
+    run's :data:`REWARD_SCALES`; the agent itself saves the form) and ``map_seed`` (its generated map's,
+    None on a map file) are what a ``--resume`` keeps. ``best_eval_on``
+    (:func:`evaluation_setup`) says what the best eval scores were measured on.
     """
     state: dict[str, Any] = {
         "total_timesteps": int(total_timesteps),
@@ -210,11 +228,31 @@ def _make_training_state(
         state["reward_settings"] = {key: float(value) for key, value in reward_settings.items()}
     if map_seed is not None:
         state["map_seed"] = int(map_seed)
+    if best_eval_on is not None:
+        state["best_eval_on"] = best_eval_on
     return state
 
 
+def evaluation_setup(args, env_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """What this run's eval scores are measured on: the opponent, the map, the seats and the sampled or greedy policy.
+
+    A resumed run keeps its checkpoint's best eval score only while this
+    stays the same: a score against another opponent is not one to beat.
+    """
+    cfg = args._cfg
+    self_play = args.opponent == "self"
+    return {
+        "opponent": args.eval_opponent if self_play else args.opponent,
+        "opponent_kwargs": None if self_play else cfg.env.opponent_kwargs,
+        "map_file": env_kwargs.get("map_file"),
+        "map_seed": env_kwargs.get("map_seed"),
+        "seats": cfg.eval.resolve_eval_seats(cfg.env),
+        "deterministic": cfg.eval.eval_deterministic,
+    }
+
+
 def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], str] | None:
-    """The :data:`REWARD_SETTINGS` a feudal checkpoint was trained with, and the file they were read from; None if unrecorded.
+    """The :data:`REWARD_SCALES` a feudal checkpoint was trained with, and the file they were read from; None if unrecorded.
 
     A checkpoint this trainer saves carries them in its ``training_state``.
     An older one (or a self-play snapshot) is read through the
@@ -226,18 +264,26 @@ def recorded_reward_settings(checkpoint: str | Path) -> tuple[dict[str, float], 
     state = torch.load(checkpoint, map_location="cpu", weights_only=True).get("training_state") or {}
     settings = state.get("reward_settings")
     if isinstance(settings, dict):
-        return {key: float(settings[key]) for key in REWARD_SETTINGS if key in settings}, str(checkpoint)
+        return {key: float(settings[key]) for key in REWARD_SCALES if key in settings}, str(checkpoint)
     found = checkpoint_run_record(checkpoint)
     if found is not None:
         record, path = found
         values = {
             key: float(record[key])
-            for key in REWARD_SETTINGS
+            for key in REWARD_SCALES
             if isinstance(record.get(key), (int, float)) and not isinstance(record.get(key), bool)
         }
         if values:
             return values, str(path)
     return None
+
+
+def recorded_reward_form(checkpoint: str | Path) -> str | None:
+    """The goal-reward formula a feudal checkpoint names in its ``hyperparams``; None for one saved before they named it."""
+    import torch
+
+    hyperparams = torch.load(checkpoint, map_location="cpu", weights_only=True).get("hyperparams") or {}
+    return hyperparams.get("intrinsic_reward_form")
 
 
 # What every checkpoint this trainer saves holds (FeudalRLAgent.save_checkpoint).
@@ -275,7 +321,9 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
     (:func:`reinforcetactics.experiments.run_context.resume_settings`).
     Sets ``args`` and ``args._cfg``, ``args._resume_reward_settings`` (what
     ``config.json`` records under ``resume``) and ``args._resume_notes`` (what
-    the run logs once its log is open). A file that does not load leaves
+    the run logs once its log is open). A checkpoint that names no
+    ``intrinsic_reward_form`` was trained on ``"level"``, the only one before
+    the form was recorded. A file that does not load leaves
     the settings as they are, with a warning: the run's own load of the
     checkpoint reports what is wrong with it.
     """
@@ -284,6 +332,7 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
     args._resume_reward_settings = None
     try:
         found = recorded_reward_settings(args.resume)
+        form = recorded_reward_form(args.resume)
     except Exception as exc:  # torch.load's errors for a file that is not a checkpoint have no common base
         args._resume_notes = [
             (
@@ -293,30 +342,86 @@ def follow_resume_reward_settings(args: argparse.Namespace, resolved: ResolvedCl
             )
         ]
         return
+    args._resume_notes = []
+    _keep_recorded(
+        args,
+        resolved,
+        {"intrinsic_reward_form": form or "level"},
+        f"recorded in {args.resume}" if form else f"{args.resume} names none, so it is from before there was another",
+    )
     if found is None:
-        args._resume_notes = [
+        scales = ", ".join(f"{key}={current[key]}" for key in REWARD_SCALES)
+        args._resume_notes.append(
             (
                 logging.WARNING,
-                f"--resume: {args.resume} does not record the reward settings it was trained with (no "
-                f"training_state entry, no config.json in its run directory): continuing with {settings}. If the "
+                f"--resume: {args.resume} does not record the reward scales it was trained with (no "
+                f"training_state entry, no config.json in its run directory): continuing with {scales}. If the "
                 "run used other values, pass them",
             )
-        ]
+        )
         return
     recorded, source = found
-    kept, args._resume_notes = resume_settings(
+    _keep_recorded(args, resolved, recorded, f"recorded in {source}")
+    args._resume_reward_settings = {"source": source, **recorded, "intrinsic_reward_form": form or "level"}
+
+
+def _keep_recorded(args: argparse.Namespace, resolved: ResolvedCli, recorded: dict[str, Any], source: str) -> None:
+    """Set ``args`` and ``args._cfg`` to the ``recorded`` values no flag overrides; adds to ``args._resume_notes``."""
+    kept, notes = resume_settings(
         recorded,
-        current,
+        {key: getattr(args, key) for key in recorded},
         on_command_line=resolved.explicit,
-        options={key: "--" + key.replace("_", "-") for key in REWARD_SETTINGS},
-        source=f"recorded in {source}",
-        in_config_file=[key for key in REWARD_SETTINGS if resolved.given(key) and key not in resolved.explicit],
+        options={key: "--" + key.replace("_", "-") for key in recorded},
+        source=source,
+        in_config_file=[key for key in recorded if resolved.given(key) and key not in resolved.explicit],
     )
+    args._resume_notes += notes
     for key, value in kept.items():
         setattr(args, key, value)
     if kept:
         args._cfg = apply_overrides(args._cfg, {_ARG_TO_CONFIG_PATH[key]: value for key, value in kept.items()})
-    args._resume_reward_settings = {"source": source, **recorded}
+
+
+def recorded_training_settings(checkpoint: str | Path) -> dict[str, float | int]:
+    """The :data:`TRAINING_SETTINGS` a feudal checkpoint was trained with; the ones it does not hold are left out.
+
+    The learning rates are the base rates of its optimizer state (what the
+    LR schedule multiplies). The run's ``config.json`` is not asked: that of
+    an earlier resume records the flags the resume did not apply.
+    """
+    import torch
+
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    settings: dict[str, float | int] = {}
+    groups = [g for name in ("worker_optimizer", "manager_optimizer") for g in (saved.get(name) or {}).get("param_groups", ())]
+    if len(groups) == 3:  # FeudalRLAgent.setup_training: the feature extractor, the worker, the manager
+        base, worker, manager = (float(group.get("initial_lr", group["lr"])) for group in groups)
+        settings["learning_rate"] = base
+        if base > 0:
+            # Rounded: 3e-4 * 0.3 / 3e-4 is not 0.3.
+            settings["worker_lr_scale"] = float(f"{worker / base:.12g}")
+            settings["manager_lr_scale"] = float(f"{manager / base:.12g}")
+    horizon = (saved.get("hyperparams") or {}).get("manager_horizon")
+    if horizon is not None:
+        settings["manager_horizon"] = int(horizon)
+    return settings
+
+
+def follow_resume_training_settings(args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume`` with the :data:`TRAINING_SETTINGS` of its checkpoint, unless a flag names one.
+
+    As :func:`follow_resume_reward_settings`, which is called first. Sets
+    ``args._resume_training_settings``, which ``config.json`` records under
+    ``resume``. A file that does not load changes nothing: the reward
+    settings' note has said so.
+    """
+    args._resume_training_settings = None
+    try:
+        recorded = recorded_training_settings(args.resume)
+    except Exception:  # torch.load's errors for a file that is not a checkpoint have no common base
+        return
+    _keep_recorded(args, resolved, recorded, f"recorded in {args.resume}")
+    args._resume_training_settings = recorded
 
 
 def recorded_map_seed(checkpoint: str | Path) -> tuple[int, str] | None:
@@ -457,14 +562,23 @@ class SnapshotPool:
         return self._finished_turn_errors + sum(int(bot.turn_errors) for bot in self._live.values())
 
 
-def health_warnings(losses: dict[str, float], first: dict[str, float], invalid_rate: float) -> dict[str, str]:
-    """Signs in one update's metrics that the policy has collapsed, by kind.
+def health_warnings(
+    losses: dict[str, float],
+    first: dict[str, float],
+    invalid_rate: float,
+    *,
+    previous: dict[str, float] | None = None,
+    max_grad_norm: float = 0.0,
+) -> dict[str, str]:
+    """Signs in one update's metrics that the policy has collapsed or is about to, by kind.
 
     ``first`` holds the first update's entropies. An entropy below
     :data:`ENTROPY_COLLAPSE_FRACTION` of it means the policy has settled on
     (nearly) one action; the measure is relative because the worker's and
     the manager's entropies start at different levels. ``invalid_rate`` is
-    the fraction of the rollout's actions the env rejected.
+    the fraction of the rollout's actions the env rejected. ``previous``
+    holds the metrics of the update before: a gradient norm above
+    :data:`GRAD_NORM_LIMIT` times ``max_grad_norm`` in both is reported.
     """
     found = {}
     for key in ("worker_entropy", "manager_entropy"):
@@ -477,6 +591,14 @@ def health_warnings(losses: dict[str, float], first: dict[str, float], invalid_r
             )
     if invalid_rate > INVALID_RATE_LIMIT:
         found["invalid_action_rate"] = f"the env rejected {invalid_rate:.0%} of the rollout's actions"
+    for key in ("worker_grad_norm", "manager_grad_norm"):
+        before, now = (previous or {}).get(key, 0.0), losses.get(key, 0.0)
+        if max_grad_norm > 0 and min(before, now) > GRAD_NORM_LIMIT * max_grad_norm:
+            found[key] = (
+                f"{key} was {before:.1f} and {now:.1f} in the last two updates, more than {GRAD_NORM_LIMIT:.0f} times "
+                f"the clip (ppo.max_grad_norm {max_grad_norm}). Check feudal.reward_scale, feudal.intrinsic_reward_scale "
+                "and feudal.intrinsic_reward_form (train/*_value_loss, train/worker_intrinsic_mean)"
+            )
     return found
 
 
@@ -570,6 +692,11 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
         worker_lr_scale=args.worker_lr_scale,
     )
 
+    def _param_groups() -> list[dict]:
+        return [group for opt in (agent.worker_optimizer, agent.manager_optimizer) for group in opt.param_groups]
+
+    base_lrs = [group["lr"] for group in _param_groups()]
+
     # collect_rollout auto-initializes _last_obs on first call, so no need
     # to prime it here.
     agent.reset_goal()
@@ -590,11 +717,16 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             "start_timesteps": int(resume_state.get("total_timesteps", 0)),
             # What the checkpoint was trained with (parse_args kept these unless a flag differs).
             "recorded_reward_settings": getattr(args, "_resume_reward_settings", None),
+            "recorded_training_settings": getattr(args, "_resume_training_settings", None),
         }
         run.write_config(_run_record(args, env_kwargs, resume))
     # Every checkpoint (the self-play snapshots first of all) records the
     # settings of the env this run trains in, not a resumed checkpoint's.
     agent.env_settings = env_settings_of(env)
+    # parse_args took a resumed checkpoint's values over unless a flag named
+    # another, and loading the checkpoint has just put all of them back.
+    agent.intrinsic_reward_form = args.intrinsic_reward_form
+    agent.manager_horizon = args.manager_horizon
 
     total_timesteps = int(resume_state.get("total_timesteps", 0))
     start_timesteps = total_timesteps
@@ -639,19 +771,30 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             mult = max(progress_remaining, 0.0)
         else:  # constant
             mult = 1.0
-        for opt in (agent.worker_optimizer, agent.manager_optimizer):
-            for group in opt.param_groups:
-                group["lr"] = group["initial_lr"] * mult
+        for group in _param_groups():
+            group["lr"] = group["initial_lr"] * mult
         return mult
 
     # Stash the initial LR on every param group so the schedule has a stable
-    # base to multiply against. (Order matters: must run before update 0.)
-    for opt in (agent.worker_optimizer, agent.manager_optimizer):
-        for group in opt.param_groups:
-            group.setdefault("initial_lr", group["lr"])
+    # base to multiply against. (Order matters: must run before update 0, and
+    # after a --resume loaded the checkpoint's optimizer state over the LRs.)
+    for group, base_lr in zip(_param_groups(), base_lrs):
+        group["initial_lr"] = group["lr"] = base_lr
 
-    best_eval_reward = float(resume_state.get("best_eval_reward", float("-inf")))
-    best_eval_win_rate = float(resume_state.get("best_eval_win_rate", -1.0))
+    eval_on = evaluation_setup(args, env_kwargs)
+    best_eval_reward, best_eval_win_rate = float("-inf"), -1.0
+    if resume_state.get("best_eval_on") == eval_on:
+        best_eval_reward = float(resume_state.get("best_eval_reward", best_eval_reward))
+        best_eval_win_rate = float(resume_state.get("best_eval_win_rate", best_eval_win_rate))
+    elif "best_eval_win_rate" in resume_state:
+        logger.info(
+            "--resume: the checkpoint's best eval score was measured on %s and this run evaluates on %s: "
+            "best_model starts over",
+            resume_state.get("best_eval_on", "the greedy policy (a run from before this was recorded)"),
+            eval_on,
+        )
+    # The mode that selects the best model comes first; the other is only reported.
+    eval_modes = [eval_on["deterministic"]] + ([not eval_on["deterministic"]] if args._cfg.eval.eval_both_modes else [])
     last_eval_step = int(resume_state.get("last_eval_step", total_timesteps))
     last_ckpt_step = int(resume_state.get("last_ckpt_step", total_timesteps))
     if args.n_envs < 1 or args.n_steps < 1:
@@ -668,6 +811,7 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
     print(f"Worker reward alpha:    {args.worker_reward_alpha}")
     print(f"Reward scale:           {args.reward_scale}")
     print(f"Intrinsic reward scale: {args.intrinsic_reward_scale}")
+    print(f"Intrinsic reward form:  {args.intrinsic_reward_form}")
     print(f"LR schedule:            {args.lr_schedule}")
     print(f"Updates to run:         {num_updates}  (starting at {total_timesteps} transitions)")
     print(f"Steps per full update:  {steps_per_update}\n")
@@ -680,14 +824,16 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             last_eval_step,
             last_ckpt_step,
             last_snapshot_step,
-            reward_settings={key: getattr(args, key) for key in REWARD_SETTINGS},
+            reward_settings={key: getattr(args, key) for key in REWARD_SCALES},
             map_seed=env_kwargs.get("map_seed"),
+            best_eval_on=eval_on,
         )
 
     def stop_requested() -> bool:
         return run.stop_requested
 
     first_entropy: dict[str, float] = {}
+    previous_losses: dict[str, float] = {}
     health: dict[str, str] = {}
 
     try:
@@ -791,11 +937,15 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
                 metrics[key] = metrics.get(key, 0.0) + 1.0
             _log(metrics, total_timesteps)
 
-            # A collapsed policy keeps training and keeps saving checkpoints;
+            # An unhealthy policy keeps training and keeps saving checkpoints;
             # say so once per kind, in the log and in run_status.json.
             if not first_entropy:
                 first_entropy = {k: float(losses.get(k, 0.0)) for k in ("worker_entropy", "manager_entropy")}
-            for kind, message in health_warnings(losses, first_entropy, invalid_rate).items():
+            found = health_warnings(
+                losses, first_entropy, invalid_rate, previous=previous_losses, max_grad_norm=args.max_grad_norm
+            )
+            previous_losses = losses
+            for kind, message in found.items():
                 if kind not in health:
                     health[kind] = f"at {total_timesteps:,} timesteps: {message}"
                     logger.warning("Policy health, %s", health[kind])
@@ -818,7 +968,17 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
             # of modular arithmetic so the trigger is robust when n_steps doesn't
             # divide eval_freq cleanly (and won't repeat-fire if eval_freq < n_steps).
             if total_timesteps - last_eval_step >= args.eval_freq or update_idx == num_updates - 1:
-                eval_results = agent.evaluate(eval_env, n_episodes=args.n_eval_episodes, should_stop=stop_requested)
+                evals = [
+                    agent.evaluate(
+                        eval_env,
+                        n_episodes=args.n_eval_episodes,
+                        should_stop=stop_requested,
+                        deterministic=deterministic,
+                        seats=eval_on["seats"],
+                    )
+                    for deterministic in eval_modes
+                ]
+                eval_results = evals[0]
                 if run.stop_requested:
                     # Cut short: scores over a part of the episodes select nothing.
                     break
@@ -830,17 +990,34 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
                         "eval/win_rate": eval_results["win_rate"],
                         "eval/mean_length": eval_results["mean_length"],
                         "eval/invalid_action_rate": eval_results["invalid_action_rate"],
+                        **{
+                            f"eval/{rate}_seat{seat}": outcomes[rate]
+                            for seat, outcomes in eval_results["by_seat"].items()
+                            for rate in ("win_rate", "draw_rate", "loss_rate")
+                        },
+                        **{
+                            f"eval/win_rate_{'greedy' if deterministic else 'stochastic'}": result["win_rate"]
+                            for deterministic, result in zip(eval_modes, evals)
+                        },
                     },
                     total_timesteps,
                 )
-                print(
-                    f"  EVAL [{total_timesteps:,}] reward={eval_results['mean_reward']:.1f} "
-                    f"win_rate={eval_results['win_rate']:.2f} "
-                    f"length={eval_results['mean_length']:.0f} "
-                    f"invalid={eval_results['invalid_action_rate']:.1%}"
-                )
+                for deterministic, result in zip(eval_modes, evals):
+                    seats = " ".join(
+                        f"seat{seat}={outcomes['wins']}W/{outcomes['draws']}D/{outcomes['losses']}L"
+                        for seat, outcomes in result["by_seat"].items()
+                    )
+                    print(
+                        f"  EVAL [{total_timesteps:,}] {'greedy ' if deterministic else 'sampled'} "
+                        f"reward={result['mean_reward']:.1f} "
+                        f"win_rate={result['win_rate']:.2f} ({seats}) "
+                        f"length={result['mean_length']:.0f} "
+                        f"invalid={result['invalid_action_rate']:.1%}"
+                    )
 
-                # Best-model selection: prefer higher win_rate, break ties on
+                # Best-model selection, on the first of ``eval_modes`` (the
+                # sampled policy, which PPO trains, unless eval.eval_deterministic
+                # is set): prefer higher win_rate, break ties on
                 # mean_reward. For win/loss-dominant envs win_rate is the more
                 # meaningful score; reward fluctuates with shaping noise.
                 wr = eval_results["win_rate"]
@@ -882,9 +1059,11 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
 
 _ARG_TO_CONFIG_PATH = {
     "opponent": "env.opponent",
+    "opponent_kwargs": "env.opponent_kwargs",
     "n_envs": "env.n_envs",
     "map_file": "env.map_file",
     "max_turns": "env.max_turns",
+    "agent_seat": "env.agent_seat",
     "total_timesteps": "total_timesteps",
     "seed": "seed",
     "device": "ppo.device",
@@ -904,6 +1083,7 @@ _ARG_TO_CONFIG_PATH = {
     "worker_lr_scale": "feudal.worker_lr_scale",
     "reward_scale": "feudal.reward_scale",
     "intrinsic_reward_scale": "feudal.intrinsic_reward_scale",
+    "intrinsic_reward_form": "feudal.intrinsic_reward_form",
     "lr_schedule": "ppo.lr_schedule",
     "max_steps": "env.max_steps",
     "opponent_snapshot_freq": "self_play.snapshot_freq",
@@ -926,7 +1106,10 @@ _ENV_FIELDS_FROM_CFG = frozenset(f"env.{name}" for name in EnvConfig().to_env_kw
 # opponent they used to count as read, so --strict passed a config whose
 # self_play section did nothing.
 _SELF_PLAY_FIELDS = frozenset({"self_play.snapshot_freq", "self_play.pool_size", "self_play.eval_opponent"})
-_COMMON_FIELDS = (frozenset(_ARG_TO_CONFIG_PATH.values()) - _SELF_PLAY_FIELDS) | _ENV_FIELDS_FROM_CFG | {"feudal.*"}
+_EVAL_FIELDS = frozenset({"eval.eval_deterministic", "eval.eval_both_modes", "eval.eval_seats"})
+_COMMON_FIELDS = (
+    (frozenset(_ARG_TO_CONFIG_PATH.values()) - _SELF_PLAY_FIELDS) | _ENV_FIELDS_FROM_CFG | _EVAL_FIELDS | {"feudal.*"}
+)
 
 
 def consumed_config_fields(opponent: str | None = None) -> frozenset[str]:
@@ -978,6 +1161,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opponent: a scripted bot from the registry, or 'self' (self-play against snapshots of the agent)",
     )
     parser.add_argument(
+        "--opponent-kwargs",
+        type=json.loads,
+        help="Constructor kwargs for --opponent as a JSON object (e.g. '{\"max_actions\": 2}' for random)",
+    )
+    parser.add_argument(
         "--map-file",
         type=str,
         help="Path to map CSV. None = one random 20x20 map drawn from --seed (with --resume: the map the "
@@ -988,6 +1176,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         help="Max game turns before auto-draw. None = unlimited. YAML ``env.max_turns`` is the more flexible knob.",
+    )
+    parser.add_argument(
+        "--agent-seat",
+        type=parse_agent_seat,
+        help="The agent's seat: 1, 2 or random (drawn per episode). The evals play the same seats, both for random",
     )
     parser.add_argument("--n-envs", type=int, help="Number of parallel environments")
 
@@ -1037,8 +1230,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--intrinsic-reward-scale",
         type=float,
-        help="Multiplier applied to the worker's goal (intrinsic) reward inside collect_rollout, which is paid "
-        "every step and runs from -10 to about +15 unscaled (with --resume: the checkpoint's, unless given here)",
+        help="Multiplier applied to the worker's goal (intrinsic) reward inside collect_rollout, where reaching the "
+        "goal cell pays about +5 unscaled (with --resume: the checkpoint's, unless given here)",
+    )
+    parser.add_argument(
+        "--intrinsic-reward-form",
+        type=str,
+        choices=FEUDAL_INTRINSIC_REWARD_FORMS,
+        help="How the goal reward is paid: 'potential' pays progress towards the goal and its achievement once; "
+        "'level' pays the state itself on every step, which rewards standing on the goal above achieving it "
+        "(with --resume: the checkpoint's, unless given here)",
     )
     parser.add_argument(
         "--lr-schedule",
@@ -1052,7 +1253,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Path to a checkpoint to resume from (restores weights, optimizers, and total_timesteps / "
-        "best-metric counters, and keeps the reward settings it was trained with unless a flag names them). "
+        "best-metric counters, and keeps the reward settings, learning rate, LR scales and manager horizon it was "
+        "trained with unless a flag names them). "
         "The run continues in a new run directory",
     )
     parser.add_argument(
@@ -1076,7 +1278,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Evaluation args
     parser.add_argument("--eval-freq", type=int, help="Evaluation frequency")
-    parser.add_argument("--n-eval-episodes", type=int, help="Number of evaluation episodes")
+    parser.add_argument("--n-eval-episodes", type=int, help="Evaluation episodes per seat and mode (sampled, then greedy)")
     parser.add_argument("--checkpoint-freq", type=int, help="Checkpoint save frequency")
 
     # Logging args
@@ -1106,7 +1308,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     (:func:`reinforcetactics.rl.cli_config.check_run_inputs`).
 
     With ``--resume`` the reward settings are the checkpoint's
-    (:func:`follow_resume_reward_settings`) unless a flag names them, and
+    (:func:`follow_resume_reward_settings`) unless a flag names them, as are
+    the learning rate, the LR scales and the manager horizon
+    (:func:`follow_resume_training_settings`), and
     without a map file so is the generated map (:func:`follow_resume_map_seed`).
     """
     parser = build_parser()
@@ -1161,6 +1365,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.resume:
         check_resume_checkpoint(parser, args.resume)
         follow_resume_reward_settings(args, resolved)
+        follow_resume_training_settings(args, resolved)
         follow_resume_map_seed(args)
     return args
 

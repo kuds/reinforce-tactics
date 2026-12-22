@@ -28,6 +28,7 @@ from reinforcetactics.rl.config import config_from_dict
 from reinforcetactics.rl.evaluation import (
     EvalEnvPool,
     EvalWorkerError,
+    FirstActionPolicy,
     _aggregate,
     _EpisodeTracker,
     _value_discounting,
@@ -544,7 +545,8 @@ class TestSanityEvalRecord:
 
         assert [o["deterministic"] for o in outputs] == [False, True]
         assert outputs[0]["below_threshold"] is True and "gate_score" in outputs[0] and "gate_score" not in outputs[1]
-        assert "WARNING: Sanity block score" in capsys.readouterr().out
+        printed = capsys.readouterr().out
+        assert "WARNING: Sanity block score" in printed
         report = tmp_path / SANITY_EVAL_NAME
         assert str(report) in caplog.text
         # Not where the seed report looks for held-out evaluations.
@@ -569,6 +571,28 @@ class TestSanityEvalRecord:
             first = cfg.seed + 9999
             assert seeds == ([first, first + 1, first + 2] * 2 if pair_seat_seeds else list(range(first, first + 6)))
             assert [e["outcome"] for e in score["episode_outcomes"]] == metrics["outcomes"]
+
+        # The first-legal-action rule played the same episodes, and stands next to every win rate.
+        with closing(make_stage_env(stage.for_evaluation(), cfg.env, seed=0, gamma=cfg.ppo.gamma)) as env:
+            rule = evaluate_model(
+                FirstActionPolicy(), env, n_episodes=3, seed=cfg.seed + 9999, seats=(1, 2), pair_seat_seeds=pair_seat_seeds
+            )
+        assert entry["first_action_baseline"] == json.loads(
+            json.dumps(score_from_result(rule, n_episodes=3, seed=cfg.seed + 9999, pair_seat_seeds=pair_seat_seeds))
+        )
+        assert [o["first_action_win_rate"] for o in outputs] == [rule["win_rate"]] * 2
+        assert printed.count(f"(first-legal-action baseline WR={rule['win_rate']:.1%})") == 2
+
+    def test_multi_discrete_has_no_first_action_baseline(self, tmp_path, capsys):
+        cfg = self._cfg(eval_both_modes=False)
+        cfg.env.action_space_type = "multi_discrete"
+        stage = cfg.curriculum.stages[0]
+        with closing(make_stage_env(stage.for_evaluation(), cfg.env, seed=0, gamma=cfg.ppo.gamma)) as env:
+            _tiny_model(env).save(tmp_path / "final_model.zip")
+        result = {"final_model_path": str(tmp_path / "final_model.zip"), "history": [{"stage": "only"}]}
+        (output,) = run_final_sanity_eval(result, cfg, episodes=1, output_dir=tmp_path)
+        assert "first_action_win_rate" not in output and "baseline" not in capsys.readouterr().out
+        assert "first_action_baseline" not in json.loads((tmp_path / SANITY_EVAL_NAME).read_text())["stages"][0]
 
     def test_no_output_dir_writes_nothing(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

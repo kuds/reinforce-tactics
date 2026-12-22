@@ -267,6 +267,37 @@ class TestStallVerdict:
         single = {**record, "criterion": "point", "seats": [1], "peak_gate_value": 0.5}
         assert bootstrap.stall_verdict(0.5, 0.7, 2, single) == "peak win_rate 50.0% did not reach threshold 70.0%"
 
+    def test_a_greedy_policy_that_is_the_first_action_rule_is_named(self, tmp_path, monkeypatch):
+        """The last eval's greedy_first_action_rate reaches its row, the gate record and the stall report."""
+
+        def evaluate(rates):
+            def run(model, env, **kwargs):
+                return {**_fake_evaluate(model, env, **kwargs), "policy_health": {"greedy_first_action_rate": rates.pop(0)}}
+
+            return run
+
+        cfg = _cfg(_stage("a", max_retries=0))
+        program = {"a": [[0.5, 0.5, 0.5, 0.5]]}
+        with pytest.raises(CurriculumStalled) as excinfo:
+            _run(cfg, tmp_path / "stuck", program, monkeypatch, evaluate=evaluate([0.2, 0.4, 0.9, 0.98]))
+        assert str(excinfo.value).endswith(
+            "peak win_rate 50.0% did not reach threshold 90.0%; at the last eval the policy's most likely action was the "
+            "first legal one at 98.0% of its decisions with a choice, so its greedy play is mostly that fixed rule and "
+            "not evidence of learning"
+        )
+        assert _status(tmp_path / "stuck")["gate"]["greedy_first_action_rate"] == pytest.approx(0.98)
+        rows = [json.loads(line) for line in (tmp_path / "stuck" / "a" / "eval_results.jsonl").read_text().splitlines()]
+        assert [row["policy_health"]["greedy_first_action_rate"] for row in rows] == [0.2, 0.4, 0.9, 0.98]
+
+        with pytest.raises(CurriculumStalled) as excinfo:
+            _run(cfg, tmp_path / "learned", program, monkeypatch, evaluate=evaluate([0.99, 0.98, 0.9, 0.95]))
+        assert str(excinfo.value).endswith("peak win_rate 50.0% did not reach threshold 90.0%")
+
+    def test_the_first_action_rule_is_named_after_failed_confirmations(self):
+        record = {"confirmations_failed": 2, "greedy_first_action_rate": 1.0}
+        verdict = bootstrap.stall_verdict(0.9, 0.8, 2, record)
+        assert "fresh confirmation missed threshold 80.0% each time; at the last eval" in verdict and "100.0%" in verdict
+
     def test_half_draw_score_that_passed_but_never_held(self, tmp_path, monkeypatch):
         # 17 wins + 3 draws scores 92.5% (>= 90%) while the win rate is 85%.
         cfg = _cfg(_stage("a", max_retries=0, promotion_score="win_plus_half_draw"))

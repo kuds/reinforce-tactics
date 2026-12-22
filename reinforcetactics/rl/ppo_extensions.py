@@ -1,5 +1,8 @@
 """PPO extensions for turn-based strategy games.
 
+:class:`CriticWarmupCallback` trains only the critic at the start of a
+warm-started run. The rest of this module is turn-level discounting.
+
 ``TurnDiscountedMaskablePPO`` and ``TurnDiscountedRolloutBuffer`` apply the
 discount factor ``gamma`` and GAE trace decay ``gae_lambda`` *at game-turn
 boundaries* (``info["is_turn_end"] == True``) while setting intra-turn
@@ -13,14 +16,27 @@ Why:
     economic and HQ capture decisions nearly invisible to early actions.
 
     Turn-level discounting stretches the effective GAE credit-assignment window
-    from <1 game turn to 20-100 game turns without increasing micro-action
-    variance, and pairs with ``per_turn_potential=True`` in
+    from <1 game turn to 20-100 game turns, and pairs with
+    ``per_turn_potential=True`` in
     :class:`~reinforcetactics.rl.gym_env.StrategyGameEnv` to preserve exact
     Ng et al. (1999) potential-based shaping invariance.
+
+Cost:
+    The advantages spread more widely, because GAE then sums every TD error of
+    a turn undamped. With equal, independent TD errors and 20-turn games, their
+    standard deviation at 8, 16 and 26 steps per turn is 2.2, 3.1 and 3.9 times
+    that of per-step discounting with ``gae_lambda=0.95`` when this buffer uses
+    0.95 as well, and 1.4, 1.9 and 2.4 times that same baseline when it uses
+    0.8. In the same simulation the longer window credits effects three or more
+    turns later that the critic misses clearly better, and effects the critic
+    already sees less well. ``gae_lambda`` acts per game turn here, so a value
+    chosen for per-step discounting covers a much longer window; choose it for
+    this mode.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import numpy as np
@@ -33,6 +49,8 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.type_aliases import TensorDict
 from stable_baselines3.common.utils import obs_as_tensor
 from stable_baselines3.common.vec_env import VecEnv
+
+logger = logging.getLogger(__name__)
 
 
 class TurnDiscountedRolloutBuffer(MaskableDictRolloutBuffer):
@@ -185,4 +203,88 @@ class TurnDiscountedMaskablePPO(MaskablePPO):
 
         rollout_buffer.compute_returns_and_advantage(last_values=values, dones=dones)
         callback.on_rollout_end()
+        return True
+
+
+# The modules of a policy that only the critic uses, by the start of their
+# parameter names: the value MLP and output layer of SB3's policies and of
+# SpatialPointerPolicy, and the critic's own encoder when the policy does not
+# share one with the actor (a shared encoder is named ``features_extractor``).
+# Behaviour cloning leaves these untrained.
+_CRITIC_MODULES: tuple[str, ...] = ("value_net", "value_mlp", "mlp_extractor.value_net", "vf_features_extractor")
+
+# The attribute on the model that is True from the start of a critic-only
+# rollout until its update is done. Checkpoints carry a model's attributes.
+_CRITIC_ROLLOUT_FLAG = "critic_only_rollout"
+
+
+class CriticWarmupCallback(BaseCallback):
+    """Train only the critic until the model has taken ``until_step`` env steps.
+
+    A cloned policy starts PPO with a trained encoder and actor and an
+    untrained critic. The first value losses are then large, and their
+    gradient through the shared encoder overwrites what was cloned. During
+    this phase every parameter outside :data:`_CRITIC_MODULES` has
+    ``requires_grad`` False, so ``train()`` fits the value head to the frozen
+    policy's returns and changes nothing else.
+
+    ``train()`` needs no change for this. Its loss sums the policy, entropy
+    and value terms; the first two carry no gradient in this phase, and
+    ``backward()`` runs through the value term. ``zero_grad()`` leaves the
+    frozen parameters without a gradient, and torch's optimizers skip those,
+    momentum included. The policy does not move, so ``approx_kl`` is 0 and
+    ``target_kl`` never cuts the critic's epochs short.
+
+    The switch happens between rollouts: the last critic-only update is the
+    one whose rollout began before ``until_step``. The step count is the
+    model's own ``num_timesteps``, so a run resumed inside the phase finishes
+    it. An interrupt loses the rollout it falls in, which may already have
+    passed ``until_step``: the checkpoint says that this rollout was
+    critic-only, and the one that replaces it is too.
+
+    :meth:`restore` gives back ``requires_grad`` where the phase took it
+    away. It runs at the end of the phase and of ``learn()``; a caller whose
+    ``learn()`` may raise calls it too.
+    """
+
+    def __init__(self, until_step: int) -> None:
+        super().__init__()
+        self.until_step = int(until_step)
+        self._frozen: list[th.nn.Parameter] = []
+        self._replaces_critic_rollout = False
+
+    def _on_training_start(self) -> None:
+        self._replaces_critic_rollout = bool(getattr(self.model, _CRITIC_ROLLOUT_FLAG, False))
+
+    def _on_rollout_start(self) -> None:
+        critic_only = int(self.model.num_timesteps) < self.until_step or self._replaces_critic_rollout
+        self._replaces_critic_rollout = False
+        setattr(self.model, _CRITIC_ROLLOUT_FLAG, critic_only)
+        if not critic_only:
+            if self._frozen:
+                logger.info("critic warm-up over at step %d: training the whole policy", self.model.num_timesteps)
+            self.restore()
+        elif not self._frozen:
+            named = list(self.model.policy.named_parameters())
+            if not any(name.startswith(_CRITIC_MODULES) for name, _ in named):
+                raise ValueError(
+                    f"{type(self.model.policy).__name__} has no parameters under {', '.join(_CRITIC_MODULES)}, so a "
+                    "critic-only phase would train nothing"
+                )
+            self._frozen = [p for name, p in named if p.requires_grad and not name.startswith(_CRITIC_MODULES)]
+            for param in self._frozen:
+                param.requires_grad_(False)
+            logger.info("critic warm-up: training only the value head until step %d", self.until_step)
+
+    def restore(self) -> None:
+        """Make the parameters this phase froze trainable again."""
+        for param in self._frozen:
+            param.requires_grad_(True)
+        self._frozen = []
+
+    def _on_training_end(self) -> None:
+        setattr(self.model, _CRITIC_ROLLOUT_FLAG, False)
+        self.restore()
+
+    def _on_step(self) -> bool:
         return True

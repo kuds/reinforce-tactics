@@ -1,0 +1,121 @@
+# Continue with PPO from a behaviour-cloned warm start: the policy, reward and
+# gate of bootstrap_phase_b.yaml, starting from a clone of the scripted
+# difficulty_master bot instead of random weights.
+#
+# The clone comes from the demonstration scenarios in
+# configs/imitation/bc_master_warmstart.yaml (starter, beginner, intermediate,
+# skirmish and corner_points). Either let train_bootstrap.py build it
+# (--build-bc with --bc-scenarios naming that file), or build it with
+# scripts/build_bc_warmstart.py and set warm_start_path to the result. The
+# clone must have this file's policy settings. The one measured below was built
+# with the command in that file's header, which uses an end_turn weight of 1
+# instead of the default 30.
+#
+# Why not bootstrap_phase_b.yaml itself: a clone of difficulty_master, sampled
+# and without any PPO, won 199 of 200 games over five of its later stages, so
+# their opponents have little left to teach it. This file starts against
+# difficulty_advanced. On its six stages the same clone, sampled, won 46, 44,
+# 41, 30, 37 and 6 of 60 games (.77, .73, .68, .50, .62 and .10).
+#
+# ppo.target_kl and warm_start_critic_steps protect the clone from the first
+# updates; configs/README.md ("Continuing from a cloned warm start") has the
+# measurements. The stage list, thresholds and budgets below have not been run.
+extends: bootstrap_phase_b.yaml
+
+# Placeholder: set it to the clone's checkpoint. --build-bc replaces it.
+warm_start_path: benchmarks/bc/YYYYMMDD_HHMMSS/bc_warmstart.zip
+# The first three rollouts (n_envs * ppo.n_steps = 16384 steps each) train only
+# the value head, which behaviour cloning leaves untrained. The measurements
+# used 16384 steps in all, in four shorter rollouts.
+warm_start_critic_steps: 49_152
+
+ppo:
+  # End an update once the policy has moved this far from the one that
+  # collected the rollout (SB3 stops at 1.5 times the value).
+  target_kl: 0.03
+  # bootstrap.yaml explores with 0.05 to 0.10 from a cold start; a clone needs
+  # less. A precaution: over the three updates measured, 0.10 did as well.
+  ent_coef: 0.01
+
+curriculum:
+  # This file's stages instead of the 24 it inherits. Replacing the section
+  # drops its gate settings too, so they are restated here.
+  #
+  # Each stage names its intended stochastic win rate t and gets the threshold
+  # T that bootstrap.yaml derives from it for 120 pooled episodes: t 0.85 /
+  # 0.75 / 0.70 / 0.50 gives T 0.79 / 0.68 / 0.63 / 0.43. T is above the win
+  # rate measured for the clone on every stage, so a stage has something to
+  # teach, and t is below what difficulty_master scores against
+  # difficulty_advanced there (docs/scripted_difficulty.md: 103 of 128 games
+  # on corner_points, at least 118 on the other maps). Budgets are those of
+  # bootstrap.yaml's last stage on the same map (for the mixed corner_points
+  # stage, those of its mixed one). All of this is untested.
+  __replace__: true
+  promotion_criterion: wilson
+  promotion_confidence: 0.95
+  promotion_score: win_rate
+  max_retries: 1
+  regression_guard_evals: 3
+  regression_guard_drop: 0.25
+  stages:
+    - name: starter_public_advanced
+      map_file: maps/1v1/starter.csv
+      opponent: difficulty_advanced
+      promotion_win_rate: 0.79      # t 0.85
+      patience: 2
+      max_timesteps: 1_500_000
+      min_timesteps_before_promotion: 25_000
+
+    - name: beginner_public_advanced
+      map_file: maps/1v1/beginner.csv
+      opponent: difficulty_advanced
+      promotion_win_rate: 0.79      # t 0.85
+      patience: 2
+      max_timesteps: 4_000_000
+      min_timesteps_before_promotion: 25_000
+      max_turns: 75
+      max_steps: 4700
+
+    - name: intermediate_public_advanced
+      map_file: maps/1v1/intermediate.csv
+      opponent: difficulty_advanced
+      promotion_win_rate: 0.79      # t 0.85
+      patience: 2
+      max_timesteps: 4_000_000
+      min_timesteps_before_promotion: 25_000
+      max_turns: 75
+      max_steps: 4700
+
+    - name: skirmish_public_advanced
+      map_file: maps/1v1/skirmish.csv
+      opponent: difficulty_advanced
+      promotion_win_rate: 0.63      # t 0.70
+      patience: 2
+      max_timesteps: 4_000_000
+      min_timesteps_before_promotion: 25_000
+      max_turns: 120
+      max_steps: 7400
+
+    # The clone won 6 of its 60 games against difficulty_advanced here, so half
+    # of the episodes are against an opponent it beats.
+    - name: corner_points_mixed_public_med_adv_50
+      map_file: maps/1v1/corner_points.csv
+      opponent: mixed
+      opponent_kwargs: {easy: difficulty_medium, hard: difficulty_advanced, p_hard: 0.5}
+      promotion_win_rate: 0.68      # t 0.75
+      patience: 2
+      max_timesteps: 2_500_000
+      min_timesteps_before_promotion: 25_000
+      max_turns: 200
+      max_steps: 12300
+
+    - name: corner_points_public_advanced
+      map_file: maps/1v1/corner_points.csv
+      opponent: difficulty_advanced
+      promotion_win_rate: 0.43      # t 0.50
+      patience: 2
+      max_timesteps: 4_000_000
+      min_timesteps_before_promotion: 25_000
+      max_retries: 0
+      max_turns: 200
+      max_steps: 12300

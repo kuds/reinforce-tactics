@@ -14,13 +14,19 @@ and from seat 1, whatever the curriculum config said:
   replace, and crashed on a placeholder path (azbcv-m2).
 - A dataset recorded for another env reached the first BC batch as a tensor
   shape error (azbc-10).
+- The rows showed units as spent once the bot was done with them
+  (``GameState.end_unit_turn``, which the training env never calls): the same
+  actions stepped through the real env gave another observation on up to half
+  of a game's rows, and sometimes another legal-action table or index (bc-4).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import logging
+import random
 import signal
 import sys
 from pathlib import Path
@@ -30,9 +36,11 @@ import numpy as np
 import pytest
 import yaml
 
+from reinforcetactics.core.game_state import GameState, derive_seed
 from reinforcetactics.experiments import run_state
-from reinforcetactics.rl import bootstrap, imitation
+from reinforcetactics.rl import bootstrap, gym_env, imitation
 from reinforcetactics.rl.config import config_from_dict, load_config
+from reinforcetactics.rl.evaluation import FirstActionPolicy
 from reinforcetactics.rl.imitation import (
     DemonstrationScenario,
     _check_dataset_matches_env,
@@ -352,8 +360,8 @@ def test_a_dataset_recorded_for_another_env_is_refused_by_name():
 def _env_side_label_check(monkeypatch, env) -> dict[str, int]:
     """Check every recorded flat label against the table the training env builds for the same position.
 
-    The env's own code builds the table (``action_masks``), from the live
-    game with the env's roster in place of the scenario's.
+    The env's own code builds the table (``action_masks``), from the game the
+    row was taken from with the env's roster in place of the scenario's.
     """
     base = env.unwrapped
     counts = {"labels": 0, "different": 0}
@@ -365,7 +373,7 @@ def _env_side_label_check(monkeypatch, env) -> dict[str, int]:
         if len(self.demos) == recorded:
             return result
         demo = self.demos[-1]
-        game = self.game_state
+        game = self._env_game
         scenario_units = game.enabled_units
         game.enabled_units = list(base.enabled_units)
         game._invalidate_cache()
@@ -433,6 +441,139 @@ def test_the_label_check_sees_the_old_mismatch(monkeypatch):
     finally:
         env.close()
     assert counts["different"] > 0.05 * counts["labels"]
+
+
+def _replay_in_the_training_env(
+    monkeypatch, config: str, stage_name: str | None, demonstrator: str, opponent: str, seat: int, seed: int
+) -> dict[str, int]:
+    """Record a game for a stage of ``config``, then play its actions in that stage's real env and compare every row.
+
+    Unlike ``_env_side_label_check``, nothing here reads the recorder's game:
+    the env is a separate game that only the recorded actions move.
+    """
+    cfg = bootstrap.resolve_config(load_config(REPO_ROOT / "configs" / "ppo" / config))
+    stage = next(s for s in cfg.curriculum.stages if stage_name in (None, s.name))
+    max_turns = stage.resolve_max_turns(cfg.env)
+    assert max_turns is not None
+    env_cfg = dataclasses.replace(cfg.env, agent_seat=seat)
+    env = bootstrap.make_stage_env(stage, env_cfg, seed=0, opponent=opponent, gamma=cfg.ppo.gamma)
+    # The env's opponent must play as the recorded one, which breaks ties in order (no stochastic_tiebreak).
+    build = gym_env.build_scripted_bot
+    monkeypatch.setattr(gym_env, "build_scripted_bot", lambda *a, **k: build(*a, **(k | {"rng": None})))
+    try:
+        base = env.unwrapped
+        demos, outcome = imitation._play_episode(
+            demonstrator,
+            opponent,
+            stage.map_file,
+            base.enabled_units,
+            max_turns,
+            base.fog_of_war,
+            seed,
+            seat,
+            action_space_type=base.action_space_type,
+            max_flat_actions=base.max_flat_actions,
+            flat_action_version=base.flat_action_version,
+            pad_to_size=(base.pad_height, base.pad_width) if base.action_space_type == "flat_discrete" else None,
+            include_action_descriptors=base.include_action_descriptors,
+        )
+        # Every action of the game is a row, or the replay below would leave the recorded game.
+        assert len(demos) == outcome.accepted
+        counts = {"rows": 0, "observation": 0, "mask": 0, "label": 0}
+        obs, _info = env.reset(seed=0)
+        base.game_state.rng = random.Random(derive_seed(seed, "engine"))  # the recorded game's combat stream
+        for i, demo in enumerate(demos):
+            masks = base.action_masks()
+            counts["rows"] += 1
+            counts["observation"] += any(not np.array_equal(obs[key], demo.obs[key]) for key in {*obs, *demo.obs})
+            if base.action_space_type == "flat_discrete":
+                assert demo.flat_mask is not None
+                counts["mask"] += not np.array_equal(masks[0], demo.flat_mask)
+                table = [tuple(int(v) for v in entry) for entry in base._current_actions]
+                kind = int(demo.action[0])
+                unit = int(demo.action[1]) if kind == 0 else 0
+                index = table.index((kind, unit, *(int(v) for v in demo.action[2:])))
+                counts["label"] += index != demo.flat_action_index
+                obs, _reward, terminated, truncated, info = env.step(index)
+            else:
+                # The action-type mask is recorded as it is; the recorder narrows the masks of placeholder dimensions.
+                assert demo.at_mask is not None
+                counts["mask"] += not np.array_equal(masks[0], demo.at_mask)
+                obs, _reward, terminated, truncated, info = env.step(demo.action)
+            assert info["valid_action"] and not truncated
+            assert terminated == (i == len(demos) - 1)
+        assert base.game_state.winner == outcome.winner and base.game_state.turn_number == outcome.n_turns
+    finally:
+        env.close()
+    return counts
+
+
+@pytest.mark.parametrize("seat", [1, 2])
+@pytest.mark.parametrize(
+    ("config", "stage", "demonstrator", "opponent"),
+    [
+        ("bootstrap.yaml", "starter_medium", "medium", "simple"),
+        ("bootstrap.yaml", "beginner_advanced", "difficulty_master", "medium"),
+        ("bootstrap.yaml", "intermediate_medium", "master", "medium"),
+        # SimpleBot may end a unit's turn before its first action of the turn,
+        # so a copy of the game taken at that action would be too late.
+        ("bootstrap.yaml", "beginner_advanced", "simple", "difficulty_medium"),
+        # With action descriptors, as SpatialPointerPolicy reads them.
+        ("bootstrap_phase_b.yaml", "skirmish_advanced", "difficulty_master", "difficulty_advanced"),
+        ("bootstrap_phase_b.yaml", "corner_points_medium", "advanced", "medium"),
+        # multi_discrete
+        ("skirmish_bc_selfplay.yaml", None, "medium", "simple"),
+    ],
+)
+def test_a_recorded_game_replayed_in_the_training_env_shows_the_recorded_rows(
+    monkeypatch, config, stage, demonstrator, opponent, seat
+):
+    """Observation, mask and label of every row are the env's after the same actions (bc-4)."""
+    counts = _replay_in_the_training_env(monkeypatch, config, stage, demonstrator, opponent, seat, seed=3)
+    assert counts.pop("rows") > 20
+    assert counts == {"observation": 0, "mask": 0, "label": 0}
+
+
+@pytest.mark.parametrize("action_space_type", ["flat_discrete", "multi_discrete"])
+def test_a_turn_the_env_cannot_follow_is_dropped_from_there_on(action_space_type):
+    """A hasted unit that moves and waits may move again in the bots' game only: ``end_unit_turn`` spends the haste.
+
+    The env has no such call, so the second move is illegal there, and what
+    the env would show for the rest of the turn is unknown.
+    """
+    map_data = np.array([["p"] * 10 for _ in range(10)], dtype=object)
+    map_data[0][0] = "h_1"
+    map_data[9][9] = "h_2"
+    game = GameState(map_data, num_players=2)
+    sorcerer = game.place_unit("S", 5, 5, player=1)
+    warrior = game.place_unit("W", 5, 6, player=1)
+    archer = game.place_unit("A", 2, 2, player=1)
+    recorder = imitation._ActionRecorder(
+        game, 1, 10, 10, list(game.enabled_units), fog_of_war=False, action_space_type=action_space_type
+    )
+    recorder.install()
+    recorder.begin_turn()
+
+    assert game.haste(sorcerer, warrior)
+    assert game.move_unit(warrior, 6, 6)
+    assert game.end_unit_turn(warrior) is True  # the haste is spent on a fresh action
+    assert len(recorder.demos) == 2 and not recorder.dropped
+    assert game.move_unit(warrior, 7, 6)
+    assert game.move_unit(archer, 2, 3)
+    game.end_turn()
+    assert len(recorder.demos) == 2
+    assert dict(recorder.dropped) == {imitation.DROP_NOT_IN_ENV: 3} and recorder.accepted == 5
+    game.end_turn()
+
+    # The next turn is recorded again, from where the bots' game stands.
+    recorder.begin_turn()
+    assert game.move_unit(warrior, 8, 6)
+    game.end_turn()
+    assert [demo.action.tolist()[:1] + demo.action.tolist()[2:] for demo in recorder.demos[2:]] == [
+        [1, 7, 6, 8, 6],
+        [5, 0, 0, 0, 0],
+    ]
+    assert dict(recorder.dropped) == {imitation.DROP_NOT_IN_ENV: 3}
 
 
 def test_the_builder_refuses_a_scenario_roster_the_flat_env_would_decode_differently(tmp_path, monkeypatch):
@@ -565,6 +706,55 @@ def test_the_sanity_eval_plays_the_seats_the_curriculum_evaluates(monkeypatch, e
     monkeypatch.setattr(evaluation, "evaluate_model", evaluate_model)
     results = evaluate_bc_against_bot_ladder(object(), cfg, n_episodes=1, opponents=("simple", "medium"))
     assert calls == [expected, expected] and sorted(results) == ["medium", "simple"]
+
+
+@pytest.mark.parametrize(
+    ("space", "policy", "warned"),
+    [
+        ("flat_discrete", "MultiInputPolicy", True),
+        ("flat_discrete", "SpatialPointerPolicy", False),
+        ("multi_discrete", "MultiInputPolicy", False),
+    ],
+)
+def test_the_builder_warns_when_the_policy_cannot_read_what_a_flat_label_names(
+    tmp_path, monkeypatch, caplog, space, policy, warned
+):
+    class Reached(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Reached
+
+    monkeypatch.setattr(imitation, "make_warm_started_model", stop)  # the warning comes before any episode
+    cfg = config_from_dict({**_config(**{"env.action_space_type": space}), "ppo": {"policy": policy}})
+    with caplog.at_level(logging.WARNING, logger="reinforcetactics.rl.imitation"), pytest.raises(Reached):
+        build_bc_warmstart_for_config(cfg, tmp_path / "run", scenarios_path=_scenario_file(tmp_path))
+    warnings = [r.getMessage() for r in caplog.records if "does not read the action descriptors" in r.getMessage()]
+    assert len(warnings) == int(warned)
+    if warned:
+        assert policy in warnings[0] and "configs/ppo/bootstrap_pointer.yaml" in warnings[0]
+
+
+def test_the_sanity_eval_scores_the_first_legal_action_rule_beside_the_clone(tmp_path, capsys):
+    """A clone's win rate is printed and saved next to the rule's over the same games."""
+    sb3_contrib = pytest.importorskip("sb3_contrib")
+    cfg = config_from_dict({**_config(), "eval": {"eval_seats": [1, 2]}})
+    env = _stage_env(cfg)
+    try:
+        model = sb3_contrib.MaskablePPO("MultiInputPolicy", env, n_steps=8, batch_size=8, seed=0, device="cpu")
+    finally:
+        env.close()
+    results = imitation.run_bc_sanity_eval(model, cfg, n_episodes=1, opponents=("noop",), charts_dir=tmp_path)
+    rule = evaluate_bc_against_bot_ladder(FirstActionPolicy(), cfg, n_episodes=1, opponents=("noop",))
+    assert set(results) == {"greedy", "sampling", "first_action"}
+    assert results["first_action"]["noop"]["outcomes"] == rule["noop"]["outcomes"]
+    assert results["first_action"]["noop"]["lengths"] == rule["noop"]["lengths"]
+    printed = capsys.readouterr().out
+    assert printed.count(f"(first-legal-action baseline {rule['noop']['win_rate']:.1%})") == 2  # greedy and sampling
+    for name in ("bc_sanity_eval.json", "bc_sanity_eval_sampling.json"):
+        saved = json.loads((tmp_path / "bc" / name).read_text(encoding="utf-8"))
+        assert saved["first_action_baseline"]["noop"]["win_rate"] == rule["noop"]["win_rate"]
+        assert set(saved["first_action_baseline"]) == set(saved["results"])
 
 
 # ----------------------------------------------------------------------------- one marker name (arch-12)

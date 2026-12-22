@@ -13,8 +13,9 @@ from sb3_contrib import MaskablePPO
 from stable_baselines3 import DQN
 
 from reinforcetactics.rl.bootstrap import load_recorded_config, make_stage_env, resolve_config
-from reinforcetactics.rl.checkpoint_eval import _check_seeds, evaluate_checkpoint
+from reinforcetactics.rl.checkpoint_eval import _check_seeds, _mirrored_stages, evaluate_checkpoint
 from reinforcetactics.rl.config import save_config
+from reinforcetactics.utils.file_io import FileIO
 
 
 @pytest.fixture
@@ -213,6 +214,35 @@ def test_map_milestone_retention_scores_only_reached_maps_and_transfer(run, tmp_
         evaluate_checkpoint(
             checkpoint, source, [], config_source="supplied_yaml", through_stage="starter", transfer_map=heldout
         )
+
+
+def test_mirrored_maps_are_scored_beside_the_selected_stages(run, tmp_path):
+    main = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/eval/evaluate_checkpoint.py"))["main"]
+    cfg, checkpoint, source = run
+    output = tmp_path / "mirrored.json"
+    argv = [
+        "--config", str(source), "--checkpoint", str(checkpoint), "--stage", "beginner", "--stage", "starter",
+        "--mirrored-maps", "--output", str(output), "--episodes", "1", "--mode", "greedy",
+    ]  # fmt: skip
+    assert main(argv) == 0
+    rows = {row["stage"]: row for row in json.loads(output.read_text())["stages"]}
+    assert list(rows) == ["beginner", "starter", "mirrored:beginner", "mirrored:starter"]
+    for name in ("beginner", "starter"):
+        plain, mirrored = rows[name], rows[f"mirrored:{name}"]
+        assert mirrored["map_sha256"] != plain["map_sha256"]
+        assert {**mirrored["env"], "map_file": None} == {**plain["env"], "map_file": None}
+        assert mirrored["scores"]["greedy"]["pooled"]["episodes"] == 2
+
+
+def test_a_mirrored_map_swaps_the_columns_and_a_symmetric_map_is_left_out(run, tmp_path):
+    cfg, _, _ = run
+    beginner = cfg.curriculum.stages[0]
+    symmetric = tmp_path / "symmetric.csv"
+    symmetric.write_text("p,h_1,p\np,p,p\np,h_2,p\n")
+    (stage,) = _mirrored_stages([beginner, replace(beginner, name="same", map_file=str(symmetric))], tmp_path)
+    assert stage.name == "mirrored:beginner" and stage.opponent == beginner.opponent
+    board, mirrored = FileIO.load_map(beginner.map_file), FileIO.load_map(stage.map_file)
+    assert mirrored.to_numpy().tolist() == board.to_numpy()[:, ::-1].tolist()
 
 
 def test_confirmation_blocks_exclude_training_screening_and_held_out_seeds(run):

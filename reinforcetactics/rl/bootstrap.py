@@ -211,6 +211,11 @@ def gate_label(
     return measured
 
 
+# A stall report says so when the last eval's greedy policy chose the first
+# legal action at more than this share of its decisions.
+FIRST_ACTION_RATE_FLAG = 0.95
+
+
 def stall_verdict(
     achieved_win_rate: float | None,
     threshold: float,
@@ -226,6 +231,9 @@ def stall_verdict(
     compared something else. When the gate took the weaker of several
     seats (``seat_aggregate: min``) that is said, and the peak pooled
     ``win_rate`` -- the eval rows' ``win_rate`` column -- is added too.
+    So is a last eval whose greedy policy was the fixed rule "play the first
+    legal action" (``greedy_first_action_rate`` above
+    ``FIRST_ACTION_RATE_FLAG``).
     """
     held = f"patience={patience}" if patience is not None else "the patience window"
     record = gate_record or {}
@@ -239,8 +247,19 @@ def stall_verdict(
             )
         return f"peak win_rate {achieved_win_rate:.1%} did not reach threshold {threshold:.1%}"
 
+    first_rate = record.get("greedy_first_action_rate")
+    first_action = ""
+    if first_rate is not None and float(first_rate) > FIRST_ACTION_RATE_FLAG:
+        first_action = (
+            f"; at the last eval the policy's most likely action was the first legal one at {float(first_rate):.1%} of "
+            "its decisions with a choice, so its greedy play is mostly that fixed rule and not evidence of learning"
+        )
+
     if record.get("confirmations_failed"):
-        return f"the primary gate nominated a checkpoint {record['confirmations_failed']} time(s); fresh confirmation missed threshold {threshold:.1%} each time"
+        return (
+            f"the primary gate nominated a checkpoint {record['confirmations_failed']} time(s); fresh confirmation "
+            f"missed threshold {threshold:.1%} each time{first_action}"
+        )
 
     criterion = str(record.get("criterion", "point"))
     score = str(record.get("score", "win_rate"))
@@ -289,7 +308,7 @@ def stall_verdict(
             f"; {prewindow_passes} eval(s) inside the first {steps:,} stage steps (min_timesteps_before_promotion) "
             "passed but do not count"
         )
-    return verdict
+    return verdict + first_action
 
 
 # ---------------------------------------------------------------------------
@@ -497,7 +516,8 @@ def preflight_config(cfg: TrainingConfig) -> None:
         ValueError: no curriculum stages; a seed numpy cannot take; a
             ``ppo.device`` torch cannot parse; a ``ppo.policy`` that cannot
             be imported or cannot read the game's dict observations; a
-            ``policy_kwargs.features_extractor_class`` that cannot be imported.
+            ``policy_kwargs`` class (:func:`resolve_policy_kwargs`) that
+            cannot be imported.
     """
     if not cfg.curriculum.stages:
         raise ValueError("cfg.curriculum.stages is empty; nothing to run")
@@ -519,7 +539,7 @@ def preflight_config(cfg: TrainingConfig) -> None:
     try:
         resolve_policy_kwargs(cfg.ppo.policy_kwargs)
     except (ImportError, AttributeError, ValueError) as exc:
-        raise ValueError(f"ppo.policy_kwargs.features_extractor_class cannot be imported: {exc}") from None
+        raise ValueError(f"ppo.policy_kwargs.{exc}") from None
 
 
 def check_turn_shaping_as_trained(cfg: TrainingConfig, run_dir: ConfigPath | None = None) -> str | None:
@@ -610,7 +630,13 @@ def curriculum_feasibility(cfg: TrainingConfig) -> list[dict[str, Any]]:
 
 
 def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
-    """One sentence per stage whose budget may not, or cannot, reach the evals its gate needs."""
+    """One sentence per way a stage's budget cannot do its work.
+
+    A budget that may not, or cannot, reach the evals the gate needs; a
+    learning rate that anneals to 0 before the budget ends (the rest of the
+    stage then trains nothing); and a critic-only phase
+    (``warm_start_critic_steps``) that takes every rollout of the first stage.
+    """
     out = []
     for row in curriculum_feasibility(cfg):
         if row["gate_evals_min"] >= row["needed"]:
@@ -630,6 +656,26 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
                 f"stage '{row['stage']}' may not be able to promote: as few as {row['gate_evals_min']} eval(s) fall "
                 f"inside its budget after min_timesteps_before_promotion (up to {row['gate_evals_aligned']} when it "
                 f"starts on an eval boundary), and {need}; check {knobs}."
+            )
+    for stage in cfg.curriculum.stages:
+        lr = stage.resolve_learning_rate_schedule(cfg.ppo)
+        budget = int(stage.max_timesteps)
+        if lr is not None and lr["schedule"] != "constant" and lr["end"] == 0 and lr["horizon"] < budget:
+            out.append(
+                f"stage '{stage.name}' stops learning at step {lr['horizon']:,} of its {budget:,}: its learning rate "
+                f"reaches 0 there, so the last {budget - lr['horizon']:,} steps leave the policy as it is. Give the stage "
+                "a learning_rate: {start, end, schedule: linear} with an end above 0, or a horizon as long as its budget."
+            )
+    if cfg.curriculum.stages and cfg.warm_start_critic_steps:
+        first = cfg.curriculum.stages[0]
+        # The phase covers whole rollouts, and a rollout begins only while budget is left.
+        rollout = cfg.env.n_envs * cfg.ppo.n_steps
+        covered = -(-cfg.warm_start_critic_steps // rollout) * rollout
+        if covered >= first.max_timesteps:
+            out.append(
+                f"stage '{first.name}' does not train the policy after a warm start: warm_start_critic_steps "
+                f"({cfg.warm_start_critic_steps:,}) covers every rollout ({rollout:,} steps each) that begins inside "
+                f"its budget ({first.max_timesteps:,})."
             )
     return out
 
@@ -658,6 +704,9 @@ RESUME_APPLIED_PPO_FIELDS: tuple[str, ...] = (
     "clip_range",
     "vf_coef",
     "max_grad_norm",
+    "target_kl",
+    "clip_range_vf",
+    "normalize_advantage",
 )
 # - Applied by other means: ``learning_rate`` / ``lr_schedule`` / ``ent_coef``
 #   are set at the start of every attempt, ``device`` is ``load``'s own
@@ -2191,6 +2240,7 @@ def _run_curriculum_body(
         set_learning_rate,
     )
     from reinforcetactics.rl.gym_env import sync_policy_env_settings
+    from reinforcetactics.rl.ppo_extensions import CriticWarmupCallback
 
     # check_files: a missing warm_start_path fails here, before any env or
     # model is built, rather than after the first stage's envs are up. Not on
@@ -2399,6 +2449,11 @@ def _run_curriculum_body(
                         "sha256": warm_sha,
                     }
             manifest.data["warm_start"] = warm_start_info
+            if cfg.warm_start_critic_steps and not warm_start_info["used"]:
+                logger.warning(
+                    "warm_start_critic_steps is %d, but this run loaded no warm start: every step trains the whole policy",
+                    cfg.warm_start_critic_steps,
+                )
             _print_policy_summary(model, output_dir, failures)
         else:
             # Reusing the model across stages requires matching spaces. SB3's
@@ -2620,6 +2675,13 @@ def _run_curriculum_body(
                     else None,
                 )
                 callbacks.append(guard_cb)
+            # Counted from the run's first step, so a resumed run finishes the
+            # phase, and only in the stage the warm start was loaded for. The
+            # callback itself knows when the phase is over.
+            critic_cb = None
+            if stage_index == 0 and warm_start_info["used"] and cfg.warm_start_critic_steps:
+                critic_cb = CriticWarmupCallback(cfg.warm_start_critic_steps)
+                callbacks.append(critic_cb)
 
             def _on_checkpoint(
                 timesteps: int,
@@ -2752,6 +2814,9 @@ def _run_curriculum_body(
                     # makes) reaches the resumed run only through the manifest.
                     manifest.flush_failures()
                 raise
+            finally:
+                if critic_cb is not None:
+                    critic_cb.restore()
             resume_pending = False
             if guard_cb is not None:
                 guard_restores.extend(guard_cb.restores)
@@ -3433,6 +3498,12 @@ def run_final_sanity_eval(
     also carries ``gate_score`` and ``below_threshold`` (None for a rolling
     gate, which one block cannot decide).
 
+    For a flat_discrete policy,
+    :class:`~reinforcetactics.rl.evaluation.FirstActionPolicy` plays the same
+    episodes first. Its win rate is printed with each mode's and returned as
+    ``first_action_win_rate``: a greedy win rate that is no better than this
+    rule's does not show learned play.
+
     With ``output_dir`` (the run directory) the eval is also written to
     ``<output_dir>/sanity_eval.json`` in the held-out report's shape
     (:func:`reinforcetactics.rl.checkpoint_eval.sanity_eval_record`), so the
@@ -3441,7 +3512,7 @@ def run_final_sanity_eval(
     if episodes <= 0 or not result.get("final_model_path") or not result.get("history"):
         return []
     from reinforcetactics.rl.callbacks import gate_statistic
-    from reinforcetactics.rl.evaluation import evaluate_model, z_for_confidence
+    from reinforcetactics.rl.evaluation import FirstActionPolicy, evaluate_model, z_for_confidence
     from reinforcetactics.rl.saved_policy import load_saved_policy
 
     last_stage_name = result["history"][-1]["stage"]
@@ -3460,6 +3531,17 @@ def run_final_sanity_eval(
     gate_record: dict[str, Any] = dict(gate)
     try:
         model = load_saved_policy(result["final_model_path"], device=cfg.ppo.device)
+        baseline: dict[str, Any] | None = None
+        if cfg.env.action_space_type == "flat_discrete":
+            baseline = evaluate_model(
+                FirstActionPolicy(),
+                env,
+                n_episodes=episodes,
+                seed=seed,
+                deterministic=True,
+                seats=seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
+            )
         for deterministic in modes:
             metrics = evaluate_model(
                 model,
@@ -3475,11 +3557,15 @@ def run_final_sanity_eval(
             per_seat = ""
             if len(metrics.get("by_seat") or {}) > 1:
                 per_seat = "  " + " ".join(f"P{s}={v['win_rate']:.1%}" for s, v in metrics["by_seat"].items())
+            first_action = ""
+            if baseline is not None:
+                output["first_action_win_rate"] = baseline["win_rate"]
+                first_action = f"  (first-legal-action baseline WR={baseline['win_rate']:.1%})"
             print(
                 f"Sanity eval ({stage.name} vs {eval_stage.opponent}, "
                 f"{'greedy' if deterministic else 'stochastic'}, n={metrics['episodes']}): "
                 f"pooled WR={metrics['win_rate']:.1%} reward={metrics['avg_reward']:+.1f} "
-                f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}"
+                f"W/L/D={metrics['wins']}/{metrics['losses']}/{metrics['draws']}{per_seat}{first_action}"
             )
             if deterministic == cfg.eval.eval_deterministic:
                 score = gate_statistic(
@@ -3510,23 +3596,30 @@ def run_final_sanity_eval(
                         f"{gate['threshold']:.1%} ({gate['criterion']}, {gate['score']}, seat aggregate={aggregate})."
                     )
         if output_dir is not None:
-            from reinforcetactics.rl.checkpoint_eval import SANITY_EVAL_NAME, sanity_eval_record, write_eval_report
-
-            report = write_eval_report(
-                Path(output_dir) / SANITY_EVAL_NAME,
-                sanity_eval_record(
-                    cfg,
-                    stage,
-                    result["final_model_path"],
-                    model,
-                    {o["deterministic"]: o["metrics"] for o in outputs},
-                    n_episodes=episodes,
-                    seed=seed,
-                    seats=seats,
-                    pair_seat_seeds=cfg.eval.pair_seat_seeds,
-                    gate=gate_record,
-                ),
+            from reinforcetactics.rl.checkpoint_eval import (
+                SANITY_EVAL_NAME,
+                sanity_eval_record,
+                score_from_result,
+                write_eval_report,
             )
+
+            record = sanity_eval_record(
+                cfg,
+                stage,
+                result["final_model_path"],
+                model,
+                {o["deterministic"]: o["metrics"] for o in outputs},
+                n_episodes=episodes,
+                seed=seed,
+                seats=seats,
+                pair_seat_seeds=cfg.eval.pair_seat_seeds,
+                gate=gate_record,
+            )
+            if baseline is not None:
+                record["stages"][0]["first_action_baseline"] = score_from_result(
+                    baseline, n_episodes=episodes, seed=seed, pair_seat_seeds=cfg.eval.pair_seat_seeds
+                )
+            report = write_eval_report(Path(output_dir) / SANITY_EVAL_NAME, record)
             logger.info("Sanity eval written to %s", report)
     finally:
         env.close()

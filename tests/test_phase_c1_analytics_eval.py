@@ -31,6 +31,7 @@ from reinforcetactics.rl.evaluation import (
     ALL_COMBAT_STAT_KEYS,
     COUNTER_COMBAT_STAT_KEYS,
     EvalEnvPool,
+    FirstActionPolicy,
     evaluate_model,
     evaluate_model_vec,
     merge_eval_results,
@@ -363,6 +364,7 @@ class TestEvaluationPhaseC1:
                 "mean_top1_prob",
                 "mean_top1_margin",
                 "greedy_disagreement_rate",
+                "greedy_first_action_rate",
                 "mean_value_pred",
                 "mean_initial_value_pred",
                 "value_mae",
@@ -396,6 +398,75 @@ class TestEvaluationPhaseC1:
         # A block with no value estimates has no say.
         assert merged_target(block("discounted", 2), block(None, 0)) == "discounted"
         assert merged_target(block(None, 0), block(None, 0)) is None
+
+    def test_a_greedy_policy_stuck_on_the_first_action_is_measured_and_plays_the_baselines_games(self):
+        """A state-independent head that prefers index 0 is FirstActionPolicy; one that prefers the last entry is not."""
+        model, env = _make_tiny_maskable_ppo(STARTER_MAP, seed=5)
+        n_actions = env.action_space.n
+        kwargs = {"n_episodes": 2, "seed": 40, "seats": (1, 2)}
+
+        def constant_head(slope: float) -> None:
+            with torch.no_grad():
+                model.policy.action_net.weight.zero_()
+                model.policy.action_net.bias.copy_(slope * torch.arange(n_actions, dtype=torch.float32))
+
+        try:
+            constant_head(-0.01)
+            stuck = evaluate_model(model, env, **kwargs, track_policy_health=True)
+            assert stuck["policy_health"]["greedy_first_action_rate"] == 1.0
+            baseline = evaluate_model(FirstActionPolicy(), env, **kwargs)
+            pooled = evaluate_model_vec(FirstActionPolicy(), EvalEnvPool.from_envs([env]), **kwargs)
+            for key in ("outcomes", "lengths", "turns", "rewards", "by_seat"):
+                assert stuck[key] == baseline[key] == pooled[key], key
+            assert sum(baseline["invalid_actions"]) == 0
+
+            # It is the policy's argmax that counts, also when the eval samples its actions.
+            sampled = evaluate_model(model, env, **kwargs, deterministic=False, track_policy_health=True)
+            assert sampled["policy_health"]["greedy_disagreement_rate"] > 0.5
+            assert sampled["policy_health"]["greedy_first_action_rate"] == 1.0
+
+            constant_head(0.01)
+            last = evaluate_model(model, env, **kwargs, track_policy_health=True)
+            assert last["policy_health"]["greedy_first_action_rate"] == 0.0
+        finally:
+            env.close()
+
+    def test_the_first_action_rate_is_not_measured_for_multi_discrete(self):
+        sb3_contrib = pytest.importorskip("sb3_contrib")
+        env = make_maskable_env(
+            map_file=STARTER_MAP, opponent="noop", action_space_type="multi_discrete", max_steps=10, max_turns=4
+        )
+        model = sb3_contrib.MaskablePPO(
+            "MultiInputPolicy", env, n_steps=8, batch_size=8, policy_kwargs={"net_arch": [16]}, seed=0, device="cpu"
+        )
+        try:
+            block = evaluate_model(model, env, n_episodes=1, seed=1, track_policy_health=True)
+        finally:
+            env.close()
+        assert block["policy_health"]["n_decision_steps_multi"] > 0
+        assert block["policy_health"]["greedy_first_action_rate"] is None
+        assert merge_eval_results(block, block)["policy_health"]["greedy_first_action_rate"] is None
+
+    def test_merged_first_action_rate_weights_blocks_by_their_decisions(self):
+        def block(rate, n):
+            health = {"greedy_first_action_rate": rate, "n_decision_steps_multi": n, "n_steps": n}
+            return {"episodes": 2, "wins": 1, "losses": 1, "draws": 0, "lengths": [2, 2], "policy_health": health}
+
+        def merged_rate(first, second):
+            return merge_eval_results(first, second)["policy_health"]["greedy_first_action_rate"]
+
+        assert merged_rate(block(1.0, 30), block(0.0, 10)) == pytest.approx(0.75)
+        # A block without a decision to make has no say.
+        assert merged_rate(block(None, 0), block(0.5, 10)) == pytest.approx(0.5)
+        assert merged_rate(block(None, 0), block(None, 0)) is None
+
+    def test_first_action_policy_picks_the_lowest_legal_index(self):
+        policy = FirstActionPolicy()
+        assert policy.predict(None, action_masks=np.array([False, True, True])) == (1, None)
+        actions, _state = policy.predict(None, action_masks=np.array([[True, True, False], [False, False, True]]))
+        assert actions.tolist() == [0, 2]
+        with pytest.raises(ValueError, match="action masks"):
+            policy.predict(None)
 
 
 # ---------------------------------------------------------------------------
@@ -436,10 +507,10 @@ class TestObservabilitySinks:
         assert [r["timesteps"] for r in rows_after] == [1000, 2000]
         assert [r["timesteps"] for r in cb.records] == [1000, 2000]
 
-    def test_periodic_eval_callback_logs_rich_tb_scalars(self):
+    def test_periodic_eval_callback_logs_rich_tb_scalars(self, capsys):
         env = StrategyGameEnv(map_file=STARTER_MAP, opponent="noop", action_space_type="flat_discrete", max_flat_actions=64)
         try:
-            cb = PeriodicEvalCallback(eval_env=env, eval_freq=100, n_eval_episodes=2, verbose=0)
+            cb = PeriodicEvalCallback(eval_env=env, eval_freq=100, n_eval_episodes=2, verbose=1)
             recorded: dict[str, float] = {}
             mock_logger = MagicMock()
             mock_logger.record.side_effect = lambda k, v: recorded.__setitem__(k, v)
@@ -483,6 +554,7 @@ class TestObservabilitySinks:
                     "mean_top1_prob": 0.7,
                     "mean_top1_margin": 0.5,
                     "greedy_disagreement_rate": 0.2,
+                    "greedy_first_action_rate": 0.97,
                     "value_mae": 3.5,
                     "value_bias": -0.5,
                 },
@@ -507,6 +579,8 @@ class TestObservabilitySinks:
                 assert key in recorded, f"missing TB key {key}"
             assert recorded["eval/kills_per_ep"] == pytest.approx(1.5)
             assert recorded["eval/invalid_actions_per_ep"] == pytest.approx(0.5)
+            assert recorded["eval/policy_greedy_first_action_rate"] == pytest.approx(0.97)
+            assert "greedy_first_action=97%" in capsys.readouterr().out
         finally:
             env.close()
 

@@ -5,7 +5,7 @@ Manager-Worker hierarchy for strategy games
 
 import numbers
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,7 +14,9 @@ import numpy as np
 import torch
 from torch import nn
 
+from reinforcetactics.core.visibility import VISIBLE
 from reinforcetactics.rl.config import FeudalConfig
+from reinforcetactics.rl.evaluation import _outcome_summary
 from reinforcetactics.rl.extractors import SpatialFeatureExtractor
 from reinforcetactics.rl.gym_env import StructuredActionMasks
 from reinforcetactics.rl.observation import NUM_TILE_TYPES, NUM_UNIT_TYPES, TILE_TYPE_ORDER
@@ -995,6 +997,9 @@ class FeudalRLAgent:
         self.current_goal: torch.Tensor | None = None
         self.goal_step_counter = 0
         self.manager_horizon = 10  # Update goal every N steps
+        # Which formula pays the worker's goal reward in a rollout (FeudalConfig says what
+        # each does). Saved with every checkpoint, so that training continues on it.
+        self.intrinsic_reward_form = _DEFAULTS.intrinsic_reward_form
         # The :data:`ENV_SETTING_KEYS` of the env this agent trains in, saved
         # with every checkpoint. The collectors set it from their env.
         self.env_settings: dict[str, float | int] = {}
@@ -1140,6 +1145,7 @@ class FeudalRLAgent:
         The worker is trained on ``intrinsic_reward_scale * intrinsic +
         worker_reward_alpha * reward_scale * extrinsic`` and the manager on
         ``reward_scale * extrinsic``; the defaults are ``FeudalConfig``'s.
+        :attr:`intrinsic_reward_form` selects the formula of ``intrinsic``.
 
         End reasons, reward breakdowns and the number of rejected actions
         from ``info`` are accumulated on the returned buffer
@@ -1285,10 +1291,15 @@ class FeudalRLAgent:
         if info.get("valid_action") is False:
             state.invalid_actions += 1
 
-        # Compute intrinsic reward (with previous obs for combat/capture progress)
+        # Compute intrinsic reward (with previous obs for combat/capture progress).
+        # Both observations are scored under the goal this action was taken for, so
+        # neither a goal change on the next step nor an episode reset enters it.
         assert state.goal is not None
         goal_np = state.goal.cpu().numpy()[0]
-        raw_int_reward = compute_intrinsic_reward(next_obs, goal_np, prev_state=state.obs)
+        if self.intrinsic_reward_form == "level":
+            raw_int_reward = compute_intrinsic_reward(next_obs, goal_np, prev_state=state.obs)
+        else:
+            raw_int_reward = goal_progress_reward(state.obs, next_obs, goal_np, gamma, terminated=terminated)
         int_reward = raw_int_reward * intrinsic_reward_scale
         gx, gy = int(goal_np[0]), int(goal_np[1])
         next_units = next_obs["units"]
@@ -1684,9 +1695,9 @@ class FeudalRLAgent:
         long-running training can resume cleanly after a crash or preemption.
 
         ``hyperparams`` carries the constructor settings + ``manager_horizon``
-        so a loader can reconstruct the agent in the same shape (grid size,
-        manager horizon, fog_of_war) without the caller having to remember
-        what the checkpoint was trained with, and :attr:`env_settings` (the
+        and ``intrinsic_reward_form`` so a loader can reconstruct the agent in
+        the same shape (grid size, manager horizon, fog_of_war) without the
+        caller having to remember what the checkpoint was trained with, and :attr:`env_settings` (the
         training env's observation scales and per-turn action budget), which
         ``ModelBot`` reads to play the checkpoint as it was trained.
         """
@@ -1705,6 +1716,7 @@ class FeudalRLAgent:
                 "grid_height": self.grid_height,
                 "agent_player": self.agent_player,
                 "manager_horizon": self.manager_horizon,
+                "intrinsic_reward_form": self.intrinsic_reward_form,
                 "fog_of_war": bool(getattr(self.feature_extractor, "has_visibility", False)),
                 **self.env_settings,
             },
@@ -1734,8 +1746,9 @@ class FeudalRLAgent:
 
         Refuses a checkpoint of the removed 6-head worker (``ValueError``; see
         :func:`_reject_legacy_worker_checkpoint`). Restores ``manager_horizon``
-        (and verifies grid dimensions match) so callers don't have to re-set
-        runtime config after loading.
+        and ``intrinsic_reward_form`` (and verifies grid dimensions match) so
+        callers don't have to re-set runtime config after loading. A checkpoint
+        that records no form was trained on ``"level"``, the only one then.
         """
         checkpoint = path if isinstance(path, dict) else torch.load(path, map_location=self.device, weights_only=True)
         _reject_legacy_worker_checkpoint(checkpoint)
@@ -1761,6 +1774,7 @@ class FeudalRLAgent:
         # Restore runtime config that lives outside the network state_dicts.
         if "manager_horizon" in hp:
             self.manager_horizon = int(hp["manager_horizon"])
+        self.intrinsic_reward_form = hp.get("intrinsic_reward_form", "level")
         if restore_agent_player and "agent_player" in hp:
             self.agent_player = int(hp["agent_player"])
         # Kept so that saving again without a rollout in between does not drop them.
@@ -1772,9 +1786,22 @@ class FeudalRLAgent:
         modules = (self.feature_extractor, self.manager, self.worker)
         return all(bool(torch.isfinite(p).all()) for module in modules for p in module.parameters())
 
-    def evaluate(self, env, n_episodes: int = 10, should_stop: Callable[[], bool] | None = None) -> dict[str, float]:
+    def evaluate(
+        self,
+        env,
+        n_episodes: int = 10,
+        should_stop: Callable[[], bool] | None = None,
+        *,
+        deterministic: bool = True,
+        seats: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
         """
-        Evaluate the agent over n_episodes, greedily (the manager's and the worker's argmax).
+        Evaluate the agent over ``n_episodes``, or over that many from each of ``seats``.
+
+        ``deterministic`` takes the manager's and the worker's argmax; False
+        samples both, which is the policy PPO trains. ``seats`` sets the
+        env's seat before each episode (``set_agent_seat``) and puts it back
+        afterwards; without it the env's own seat is played.
 
         The env must provide ``structured_action_masks()`` (``TypeError``
         otherwise) and be multi_discrete (``ValueError`` otherwise). Returns ``mean_reward``, ``std_reward`` and ``win_rate``
@@ -1782,10 +1809,14 @@ class FeudalRLAgent:
         ``mean_length`` in steps and ``invalid_action_rate``: the fraction of
         steps the env rejected. A policy stuck on one rejected action shows
         there as a rate near 1 with every episode ``max_steps`` long.
+        ``wins``, ``losses`` and ``draws`` (a game without a winner) are
+        counts, and ``by_seat`` holds them for each seat played (``"1"``,
+        ``"2"``) with their rates.
 
         The agent's own goal state (the goal and horizon counter of the
-        rollout :meth:`collect_rollout` is in the middle of) and each
-        network's train/eval mode are put back afterwards.
+        rollout :meth:`collect_rollout` is in the middle of), each
+        network's train/eval mode and torch's random state are put back
+        afterwards.
 
         ``should_stop`` is asked before every step; once it returns True the
         evaluation ends and the result covers the finished episodes only
@@ -1798,14 +1829,19 @@ class FeudalRLAgent:
         for module in modules:
             module.eval()
 
-        rewards = []
-        lengths = []
-        wins = 0
+        records: list[dict[str, Any]] = []
         invalid = 0
         stopped = False
+        previous_seat = getattr(env, "agent_seat", None)
+
+        # Sampling must not change what a training run draws next.
+        on_gpu = torch.device(self.device).type == "cuda"
+        rng_state = torch.cuda.get_rng_state(self.device) if on_gpu else torch.get_rng_state()
 
         try:
-            for _ in range(n_episodes):
+            for seat_to_play in [seat for seat in seats or (None,) for _ in range(n_episodes)]:
+                if seat_to_play is not None:
+                    env.set_agent_seat(seat_to_play)
                 obs, _ = env.reset()
                 self.reset_goal()
                 ep_reward = 0.0
@@ -1821,7 +1857,9 @@ class FeudalRLAgent:
                     if should_stop is not None and should_stop():
                         stopped = True
                         break
-                    action, _ = self.select_action(obs, deterministic=True, structured_masks=env.structured_action_masks())
+                    action, _ = self.select_action(
+                        obs, deterministic=deterministic, structured_masks=env.structured_action_masks()
+                    )
                     obs, reward, terminated, truncated, info = env.step(action)
                     ep_reward += reward
                     ep_length += 1
@@ -1830,29 +1868,39 @@ class FeudalRLAgent:
                 if stopped:
                     break
 
-                rewards.append(ep_reward)
-                lengths.append(ep_length)
                 invalid += ep_invalid
                 # The env's seat for this episode: with agent_seat="random" it is
                 # drawn per reset, so the agent's construction-time seat is not
                 # necessarily the one it just played.
                 seat = getattr(getattr(env, "unwrapped", env), "agent_player", self.agent_player)
-                if info.get("winner") == seat:
-                    wins += 1
+                winner = info.get("winner")
+                outcome = "draws" if winner is None else "wins" if winner == seat else "losses"
+                records.append({"seat": int(seat), "outcome": outcome, "reward": ep_reward, "length": ep_length})
         finally:
+            if on_gpu:
+                torch.cuda.set_rng_state(rng_state, self.device)
+            else:
+                torch.set_rng_state(rng_state)
+            if seats is not None and previous_seat is not None:
+                env.set_agent_seat(previous_seat)
             self.current_goal, self.goal_step_counter = rollout_goal, rollout_goal_counter
             for module, training in zip(modules, was_training):
                 module.train(training)
 
-        episodes = len(rewards)
-        rewards_arr = np.array(rewards) if rewards else np.zeros(1)
+        summary = _outcome_summary(records)
+        steps = sum(record["length"] for record in records)
         return {
-            "mean_reward": float(rewards_arr.mean()),
-            "std_reward": float(rewards_arr.std()),
-            "win_rate": wins / max(episodes, 1),
-            "episodes": float(episodes),
-            "mean_length": float(np.mean(lengths)) if lengths else 0.0,
-            "invalid_action_rate": invalid / max(sum(lengths), 1),
+            "mean_reward": summary["avg_reward"],
+            "std_reward": float(np.std([record["reward"] for record in records])) if records else 0.0,
+            "win_rate": summary["win_rate"],
+            "episodes": float(len(records)),
+            "mean_length": steps / max(len(records), 1),
+            "invalid_action_rate": invalid / max(steps, 1),
+            **{outcome: summary[outcome] for outcome in ("wins", "losses", "draws")},
+            "by_seat": {
+                str(seat): _outcome_summary([record for record in records if record["seat"] == seat])
+                for seat in sorted({record["seat"] for record in records})
+            },
         }
 
 
@@ -1862,7 +1910,11 @@ def compute_intrinsic_reward(
     prev_state: dict[str, np.ndarray] | None = None,
 ) -> float:
     """
-    Compute intrinsic reward for worker based on goal achievement.
+    The ``"level"`` form of the worker's goal reward, paid in full on every step.
+
+    A unit that stays on the goal keeps earning, so this form pays more for
+    standing on a goal than for achieving it. It is kept for checkpoints
+    trained on it; :func:`goal_progress_reward` is the default.
 
     The reward is goal-type-aware:
       0=attack:  reward engaging and damaging/eliminating enemy units near goal
@@ -1989,3 +2041,95 @@ def compute_intrinsic_reward(
         distance_reward += float(in_radius.sum()) * 0.5
 
     return float(distance_reward)
+
+
+def goal_potential(state: dict[str, np.ndarray], goal: np.ndarray) -> float:
+    """
+    How far ``state`` has got towards ``goal``: the potential of :func:`goal_progress_reward`.
+
+    -0.1 per cell between the goal and the nearest own unit (a side with no
+    unit counts as one cell further away than the board allows) and +5 once
+    a unit is on it. Defend adds +3 for a unit on the goal and +2 while the
+    goal tile is the agent's own; expand adds +0.5 per own unit within 4
+    cells. The level form's bonuses for a structure not captured yet and
+    for a live enemy nearby are left out: achieving the goal would end them.
+
+    Args:
+        state: State observation (agent-relative).
+        goal: (3,) array [goal_x, goal_y, goal_type]
+    """
+    goal_x, goal_y, goal_type = int(goal[0]), int(goal[1]), int(goal[2])
+    units, grid = state["units"], state["grid"]
+
+    positions = np.argwhere(units[:, :, NUM_UNIT_TYPES + 0] > 0.5)
+    distances = np.abs(positions[:, 0] - goal_y) + np.abs(positions[:, 1] - goal_x)
+    nearest = int(distances.min()) if len(distances) else units.shape[0] + units.shape[1] - 1
+    unit_at_goal = nearest == 0
+
+    potential = -0.1 * nearest
+    if unit_at_goal:
+        potential += 5.0
+    if goal_type == 1:
+        if unit_at_goal:
+            potential += 3.0
+        if grid[goal_y, goal_x, NUM_TILE_TYPES + 0] > 0.5:
+            potential += 2.0
+    elif goal_type == 3:
+        potential += 0.5 * int((distances <= 4).sum())
+    return potential
+
+
+def goal_event_bonus(prev_state: dict[str, np.ndarray], next_state: dict[str, np.ndarray], goal: np.ndarray) -> float:
+    """
+    What the step from ``prev_state`` to ``next_state`` achieved of ``goal``, paid once: +6 when a
+    capture goal's structure becomes the agent's, +3 per enemy killed within 3 cells of an attack goal.
+
+    Under fog of war an enemy also leaves the observation when the agent loses sight of its cell. Only one
+    that is gone from a cell the agent still sees counts as killed, which includes one that walked from
+    there into the fog on its own turn.
+    """
+    goal_x, goal_y, goal_type = int(goal[0]), int(goal[1]), int(goal[2])
+    if goal_type == 2:
+        was_own, is_own = (s["grid"][goal_y, goal_x, NUM_TILE_TYPES + 0] > 0.5 for s in (prev_state, next_state))
+        return 6.0 if is_own and not was_own else 0.0
+    if goal_type == 0:
+        prev_enemies, next_enemies = (s["units"][:, :, NUM_UNIT_TYPES + 1] > 0.5 for s in (prev_state, next_state))
+        if "visibility" in next_state:
+            prev_enemies = prev_enemies & (next_state["visibility"] == VISIBLE)
+        yy, xx = np.ogrid[: prev_enemies.shape[0], : prev_enemies.shape[1]]
+        near_goal = np.abs(yy - goal_y) + np.abs(xx - goal_x) <= 3
+        # No more than the board lost: an enemy that walked away from the goal was not killed.
+        kills = min(
+            int((prev_enemies & near_goal).sum()) - int((next_enemies & near_goal).sum()),
+            int(prev_enemies.sum()) - int(next_enemies.sum()),
+        )
+        return 3.0 * max(kills, 0)
+    return 0.0
+
+
+def goal_progress_reward(
+    prev_state: dict[str, np.ndarray],
+    next_state: dict[str, np.ndarray],
+    goal: np.ndarray,
+    gamma: float,
+    *,
+    terminated: bool,
+) -> float:
+    """
+    The ``"potential"`` form of the worker's goal reward: progress towards ``goal`` in one step.
+
+    ``gamma * phi(next_state) - phi(prev_state)`` with :func:`goal_potential`
+    as phi, plus :func:`goal_event_bonus`. Over the steps one goal is held
+    the differences add up to what its first and last states are worth, so
+    staying on the goal earns nothing more. phi is 0 in a terminal state. A
+    truncated episode keeps phi(next_state), as its value is bootstrapped.
+
+    Args:
+        prev_state: State observation the action was taken in (agent-relative).
+        next_state: Resulting state observation (agent-relative).
+        goal: (3,) array [goal_x, goal_y, goal_type]
+        gamma: The learner's discount per step.
+        terminated: Whether ``next_state`` ended the game.
+    """
+    next_potential = 0.0 if terminated else goal_potential(next_state, goal)
+    return gamma * next_potential - goal_potential(prev_state, goal) + goal_event_bonus(prev_state, next_state, goal)

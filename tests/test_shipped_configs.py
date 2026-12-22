@@ -11,14 +11,16 @@ walks every shipped YAML/JSON file:
 * each training config is checked against the fields its entry point
   declares it reads: none sets a field its entry point ignores, so every one
   runs under ``--strict``;
-* the config whose ``warm_start_path`` is a placeholder loads, and fails the
+* a config whose ``warm_start_path`` is a placeholder loads, and fails the
   pre-run file check.
 """
 
 import dataclasses
 import functools
 import importlib.util
+import itertools
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -27,7 +29,12 @@ import yaml
 from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import TrainingConfig, config_field_values, ignored_config_fields, load_config
 from reinforcetactics.rl.evaluation import wilson_lower_bound, z_for_confidence
-from reinforcetactics.rl.imitation import load_scenarios_from_yaml
+from reinforcetactics.rl.imitation import (
+    check_bc_scenarios_for_config,
+    load_bc_scenarios_for_config,
+    load_scenarios_from_yaml,
+)
+from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = REPO_ROOT / "configs"
@@ -35,7 +42,7 @@ CONFIG_FILES = sorted(p for p in CONFIGS.rglob("*") if p.suffix.lower() in {".ya
 
 # Shipped configs whose warm_start_path must be supplied before a run: a
 # placeholder for the BC checkpoint scripts/build_bc_warmstart.py builds.
-NEEDS_WARM_START_FILE = {"ppo/skirmish_bc_selfplay.yaml"}
+NEEDS_WARM_START_FILE = {"ppo/skirmish_bc_selfplay.yaml", "ppo/bootstrap_bc_finetune.yaml"}
 
 
 def _rel(path: Path) -> str:
@@ -106,8 +113,11 @@ def test_shipped_config_loads_validates_and_is_read(path):
 
 _ENTRY_POINT_ARGV: dict[str, tuple[str, list[str]]] = {
     "self_play/self_play.yaml": ("train_self_play", []),
+    "self_play/self_play_phase_b.yaml": ("train_self_play", []),
     "feudal/feudal_rl.yaml": ("train_feudal_rl", []),
+    "feudal/feudal_rl_20x20.yaml": ("train_feudal_rl", []),
     "alphazero/alphazero.yaml": ("train_alphazero", []),
+    "alphazero/alphazero_small.yaml": ("train_alphazero", []),
 }
 
 
@@ -141,13 +151,51 @@ def test_starter_config_is_the_curriculums_first_stage_on_its_own():
     assert different == {"seed", "env.n_envs", "eval.n_eval_envs", "curriculum.stages"}
 
 
+def test_pointer_config_changes_only_the_policy():
+    """``ppo/bootstrap_pointer.yaml`` compares the two policies alone, so nothing else may drift from bootstrap.yaml."""
+    pointer = load_config(CONFIGS / "ppo" / "bootstrap_pointer.yaml")
+    full = load_config(CONFIGS / "ppo" / "bootstrap.yaml")
+    changed = {"ppo.policy", "ppo.policy_kwargs", "env.include_action_descriptors"}
+    for mine, theirs in ((pointer, full), (bootstrap.resolve_config(pointer), bootstrap.resolve_config(full))):
+        values, full_values = config_field_values(mine), config_field_values(theirs)
+        assert {path for path, value in values.items() if value != full_values[path]} == changed
+    # The canonical file keeps the flat head, and the pointer policy is the one Phase B trains.
+    assert full.ppo.policy == "MultiInputPolicy" and not full.env.include_action_descriptors
+    phase_b = load_config(CONFIGS / "ppo" / "bootstrap_phase_b.yaml")
+    assert (pointer.ppo.policy, pointer.ppo.policy_kwargs) == (phase_b.ppo.policy, phase_b.ppo.policy_kwargs)
+    assert pointer.env.include_action_descriptors and policy_requires_action_descriptors(pointer.ppo.policy)
+
+
+def test_master_warm_start_scenarios_cover_the_pointer_curriculum():
+    """``bc_master_warmstart.yaml``: the strongest bot, on every map and clock of the curriculum, in both seats."""
+    cfg = load_config(CONFIGS / "ppo" / "bootstrap_pointer.yaml")
+    path = CONFIGS / "imitation" / "bc_master_warmstart.yaml"
+    scenarios = load_bc_scenarios_for_config(cfg, path)
+    check_bc_scenarios_for_config(cfg, scenarios, seed=0)  # the builder's own check: maps, roster, fog
+    assert {sc.demonstrator for sc in scenarios} == {"difficulty_master"}
+    clocks = {stage.map_file: stage.resolve_max_turns(cfg.env) for stage in cfg.curriculum.stages}
+    assert {(sc.map_file, sc.opponent) for sc in scenarios} == set(
+        itertools.product(clocks, ("medium", "advanced", "difficulty_advanced", "random"))
+    )
+    assert len(scenarios) == len({sc.name for sc in scenarios}) == 4 * len(clocks)
+    for sc in scenarios:
+        assert sc.max_turns == clocks[sc.map_file], sc.name
+        assert sc.demonstrator_player == "both" and sc.n_episodes % 2 == 0, sc.name
+        assert sc.stochastic_tiebreak, sc.name  # two deterministic bots replay one game without it
+    # The seat and the roster are the curriculum's, so the file states neither.
+    assert not any({"demonstrator_player", "enabled_units"} & set(entry) for entry in _raw(path)["scenarios"])
+
+
 # ---------------------------------------------------------------------------
 # The validation-run configs (docs/validation_run_config.md)
 # ---------------------------------------------------------------------------
 
 BOOTSTRAP = CONFIGS / "ppo" / "bootstrap.yaml"
 BOOTSTRAP_SLICE = CONFIGS / "ppo" / "bootstrap_validation.yaml"
+BOOTSTRAP_PHASE_B = CONFIGS / "ppo" / "bootstrap_phase_b.yaml"
+BC_FINETUNE = CONFIGS / "ppo" / "bootstrap_bc_finetune.yaml"
 SELF_PLAY = CONFIGS / "self_play" / "self_play.yaml"
+SELF_PLAY_PHASE_B = CONFIGS / "self_play" / "self_play_phase_b.yaml"
 
 
 def _max_steps_floor(max_turns: int, max_actions_per_turn: int) -> int:
@@ -159,7 +207,7 @@ def _max_steps_floor(max_turns: int, max_actions_per_turn: int) -> int:
     return max_turns * (max_actions_per_turn + 1) + max_actions_per_turn
 
 
-@pytest.mark.parametrize("path", [BOOTSTRAP, BOOTSTRAP_SLICE], ids=_rel)
+@pytest.mark.parametrize("path", [BOOTSTRAP, BOOTSTRAP_SLICE, BC_FINETUNE], ids=_rel)
 def test_curriculum_max_steps_never_truncates_before_the_clock(path):
     """Truncation pays 0 plus the bootstrapped value: it must not be a cheaper exit than a max-turns draw."""
     cfg = load_config(path)
@@ -230,6 +278,38 @@ def test_public_advanced_bridge_replaces_only_the_two_beginner_stages():
     ]
 
 
+def test_bc_finetune_is_phase_b_with_the_clone_protected():
+    """bootstrap_bc_finetune.yaml changes the stages, the entropy and the settings that protect the clone only."""
+    base, tune = load_config(CONFIGS / "ppo" / "bootstrap_phase_b.yaml"), load_config(BC_FINETUNE)
+    before, after = config_field_values(base), config_field_values(tune)
+    assert {path for path, value in after.items() if value != before[path]} == {
+        "warm_start_path",
+        "warm_start_critic_steps",
+        "ppo.target_kl",
+        "ppo.ent_coef",
+        "curriculum.stages",
+    }
+    # The phase covers whole rollouts, and is short next to the first stage.
+    assert tune.warm_start_critic_steps % (tune.env.n_envs * tune.ppo.n_steps) == 0
+    assert 0 < tune.warm_start_critic_steps < 0.1 * tune.curriculum.stages[0].max_timesteps
+    # Thresholds by the rule bootstrap.yaml documents: intended win rate t to T, for the 120 pooled episodes.
+    games = tune.eval.n_eval_episodes * len(tune.eval.eval_seats)
+    assert games == 120
+    intended = [0.85, 0.85, 0.85, 0.70, 0.75, 0.50]
+    for stage, t in zip(tune.curriculum.stages, intended, strict=True):
+        bound = wilson_lower_bound(math.ceil(round(games * t, 6)), games, z_for_confidence(0.95))
+        assert stage.promotion_win_rate == round(bound, 2), stage.name
+
+
+def test_only_the_bc_finetune_config_sets_the_protective_settings():
+    """target_kl and the critic-only phase are opt-in: no config a recorded run used has them switched on."""
+    for path in CONFIG_FILES:
+        if "scenarios" in _raw(path) or path == BC_FINETUNE:
+            continue
+        cfg = load_config(path)
+        assert (cfg.ppo.target_kl, cfg.warm_start_critic_steps) == (None, 0), _rel(path)
+
+
 def test_validation_slice_mirrors_the_canonical_curriculum():
     """bootstrap_validation.yaml is bootstrap.yaml's first stages with shorter budgets, and nothing else.
 
@@ -257,9 +337,14 @@ def test_validation_slice_mirrors_the_canonical_curriculum():
         assert mine.resolve_horizon() <= theirs.resolve_horizon(), mine.name
 
 
-def test_self_play_trains_the_bootstrap_mdp():
-    """self_play.yaml's env and policy match the curriculum's, so a bootstrap checkpoint continues there."""
-    sp, boot = load_config(SELF_PLAY), load_config(BOOTSTRAP)
+@pytest.mark.parametrize(
+    ("self_play", "curriculum"),
+    [(SELF_PLAY, BOOTSTRAP), (SELF_PLAY_PHASE_B, BOOTSTRAP_PHASE_B)],
+    ids=["self_play", "self_play_phase_b"],
+)
+def test_self_play_trains_the_bootstrap_mdp(self_play, curriculum):
+    """Each self-play config's env and policy match its curriculum's, so that curriculum's checkpoint continues there."""
+    sp, boot = load_config(self_play), load_config(curriculum)
     for name in (
         "reward_config",
         "action_space_type",
@@ -272,10 +357,14 @@ def test_self_play_trains_the_bootstrap_mdp():
         "gold_scale",
         "turn_scale",
         "unit_count_scale",
+        "per_turn_potential",
+        "include_action_descriptors",
     ):
         assert getattr(sp.env, name) == getattr(boot.env, name), f"env.{name}"
     assert sp.env.pad_to_size == bootstrap._resolve_curriculum_pad_size(boot)
-    assert sp.ppo.policy_kwargs == boot.ppo.policy_kwargs
+    assert (sp.ppo.policy, sp.ppo.policy_kwargs) == (boot.ppo.policy, boot.ppo.policy_kwargs)
+    # The checkpoint's critic was trained for these returns.
+    assert sp.ppo.turn_discounting == boot.ppo.turn_discounting
     # Potential shaping is policy-invariant only for the trainer's own gamma.
     assert sp.ppo.gamma == boot.ppo.gamma
     # The map and its game clock are the curriculum's.
@@ -284,3 +373,15 @@ def test_self_play_trains_the_bootstrap_mdp():
     # The pool actually fills: a snapshot's gate counts wins against a near copy of itself.
     assert sp.self_play.use_opponent_pool and 0.0 < sp.self_play.latest_opponent_prob < 1.0
     assert sp.self_play.min_win_rate_for_pool < 0.5
+
+
+def test_self_play_phase_b_changes_only_what_phase_b_changes():
+    base, phase_b = config_field_values(load_config(SELF_PLAY)), config_field_values(load_config(SELF_PLAY_PHASE_B))
+    assert {path for path, value in phase_b.items() if value != base[path]} == {
+        "env.per_turn_potential",
+        "env.include_action_descriptors",
+        "env.reward_config",
+        "ppo.policy",
+        "ppo.policy_kwargs",
+        "ppo.turn_discounting",
+    }
