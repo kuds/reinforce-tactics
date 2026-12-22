@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from reinforcetactics.core.visibility import VISIBLE
 from reinforcetactics.rl.config import FeudalConfig
 from reinforcetactics.rl.evaluation import _outcome_summary
 from reinforcetactics.rl.extractors import SpatialFeatureExtractor
@@ -2082,6 +2083,10 @@ def goal_event_bonus(prev_state: dict[str, np.ndarray], next_state: dict[str, np
     """
     What the step from ``prev_state`` to ``next_state`` achieved of ``goal``, paid once: +6 when a
     capture goal's structure becomes the agent's, +3 per enemy killed within 3 cells of an attack goal.
+
+    Under fog of war an enemy also leaves the observation when the agent loses sight of its cell. Only one
+    that is gone from a cell the agent still sees counts as killed, which includes one that walked from
+    there into the fog on its own turn.
     """
     goal_x, goal_y, goal_type = int(goal[0]), int(goal[1]), int(goal[2])
     if goal_type == 2:
@@ -2089,6 +2094,8 @@ def goal_event_bonus(prev_state: dict[str, np.ndarray], next_state: dict[str, np
         return 6.0 if is_own and not was_own else 0.0
     if goal_type == 0:
         prev_enemies, next_enemies = (s["units"][:, :, NUM_UNIT_TYPES + 1] > 0.5 for s in (prev_state, next_state))
+        if "visibility" in next_state:
+            prev_enemies = prev_enemies & (next_state["visibility"] == VISIBLE)
         yy, xx = np.ogrid[: prev_enemies.shape[0], : prev_enemies.shape[1]]
         near_goal = np.abs(yy - goal_y) + np.abs(xx - goal_x) <= 3
         # No more than the board lost: an enemy that walked away from the goal was not killed.

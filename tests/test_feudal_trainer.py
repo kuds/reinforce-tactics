@@ -439,6 +439,16 @@ class TestGoalReward:
                 expected = goal_progress_reward(obs[t], obs[t + 1], goal, 0.99, terminated=False)
                 assert buf.w_intrinsic[t] == pytest.approx(0.1 * expected, abs=1e-5)
 
+    @pytest.mark.parametrize(("seize", "paid"), [(True, 6.0 - 5.0), (False, 0.99 * 5.0 - 5.0)])
+    def test_the_last_step_of_an_episode(self, seize, paid):
+        """A capture pays its bonus and ends the potential; the step limit ends neither the game nor the potential."""
+        env = _env(map_file=STARTER, opponent="noop", max_steps=500 if seize else 16, max_turns=None)
+        agent = _agent(env)
+        _scripted(agent, env, (4, 4, 2), seize=seize)
+        buf = agent.collect_rollout(env, n_steps=20, **ROLLOUT)
+        assert buf.end_reasons[0] == ("hq_capture" if seize else "max_steps_truncate")
+        assert buf.w_intrinsic[int(buf.w_dones.argmax())] == pytest.approx(0.1 * paid, abs=1e-5)
+
     def test_staying_put_earns_nothing_and_events_pay_once(self):
         env = _env(map_file=STARTER, opponent="noop")
         empty, _ = env.reset(seed=0)
@@ -475,6 +485,26 @@ class TestGoalReward:
         assert goal_event_bonus(one, two, attack) == goal_event_bonus(two, one, capture) == 0.0
         # An enemy that walked out of the goal's radius was not killed.
         assert goal_event_bonus(one, state(own=[(4, 4)], enemies=[(0, 0)]), attack) == 0.0
+
+    def test_an_enemy_that_drops_out_of_sight_is_not_a_kill(self):
+        """Under fog of war every step back from an enemy paid the kill bonus, with the enemy untouched."""
+        env = _env(map_file="maps/1v1/center_mountains.csv", opponent="noop", fog_of_war=True)
+        env.game_state.place_unit("W", 7, 1, 1)
+        enemy = env.game_state.place_unit("W", 11, 1, 2)
+        env.game_state.update_visibility()
+        attack, enemies = np.array([11, 1, 0]), NUM_UNIT_TYPES + 1
+
+        near = env.step(np.array([1, 0, 7, 1, 8, 1]))[0]
+        env.step(np.array([5, 0, 0, 0, 0, 0]))
+        back = env.step(np.array([1, 0, 8, 1, 7, 1]))[0]
+        assert near["units"][1, 11, enemies] == 1.0 and not back["units"][..., enemies].any()
+        assert enemy in env.game_state.units
+        assert goal_event_bonus(near, back, attack) == 0.0
+
+        # Gone from a cell that is still in sight: killed.
+        killed = {**near, "units": near["units"].copy()}
+        killed["units"][1, 11] = 0.0
+        assert goal_event_bonus(near, killed, attack) == 3.0
 
 
 # --------------------------------------------------------------------------
