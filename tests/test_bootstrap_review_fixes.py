@@ -313,13 +313,14 @@ class TestCurriculumFeasibility:
         assert early.startswith("stage 'early' stops learning at step 1,024 of its 4,096") and "last 3,072 steps" in early
         assert own.startswith("stage 'own' stops learning")
 
-    def test_a_critic_phase_as_long_as_the_first_stage_is_named(self):
-        cfg = _cfg(_stage("a", max_timesteps=4096), eval={"eval_freq": 1024})
-        cfg.warm_start_critic_steps = 4095
-        assert bootstrap.feasibility_warnings(cfg) == []
-        cfg.warm_start_critic_steps = 4096
-        (message,) = bootstrap.feasibility_warnings(cfg)
-        assert "stage 'a' does not train the policy after a warm start" in message
+    @pytest.mark.parametrize(("critic_steps", "budget", "named"), [(0, 100, False), (3072, 4096, False), (3073, 4096, True)])
+    def test_a_critic_phase_that_takes_every_rollout_of_the_first_stage_is_named(self, critic_steps, budget, named):
+        """The phase covers whole rollouts, 1,024 steps each here: 3,073 steps take the fourth and last one too."""
+        cfg = _cfg(_stage("a", max_timesteps=budget), eval={"eval_freq": 1}, env={"n_envs": 2}, ppo={"n_steps": 512})
+        cfg.warm_start_critic_steps = critic_steps
+        messages = bootstrap.feasibility_warnings(cfg)
+        assert len(messages) == named
+        assert all("stage 'a' does not train the policy after a warm start" in message for message in messages)
 
     def test_shipped_configs(self):
         """Only the pilot, unpromotable on purpose, is flagged; the finding's --set is caught."""

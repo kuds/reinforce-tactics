@@ -616,7 +616,7 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
     A budget that may not, or cannot, reach the evals the gate needs; a
     learning rate that anneals to 0 before the budget ends (the rest of the
     stage then trains nothing); and a critic-only phase
-    (``warm_start_critic_steps``) as long as the first stage's budget.
+    (``warm_start_critic_steps``) that takes every rollout of the first stage.
     """
     out = []
     for row in curriculum_feasibility(cfg):
@@ -647,12 +647,17 @@ def feasibility_warnings(cfg: TrainingConfig) -> list[str]:
                 f"reaches 0 there, so the last {budget - lr['horizon']:,} steps leave the policy as it is. Give the stage "
                 "a learning_rate: {start, end, schedule: linear} with an end above 0, or a horizon as long as its budget."
             )
-    if cfg.curriculum.stages and cfg.warm_start_critic_steps >= cfg.curriculum.stages[0].max_timesteps:
+    if cfg.curriculum.stages and cfg.warm_start_critic_steps:
         first = cfg.curriculum.stages[0]
-        out.append(
-            f"stage '{first.name}' does not train the policy after a warm start: warm_start_critic_steps "
-            f"({cfg.warm_start_critic_steps:,}) covers its whole budget ({first.max_timesteps:,})."
-        )
+        # The phase covers whole rollouts, and a rollout begins only while budget is left.
+        rollout = cfg.env.n_envs * cfg.ppo.n_steps
+        covered = -(-cfg.warm_start_critic_steps // rollout) * rollout
+        if covered >= first.max_timesteps:
+            out.append(
+                f"stage '{first.name}' does not train the policy after a warm start: warm_start_critic_steps "
+                f"({cfg.warm_start_critic_steps:,}) covers every rollout ({rollout:,} steps each) that begins inside "
+                f"its budget ({first.max_timesteps:,})."
+            )
     return out
 
 
