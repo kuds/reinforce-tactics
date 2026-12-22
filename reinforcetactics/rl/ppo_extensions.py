@@ -212,6 +212,10 @@ class TurnDiscountedMaskablePPO(MaskablePPO):
 # Behaviour cloning leaves these untrained.
 _CRITIC_MODULES: tuple[str, ...] = ("value_net", "value_mlp", "mlp_extractor.value_net", "vf_features_extractor")
 
+# The attribute on the model that is True from the start of a critic-only
+# rollout until its update is done. Checkpoints carry a model's attributes.
+_CRITIC_ROLLOUT_FLAG = "critic_only_rollout"
+
 
 class CriticWarmupCallback(BaseCallback):
     """Train only the critic until the model has taken ``until_step`` env steps.
@@ -230,21 +234,32 @@ class CriticWarmupCallback(BaseCallback):
     momentum included. The policy does not move, so ``approx_kl`` is 0 and
     ``target_kl`` never cuts the critic's epochs short.
 
-    The step count is the model's own ``num_timesteps``, so a run resumed
-    inside the phase finishes it. The switch happens between rollouts: the
-    last critic-only update is the one whose rollout began before
-    ``until_step``. :meth:`restore` gives back ``requires_grad`` where the
-    phase took it away. It runs at the end of the phase and of ``learn()``; a
-    caller whose ``learn()`` may raise calls it too.
+    The switch happens between rollouts: the last critic-only update is the
+    one whose rollout began before ``until_step``. The step count is the
+    model's own ``num_timesteps``, so a run resumed inside the phase finishes
+    it. An interrupt loses the rollout it falls in, which may already have
+    passed ``until_step``: the checkpoint says that this rollout was
+    critic-only, and the one that replaces it is too.
+
+    :meth:`restore` gives back ``requires_grad`` where the phase took it
+    away. It runs at the end of the phase and of ``learn()``; a caller whose
+    ``learn()`` may raise calls it too.
     """
 
     def __init__(self, until_step: int) -> None:
         super().__init__()
         self.until_step = int(until_step)
         self._frozen: list[th.nn.Parameter] = []
+        self._replaces_critic_rollout = False
+
+    def _on_training_start(self) -> None:
+        self._replaces_critic_rollout = bool(getattr(self.model, _CRITIC_ROLLOUT_FLAG, False))
 
     def _on_rollout_start(self) -> None:
-        if int(self.model.num_timesteps) >= self.until_step:
+        critic_only = int(self.model.num_timesteps) < self.until_step or self._replaces_critic_rollout
+        self._replaces_critic_rollout = False
+        setattr(self.model, _CRITIC_ROLLOUT_FLAG, critic_only)
+        if not critic_only:
             if self._frozen:
                 logger.info("critic warm-up over at step %d: training the whole policy", self.model.num_timesteps)
             self.restore()
@@ -267,6 +282,7 @@ class CriticWarmupCallback(BaseCallback):
         self._frozen = []
 
     def _on_training_end(self) -> None:
+        setattr(self.model, _CRITIC_ROLLOUT_FLAG, False)
         self.restore()
 
     def _on_step(self) -> bool:

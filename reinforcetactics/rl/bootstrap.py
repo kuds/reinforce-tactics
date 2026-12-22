@@ -2652,9 +2652,10 @@ def _run_curriculum_body(
                 )
                 callbacks.append(guard_cb)
             # Counted from the run's first step, so a resumed run finishes the
-            # phase, and only in the stage the warm start was loaded for.
+            # phase, and only in the stage the warm start was loaded for. The
+            # callback itself knows when the phase is over.
             critic_cb = None
-            if stage_index == 0 and warm_start_info["used"] and int(model.num_timesteps) < cfg.warm_start_critic_steps:
+            if stage_index == 0 and warm_start_info["used"] and cfg.warm_start_critic_steps:
                 critic_cb = CriticWarmupCallback(cfg.warm_start_critic_steps)
                 callbacks.append(critic_cb)
 

@@ -117,7 +117,9 @@ def test_only_the_critic_moves_until_the_phase_ends(name):
     start, first, second, third, _ = seen.rest
     assert _same(start, first) and _same(start, second)
     assert not _same(second, third)
-    assert not _same(seen.critic[0], seen.critic[1]) and not _same(seen.critic[1], seen.critic[2])
+    # Every part of the critic trains, its own encoder included when it has one.
+    for before, after in zip(seen.critic[:2], seen.critic[1:3], strict=True):
+        assert {name for name in before if not torch.equal(before[name], after[name])} == set(before)
     # Encoder and actor both moved afterwards.
     moved = {name.split(".")[0] for name in second if not torch.equal(second[name], third[name])}
     assert "features_extractor" in moved and moved & {"action_net", "pointer_head"}
@@ -132,6 +134,8 @@ def test_the_value_loss_falls_and_target_kl_does_not_cut_the_phase_short():
     assert _same(seen.rest[0], seen.rest[-1])
     assert seen.kl == pytest.approx([0.0] * 8, abs=1e-6)
     assert model._n_updates == 8 * 4
+    # The run ended after the last rollout's update: nothing is left for a later learn() to replace.
+    assert model.critic_only_rollout is False
     assert sum(seen.value_loss[-2:]) < 0.5 * sum(seen.value_loss[:2])
 
 
@@ -242,6 +246,22 @@ def test_an_interrupted_phase_finishes_after_a_resume(clone, tmp_path, monkeypat
     after = [step for step in watch.trainable if step > 104]
     assert after and all(watch.trainable[step] for step in after)
     assert not _same(loaded, _split(result["model"].policy)[1])
+
+
+def test_an_interrupted_last_rollout_of_the_phase_is_replaced_by_a_critic_only_one(clone, tmp_path, monkeypatch):
+    """It passes the phase's last step before its update: resumed there, the clone met an untrained critic."""
+    watch = _Watch(monkeypatch)
+    watch.stop_at = 20  # past step 16, inside the first rollout, before any update
+    cfg = _config(clone, 16)
+    with pytest.raises(KeyboardInterrupt):
+        run_curriculum(cfg, tmp_path / "run")
+    assert watch.trainable == {}
+
+    watch.stop_at = None
+    result = run_curriculum(cfg, tmp_path / "run", resume=True)
+    first, *later = watch.trainable.values()
+    assert first is False and later and all(later)
+    assert result["model"].critic_only_rollout is False
 
 
 def test_the_phase_ends_with_the_first_stage(clone, tmp_path, monkeypatch):
