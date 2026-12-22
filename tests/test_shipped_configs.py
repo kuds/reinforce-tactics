@@ -106,6 +106,7 @@ def test_shipped_config_loads_validates_and_is_read(path):
 
 _ENTRY_POINT_ARGV: dict[str, tuple[str, list[str]]] = {
     "self_play/self_play.yaml": ("train_self_play", []),
+    "self_play/self_play_phase_b.yaml": ("train_self_play", []),
     "feudal/feudal_rl.yaml": ("train_feudal_rl", []),
     "alphazero/alphazero.yaml": ("train_alphazero", []),
     "alphazero/alphazero_small.yaml": ("train_alphazero", []),
@@ -148,7 +149,9 @@ def test_starter_config_is_the_curriculums_first_stage_on_its_own():
 
 BOOTSTRAP = CONFIGS / "ppo" / "bootstrap.yaml"
 BOOTSTRAP_SLICE = CONFIGS / "ppo" / "bootstrap_validation.yaml"
+BOOTSTRAP_PHASE_B = CONFIGS / "ppo" / "bootstrap_phase_b.yaml"
 SELF_PLAY = CONFIGS / "self_play" / "self_play.yaml"
+SELF_PLAY_PHASE_B = CONFIGS / "self_play" / "self_play_phase_b.yaml"
 
 
 def _max_steps_floor(max_turns: int, max_actions_per_turn: int) -> int:
@@ -258,9 +261,14 @@ def test_validation_slice_mirrors_the_canonical_curriculum():
         assert mine.resolve_horizon() <= theirs.resolve_horizon(), mine.name
 
 
-def test_self_play_trains_the_bootstrap_mdp():
-    """self_play.yaml's env and policy match the curriculum's, so a bootstrap checkpoint continues there."""
-    sp, boot = load_config(SELF_PLAY), load_config(BOOTSTRAP)
+@pytest.mark.parametrize(
+    ("self_play", "curriculum"),
+    [(SELF_PLAY, BOOTSTRAP), (SELF_PLAY_PHASE_B, BOOTSTRAP_PHASE_B)],
+    ids=["self_play", "self_play_phase_b"],
+)
+def test_self_play_trains_the_bootstrap_mdp(self_play, curriculum):
+    """Each self-play config's env and policy match its curriculum's, so that curriculum's checkpoint continues there."""
+    sp, boot = load_config(self_play), load_config(curriculum)
     for name in (
         "reward_config",
         "action_space_type",
@@ -273,10 +281,14 @@ def test_self_play_trains_the_bootstrap_mdp():
         "gold_scale",
         "turn_scale",
         "unit_count_scale",
+        "per_turn_potential",
+        "include_action_descriptors",
     ):
         assert getattr(sp.env, name) == getattr(boot.env, name), f"env.{name}"
     assert sp.env.pad_to_size == bootstrap._resolve_curriculum_pad_size(boot)
-    assert sp.ppo.policy_kwargs == boot.ppo.policy_kwargs
+    assert (sp.ppo.policy, sp.ppo.policy_kwargs) == (boot.ppo.policy, boot.ppo.policy_kwargs)
+    # The checkpoint's critic was trained for these returns.
+    assert sp.ppo.turn_discounting == boot.ppo.turn_discounting
     # Potential shaping is policy-invariant only for the trainer's own gamma.
     assert sp.ppo.gamma == boot.ppo.gamma
     # The map and its game clock are the curriculum's.
@@ -285,3 +297,15 @@ def test_self_play_trains_the_bootstrap_mdp():
     # The pool actually fills: a snapshot's gate counts wins against a near copy of itself.
     assert sp.self_play.use_opponent_pool and 0.0 < sp.self_play.latest_opponent_prob < 1.0
     assert sp.self_play.min_win_rate_for_pool < 0.5
+
+
+def test_self_play_phase_b_changes_only_what_phase_b_changes():
+    base, phase_b = config_field_values(load_config(SELF_PLAY)), config_field_values(load_config(SELF_PLAY_PHASE_B))
+    assert {path for path, value in phase_b.items() if value != base[path]} == {
+        "env.per_turn_potential",
+        "env.include_action_descriptors",
+        "env.reward_config",
+        "ppo.policy",
+        "ppo.policy_kwargs",
+        "ppo.turn_discounting",
+    }

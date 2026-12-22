@@ -11,24 +11,31 @@ Features:
 - Win rate tracking and model selection
 - Evaluation against a fixed scripted bot
 
-Usage:
-    # Basic self-play training
-    python train_self_play.py --map-file maps/1v1/beginner.csv --max-turns 60
+Usage (from the repository root):
+    # Self-play with an opponent pool on the shipped settings
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml --strict
 
-    # With opponent pool
-    python train_self_play.py --map-file maps/1v1/beginner.csv --max-turns 60 --use-opponent-pool --pool-size 10
+    # The same on another map
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml --map-file maps/1v1/beginner.csv
 
     # Mixed training (half the workers against SimpleBot, half self-play)
-    python train_self_play.py --mode mixed --bot-ratio 0.5
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml --mode mixed --bot-ratio 0.5
 
-    # From a config file (env / ppo / self_play / eval / logging sections are
-    # honoured; fields this script does not read are reported, and are an
-    # error with --strict)
-    python train_self_play.py --config configs/self_play/self_play.yaml --strict
+    # Train a checkpoint for 2,000,000 more timesteps (see below), with the config its run was started with
+    python scripts/train/train_self_play.py --config configs/self_play/self_play.yaml \\
+        --resume-from logs/self_play_xxx/checkpoints/self_play_100000_steps.zip --total-timesteps 2000000
 
-    # Train a checkpoint for 2,000,000 more timesteps (see below)
-    python train_self_play.py --resume-from logs/self_play_xxx/checkpoints/self_play_100000_steps.zip \\
-        --total-timesteps 2000000
+Start from a config file. Without one the script uses its bare defaults,
+which are not the shipped settings: a game is cut off at 200 agent steps even
+with ``--max-turns``, a win or a loss pays +/-1000 instead of 50 to 80, and
+there is no opponent pool. The env, ppo, self_play, eval and logging sections
+are honoured; fields this script does not read are reported, and are an error
+with ``--strict``.
+
+``--resume-from`` takes the weights, the policy and the step counter from the
+checkpoint. The map, the padding, the limits, the rewards and the opponent
+pool's options are the command's, so repeat the ``--config`` file and the
+flags the run was started with.
 
 Frequencies (``--opponent-update-freq``, ``--add-to-pool-freq``,
 ``--eval-freq``, ``--checkpoint-freq``) are in environment timesteps; they are
@@ -49,6 +56,14 @@ When the checkpoint sits in a run directory that has an ``opponent_pool/``
 it: the newest ``--pool-size`` snapshots saved up to the checkpoint's step,
 copied into the new run's own ``opponent_pool/``. Otherwise the pool starts
 empty, with a warning. ``config.json`` records which under ``resume``.
+
+A resumed run also keeps the checkpoint's action space and discounting:
+``ppo.turn_discounting`` and ``env.per_turn_potential`` are the ones it was
+trained with unless the command line or the ``--config`` file sets them. The
+rewards are this run's own, and the log warns when they differ from the ones
+the checkpoint's run recorded. A checkpoint of
+``configs/ppo/bootstrap_phase_b.yaml`` continues with
+``configs/self_play/self_play_phase_b.yaml``, which has the same rewards.
 
 Each run gets its own directory ``<log-dir>/{self_play,mixed_training}_<UTC>_s<seed>``
 (:mod:`reinforcetactics.experiments.run_context`), holding:
@@ -120,6 +135,7 @@ from reinforcetactics.rl.gym_env import (
 from reinforcetactics.rl.masking import make_maskable_env
 from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 from reinforcetactics.rl.runtime import build_ppo, limit_torch_threads, ppo_class, resolve_device, seed_everything
+from reinforcetactics.rl.saved_policy import follow_checkpoint_discounting, model_ppo_settings, reward_config_warnings
 
 # Local imports
 from reinforcetactics.rl.self_play import (
@@ -328,6 +344,29 @@ def follow_resume_recorded_settings(args: argparse.Namespace, resolved: Resolved
     args._resume_recorded_settings = {"source": str(path), **recorded}
 
 
+def follow_resume_discounting(parser: argparse.ArgumentParser, args: argparse.Namespace, resolved: ResolvedCli) -> None:
+    """Continue a ``--resume-from`` checkpoint with the discounting it was trained with, unless the user set it.
+
+    :func:`reinforcetactics.rl.saved_policy.follow_checkpoint_discounting`
+    decides ``turn_discounting`` and ``per_turn_potential``; a pair that
+    then disagrees (one of them was set) is a usage error. The rewards stay
+    this run's: a difference from the ones the checkpoint's run recorded is
+    noted. Adds to ``args._resume_notes``, which
+    :func:`follow_resume_recorded_settings` starts.
+    """
+    cfg = training_config(args)
+    dests = ("turn_discounting", "per_turn_potential")
+    given = [_ARG_TO_CONFIG_PATH[dest] for dest in dests if resolved.given(dest)]
+    args._resume_notes += follow_checkpoint_discounting(cfg, args.resume_from, given=given)
+    args.turn_discounting = cfg.ppo.turn_discounting
+    args.per_turn_potential = cfg.env.per_turn_potential
+    try:
+        training_config(args)
+    except ValueError as exc:
+        usage_error(parser, f"--resume-from: with the discounting the checkpoint was trained with: {exc}")
+    args._resume_notes += reward_config_warnings(args.resume_from, cfg.env.reward_config)
+
+
 def checkpoint_map_seed(path: str | Path) -> int | None:
     """The seed of the generated map an SB3 archive's policy trained on, when its env recorded one."""
     settings = getattr(checkpoint_action_space(path), "policy_env_settings", None) or {}
@@ -449,27 +488,11 @@ def run_record(args, env_kwargs: dict[str, Any], model=None, *, restored_pool: d
         if recorded:
             # What the resumed run recorded (parse_args kept these unless a flag differs).
             record["resume"]["recorded_settings"] = recorded
-        # A continuation inherits PPO settings from the archive unless explicitly
-        # overridden via CLI/config. Retain the requested values separately.
-        keys = (
-            "learning_rate",
-            "n_steps",
-            "batch_size",
-            "n_epochs",
-            "gamma",
-            "gae_lambda",
-            "clip_range",
-            "ent_coef",
-            "vf_coef",
-            "max_grad_norm",
-            "policy_kwargs",
-        )
-        record["requested_ppo"] = {key: record[key] for key in keys}
-        for key in keys:
-            value = getattr(model, key)
-            if callable(value):
-                value = value(model._current_progress_remaining)
-            record[key] = value
+        # A continuation inherits the policy and PPO settings from the archive unless
+        # explicitly overridden via CLI/config. Retain the requested values separately.
+        in_effect = model_ppo_settings(model)
+        record["requested_ppo"] = {key: record[key] for key in in_effect}
+        record.update(in_effect)
         record["ppo_schedule_progress_remaining_at_resume"] = model._current_progress_remaining
     return record
 
@@ -575,6 +598,8 @@ def run_self_play(args, *, argv: Sequence[str] | None = None) -> RunContext:
         # Before any env or model exists, so a run that dies building them still says what it was.
         config_path = run.write_config(run_record(args, env_kwargs))
         logger.info("Saved config to %s", config_path)
+        if getattr(args, "_reward_config_given", False):
+            logger.info("Reward settings (--reward-config over the --config file's): %s", cfg.env.reward_config)
         for level, message in getattr(args, "_resume_notes", ()):
             logger.log(level, "%s", message)
         for warning in setting_warnings(args):
@@ -643,8 +668,18 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
         # Create or load model
         if args.resume_from:
             logger.info("Resuming from checkpoint: %s", args.resume_from)
+            # With this run's seed: SB3 reseeds the global RNGs and the envs as
+            # it loads, with the seed the archive stored (a curriculum's 42,
+            # say) unless given another, which undid --seed. And with the
+            # learner's own rollout buffer: MaskablePPO kept the archive's
+            # turn-discounted one, so its checkpoints claimed that discount.
             model = algo_cls.load(
-                args.resume_from, env=vec_env, device=args.device, tensorboard_log=str(log_dir / "tensorboard")
+                args.resume_from,
+                env=vec_env,
+                device=args.device,
+                tensorboard_log=str(log_dir / "tensorboard"),
+                seed=args.seed,
+                rollout_buffer_class=None,
             )
             explicit_ppo = set(getattr(args, "_explicit_ppo_overrides", ()))
             if explicit_ppo:
@@ -793,12 +828,16 @@ def _train(args, cfg: TrainingConfig, env_kwargs: dict[str, Any], run: RunContex
         if stopped:
             run.record(model=model_path.name)
             left = budget - trained
+            config = f"--config {args.config} " if args.config else ""
             logger.warning(
                 "Training stopped by a signal after %s of this run's %s timesteps. Model saved to %s%s",
                 f"{trained:,}",
                 f"{budget:,}",
                 model_path,
-                f"; to train the rest: --resume-from {model_path} --total-timesteps {left}" if left > 0 else "",
+                f"; to train the rest, repeat this run's other flags with: "
+                f"{config}--resume-from {model_path} --total-timesteps {left}"
+                if left > 0
+                else "",
             )
         else:
             run.finish(model=model_path.name)
@@ -1030,7 +1069,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-turns", type=int, help="Game-turn limit before a draw (none: no limit)")
     parser.add_argument("--max-actions-per-turn", type=int, help="Per-turn action budget for both seats (none: no budget)")
-    parser.add_argument("--reward-config", type=json.loads, help="Reward weights as a JSON object (overrides env defaults)")
+    parser.add_argument(
+        "--reward-config",
+        type=json.loads,
+        help="Reward weights to change, as a JSON object. They are laid over the --config file's env.reward_config "
+        "key by key: a key that is not named keeps the file's value, and one the file does not name either keeps "
+        "the env's default",
+    )
     parser.add_argument(
         "--pad-to-size",
         type=int,
@@ -1056,7 +1101,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--per-turn-potential",
         action=argparse.BooleanOptionalAction,
-        help="Apply potential-based shaping only at game-turn boundaries",
+        help="Apply potential-based shaping only at game-turn boundaries (with --resume-from: as the checkpoint "
+        "was trained, unless set)",
     )
     parser.add_argument(
         "--include-action-descriptors",
@@ -1082,7 +1128,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, help="Random seed")
     parser.add_argument("--device", type=str, help="Device: cpu, cuda, or auto")
     parser.add_argument(
-        "--torch-threads", type=int, default=None, help="Cap torch's intra-op threads (default: torch's own choice)"
+        "--torch-threads",
+        type=int,
+        default=None,
+        help="Cap the trainer process's torch intra-op threads (default: torch's own choice). A self-play worker "
+        "process always uses one",
     )
     parser.add_argument("--progress-bar", action=argparse.BooleanOptionalAction, default=True, help="Show SB3's progress bar")
 
@@ -1095,7 +1145,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--turn-discounting",
         action=argparse.BooleanOptionalAction,
-        help="Discount PPO returns and GAE only at game-turn boundaries (TurnDiscountedMaskablePPO)",
+        help="Discount PPO returns and GAE only at game-turn boundaries (TurnDiscountedMaskablePPO; with "
+        "--resume-from: as the checkpoint was trained, unless set)",
     )
     parser.add_argument("--learning-rate", type=float, help="Learning rate")
     parser.add_argument("--n-steps", type=int, help="Number of steps per update")
@@ -1141,6 +1192,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _merge_reward_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Lay ``--reward-config`` over the ``--config`` file's ``env.reward_config``, key by key.
+
+    The flag used to replace the block: naming one key on top of
+    configs/self_play/self_play.yaml dropped the file's +/-50 reward scale
+    for the env's default of +/-1000. The parser's default is the file's
+    block here, which is also what an absent flag parses to.
+    """
+    base = parser.get_default("reward_config")
+    if isinstance(base, dict) and isinstance(args.reward_config, dict):
+        args.reward_config = {**base, **args.reward_config}
+
+
 def _explicit_ppo_overrides(resolved: ResolvedCli) -> set[str]:
     """The PPO hyperparameters the user chose, on the command line or in the ``--config`` file's ``ppo`` section.
 
@@ -1181,7 +1245,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     (:func:`follow_resume_action_space`): it replaces the default, and a
     different one given on the command line or in the file is a usage error.
     The pool gate is the resumed run's (:func:`follow_resume_recorded_settings`)
-    unless ``--min-win-rate-for-pool`` is given.
+    unless ``--min-win-rate-for-pool`` is given, and the discounting is the
+    one the checkpoint was trained with (:func:`follow_resume_discounting`)
+    unless it is set on the command line or in the file.
     """
     parser = build_parser()
     resolved = resolve_cli_config(
@@ -1197,6 +1263,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # ``self_play.mixed_training: true`` selects mixed mode unless
         # --mode is given on the command line.
         extra_defaults=lambda cfg: {"mode": "mixed"} if cfg.self_play.mixed_training else {},
+        check_args=_merge_reward_config,
         # Validated as self-play's whatever the file's label: the shaping/discount
         # pairing binds this trainer, which reads both settings.
         validate_as="self_play",
@@ -1205,6 +1272,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args._cfg = resolved.config
     args._ignored_config_fields = resolved.ignored
     args._explicit_ppo_overrides = _explicit_ppo_overrides(resolved)
+    args._reward_config_given = "reward_config" in resolved.explicit
     if args.torch_threads is not None and args.torch_threads < 1:
         usage_error(parser, "--torch-threads must be >= 1")
     check_run_inputs(parser, map_file=args.map_file, device=args.device)
@@ -1229,6 +1297,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.resume_from:
         follow_resume_action_space(parser, args, resolved)
         follow_resume_recorded_settings(args, resolved)
+        follow_resume_discounting(parser, args, resolved)
     return args
 
 

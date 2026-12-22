@@ -43,7 +43,7 @@ import logging
 import random
 import shutil
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -58,6 +58,7 @@ from reinforcetactics.rl.gym_env import (
     build_per_dim_masks,
     check_flat_action_version,
 )
+from reinforcetactics.rl.runtime import limit_torch_threads
 
 logger = logging.getLogger(__name__)
 
@@ -1492,6 +1493,18 @@ def check_worker_split(
     return n_bot
 
 
+def _with_one_torch_thread(env_fn: Callable[[], gym.Env]) -> gym.Env:
+    """Build a self-play worker's env after limiting its process to one torch thread.
+
+    The worker runs the opponent's policy on one observation at a time,
+    which gains nothing from more threads. It is a new process, so the
+    trainer's own limit (``--torch-threads``) does not reach it and torch
+    would start a thread per core in every worker.
+    """
+    limit_torch_threads(1)
+    return env_fn()
+
+
 def make_self_play_vec_env(
     n_envs: int = 4,
     *,
@@ -1514,7 +1527,8 @@ def make_self_play_vec_env(
         max_steps: Maximum steps per episode (500 here; the env's own
             default is 200)
         seed: Random seed (each env gets seed + rank)
-        use_subprocess: Use SubprocVecEnv (True) or DummyVecEnv (False)
+        use_subprocess: Use SubprocVecEnv (True) or DummyVecEnv (False). A
+            self-play worker process runs torch on one thread.
         opponent_pool: Shared opponent pool
         swap_players: Whether to randomly swap player order
         bot_ratio: Fraction of workers that play a scripted bot instead of
@@ -1568,7 +1582,10 @@ def make_self_play_vec_env(
     env_fns = [
         make_env_fn(rank, seed, monitor=False, wrapper=wrapper, opponent="self", **shared) for rank in range(n_envs - n_bot)
     ]
-    # Scripted-bot workers for mixed training, with the same spaces.
+    if use_subprocess and n_envs > 1:
+        # Not in-process (a DummyVecEnv), where the limit would be the trainer's too.
+        env_fns = [partial(_with_one_torch_thread, env_fn) for env_fn in env_fns]
+    # Scripted-bot workers for mixed training, with the same spaces. They run no policy.
     env_fns += [
         make_env_fn(rank, seed, monitor=False, opponent=bot_opponent, opponent_kwargs=bot_opponent_kwargs, **shared)
         for rank in range(n_envs - n_bot, n_envs)
