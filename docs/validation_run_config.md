@@ -766,6 +766,15 @@ histograms on stages 4 and 5 are identical across the three checkpoints. The
 stall came from scoring a flat temperature-1 policy against t 0.75 on a
 20-turn map (§4, "Stochastic only").
 
+**What the greedy scores are worth (added 2026-12-22).** A rule with no
+network, "always play the first legal action", also wins 200, 199, 200 and 200
+of 200 games on stages 2–5 (100 per seat). Those are the greedy scores recorded
+in this section, so they do not show learned tactics, and "sharpening" here may
+mean moving closer to that rule. The checkpoints above were not compared with it
+action by action. Eval rows now carry `policy_health.greedy_first_action_rate`,
+which says how often the greedy choice is that first action
+([review](REVIEW_rl_pipeline_2026-12-21.md)).
+
 **Stage-3 probe.** `starter_random` alone, from the anneal arm's
 `best_model.zip`, at the old constant 0.05 (40 games per seat per eval, the
 same eval seed each time), stopped after three PPO updates of 16,384 steps:

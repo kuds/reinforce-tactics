@@ -125,6 +125,8 @@ serial eval to compare the ×2.5 against. Also read the per-seat win rates on
 `starter_mixed_random_medium` and `starter_medium`, `avg_turns` against
 `max_turns`, `flat_truncated_rate`, and each eval row's
 `policy_health.mean_norm_entropy` and `policy_health.greedy_disagreement_rate`.
+A `policy_health.greedy_first_action_rate` near 1 means the greedy policy is the
+"first legal action" rule, whatever its win rate.
 On stages 2–3 entropy should fall as `ent_coef` does (a stage can promote
 before it falls far); a stall with entropy at 0.83–0.89 and rising is the
 old failure. On stage 4 it should not climb back toward 0.87 with seat-1

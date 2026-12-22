@@ -62,13 +62,10 @@ container. The image entrypoint wraps it with GCS sync.
 # (python3 scripts/train/train_bootstrap.py --config configs/ppo/maskable_ppo.yaml)
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh
 
-# Feudal RL via the advanced script
-BUCKET=YOUR_BUCKET \
-  ./scripts/cloud/submit_vertex_job.sh \
-  python3 scripts/train/train_feudal_rl.py --total-timesteps 20000000 \
-    --n-envs 8 --device cuda
-
-# Use a YAML config from configs/
+# Feudal RL: the first phase, on the 6x6 starter map against the passive bot
+# (the config's header has the command for the next phase; without --config the
+# script starts on a 20x20 map against SimpleBot, where an untrained agent
+# never wins)
 BUCKET=YOUR_BUCKET ./scripts/cloud/submit_vertex_job.sh \
   python3 scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml --device cuda
 ```

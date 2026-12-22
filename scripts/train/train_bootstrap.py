@@ -38,8 +38,8 @@ written before the eval-gate change keeps its greedy gate and no stall
 retries); a config that differs from it materially (curriculum, env, ppo,
 eval, seed) is refused unless ``--force``. With ``--force`` the edited PPO
 hyperparameters (n_steps, batch_size, n_epochs, gamma, gae_lambda, clip_range,
-vf_coef, max_grad_norm, the learning rate and entropy settings) and the seed
-apply from the resume point on; a different ``ppo.policy``,
+clip_range_vf, normalize_advantage, vf_coef, max_grad_norm, target_kl, the
+learning rate and entropy settings) and the seed apply from the resume point on; a different ``ppo.policy``,
 ``ppo.policy_kwargs`` or ``env.action_space_type`` is refused even then, since
 the checkpoint's network is what continues. A run that was started with
 ``--build-bc`` and stopped before the warm start was built is refused too

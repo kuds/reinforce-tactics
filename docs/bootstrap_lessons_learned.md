@@ -1322,9 +1322,17 @@ would bias PPO's bootstrapping. The value head starts fresh and PPO
 fits it during the first few updates.
 
 **Consequence**: expect a `value_loss` spike in the first 1-2 PPO
-updates that decays as the critic catches up. Healthy. The
+updates that decays as the critic catches up. The
 diagnostic is when the spike *doesn't* decay — that signals either
 reward-scale issues or a value-head capacity ceiling.
+
+> **Correction (2026-12-22):** this chapter used to call that spike healthy.
+> It is not harmless for the clone: its gradient goes through the shared
+> encoder, and three PPO updates at the shipped settings took a clone's sampled
+> win rate against MediumBot from 1.00 to .43 and .58 (two seeds).
+> `warm_start_critic_steps` and `ppo.target_kl` prevent it
+> ([`configs/README.md`](../configs/README.md), "Continuing from a cloned warm
+> start").
 
 ### Single-map probe pattern (do this every time)
 
