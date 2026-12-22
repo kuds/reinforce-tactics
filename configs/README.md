@@ -20,6 +20,7 @@ Configs are grouped by algorithm:
 | `alphazero/alphazero.yaml` | AlphaZero | MCTS + policy/value network |
 | `imitation/bc_beginner_warmstart.yaml` | Behavior cloning | Demonstration scenarios on the 6x6 maps; the default of `train_bootstrap.py --build-bc` |
 | `imitation/bc_skirmish_warmstart.yaml` | Behavior cloning | Demonstration scenarios on Skirmish (8x8), for `ppo/skirmish_bc_selfplay.yaml` |
+| [`imitation/bc_master_warmstart.yaml`](imitation/bc_master_warmstart.yaml) | Behavior cloning | `difficulty_master` demonstrations on the curriculum's five maps, for `ppo/bootstrap_pointer.yaml` |
 | `imitation/bc_scenarios.yaml` | Behavior cloning | Ability-focused scenarios on Crossroads (15x15) with restricted rosters; multi_discrete configs only |
 
 The sweep archive `ppo/bootstrap_sweep/` (59 per-experiment variants, v01 to

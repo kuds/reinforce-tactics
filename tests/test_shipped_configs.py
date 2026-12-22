@@ -18,6 +18,7 @@ walks every shipped YAML/JSON file:
 import dataclasses
 import functools
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 
@@ -27,7 +28,11 @@ import yaml
 from reinforcetactics.rl import bootstrap
 from reinforcetactics.rl.config import TrainingConfig, config_field_values, ignored_config_fields, load_config
 from reinforcetactics.rl.evaluation import wilson_lower_bound, z_for_confidence
-from reinforcetactics.rl.imitation import load_scenarios_from_yaml
+from reinforcetactics.rl.imitation import (
+    check_bc_scenarios_for_config,
+    load_bc_scenarios_for_config,
+    load_scenarios_from_yaml,
+)
 from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +160,26 @@ def test_pointer_config_changes_only_the_policy():
     phase_b = load_config(CONFIGS / "ppo" / "bootstrap_phase_b.yaml")
     assert (pointer.ppo.policy, pointer.ppo.policy_kwargs) == (phase_b.ppo.policy, phase_b.ppo.policy_kwargs)
     assert pointer.env.include_action_descriptors and policy_requires_action_descriptors(pointer.ppo.policy)
+
+
+def test_master_warm_start_scenarios_cover_the_pointer_curriculum():
+    """``bc_master_warmstart.yaml``: the strongest bot, on every map and clock of the curriculum, in both seats."""
+    cfg = load_config(CONFIGS / "ppo" / "bootstrap_pointer.yaml")
+    path = CONFIGS / "imitation" / "bc_master_warmstart.yaml"
+    scenarios = load_bc_scenarios_for_config(cfg, path)
+    check_bc_scenarios_for_config(cfg, scenarios, seed=0)  # the builder's own check: maps, roster, fog
+    assert {sc.demonstrator for sc in scenarios} == {"difficulty_master"}
+    clocks = {stage.map_file: stage.resolve_max_turns(cfg.env) for stage in cfg.curriculum.stages}
+    assert {(sc.map_file, sc.opponent) for sc in scenarios} == set(
+        itertools.product(clocks, ("medium", "advanced", "difficulty_advanced", "random"))
+    )
+    assert len(scenarios) == len({sc.name for sc in scenarios}) == 4 * len(clocks)
+    for sc in scenarios:
+        assert sc.max_turns == clocks[sc.map_file], sc.name
+        assert sc.demonstrator_player == "both" and sc.n_episodes % 2 == 0, sc.name
+        assert sc.stochastic_tiebreak, sc.name  # two deterministic bots replay one game without it
+    # The seat and the roster are the curriculum's, so the file states neither.
+    assert not any({"demonstrator_player", "enabled_units"} & set(entry) for entry in _raw(path)["scenarios"])
 
 
 # ---------------------------------------------------------------------------

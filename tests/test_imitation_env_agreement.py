@@ -705,6 +705,33 @@ def test_the_sanity_eval_plays_the_seats_the_curriculum_evaluates(monkeypatch, e
     assert calls == [expected, expected] and sorted(results) == ["medium", "simple"]
 
 
+@pytest.mark.parametrize(
+    ("space", "policy", "warned"),
+    [
+        ("flat_discrete", "MultiInputPolicy", True),
+        ("flat_discrete", "SpatialPointerPolicy", False),
+        ("multi_discrete", "MultiInputPolicy", False),
+    ],
+)
+def test_the_builder_warns_when_the_policy_cannot_read_what_a_flat_label_names(
+    tmp_path, monkeypatch, caplog, space, policy, warned
+):
+    class Reached(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Reached
+
+    monkeypatch.setattr(imitation, "make_warm_started_model", stop)  # the warning comes before any episode
+    cfg = config_from_dict({**_config(**{"env.action_space_type": space}), "ppo": {"policy": policy}})
+    with caplog.at_level(logging.WARNING, logger="reinforcetactics.rl.imitation"), pytest.raises(Reached):
+        build_bc_warmstart_for_config(cfg, tmp_path / "run", scenarios_path=_scenario_file(tmp_path))
+    warnings = [r.getMessage() for r in caplog.records if "does not read the action descriptors" in r.getMessage()]
+    assert len(warnings) == int(warned)
+    if warned:
+        assert policy in warnings[0] and "configs/ppo/bootstrap_pointer.yaml" in warnings[0]
+
+
 def test_the_sanity_eval_scores_the_first_legal_action_rule_beside_the_clone(tmp_path, capsys):
     """A clone's win rate is printed and saved next to the rule's over the same games."""
     sb3_contrib = pytest.importorskip("sb3_contrib")

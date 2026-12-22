@@ -1276,9 +1276,11 @@ class DemonstrationScenario:
             for ``multi_discrete``. ``make_warm_started_model`` refuses
             anything else; leave it out of a scenario file to take the
             curriculum's roster (``build_bc_warmstart_for_config``).
-        demonstrator: Bot name to record (``simple|medium|advanced``).
-        opponent: Bot name on the other side (``simple|medium|advanced|random|
-            balanced_random|noop``).
+        demonstrator: Name of the scripted bot to record, as ``bot_registry``
+            lists it (``simple|medium|advanced|master``, or the public
+            ``difficulty_*`` ones; ``difficulty_master`` is the strongest).
+        opponent: Name of the scripted bot on the other side (any of the
+            above, ``random``, ``balanced_random`` or ``noop``).
         n_episodes: Episodes to play for this scenario.
         max_turns: Per-episode turn cap.
         fog_of_war: Whether to enable FOW for this scenario.
@@ -2927,6 +2929,10 @@ def build_bc_warmstart_for_config(
       (:func:`split_by_episode`) and measured after each epoch, per seat;
       the checkpoint is trained on the rest.
 
+    A flat_discrete config whose policy does not read the action descriptors
+    is built with a warning: such a policy cannot tell which action a label
+    names.
+
     ``cfg.warm_start_path`` is what this build replaces, so it is not read:
     a placeholder path there is fine.
 
@@ -2937,6 +2943,7 @@ def build_bc_warmstart_for_config(
     from pathlib import Path
 
     from reinforcetactics.rl.callbacks import save_model_atomically
+    from reinforcetactics.rl.pointer_policy import policy_requires_action_descriptors
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2949,6 +2956,16 @@ def build_bc_warmstart_for_config(
     resolved = _bc_resolved(cfg)
     env_cfg = resolved.env
     first_stage = resolved.curriculum.stages[0]
+    if env_cfg.action_space_type == "flat_discrete" and not policy_requires_action_descriptors(resolved.ppo.policy):
+        logger.warning(
+            "BC into ppo.policy %s, which does not read the action descriptors: a flat_discrete label is an index into "
+            "the table of legal actions, which is rebuilt every step, so the same index names another action in another "
+            "state. Expect a clone that cannot play. From the same demonstrations (configs/imitation/"
+            "bc_master_warmstart.yaml) the flat head of configs/ppo/bootstrap.yaml won 5 of 200 sampled games and "
+            "SpatialPointerPolicy 199 of 200. Use a policy that reads the actions, as configs/ppo/bootstrap_pointer.yaml "
+            "does.",
+            resolved.ppo.policy,
+        )
 
     scenarios = _load_bc_scenarios(env_cfg, scenarios_path)
     print(f"BC: {len(scenarios)} scenarios from {scenarios_path}; training {n_epochs} epochs")
