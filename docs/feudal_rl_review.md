@@ -142,7 +142,8 @@ SimpleBot (now `feudal_rl_20x20.yaml`), where an untrained agent won none of
 85 games. It now starts on the starter map against `noop`, from both seats. In
 one run of 65,536 steps (seed 5) captures per update went 61, 79, 89, 91, 93,
 96, 106, 90, and at the end the sampled and the greedy policy each won all 10
-eval games.
+eval games. At 32,768 steps the sampled policy won all 10 and the greedy one
+none.
 
 That is not enough to play a bot that fights back. The table has the sampled
 policy's wins, draws and losses on the starter map with a 60-turn cap, half
@@ -156,11 +157,14 @@ of the games from each seat:
 | `random` (20 actions) | 0 / 0 / 60 | 0 / 0 / 60 |
 | `simple` | 0 / 21 / 39 | 0 / 19 / 41 |
 
-So the documented next phase plays `random` with 2 actions a turn. Continued
-there for 32,768 steps, the agent won 58% to 85% of the training games of
-every update (seeds 5 and 6), without a clear trend. Continued against 4
-actions a turn it mostly drew, and against `simple` it lost nearly every
-decided game, with no rise in wins in the 32,768 and 24,576 steps tried.
+So the documented next phase plays `random` with 2 actions a turn. The run was
+continued there for 32,768 steps with two seeds. The agent won 60%, 85%, 78%
+and 75% of the training games of the four updates with seed 5, and 79%, 71%,
+71% and 58% with seed 6. The sampled policy won 11 and 16 of the 20 final eval
+games, against 27 of 40 before (the table above), so these runs do not show
+that the phase improves it. Continued against 4 actions a turn it mostly drew,
+and against `simple` it lost nearly every decided game, with no rise in wins in
+the 32,768 and 24,576 steps tried.
 
 `--resume` also keeps the checkpoint's learning rate, LR scales and manager
 horizon, and records them in the new run's `config.json`. A flag that names
@@ -174,6 +178,12 @@ won no eval game in runs whose training episodes ended in wins.
 `eval.eval_deterministic`, `eval.eval_both_modes` and `eval.eval_seats` are
 read as in the curriculum. A `--resume` against another opponent, map or
 seat list starts the best score over.
+
+`train_feudal_rl.py` draws the agent's seat per episode, with or without a
+`--config` file; it used to train seat 1 only. A run from before that,
+continued with its old flags, trains both seats unless `--agent-seat 1` is
+given. A run started from the old `feudal_rl.yaml` continues with
+`feudal_rl_20x20.yaml`, which keeps seat 1.
 
 ---
 

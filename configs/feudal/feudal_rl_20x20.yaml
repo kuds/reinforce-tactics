@@ -3,7 +3,9 @@
 # These were the settings of feudal_rl.yaml. An untrained agent won none of 85
 # games on three such maps and never seized a structure, and a checkpoint
 # trained on another grid size does not load here, so this run starts from
-# losses only. feudal_rl.yaml is the config to begin with.
+# losses only. feudal_rl.yaml is the config to begin with. A run started from
+# the old feudal_rl.yaml continues with this file: --config names it and
+# --resume the checkpoint.
 #
 # As of the env-passthrough refactor, ``env:`` honours the same schema the
 # PPO bootstrap uses (``reinforcetactics.rl.config.EnvConfig``). Reward

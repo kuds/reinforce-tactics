@@ -130,8 +130,8 @@ TRAINING_SETTINGS = ("learning_rate", "worker_lr_scale", "manager_lr_scale", "ma
 ENTROPY_COLLAPSE_FRACTION = 0.1
 INVALID_RATE_LIMIT = 0.5
 # A pre-clip gradient norm this many times ppo.max_grad_norm, two updates in a
-# row. On the 6x6 starter map, runs that learned stayed at about 2 times the clip
-# or below; with the "level" goal reward the worker was at 40 to 65 times and unlearned.
+# row. On the 6x6 starter map, runs that learned stayed below 4 times the clip;
+# with the "level" goal reward the worker was at 40 to 65 times and unlearned.
 GRAD_NORM_LIMIT = 20.0
 
 
