@@ -295,7 +295,7 @@ def test_bc_finetune_is_phase_b_with_the_clone_protected():
     # Thresholds by the rule bootstrap.yaml documents: intended win rate t to T, for the 120 pooled episodes.
     games = tune.eval.n_eval_episodes * len(tune.eval.eval_seats)
     assert games == 120
-    intended = [0.70, 0.50, 0.50, 0.50, 0.60, 0.50]
+    intended = [0.85, 0.85, 0.85, 0.70, 0.75, 0.50]
     for stage, t in zip(tune.curriculum.stages, intended, strict=True):
         bound = wilson_lower_bound(math.ceil(round(games * t, 6)), games, z_for_confidence(0.95))
         assert stage.promotion_win_rate == round(bound, 2), stage.name
