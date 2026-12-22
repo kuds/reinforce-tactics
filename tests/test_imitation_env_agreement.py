@@ -515,6 +515,9 @@ def _replay_in_the_training_env(
         ("bootstrap.yaml", "starter_medium", "medium", "simple"),
         ("bootstrap.yaml", "beginner_advanced", "difficulty_master", "medium"),
         ("bootstrap.yaml", "intermediate_medium", "master", "medium"),
+        # SimpleBot may end a unit's turn before its first action of the turn,
+        # so a copy of the game taken at that action would be too late.
+        ("bootstrap.yaml", "beginner_advanced", "simple", "difficulty_medium"),
         # With action descriptors, as SpatialPointerPolicy reads them.
         ("bootstrap_phase_b.yaml", "skirmish_advanced", "difficulty_master", "difficulty_advanced"),
         ("bootstrap_phase_b.yaml", "corner_points_medium", "advanced", "medium"),
