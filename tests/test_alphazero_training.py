@@ -406,6 +406,35 @@ class TestSettings:
         assert "Self-play game 1/2: cut after 6 actions" in caplog.text and "Self-play game 2/2" in caplog.text
         assert "Training pass 1/2: 3 batches" in caplog.text and "Training pass 2/2" in caplog.text
 
+    def test_training_moves_the_network_towards_its_targets(self, tmp_path):
+        """No test failed when the sign of the policy loss was flipped."""
+        trainer = _trainer(tmp_path, num_iterations=1, epochs_per_iteration=20, lr=1e-2)
+        trainer.train()
+        grid, units, features, mask, _policy, _value = trainer.replay_buffer.buffer[0]
+        legal = np.flatnonzero(mask)
+        assert len(legal) > 1
+
+        def outputs() -> tuple[np.ndarray, float]:
+            trainer.network.eval()
+            with torch.no_grad():
+                logits, value = trainer.network(
+                    *(torch.as_tensor(x[None], dtype=torch.float32) for x in (grid, units, features))
+                )
+            return torch.softmax(logits[0, legal], dim=0).numpy(), float(value)
+
+        before, value_before = outputs()
+        target = np.zeros_like(mask, dtype=np.float32)
+        target[legal[before.argmin()]] = 1.0  # the action it likes least
+        value_target = -1.0 if value_before > 0 else 1.0
+        trainer.replay_buffer.clear()
+        trainer.replay_buffer.push([(grid, units, features, mask, target, value_target)] * trainer.batch_size)
+        trainer.network.train()
+        trainer._training_phase()
+
+        after, value_after = outputs()
+        assert after[before.argmin()] > before.min() + 0.2
+        assert abs(value_after - value_target) < abs(value_before - value_target)
+
     def test_periodic_checkpoints_follow_checkpoint_interval(self, tmp_path):
         """It was a hard-coded ``iteration % 10``."""
         trainer = _trainer(tmp_path, num_iterations=5, checkpoint_interval=2)
