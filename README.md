@@ -101,7 +101,8 @@ python main.py --mode evaluate --model runs/maskable_ppo_starter/final_model.zip
 # AlphaZero with MCTS
 python scripts/train/train_alphazero.py
 
-# Feudal RL (hierarchical manager-worker)
+# Feudal RL (hierarchical manager-worker): the 6x6 starter map against an opponent that never moves.
+# The config's header gives the command that continues the run against a bot that plays.
 python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml
 
 # Self-play training

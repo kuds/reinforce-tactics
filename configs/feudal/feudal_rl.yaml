@@ -1,4 +1,30 @@
-# Feudal RL (Manager-Worker) training config.
+# Feudal RL (Manager-Worker) training config: the first of several phases.
+#
+# An untrained agent wins no game on this map against SimpleBot or even
+# RandomBot, so it would learn from losses only. It does reach and capture
+# the HQ of an opponent that never moves, so it starts against noop:
+#
+#   python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml
+#
+# The next phase continues that run against a RandomBot that takes 2 actions a
+# turn instead of its default 20. A run has one opponent, so it is a second
+# command. --total-timesteps is the step count the run ends at, the first
+# phase's steps included:
+#
+#   python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
+#       --resume logs/feudal_rl_<run>/final_model.pt \
+#       --opponent random --opponent-kwargs '{"max_actions": 2}' --total-timesteps 400000
+#
+# Later phases go on the same way: raise max_actions, then try --opponent
+# simple. How far this gets has not been measured: docs/feudal_rl_review.md
+# has the short runs made so far.
+#
+# Every map of one run has to be 6x6 (maps/1v1/starter.csv or beginner.csv):
+# the network is built for one grid size, and env.pad_to_size, which would let
+# a later phase use a larger map, does not support this trainer's action space.
+#
+# feudal_rl_20x20.yaml has the settings this file had before: a generated
+# 20x20 map against SimpleBot from the first step.
 #
 # As of the env-passthrough refactor, ``env:`` honours the same schema the
 # PPO bootstrap uses (``reinforcetactics.rl.config.EnvConfig``). Reward
@@ -6,25 +32,30 @@
 # observation scales, and opponent_kwargs are all first-class here — no
 # more silently-dropped fields on the feudal path.
 algorithm: feudal
-total_timesteps: 10000000
+# The first phase. Neither this nor the 400000 above has been tuned.
+total_timesteps: 200000
 seed: 0
 
 env:
   # Map / opponent selection.
   # null = one random 20x20 map, generated from the run seed and shared by every env
   # (not a new map per episode); a --resume keeps the map its checkpoint recorded.
-  # Set to e.g. maps/1v1/beginner.csv to train on a curated map.
-  map_file: null
-  opponent: bot
+  map_file: maps/1v1/starter.csv
+  opponent: noop
   opponent_kwargs: null       # e.g. {max_actions: 10} for RandomBot, {easy: simple, hard: medium, p_hard: 0.5} for MixedBot
+  # Train in both seats: each episode draws the agent's. The evals play both too.
+  agent_seat: random
   # Episode limits.
   max_steps: 500
-  max_turns: null             # game-turn cap (null = unlimited)
+  # Game-turn cap (null = unlimited): a game not won by then is a draw, which
+  # costs a fifth of a loss. An untrained agent needed 29 to 34 turns
+  # (median) and 47 to 52 (90th percentile) to capture noop's HQ here.
+  max_turns: 60
   max_actions_per_turn: null  # per-game-turn action cap before mask narrows to end_turn
-  # Rollout layout. Feudal's stateful rollout uses one env; raise n_envs to
-  # activate ``collect_rollout_vec`` (per-env goal/horizon state lives in
-  # the agent so envs can be plain StrategyGameEnv).
-  n_envs: 1
+  # Rollout layout. More than one env uses ``collect_rollout_vec`` (per-env
+  # goal/horizon state lives in the agent so envs can be plain
+  # StrategyGameEnv): n_envs * ppo.n_steps transitions per update.
+  n_envs: 4
   # Action space. The feudal worker emits multi_discrete (6-vector) actions
   # only: any other action_space_type is refused (the library default is
   # flat_discrete; train_feudal_rl.py defaults to multi_discrete with or
@@ -95,8 +126,13 @@ feudal:
   intrinsic_reward_form: potential
 
 eval:
-  eval_freq: 10000
+  # Each eval plays n_eval_episodes per seat with the sampled policy, which
+  # selects best_model/best_feudal.pt, and as many with the greedy one, which
+  # is only reported. A greedy policy that loops plays all max_steps.
+  eval_freq: 50000
   n_eval_episodes: 10
+  eval_deterministic: false
+  eval_both_modes: true
   checkpoint_freq: 50000
 
 logging:

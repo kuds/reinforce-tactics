@@ -2,11 +2,13 @@
 Train the feudal (manager-worker) agent.
 
 Usage:
-    # The shipped config
+    # The shipped config: the 6x6 starter map against an opponent that never moves
     python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml
 
-    # Flags only, against the scripted bot on one map
-    python scripts/train/train_feudal_rl.py --map-file maps/1v1/beginner.csv --total-timesteps 1000000
+    # The next phase: the same run against a RandomBot that takes 2 actions a turn
+    python scripts/train/train_feudal_rl.py --config configs/feudal/feudal_rl.yaml \
+        --resume logs/feudal_rl_<run>/final_model.pt \
+        --opponent random --opponent-kwargs '{"max_actions": 2}' --total-timesteps 400000
 
     # Self-play against snapshots of the agent, then continue the run
     python scripts/train/train_feudal_rl.py --opponent self --map-file maps/1v1/beginner.csv
@@ -51,6 +53,7 @@ this run does not read); 130 / 143 stopped by Ctrl-C / SIGTERM.
 """
 
 import argparse
+import json
 import logging
 import random
 import sys
@@ -72,7 +75,7 @@ from reinforcetactics.rl.cli_config import (
     usage_error,
 )
 from reinforcetactics.rl.config import FEUDAL_INTRINSIC_REWARD_FORMS, EnvConfig, apply_overrides
-from reinforcetactics.rl.gym_env import accepted_opponents
+from reinforcetactics.rl.gym_env import accepted_opponents, parse_agent_seat
 from reinforcetactics.rl.masking import build_env
 from reinforcetactics.rl.runtime import limit_torch_threads, resolve_device, seed_everything
 
@@ -87,13 +90,16 @@ _FLAT_PPO_POINTER = (
 # purpose: a feudal run is long (the dataclass budget is 1M steps), an episode
 # gets 500 agent steps (at the dataclass's 200 most games are cut off before
 # they are decided), and the self-play pool keeps 5 snapshots (each is a whole
-# agent held in memory). The worker emits 6-vector actions, so the action
+# agent held in memory). Each episode draws the agent's seat (the dataclass
+# trains seat 1): a self-play snapshot plays the other seat, which the agent
+# otherwise never trained. The worker emits 6-vector actions, so the action
 # space is multi_discrete (the library default is flat_discrete). They hold
 # with or without --config (a file that names the field wins), and
 # configs/feudal/feudal_rl.yaml states all but the pool size.
 BASE_DEFAULTS: dict[str, Any] = {
     "total_timesteps": 10_000_000,
     "env.max_steps": 500,
+    "env.agent_seat": "random",
     "env.action_space_type": "multi_discrete",
     "self_play.pool_size": 5,
 }
@@ -1053,9 +1059,11 @@ def _train(args, env_kwargs: dict[str, Any], run: RunContext) -> None:
 
 _ARG_TO_CONFIG_PATH = {
     "opponent": "env.opponent",
+    "opponent_kwargs": "env.opponent_kwargs",
     "n_envs": "env.n_envs",
     "map_file": "env.map_file",
     "max_turns": "env.max_turns",
+    "agent_seat": "env.agent_seat",
     "total_timesteps": "total_timesteps",
     "seed": "seed",
     "device": "ppo.device",
@@ -1153,6 +1161,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opponent: a scripted bot from the registry, or 'self' (self-play against snapshots of the agent)",
     )
     parser.add_argument(
+        "--opponent-kwargs",
+        type=json.loads,
+        help="Constructor kwargs for --opponent as a JSON object (e.g. '{\"max_actions\": 2}' for random)",
+    )
+    parser.add_argument(
         "--map-file",
         type=str,
         help="Path to map CSV. None = one random 20x20 map drawn from --seed (with --resume: the map the "
@@ -1163,6 +1176,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-turns",
         type=int,
         help="Max game turns before auto-draw. None = unlimited. YAML ``env.max_turns`` is the more flexible knob.",
+    )
+    parser.add_argument(
+        "--agent-seat",
+        type=parse_agent_seat,
+        help="The agent's seat: 1, 2 or random (drawn per episode). The evals play the same seats, both for random",
     )
     parser.add_argument("--n-envs", type=int, help="Number of parallel environments")
 

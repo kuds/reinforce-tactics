@@ -107,6 +107,7 @@ def test_shipped_config_loads_validates_and_is_read(path):
 _ENTRY_POINT_ARGV: dict[str, tuple[str, list[str]]] = {
     "self_play/self_play.yaml": ("train_self_play", []),
     "feudal/feudal_rl.yaml": ("train_feudal_rl", []),
+    "feudal/feudal_rl_20x20.yaml": ("train_feudal_rl", []),
     "alphazero/alphazero.yaml": ("train_alphazero", []),
 }
 

@@ -174,6 +174,34 @@ class TestDefaults:
         assert (args.total_timesteps, args.max_steps) == (777, 33)
         assert script.parse_args(["--config", str(config), "--max-steps", "44"]).max_steps == 44
 
+    def test_an_untrained_agent_wins_under_the_shipped_config(self, script):
+        """It began on a 20x20 map against SimpleBot, where an untrained agent only ever loses."""
+        args = script.parse_args(["--config", str(REPO_ROOT / "configs" / "feudal" / "feudal_rl.yaml"), "--strict"])
+        env = _env(**script.build_env_kwargs(args))
+        buf = _agent(env).collect_rollout(env, n_steps=512, **ROLLOUT)
+        assert buf.reward_breakdown["terminal"] > 0
+        assert args.max_turns is not None
+
+    def test_both_seats_are_trained_and_evaluated_unless_told_otherwise(self, script):
+        """Every env played seat 1, so a self-play snapshot played a seat its weights had never trained."""
+
+        def seats(*argv):
+            args = script.parse_args(["--map-file", MAP, *argv])
+            kwargs = script.build_env_kwargs(args)
+            return kwargs["agent_seat"], script.evaluation_setup(args, kwargs)["seats"]
+
+        assert seats() == seats("--opponent", "self") == ("random", [1, 2])
+        assert seats("--agent-seat", "2") == (2, [2])
+
+    def test_the_opponents_kwargs_have_a_flag(self, script, capsys):
+        """The shipped config starts against noop; the documented next phase plays a RandomBot with fewer actions."""
+        argv = ["--map-file", MAP, "--opponent", "random", "--opponent-kwargs"]
+        args = script.parse_args([*argv, '{"max_actions": 4}'])
+        assert script._make_strategy_env(args, seed=0).opponent.max_actions == 4
+        with pytest.raises(SystemExit) as stop:
+            script.parse_args([*argv, '{"actions": 4}'])
+        assert stop.value.code == 2 and "unknown kwargs ['actions']" in capsys.readouterr().err
+
     def test_help_states_the_worker_reward_as_it_is_computed(self, script):
         """--worker-reward-alpha was documented as a mix (0 = intrinsic only, 1 = extrinsic only); it is a sum."""
         text = " ".join(script.build_parser().format_help().split())
@@ -378,7 +406,8 @@ class TestGoalReward:
         _scripted(agent, env, goal, seize=seize)
         buf = agent.collect_rollout(env, n_steps=20 if seize else 100, **ROLLOUT)
         assert bool(buf.w_dones.any()) == seize
-        assert buf.w_reached_goal.any() and not (seize and buf.end_reasons != ["hq_capture"])
+        assert getattr(buf, "end_reasons", None) == (["hq_capture"] if seize else [])
+        assert buf.w_reached_goal.any()
         steps = int(buf.w_dones.argmax()) + 1 if seize else 100
         return float((buf.w_rewards[:steps] * ROLLOUT["gamma"] ** np.arange(steps)).sum())
 
