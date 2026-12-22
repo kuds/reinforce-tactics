@@ -97,7 +97,7 @@ class SpriteAnimator:
     Each animation state is defined by a list of (row, col) frame
     coordinates that may span multiple rows.
 
-    Directional mirroring (e.g. move_right from move_left) is handled
+    Directional mirroring (e.g. move_left from move_right) is handled
     automatically via the ``mirror_states`` config.
 
     Team colours are applied at load time by replacing a fixed set of
@@ -231,7 +231,7 @@ class SpriteAnimator:
             if state_frames:
                 frames[state_name] = state_frames
 
-        # Generate mirrored states (e.g. move_right from move_left)
+        # Generate mirrored states (e.g. move_left from move_right)
         mirror_states = ANIMATION_CONFIG.get("mirror_states", {})
         for target_state, source_state in mirror_states.items():
             if source_state in frames and target_state not in frames:

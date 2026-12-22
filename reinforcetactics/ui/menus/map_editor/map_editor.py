@@ -530,9 +530,11 @@ class MapEditor(ScreenBootstrapMixin):
         if self.map_data is None:
             return ["No map data loaded"]
 
-        # Check minimum size
+        # Check minimum size. It is a rule for new maps only: most of the maps
+        # the game ships are smaller, and saving strips an all-ocean border, so
+        # a map that was big enough when new can be smaller once saved.
         height, width = self.map_data.shape
-        if width < MIN_MAP_SIZE or height < MIN_MAP_SIZE:
+        if self.map_filename is None and (width < MIN_MAP_SIZE or height < MIN_MAP_SIZE):
             errors.append(
                 lang.get("map_editor.validation.min_size", "Map must be at least {size}x{size}").format(size=MIN_MAP_SIZE)
             )

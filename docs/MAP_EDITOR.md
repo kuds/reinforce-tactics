@@ -4,7 +4,7 @@ The Map Editor allows you to create and modify game maps for Reinforce Tactics.
 
 ## Features
 
-- **Create New Maps**: Design maps from scratch with custom dimensions (minimum 20×20)
+- **Create New Maps**: Design maps from scratch with custom dimensions (minimum 20×20 for a new map)
 - **Edit Existing Maps**: Load and modify existing maps from the maps directory
 - **Tile Palette**: Select from 6 terrain types and 3 structure types
 - **Player Ownership**: Assign buildings, towers, and headquarters to specific players (1-4)
@@ -78,7 +78,7 @@ In this example, `h_1` is Player 1's headquarters, while `b` and `t` are neutral
 ## Map Requirements
 
 For a map to be valid:
-1. Minimum size: 20×20 tiles
+1. Minimum size for a new map: 20×20 tiles. An existing map can be smaller. Outer rows and columns that are all ocean are removed when a map is saved.
 2. Each player must have exactly one headquarters (`h_1`, `h_2`, etc.)
 3. Maps are automatically saved to `maps/1v1/` (2 players) or `maps/2v2/` (4 players)
 

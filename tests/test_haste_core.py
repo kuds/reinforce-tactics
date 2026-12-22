@@ -7,12 +7,16 @@ times in the GUI when it was hasted after acting. Now the engine grants it as
 the hasted unit's action is spent (``GameState._consume_action``).
 """
 
+from unittest.mock import Mock
+
 import numpy as np
+import pygame
 import pytest
 
-from reinforcetactics.app.action_executor import run_unit_action
+from reinforcetactics.app.input_handler import InputHandler
 from reinforcetactics.core.game_state import GameState
 from reinforcetactics.game.bot import SimpleBot
+from reinforcetactics.ui.menus.in_game.unit_action_menu import UnitActionMenu
 from reinforcetactics.utils.replay_actions import execute_replay_action
 
 
@@ -147,13 +151,23 @@ class TestCallerPaths:
         sorcerer, warrior, enemy = _setup(game)
         game.haste(sorcerer, warrior)
         game.move_unit(warrior, 4, 4)
-        attack = {"type": "attack", "targets": [enemy]}
+        handler = InputHandler(game, Mock(), bots={}, num_players=2)
 
-        first = run_unit_action(game, attack, warrior, selected_unit=None)
-        assert first.target_selection_unit is warrior and first.selected_unit is warrior
+        def attack():
+            """Choose Attack in the unit's menu, then confirm the target."""
+            handler.target_selection_unit = warrior
+            handler.active_menu = Mock(spec=UnitActionMenu)
+            choice = {"type": "action_selected", "action": {"type": "attack", "targets": [enemy]}}
+            handler._handle_menu_result(choice, current_time=0)
+            assert handler.only_target is enemy
+            handler.handle_keyboard_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN))
+            assert handler.target_selection_mode is False
 
-        second = run_unit_action(game, attack, warrior, selected_unit=first.selected_unit)
-        assert second.target_selection_unit is None and second.selected_unit is None
+        attack()
+        assert handler.selected_unit is warrior
+
+        attack()
+        assert handler.selected_unit is None
         assert _unit_actions(game, warrior) == ["move", "attack", "attack"]
 
     def test_scripted_bot_uses_the_extra_action(self, game):

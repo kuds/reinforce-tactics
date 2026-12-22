@@ -15,6 +15,8 @@ from reinforcetactics.core.mechanics import GameMechanics
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED, VISIBLE, calculate_vision_radius
 from reinforcetactics.rules import (
     BUILDING_INCOME,
+    CHARGE_BONUS,
+    FLANK_BONUS,
     HEADQUARTERS_INCOME,
     HEAL_AMOUNT,
     MIN_MAP_SIZE,
@@ -478,8 +480,14 @@ class Renderer:
         self._custom_play_area_size = (pa_w, pa_h)
         self._compute_layout(play_area_size=self._custom_play_area_size)
         self._setup_ui_elements()
-        flags = self.screen.get_flags() & (pygame.RESIZABLE | pygame.FULLSCREEN)
-        self.screen = pygame.display.set_mode(self.window_size, flags)
+        flags = self.screen.get_flags()
+        if flags & pygame.FULLSCREEN:
+            # SDL has already sized the fullscreen surface. set_mode is not only
+            # unneeded here: get_flags() reports FULLSCREEN as +2**31, which
+            # set_mode refuses with an OverflowError.
+            self.screen = pygame.display.get_surface() or self.screen
+        else:
+            self.screen = pygame.display.set_mode(self.window_size, flags & pygame.RESIZABLE)
         self._ocean_frame = self._make_ocean_frame()
 
     def is_point_on_board(self, pos: tuple[int, int]) -> bool:
@@ -1292,10 +1300,23 @@ class Renderer:
             self._acted_sprite_cache[key] = cached
         return cached
 
+    def _is_done_for_the_turn(self, unit) -> bool:
+        """Whether to grey ``unit`` out as having nothing left to do this turn.
+
+        Only the player to move has such units. ``can_move`` and
+        ``can_attack`` are set when a player's turn starts, so for everyone
+        else they still hold what was left at the end of their last turn:
+        testing the flags alone greyed the whole enemy army on your turn.
+        Once the game is over nobody is to move: a turn-limit draw stops just
+        before the first player's flags are set again.
+        """
+        game = self.game_state
+        return unit.player == game.current_player and not (game.game_over or unit.can_move or unit.can_attack)
+
     def _draw_unit_sprite(self, unit, sprite):
         """Draw a unit using its sprite image."""
         scaled_sprite = self._scaled_sprite(sprite)
-        is_exhausted = not unit.can_move and not unit.can_attack
+        is_exhausted = self._is_done_for_the_turn(unit)
         is_paralyzed = unit.is_paralyzed()
 
         if is_exhausted:
@@ -1346,7 +1367,7 @@ class Renderer:
         color = UNIT_ASSETS[unit.type]["color"]
 
         # Gray out if can't act
-        if not unit.can_move and not unit.can_attack:
+        if self._is_done_for_the_turn(unit):
             color = tuple(c // 2 for c in color)
 
         # Purple tint for paralyzed
@@ -1980,24 +2001,60 @@ class Renderer:
         panel.blit(text_surf, text_surf.get_rect(center=(bar_w // 2 + 2, bar_h // 2)))
         self.screen.blit(panel, bar_rect.topleft)
 
-    def draw_battle_forecast(self, attacker, action: dict, mouse_pos: tuple[int, int]) -> bool:
+    def _pinned_card_pos(self, size: tuple[int, int], attacker, target) -> tuple[int, int]:
+        """Top-left corner for a card about ``target`` that hides neither it nor ``attacker``.
+
+        The card goes beside the two units, on the target's side if there is
+        room, and stays in the play area even if they are panned out of view.
+        """
+        gap = 8
+        area = self.play_area.inflate(-10, -10)
+        tile = self.tile_rect(target.x, target.y)
+        both = tile.union(self.tile_rect(attacker.x, attacker.y))
+        card = pygame.Rect(tile.topleft, size)
+
+        right, left = both.right + gap, both.left - gap - card.width
+        below, above = both.bottom + gap, both.top - gap - card.height
+        level = max(area.top, min(tile.top, area.bottom - card.height))
+        aligned = max(area.left, min(tile.left, area.right - card.width))
+        sides = [(left, level), (right, level)] if attacker.x > target.x else [(right, level), (left, level)]
+        for card.topleft in (*sides, (aligned, below), (aligned, above)):
+            if area.contains(card):
+                return card.topleft
+
+        # No side has room (a tiny window, or both units out of view).
+        x, y = sides[0]
+        return max(area.left, min(x, area.right - card.width)), max(area.top, min(y, area.bottom - card.height))
+
+    def draw_battle_forecast(self, attacker, action: dict, mouse_pos: tuple[int, int], *, target=None) -> bool:
         """Draw a combat or targeted-ability forecast card when hovering a valid target.
+
+        Args:
+            attacker: The acting unit.
+            action: The action being aimed, with its ``type`` and ``targets``.
+            mouse_pos: Pointer position; the card is drawn beside it.
+            target: Draw the card for this unit wherever the pointer is (for an
+                action with only one possible target). It is placed clear of
+                both units and also names the keys that confirm and go back.
 
         Returns:
             ``True`` if a forecast card was drawn (caller should suppress the plain
             unit tooltip so the two cards never overlap), ``False`` otherwise.
         """
-        if attacker is None or not action or not self.is_point_on_board(mouse_pos):
+        if attacker is None or not action:
             return False
 
-        grid_x, grid_y = self.screen_to_grid(mouse_pos)
-        if not (0 <= grid_x < self.game_state.grid.width and 0 <= grid_y < self.game_state.grid.height):
-            return False
-
-        targets = action.get("targets") or []
-        target = next((u for u in targets if u.x == grid_x and u.y == grid_y), None)
-        if target is None:
-            return False
+        pinned = target is not None
+        if not pinned:
+            if not self.is_point_on_board(mouse_pos):
+                return False
+            grid_x, grid_y = self.screen_to_grid(mouse_pos)
+            if not (0 <= grid_x < self.game_state.grid.width and 0 <= grid_y < self.game_state.grid.height):
+                return False
+            targets = action.get("targets") or []
+            target = next((u for u in targets if u.x == grid_x and u.y == grid_y), None)
+            if target is None:
+                return False
 
         action_type = action.get("type", "")
         lang = get_language()
@@ -2038,9 +2095,9 @@ class Renderer:
 
             mods = []
             if forecast["charge_bonus"]:
-                mods.append("Charge +50%")
+                mods.append(f"Charge +{round(CHARGE_BONUS * 100)}%")
             if forecast["flank_bonus"]:
-                mods.append("Flank +25%")
+                mods.append(f"Flank +{round(FLANK_BONUS * 100)}%")
             if forecast["attack_buff"]:
                 mods.append("ATK+")
             if forecast["defence_buff"]:
@@ -2077,6 +2134,9 @@ class Renderer:
         else:
             return False
 
+        if pinned:
+            rows.append((lang.get("forecast.confirm_hint", "Enter: Confirm   Esc: Back"), theme.TEXT_MUTED))
+
         font = get_font(20)
         cache_key = (tuple(rows), border_color)
         if self._forecast_cache is not None and self._forecast_cache[0] == cache_key:
@@ -2090,15 +2150,18 @@ class Renderer:
         card_w = max(s.get_width() for s in surfaces) + 2 * padding
         card_h = len(surfaces) * line_height + 2 * padding
 
-        card_x = mouse_pos[0] + 16
-        card_y = mouse_pos[1] + 16
-        sw, sh = self.screen.get_size()
-        if card_x + card_w > sw:
-            card_x = mouse_pos[0] - card_w - 8
-        if card_y + card_h > sh:
-            card_y = mouse_pos[1] - card_h - 8
-        card_x = max(5, card_x)
-        card_y = max(5, card_y)
+        if pinned:
+            card_x, card_y = self._pinned_card_pos((card_w, card_h), attacker, target)
+        else:
+            card_x = mouse_pos[0] + 16
+            card_y = mouse_pos[1] + 16
+            sw, sh = self.screen.get_size()
+            if card_x + card_w > sw:
+                card_x = mouse_pos[0] - card_w - 8
+            if card_y + card_h > sh:
+                card_y = mouse_pos[1] - card_h - 8
+            card_x = max(5, card_x)
+            card_y = max(5, card_y)
 
         card_rect = pygame.Rect(card_x, card_y, card_w, card_h)
         pygame.draw.rect(self.screen, theme.TOOLTIP_BG, card_rect, border_radius=6)

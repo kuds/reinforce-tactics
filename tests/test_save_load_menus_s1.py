@@ -180,6 +180,43 @@ class TestReplaySelectionMenu:
         assert list(menu.replay_metadata) == [replay_path]
         _draw_every_row_and_detail(menu, menu.replay_files)
 
+    @pytest.mark.parametrize(
+        "name", ["evaluation_0000_deadbeef.json", "episode_0003_seat2_hq_capture.json", "my best game.json"]
+    )
+    def test_a_replay_is_listed_whatever_its_file_is_called(self, screen, tmp_path, name):
+        """Evaluation runs save to replays/ as evaluation_* and episode_*, which the picker's name filter hid."""
+        replays_dir = tmp_path / "replays"
+        path = str(replays_dir / name)
+        Path(_random_map_replay(replays_dir)).rename(path)
+
+        menu = ReplaySelectionMenu(screen, replays_dir=str(replays_dir))
+
+        assert menu.replay_files == [path]
+        assert menu.replay_metadata[path]["map_name"] == _random_map_label()
+
+    @pytest.mark.parametrize("name", ["replay_1", "game_1", "evaluation_0000_deadbeef", "episode_0003_seat2"])
+    def test_a_damaged_file_with_a_replays_name_is_still_shown(self, screen, tmp_path, name):
+        path = tmp_path / "replays" / f"{name}.json"
+        path.parent.mkdir()
+        path.write_text('{"game_info": {', encoding="utf-8")
+
+        menu = ReplaySelectionMenu(screen, replays_dir=str(path.parent))
+
+        assert menu.replay_files == [str(path)]
+        assert menu.replay_metadata[str(path)]["map_name"] == "Unknown"
+
+    def test_other_json_in_the_searched_folders_is_not_listed(self, screen, tmp_path):
+        """Without a replay's name, a file that isn't one is left out instead of shown as "Unknown"."""
+        replays_dir = tmp_path / "replays"
+        good = _random_map_replay(replays_dir)
+        _write_malformed(replays_dir, "summary")
+        _write_malformed(tmp_path / "tournament_results", "results")
+
+        menu = ReplaySelectionMenu(screen, replays_dir=str(replays_dir))
+
+        assert menu.replay_files == [good]
+        assert list(menu.replay_metadata) == [good]
+
     def test_wrong_field_types_fall_back_to_defaults(self, screen, tmp_path):
         replays_dir = tmp_path / "replays"
         _write_malformed(replays_dir, "replay")

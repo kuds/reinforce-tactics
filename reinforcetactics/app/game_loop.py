@@ -139,6 +139,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
         print("  - Click units to select")
         print("  - Click buildings to create units")
         print("  - Click tiles to move")
+        print("  - Click a target to confirm an action (or press ENTER if there is only one)")
         print("  - Right-click and hold on a unit to preview attack range")
         print("  - Press TAB to cycle idle units")
         print("  - Use Arrow keys / Middle-drag to pan, +/- or Mouse Wheel to zoom, 0 to reset")
@@ -499,6 +500,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
                     self.input_handler.target_selection_unit,
                     self.input_handler.target_selection_action,
                     mouse_pos,
+                    target=self.input_handler.only_target,
                 )
             if not forecast_shown:
                 self.renderer.draw_unit_tooltip(mouse_pos)
@@ -820,6 +822,7 @@ def load_saved_game(save_data=None):
         print("\nControls:")
         print("  - Click units to select")
         print("  - Click tiles to move")
+        print("  - Click a target to confirm an action (or press ENTER if there is only one)")
         print("  - Right-click and hold on a unit to preview attack range")
         print("  - Press SPACE to end turn")
         print("  - Press S to save game")

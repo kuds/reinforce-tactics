@@ -242,3 +242,87 @@ class TestUnitPlacementAndOrder:
         bar_y = upper.y * TILE_SIZE + TILE_SIZE - theme.HEALTH_BAR_UNIT_HEIGHT - theme.HEALTH_BAR_MARGIN
         mid = (upper.x * TILE_SIZE + TILE_SIZE // 2, bar_y + theme.HEALTH_BAR_UNIT_HEIGHT // 2)
         assert tuple(renderer.screen.get_at(mid))[:3] == tuple(theme.HEALTH_GOOD)
+
+
+class TestUnitsAreGreyOnlyOnTheirOwnTurn:
+    """``can_move``/``can_attack`` stay cleared after a player's turn ends.
+
+    Testing them alone drew the whole enemy army grey on your turn, hiding
+    whose units they were.
+    """
+
+    @staticmethod
+    def _greyed(renderer, monkeypatch):
+        """The number of units drawn in the "already acted" style in one frame."""
+        drawn = []
+        grey = renderer._get_acted_sprite
+        monkeypatch.setattr(renderer, "_get_acted_sprite", lambda sprite: drawn.append(1) or grey(sprite))
+        renderer.render()
+        return len(drawn)
+
+    def test_an_enemy_that_acted_keeps_its_colour(self, settings, game, monkeypatch):
+        unit = game.place_unit("W", 4, 4, 1)
+        game.place_unit("W", 7, 7, 2)
+        game.end_unit_turn(unit)
+        assert self._greyed(Renderer(game, headless=True), monkeypatch) == 1  # done for this turn
+
+        game.end_turn()
+
+        assert not unit.can_move and not unit.can_attack  # what the old test looked at
+        assert self._greyed(Renderer(game, headless=True), monkeypatch) == 0
+
+    @pytest.mark.parametrize("flags", [(False, True), (True, False), (True, True)])
+    def test_a_unit_with_something_left_to_do_is_not_grey(self, settings, game, monkeypatch, flags):
+        unit = game.place_unit("W", 4, 4, 1)
+        unit.can_move, unit.can_attack = flags
+        assert self._greyed(Renderer(game, headless=True), monkeypatch) == 0
+
+    def test_nobody_is_grey_once_the_game_is_over(self, settings, game, monkeypatch):
+        """A turn-limit draw makes player 1 current again without starting their turn."""
+        unit = game.place_unit("W", 4, 4, 1)
+        game.place_unit("W", 7, 7, 2)
+        game.max_turns = game.turn_number + 1
+        game.end_unit_turn(unit)
+        game.end_turn()
+        game.end_turn()
+
+        assert game.game_over and game.current_player == 1
+        assert not unit.can_move and not unit.can_attack
+        assert self._greyed(Renderer(game, headless=True), monkeypatch) == 0
+
+    def test_letters_follow_the_same_rule(self, settings, game):
+        settings.settings["graphics"]["pixel_art"] = False
+        unit = game.place_unit("W", 4, 4, 1)
+        game.end_unit_turn(unit)
+        renderer = Renderer(game, headless=True)
+
+        def letter_colours():
+            renderer._letter_cache.clear()
+            renderer.render()
+            return {colour for _, colour, _ in renderer._letter_cache}
+
+        full = UNIT_ASSETS["W"]["color"]
+        assert letter_colours() == {tuple(c // 2 for c in full)}
+        game.end_turn()
+        assert letter_colours() == {full}
+
+
+@pytest.mark.parametrize("unit_type", UNIT_ASSETS)
+def test_units_face_the_way_they_walk(settings, unit_type):
+    """Every sheet's idle art faces right, so the right-hand walk must look more like it than its mirror does.
+
+    The sheets' sideways walk faces right too, but was mapped to ``move_left``:
+    all eight units walked backwards.
+    """
+    renderer = Renderer(GameState(_map(), num_players=2), headless=True)
+    frames = renderer.animator.team_sheets[(unit_type, 1)]
+
+    def pixels(state):
+        return np.stack(
+            [np.dstack([pygame.surfarray.array3d(f), pygame.surfarray.array_alpha(f)]).astype(int) for f in frames[state]]
+        )
+
+    def distance_from_idle(state):
+        return min(np.abs(walk - idle).mean() for walk in pixels(state) for idle in pixels("idle"))
+
+    assert distance_from_idle("move_right") < distance_from_idle("move_left")
