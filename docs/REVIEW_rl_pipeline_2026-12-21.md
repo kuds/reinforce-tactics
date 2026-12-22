@@ -219,7 +219,6 @@ Decisions that belong to the owner:
 - No full curriculum, self-play, feudal or AlphaZero run was done, and nothing was measured on a GPU.
 - No fix here has been shown to give a stronger final agent. The fixes make runs do what they say.
 - The runs here on `starter_simple` stopped at 164,000 steps, before its gate. #462 records that the stage passes later (its 250,000-step checkpoint was confirmed).
-- 155 of the 195 slow interface-matrix tests were not run during the review.
 - Training with fog of war, and maps of 14x14 and larger.
 
 ## All findings
