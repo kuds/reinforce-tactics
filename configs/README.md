@@ -175,9 +175,9 @@ Opponent units and empty tiles have a zero in this channel. Resuming with the de
 
 ### PPO stability settings
 
-`ppo.target_kl`, `ppo.clip_range_vf` and `ppo.normalize_advantage` are Stable-Baselines3's own settings with its defaults (`null`, `null`, `true`), so a config that leaves them out trains as before, and a resume applies them like the other `ppo` values. `clip_range_vf` is a distance in reward units: a value of the size used for returns near 1 all but stops the critic when returns are near 50, as with the shipped reward configs.
+`ppo.target_kl`, `ppo.clip_range_vf` and `ppo.normalize_advantage` are Stable-Baselines3's own settings with its defaults (`null`, `null`, `true`), so a config that leaves them out trains as before, and a resume applies them like the other `ppo` values. `train_bootstrap.py` reads them; `train_self_play.py` and `train_feudal_rl.py` do not, and report them as ignored. `clip_range_vf` is a distance in reward units: a value of the size used for returns near 1 all but stops the critic when returns are near 50, as with the shipped reward configs.
 
-Inside `ppo.policy_kwargs`, `features_extractor_class`, `activation_fn` and `optimizer_class` are dotted paths (`torch.nn.Tanh`, `torch.optim.AdamW`). A path that does not name a class fails when the config is checked, also under `--check-only`.
+Inside `ppo.policy_kwargs`, `features_extractor_class`, `activation_fn` and `optimizer_class` are dotted paths (`torch.nn.Tanh`, `torch.optim.AdamW`). `train_bootstrap.py` refuses a path that does not name a class when it checks the config, also under `--check-only`; `train_self_play.py` finds it when it builds the model.
 
 `train_bootstrap.py` warns about a stage whose learning rate reaches 0 before its budget ends, because the rest of the stage then trains nothing. `ppo.lr_schedule: linear` does that to every stage with an `anneal_horizon` below its `max_timesteps`; a stage's own `learning_rate: {start: 3.0e-4, end: 3.0e-5, schedule: linear}` does not.
 
