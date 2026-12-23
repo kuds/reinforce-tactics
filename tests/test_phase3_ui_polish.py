@@ -16,7 +16,13 @@ from reinforcetactics.core.game_state import GameState
 from reinforcetactics.core.mechanics import GameMechanics
 from reinforcetactics.core.unit import Unit
 from reinforcetactics.core.visibility import SHROUDED, UNEXPLORED
-from reinforcetactics.rules import CHARGE_MIN_DISTANCE, ROGUE_EVADE_CHANCE, ROGUE_FOREST_EVADE_BONUS
+from reinforcetactics.rules import (
+    CHARGE_BONUS,
+    CHARGE_MIN_DISTANCE,
+    FLANK_BONUS,
+    ROGUE_EVADE_CHANCE,
+    ROGUE_FOREST_EVADE_BONUS,
+)
 from reinforcetactics.ui.menus.game_setup.player_config_menu import MAX_TURN_CHOICES, PlayerConfigMenu
 from reinforcetactics.ui.menus.in_game.pause_menu import PauseMenu
 from reinforcetactics.ui.menus.in_game.unit_action_menu import UnitActionMenu
@@ -27,7 +33,7 @@ from reinforcetactics.ui.menus.save_load.save_game_menu import SaveGameMenu
 from reinforcetactics.ui.menus.settings.settings_menu import SettingsMenu
 from reinforcetactics.ui.renderer import Renderer
 from reinforcetactics.ui.sprite_animator import desaturate_surface
-from reinforcetactics.utils.language import Language
+from reinforcetactics.utils.language import Language, get_language
 from reinforcetactics.utils.replay_player import ReplayPlayer
 from reinforcetactics.utils.settings import Settings
 
@@ -145,6 +151,35 @@ class TestCameraViewportAndZoom:
         assert renderer.board_rect.right == renderer.hud_rect.left
         assert renderer.is_point_on_board(renderer.board_rect.center) is True
         assert renderer.is_point_on_board(renderer.hud_rect.center) is False
+
+    def test_handle_resize_in_fullscreen_keeps_the_surface_sdl_made(self):
+        """``set_mode(size, get_flags() & FULLSCREEN)`` overflows, which ended every fullscreen game at its first frame."""
+        renderer = Renderer(_make_game(12, 12), frame_board=True, resizable=True)
+        renderer.screen = pygame.display.set_mode((1024, 768), pygame.FULLSCREEN)
+        assert renderer.screen.get_flags() & pygame.FULLSCREEN
+        size = renderer.screen.get_size()
+
+        renderer.handle_resize(*size)
+
+        assert renderer.screen is pygame.display.get_surface()
+        assert renderer.screen.get_flags() & pygame.FULLSCREEN
+        assert renderer.window_size == size
+        assert renderer.hud_rect.right == size[0]
+        renderer.render()
+
+    def test_a_windowed_resize_asks_for_a_resizable_window_again(self, monkeypatch):
+        pygame.display.quit()  # the dummy driver can't make a plain window it already has resizable
+        pygame.display.init()
+        renderer = Renderer(_make_game(12, 12), frame_board=True, resizable=True)
+        asked = []
+        set_mode = pygame.display.set_mode
+        monkeypatch.setattr(
+            pygame.display, "set_mode", lambda size, flags=0: asked.append((size, flags)) or set_mode(size, flags)
+        )
+
+        renderer.handle_resize(800, 600)
+
+        assert asked == [((800, 600), pygame.RESIZABLE)]
 
     def test_input_handler_camera_keys_drag_and_wheel_routing(self):
         game = _make_game(40, 40)
@@ -270,6 +305,83 @@ class TestBattleForecastVFXAndTurnBanner:
         assert (
             renderer.draw_battle_forecast(attacker, {"type": "attack", "targets": [target]}, renderer.hud_rect.center) is False
         )
+
+    def test_forecast_names_the_bonuses_the_rules_give(self):
+        """The card said "Flank +25%" beside damage worked out with +50%."""
+        game = _make_game(10, 10)
+        knight = _add_unit(game, "K", 2, 2, player=1)
+        knight.distance_moved = CHARGE_MIN_DISTANCE
+        charged = _add_unit(game, "W", 3, 2, player=2)
+        rogue = _add_unit(game, "R", 4, 6, player=1)
+        _add_unit(game, "W", 6, 6, player=1)
+        flanked = _add_unit(game, "W", 5, 6, player=2)
+        renderer = Renderer(game, frame_board=True)
+
+        for attacker, target, label in (
+            (knight, charged, f"Charge +{CHARGE_BONUS:.0%}"),
+            (rogue, flanked, f"Flank +{FLANK_BONUS:.0%}"),
+        ):
+            action = {"type": "attack", "targets": [target]}
+            assert renderer.draw_battle_forecast(attacker, action, renderer.tile_rect(target.x, target.y).center)
+            (rows, _), _ = renderer._forecast_cache
+            assert label in [text for text, _ in rows]
+
+    def test_the_only_targets_forecast_shows_wherever_the_pointer_is(self, monkeypatch):
+        game = _make_game(40, 40)
+        warrior = _add_unit(game, "W", 3, 3, player=1)
+        enemy = _add_unit(game, "W", 4, 3, player=2)
+        renderer = Renderer(game, frame_board=True)
+        session = GameSession(game, renderer, bots={}, num_players=2)
+        handler = session.input_handler
+        handler.target_selection_unit = warrior
+        handler.target_selection_mode = True
+        monkeypatch.setattr(pygame.mouse, "get_pos", lambda: renderer.hud_rect.center)
+        cards = []
+        boxes = []
+        draw_rect = pygame.draw.rect
+        monkeypatch.setattr(pygame.draw, "rect", lambda *a, **k: boxes.append(draw_rect(*a, **k)) or boxes[-1])
+        draw = renderer.draw_battle_forecast
+        monkeypatch.setattr(renderer, "draw_battle_forecast", lambda *a, **k: cards.append(draw(*a, **k)) or cards[-1])
+
+        handler.target_selection_action = {"type": "attack", "targets": [enemy]}
+        session._render_frame()
+        tile = renderer.tile_rect(enemy.x, enemy.y)
+        assert any(box.left == tile.right + 8 and box.top == tile.top for box in boxes[-2:])  # the card and its border
+        renderer.center_on_tile(39, 39)  # the target is panned out of view
+        session._render_frame()
+        assert renderer.play_area.contains(boxes[-1])
+        assert cards == [True, True]
+        hint = get_language().get("forecast.confirm_hint")
+        assert "Enter" in hint
+        assert renderer._forecast_cache[0][0][-1][0] == hint
+
+        # With a choice to make, it still waits for the pointer.
+        other = _add_unit(game, "W", 3, 4, player=2)
+        handler.target_selection_action = {"type": "attack", "targets": [enemy, other]}
+        session._render_frame()
+        assert cards[-1] is False
+        renderer.center_on_tile(4, 3)
+        assert draw(warrior, handler.target_selection_action, renderer.tile_rect(4, 3).center)
+        assert hint not in [text for text, _ in renderer._forecast_cache[0][0]]
+
+    @pytest.mark.parametrize("zoom", [1, 2, 3])
+    def test_the_only_targets_card_hides_neither_unit(self, zoom):
+        game = _make_game(40, 40)
+        warrior = _add_unit(game, "W", 0, 0, player=2)
+        archer = _add_unit(game, "A", 0, 0, player=1)
+        renderer = Renderer(game, frame_board=True)
+        renderer.set_zoom(zoom)
+        for warrior.x, warrior.y in ((20, 20), (0, 0), (39, 0), (0, 39), (39, 39), (20, 0), (0, 20)):
+            renderer.center_on_tile(warrior.x, warrior.y)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1), (3, 0), (-3, 0), (0, 3)):
+                archer.x, archer.y = warrior.x + dx, warrior.y + dy
+                if not (0 <= archer.x < 40 and 0 <= archer.y < 40):
+                    continue
+                card = pygame.Rect(renderer._pinned_card_pos((230, 125), archer, warrior), (230, 125))
+                where = (warrior.x, warrior.y), (dx, dy)
+                assert renderer.play_area.contains(card), where
+                assert not card.colliderect(renderer.tile_rect(warrior.x, warrior.y)), where
+                assert not card.colliderect(renderer.tile_rect(archer.x, archer.y)), where
 
     def test_emit_action_feedback_respects_fow_and_turn_banner_expires(self):
         game = _make_game(16, 16, fog_of_war=True)

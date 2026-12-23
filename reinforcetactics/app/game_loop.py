@@ -499,6 +499,7 @@ class GameSession:  # pylint: disable=too-few-public-methods
                     self.input_handler.target_selection_unit,
                     self.input_handler.target_selection_action,
                     mouse_pos,
+                    target=self.input_handler.only_target,
                 )
             if not forecast_shown:
                 self.renderer.draw_unit_tooltip(mouse_pos)

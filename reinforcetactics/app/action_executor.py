@@ -94,16 +94,8 @@ def run_unit_action(game, action, unit, *, selected_unit: Any = None) -> ActionE
         return ActionExecutionResult()
 
     if action_type in TARGETED_ACTIONS:
-        targets = action["targets"]
-        if len(targets) == 1:
-            target = targets[0]
-            if not apply_targeted_action(game, action_type, unit, target):
-                return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
-            if finish_unit_action(game, unit):
-                return ActionExecutionResult(selected_unit=unit, target_selection_unit=unit)
-            return ActionExecutionResult()
-
-        # Multiple targets: enter target selection mode
+        # Aim first, even with a single target: that is where the forecast is
+        # shown, and it may say that the counter-attack kills the attacker.
         print(f"Select target for {action_type}")
         return ActionExecutionResult(
             target_selection_mode=True,

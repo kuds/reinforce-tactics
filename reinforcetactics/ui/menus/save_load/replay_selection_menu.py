@@ -30,6 +30,11 @@ from reinforcetactics.utils.replay_actions import replay_summary
 
 logger = logging.getLogger(__name__)
 
+# What the game's own writers put in a replay's file name: autosaves and Save
+# Replay (``replay_*``), tournaments (``game_*``) and evaluation runs
+# (``evaluation_*`` and ``episode_*``).
+REPLAY_NAME_PARTS = ("replay", "game_", "evaluation_", "episode_")
+
 
 class ReplaySelectionMenu(ListDetailMenu):
     """Menu for selecting a replay to watch with visual previews and info."""
@@ -71,7 +76,7 @@ class ReplaySelectionMenu(ListDetailMenu):
                 # Walk through directory tree to find all .json replay files
                 for root, _, files in os.walk(search_dir):
                     for f in files:
-                        if f.endswith(".json") and ("replay" in f.lower() or "game_" in f.lower()):
+                        if f.endswith(".json"):
                             filepath = os.path.join(root, f)
                             all_replays.append(filepath)
 
@@ -88,17 +93,31 @@ class ReplaySelectionMenu(ListDetailMenu):
         opens, so one replay the menu can't parse used to crash Watch Replay
         (and the app) on every visit; such a file now gets minimal
         "Unknown" metadata instead. A JSON object with neither ``game_info``
-        nor ``actions`` is something else the name filter let through (a
+        nor ``actions`` is something else (a tournament's results, or a
         conversation log the removed LLM bots wrote, as in the archived
         ``tournament_results/0.1.1/llm_logs/game_*.json``) and is left out.
+
+        The searched folders hold other JSON too, so a file without a
+        replay's name (see ``REPLAY_NAME_PARTS``) is listed only if it has
+        both parts of a replay, and is left out rather than shown as
+        "Unknown" when it can't be read.
         """
+        name = os.path.basename(filepath).lower()
+        has_replay_name = any(part in name for part in REPLAY_NAME_PARTS)
         try:
             with open(filepath, encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict) and "game_info" not in data and "actions" not in data:
+            if isinstance(data, dict):
+                parts_found = sum(key in data for key in ("game_info", "actions"))
+                if parts_found == 0 or (parts_found == 1 and not has_replay_name):
+                    return False
+            elif not has_replay_name:
                 return False
             self.replay_metadata[filepath] = self._parse_replay_metadata(filepath, data)
         except Exception as e:
+            if not has_replay_name:
+                logger.debug("Not listing %s as a replay: %s", filepath, e)
+                return False
             logger.warning("Could not read replay metadata from %s: %s", filepath, e)
             self.replay_metadata[filepath] = self._minimal_metadata(filepath)
         return True

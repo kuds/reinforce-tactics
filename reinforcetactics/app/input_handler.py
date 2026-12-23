@@ -24,6 +24,10 @@ NOTICE_DURATION_MS = 6000
 # Minimum interval between End Turn button clicks to prevent accidental double-skips.
 _END_TURN_CLICK_DEBOUNCE_MS = 250
 
+# Clicks are ignored for this long after a click opened a menu or picked an
+# action to aim, so a double click does not also answer what it brought up.
+_FOLLOW_UP_CLICK_GUARD_MS = 200
+
 
 def _drain_stale_bot_turn_events() -> None:
     """Drop queued clicks and keys accumulated during a bot turn, keeping QUIT/ESC/S."""
@@ -85,6 +89,7 @@ class InputHandler:
         self.target_selection_action = None
         self.target_selection_unit = None
         self.walking_unit = None
+        self._aim_click_time = -_FOLLOW_UP_CLICK_GUARD_MS
 
         # Right-click preview state
         self.right_click_preview_active = False
@@ -137,6 +142,14 @@ class InputHandler:
                 return rect
         return None
 
+    @property
+    def only_target(self):
+        """The target of the action being aimed when it has just one, else None."""
+        if not self.target_selection_mode or not self.target_selection_action:
+            return None
+        targets = self.target_selection_action["targets"]
+        return targets[0] if len(targets) == 1 else None
+
     def _is_on_board(self, mouse_pos) -> bool:
         """Return whether ``mouse_pos`` lies inside the visible board viewport."""
         board_rect = self._board_rect()
@@ -180,6 +193,13 @@ class InputHandler:
             menu_result = self.active_menu.handle_keydown(event)
             if menu_result:
                 self._handle_menu_result(menu_result, pygame.time.get_ticks())
+            return None
+
+        elif self.only_target is not None and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+            # Enter confirms, as there is nothing to choose between. Space must
+            # not end the turn before that: the action being aimed would be lost.
+            if event.key != pygame.K_SPACE:
+                self._act_on_target(self.only_target, pygame.time.get_ticks())
             return None
 
         elif event.key == pygame.K_s and not self.active_menu:
@@ -285,17 +305,20 @@ class InputHandler:
 
         # Priority 0: Handle target selection mode
         if self.target_selection_mode and self.target_selection_action:
+            if current_time - self._aim_click_time < _FOLLOW_UP_CLICK_GUARD_MS:
+                return "continue"
             return self._handle_target_selection_click(mouse_pos, current_time)
 
         # Priority 1: Handle active menu clicks
         if self.active_menu:
-            # Ignore clicks for 200ms after menu opens
-            if current_time - self.menu_opened_time < 200:
+            if current_time - self.menu_opened_time < _FOLLOW_UP_CLICK_GUARD_MS:
                 return "continue"
 
             menu_result = self.active_menu.handle_click(mouse_pos)
             if menu_result:
-                return self._handle_menu_result(menu_result, current_time)
+                self._handle_menu_result(menu_result, current_time)
+                if self.target_selection_mode:
+                    self._aim_click_time = current_time
             return "continue"
 
         # Priority 2: Check if clicking on UI buttons
@@ -492,6 +515,24 @@ class InputHandler:
         self.target_selection_action = None
         self._open_action_menu(self.target_selection_unit, current_time)
 
+    def _act_on_target(self, target, current_time):
+        """Carry out the action being aimed on ``target`` and leave target selection."""
+        unit = self.target_selection_unit
+        if not apply_targeted_action(self.game, self.target_selection_action["type"], unit, target):
+            # The engine refused it and nothing changed, so the unit
+            # still has its action: back to its menu, turn not spent.
+            self._return_to_action_menu(current_time)
+            return
+
+        # End unit's turn and reset selection. A hasted unit was already
+        # refreshed by the engine; finish_unit_action keeps its extra action
+        # and refreshes its FOW pre-move attack snapshot.
+        can_still_act = finish_unit_action(self.game, unit)
+        self.target_selection_mode = False
+        self.target_selection_action = None
+        self.target_selection_unit = None
+        self.selected_unit = unit if can_still_act else None
+
     def _handle_target_selection_click(self, mouse_pos, current_time):
         """Handle clicks during target selection mode."""
         clicked_unit = None
@@ -499,23 +540,7 @@ class InputHandler:
             grid_x, grid_y = self.renderer.screen_to_grid(mouse_pos)
             clicked_unit = self.game.get_unit_at_position(grid_x, grid_y)
         if clicked_unit and self.target_selection_action and clicked_unit in self.target_selection_action["targets"]:
-            # Execute the action on the clicked target
-            action_type = self.target_selection_action["type"]
-            if not apply_targeted_action(self.game, action_type, self.target_selection_unit, clicked_unit):
-                # The engine refused it and nothing changed, so the unit
-                # still has its action: back to its menu, turn not spent.
-                self._return_to_action_menu(current_time)
-                return "continue"
-
-            # End unit's turn and reset selection. A hasted unit was already
-            # refreshed by the engine; finish_unit_action keeps its extra action
-            # and refreshes its FOW pre-move attack snapshot.
-            unit = self.target_selection_unit
-            can_still_act = finish_unit_action(self.game, unit)
-            self.target_selection_mode = False
-            self.target_selection_action = None
-            self.target_selection_unit = None
-            self.selected_unit = unit if can_still_act else None
+            self._act_on_target(clicked_unit, current_time)
         else:
             # Clicked outside valid targets, cancel and return to menu
             self._return_to_action_menu(current_time)
@@ -551,6 +576,11 @@ class InputHandler:
 
         return "continue"
 
+    def _selected_unit_can_walk_to(self, x, y) -> bool:
+        """Whether the selected unit may move to tile ``(x, y)`` now."""
+        unit = self.selected_unit
+        return bool(unit and unit.can_move and (x, y) in self.game.get_move_destinations(unit))
+
     def _handle_grid_click(self, mouse_pos, current_time):
         """Handle clicks on the game grid."""
         if not self._is_on_board(mouse_pos):
@@ -581,8 +611,15 @@ class InputHandler:
                 print(f"Selected {clicked_unit.type} at ({grid_x}, {grid_y})")
             return "continue"
 
-        # Priority 2: Building clicked for unit purchase
-        if not clicked_unit and clicked_tile.player == self.game.current_player and clicked_tile.type == "b":
+        # Priority 2: Building clicked for unit purchase, unless the selected
+        # unit can walk there: the overlay marks the tile as a move, and the
+        # shop used to open instead, so no unit could ever step onto it.
+        if (
+            not clicked_unit
+            and clicked_tile.player == self.game.current_player
+            and clicked_tile.type == "b"
+            and not self._selected_unit_can_walk_to(grid_x, grid_y)
+        ):
             board_rect = self._board_rect()
             board_origin = board_rect.topleft if board_rect is not None else (0, 0)
             self.active_menu = UnitPurchaseMenu(

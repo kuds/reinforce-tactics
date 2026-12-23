@@ -3,6 +3,7 @@ Tests for the map editor functionality.
 """
 
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -16,6 +17,8 @@ from reinforcetactics.ui.menus.map_editor.map_editor_menu import MapEditorMenu
 from reinforcetactics.ui.menus.map_editor.new_map_dialog import NewMapDialog
 from reinforcetactics.ui.menus.map_editor.tile_palette import TilePalette
 from reinforcetactics.utils.file_io import FileIO
+
+BUNDLED_MAPS = Path(__file__).resolve().parents[1] / "maps"
 
 
 @pytest.fixture
@@ -191,6 +194,39 @@ class TestMapEditor:
         editor = MapEditor(dummy_display, map_data, None, num_players=2)
         errors = editor._validate_map()
         assert len(errors) > 0
+
+    @pytest.mark.parametrize(
+        "bundled", ["1v1/starter.csv", "1v1/crossroads.csv", "1v1v1/three_islands.csv", "2v2/beginner.csv"]
+    )
+    def test_an_existing_small_map_can_be_edited_and_saved(self, dummy_display, tmp_path, bundled):
+        """The 20x20 minimum is for new maps; 17 of the 25 bundled maps are smaller, and their edits were lost."""
+        path = tmp_path / "existing.csv"
+        path.write_bytes((BUNDLED_MAPS / bundled).read_bytes())
+        before = FileIO.load_map(str(path))
+        assert min(before.shape) < MIN_MAP_SIZE
+        num_players = MapEditorMenu(dummy_display)._detect_num_players(before)
+        row, col = next((r, c) for r in range(before.shape[0]) for c in range(before.shape[1]) if before.iloc[r, c] == "p")
+
+        editor = MapEditor(dummy_display, before.copy(), str(path), num_players)
+        editor.map_data.iloc[row, col] = "f"
+        assert editor._save_map() is True
+
+        after = FileIO.load_map(str(path))
+        before.iloc[row, col] = "f"
+        assert after.astype(str).values.tolist() == before.astype(str).values.tolist()
+
+    def test_a_new_map_can_be_saved_again_after_it_is_reopened(self, dummy_display, tmp_path, monkeypatch):
+        """Saving strips the ocean border, so a new 20x20 map is smaller than the minimum when it is opened again."""
+        monkeypatch.chdir(tmp_path)
+        grid = np.full((MIN_MAP_SIZE, MIN_MAP_SIZE), "o", dtype=object)
+        grid[2:-2, 2:-2] = "p"
+        grid[2, 2], grid[-3, -3] = "h_1", "h_2"
+        new = MapEditor(dummy_display, pd.DataFrame(grid), None, num_players=2)
+        assert new._save_map() is True
+
+        reopened = FileIO.load_map(new.map_filename)
+        assert min(reopened.shape) < MIN_MAP_SIZE
+        assert MapEditor(dummy_display, reopened, new.map_filename, num_players=2)._save_map() is True
 
     def test_save_map(self, dummy_display, tmp_path):
         """Test map saving functionality."""
